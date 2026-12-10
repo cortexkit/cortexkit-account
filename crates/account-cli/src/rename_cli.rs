@@ -5,20 +5,24 @@ use cortexkit_account_cli::{
     deletion::TerminalRefusal,
     devices::{DevicesError, Session},
     machine::{self, Error as MachineError},
+    machine_signer::VaultSigner,
 };
 
 const RETRY: &str = "run the same `ck account rename` command again to finish";
 
-pub async fn run(base_url: &str, name: &str) -> i32 {
+pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
     if machine::label_hash(name).is_err() {
         println!(
             "Account: name refused; use 1 to 64 UTF-8 bytes without control characters or '|'."
         );
         println!("Connected Devices: not attempted because the name is invalid.");
-        return 3;
+        return Ok(3);
     }
 
-    let account = match rename_account(base_url, name).await {
+    // Check that ck-auth is safely installed beside ck-account before an absent
+    // machine.json can hide an installation problem.
+    let signer = VaultSigner::from_env()?;
+    let account = match rename_account(base_url, name, signer).await {
         Ok(()) => {
             println!("Account: renamed to {name}");
             0
@@ -26,7 +30,7 @@ pub async fn run(base_url: &str, name: &str) -> i32 {
         Err(error) => {
             if let Some(terminal) = TerminalRefusal::from_error(&error) {
                 println!("{terminal}");
-                return terminal.exit_code();
+                return Ok(terminal.exit_code());
             }
             report_account_failure(error)
         }
@@ -38,22 +42,26 @@ pub async fn run(base_url: &str, name: &str) -> i32 {
         }
         Err(StepError::Terminal(terminal)) => {
             println!("{terminal}");
-            return terminal.exit_code();
+            return Ok(terminal.exit_code());
         }
         Err(error) => report_device_failure(error),
     };
 
-    match (account, devices) {
+    Ok(match (account, devices) {
         (3, _) | (_, 3) => 3,
         (_, 4) => 4,
         (0, 0) => 0,
         _ => 1,
-    }
+    })
 }
 
-async fn rename_account(base_url: &str, name: &str) -> Result<(), DevicesError> {
+async fn rename_account(
+    base_url: &str,
+    name: &str,
+    signer: VaultSigner,
+) -> Result<(), DevicesError> {
     let client = AccountClient::new(base_url)?;
-    let session = Session::load()?;
+    let session = Session::load_with_signer(signer)?;
     let jwt = session
         .machine
         .exchange(&client, &session.signer, machine::ACCOUNT_AUD)

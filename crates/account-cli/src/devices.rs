@@ -157,10 +157,20 @@ pub struct Session {
 
 impl Session {
     pub fn load() -> Result<Self, DevicesError> {
+        Self::load_using(VaultSigner::from_env)
+    }
+
+    pub fn load_with_signer(signer: VaultSigner) -> Result<Self, DevicesError> {
+        Self::load_using(|| Ok(signer))
+    }
+
+    fn load_using(
+        signer: impl FnOnce() -> Result<VaultSigner, MachineError>,
+    ) -> Result<Self, DevicesError> {
         let state_path = machine::state_path()?;
         let enrollment_path = enrollment_state::path()?;
         let machine = Machine::load(&state_path)?;
-        let signer = VaultSigner::from_env()?.for_machine(machine.vault_key_id.as_deref())?;
+        let signer = signer()?.for_machine(machine.vault_key_id.as_deref())?;
         // The vault key this command signs with must be the key this computer enrolled.
         if !signer.is_key(&machine.public_key_hex)? {
             return Err(MachineError::Vault.into());

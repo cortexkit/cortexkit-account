@@ -278,7 +278,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
     #[cfg(not(feature = "test-seam"))]
     let (base_url, relay_base_url) = (ACCOUNT_ORIGIN, RELAY_ORIGIN);
     let command = match cli.command {
-        Some(Command::Rename { name }) => return Ok(rename_cli::run(base_url, &name).await),
+        Some(Command::Rename { name }) => return Ok(rename_cli::run(base_url, &name).await?),
         Some(Command::PublisherKey(command)) => {
             if cli.paste {
                 return Err(AppError::Usage(
