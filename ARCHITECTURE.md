@@ -1,0 +1,90 @@
+# Architecture
+
+`ck-account` (run as `ck account`) is the native client for the CortexKit account service. It
+joins a computer to a person's CortexKit account, approves or removes other computers, merges
+accounts, connects event sources such as GitHub through the webhook relay, and writes
+short-lived sign-in tokens for other tools.
+
+This repository contains the CLI, not the account service (`account.cortexkit.io`) or the
+webhook relay (`hooks.cortexkit.io`).
+
+## Trust model
+
+- **The account service authenticates people to CortexKit.** The credential vault (claustrum)
+  authenticates CortexKit to providers. They are separate and can be compromised separately.
+- **A computer is a machine key.** Joining an account generates an Ed25519 key inside this
+  computer's vault (`signing:ck-account-machine:<n>`, minted with `--operator-sign`) and
+  registers its public half. The private key never leaves the vault: `ck-account` asks
+  `ck auth sign` for each signature (`machine_signer.rs`). Afterwards the computer proves
+  itself with signed challenges instead of a stored session. Short-lived per-ceremony keys
+  (step-up) are generated in memory and never stored.
+- **A browser sign-in cannot join a computer by itself.** Before it signs the completion, the
+  CLI decodes the signed-in identity from the service's sealed challenge (GitHub login,
+  verified email or Apple address, or the account id for a passkey), shows it, and asks
+  `Join this computer to this account? [y/N]` (`machine_identity.rs`). Without a terminal,
+  `--account` must name the same identity. Device removal and relay unbind ask nothing but
+  refuse before signing when the sign-in's account differs from the enrolled one.
+- **Replies are checked against what was asked.** Each signed operation is bound to the
+  challenge, account, target and generation the person saw, and success is reported only when
+  the service's reply shows exactly that state (`approval.rs`, `devices.rs`). Decoders refuse
+  duplicate keys and unknown variants where the contract is closed.
+- **Device approval.** On an account that enforces it, a new computer stays pending until an
+  existing device approves it or 48 hours pass. `ck account devices` lists requests and
+  approves, cancels or removes a computer, or cancels a pending removal; each signed action
+  shows a verification code derived from the keys involved, for the person to compare.
+
+## Flows
+
+- **`login`:** machine enrollment by GitHub (default), passkey or Apple. The browser hands a
+  single-use completion code back to a listener on numeric IPv4 loopback, or the person
+  pastes it (`--paste`). A computer that already holds a working machine key stops at
+  "already enrolled"; one whose key was revoked enrolls a new key `<n+1>`.
+- **`human-token`:** an interactive sign-in that writes a 15-minute account JWT (and,
+  optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
+  Callosum device enrollment uses it.
+- **`link`:** merges a second account into the main one.
+- **`relay connect | status | disconnect | unbind`:** connects the GitHub webhook relay. The
+  relay credential is stored in the local vault as `relay:github` (`ck auth put --replace`,
+  so Plexus keeps its read grant). Each mint is journaled before it is sent, so a lost reply
+  is reconciled by request id and this computer's key, never by deleting another computer's
+  credential. `status` also reports Plexus's own relay state.
+
+## Local state
+
+On Unix, `$XDG_STATE_HOME/cortexkit/account/` (default `~/.local/state/cortexkit/account/`),
+and on Windows, `%LOCALAPPDATA%\cortexkit\account\` (XDG and HOME are ignored), hold
+`machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment)
+and the relay's journal of minted and pending relay credentials (`relay.rs`). Secret-bearing
+files are written owner-only through `secret_file.rs`: exclusive temporary creation,
+no symlinks followed, mode 0600 with missing directories created 0700 on Unix (existing
+directory modes are unchanged). Windows uses `subc-os` protected current-user-only
+discretionary access control lists (DACLs)
+from creation, verifies publication directories and opened state handles, refuses reparse
+points, and pins ancestors against replacement with no-delete-sharing handles. Windows
+creates missing directories private and may tighten the default account state directory.
+An existing user-chosen output directory is verified without changing its access controls;
+an unsafe directory is refused with its path and an explanation. Windows publication,
+state reads and enrollment cleanup share an exclusive file lock. Pending
+enrollment saves carry fresh random write generations, so cleanup preserves successors
+even when their enrollment fields are identical. Windows readers close file handles
+before releasing the lock because MoveFileEx cannot replace open destinations. Atomic
+replacement uses the existing rename/directory-fsync writer on Unix and
+`cortexkit_lease::durable_replace` (MoveFileExW with write-through) on Windows. The relay
+bearer's temporary vault payload also has its private DACL before any bearer bytes are
+written and is removed on drop. The vault's machine-state lookup must use the same
+Windows account directory. Windows requires LOCALAPPDATA; it never guesses a HOME fallback.
+
+## Contracts and fixtures
+
+The CLI tests replay recorded service replies under
+`crates/account-cli/tests/fixtures/` (`machine-key/`, `device-approval-server/`,
+`webhook-relay/`). When replacing a recording, update its `SOURCE` and SHA-256 pins
+together. `test-vectors/device-approval/machine.json` is the client's own test vector set.
+
+## Rules that bite
+
+- **Gate before landing:** `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
+  --all-targets --features test-seam -- -D warnings`, `cargo test --locked --workspace
+  --features test-seam`, and the release-build install smoke, on the Mac and in a clean Linux
+  container built from `git archive` (run `bash`, not a login shell, or PATH resets).
+- **No token on stdout.** Anything that writes a JWT requires an output file.

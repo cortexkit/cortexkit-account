@@ -1,0 +1,1065 @@
+#![cfg(feature = "test-seam")]
+
+mod support;
+
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+use cortexkit_account_cli::{deletion::DeletionView, secret_file::write_secret_atomic};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use support::{
+    deletion_vectors::{account as sample, ACCOUNT, CATALOG},
+    platform,
+    standin::{StandIn, Step},
+};
+
+const ACCOUNT_JWT: &str = "fixture-account-jwt";
+const ATTESTATION: &str = "fixture-first-attestation";
+const APPLE_JWT: &str = "fixture-apple-account-jwt";
+const APPLE_ATTESTATION: &str = "fixture-apple-attestation";
+const EMAIL: &str = "deletion@example.invalid";
+const WORKER: &str = "worker.account.jwt";
+const DELETION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FA9";
+const NOTICE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAB";
+const DELETED_KEY: &str = "signing:ck-account-machine:2";
+const OLDER_KEY: &str = "signing:ck-account-machine:1";
+const LOOKALIKE: &str = "signing:ck-account-machine:02";
+const OTHER_KEY: &str = "signing:catalog-publisher:sample";
+
+#[test]
+fn account_deletion_fixtures_match_recorded_bytes() {
+    for (bytes, sha256) in [
+        (
+            ACCOUNT,
+            "30fdb48bbcb91f52439990e7788865392b69bc58f11d2d3a1617a02ea3639d08",
+        ),
+        (
+            CATALOG,
+            "e0c41bf32a861f3e3f88e9feafc61aa4e273f571915522e6685d606accdc5062",
+        ),
+    ] {
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), sha256);
+    }
+}
+
+struct Home {
+    root: tempfile::TempDir,
+    vault: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        let root = platform::tempdir();
+        let vault =
+            platform::native_vault(root.path(), json!({"mode":"machine", "seed":support::SEED}));
+        Self { root, vault }
+    }
+
+    fn account_dir(&self) -> PathBuf {
+        self.root.path().join("cortexkit/account")
+    }
+
+    fn enrolled(keys: &[&str]) -> Self {
+        let home = Self::new();
+        let mut machine = support::machine();
+        machine.vault_key_id = Some(DELETED_KEY.into());
+        machine
+            .save(&home.account_dir().join("machine.json"))
+            .unwrap();
+        fs::write(
+            home.root.path().join("key-present"),
+            json!(keys).to_string(),
+        )
+        .unwrap();
+        home
+    }
+
+    fn keys(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.root.path().join("key-present")).unwrap()).unwrap()
+    }
+
+    fn run(&self, server: &StandIn, args: &[&str], tty: bool, input: &str) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command.args(["--no-browser", "--base-url", &server.base]);
+        command
+            .args(args)
+            .env(platform::STATE_ENV, self.root.path())
+            .env("CK_AUTH_BIN", &self.vault);
+        command.env("CK_ACCOUNT_TEST_SYSTEM_NAME", "Vector workstation");
+        command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
+        if tty {
+            command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = text(&output);
+        for secret in [
+            ACCOUNT_JWT,
+            ATTESTATION,
+            APPLE_JWT,
+            APPLE_ATTESTATION,
+            WORKER,
+            support::PUBLIC,
+            support::SEED,
+        ] {
+            assert!(!text.contains(secret), "printed a credential");
+        }
+        for name in ["completed-verify", "completed-poll"] {
+            let (bearer, attestation) = completed_credentials(name);
+            assert!(!text.contains(&bearer), "printed a recorded bearer");
+            assert!(
+                !text.contains(&attestation),
+                "printed a recorded attestation"
+            );
+        }
+        output
+    }
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn assert_exit(out: &Output, code: i32) {
+    assert_eq!(out.status.code(), Some(code), "{}", text(out));
+}
+
+fn assert_line(out: &Output, fragment: &str) {
+    assert!(
+        text(out).contains(fragment),
+        "missing {fragment:?}: {}",
+        text(out)
+    );
+}
+
+fn view(state: &str, cancel_reason: Option<&str>, hold: Option<&str>) -> Value {
+    json!({
+        "deletion_id": DELETION_ID, "account": support::ACCOUNT, "state": state,
+        "state_version": if state == "cancelled" {"2"} else {"1"},
+        "created_at_ms": "1796677200000", "execute_after_ms": "1796850000000",
+        "automatic_hold": hold, "requested_method": "email", "cancel_reason": cancel_reason
+    })
+}
+
+fn create_reply(state: &str, apple: &str, hold: Option<&str>) -> Value {
+    json!({"status":state, "deletion":view(state, None, hold), "apple_revocation":apple})
+}
+
+fn deletion_probe() -> Step {
+    Step::new("GET", "/v1/machine/deletion", Value::Null)
+        .refusal(401, "auth_failed")
+        .expect(|request| {
+            assert!(request.bearer().is_none());
+            assert!(request.header("CK-Step-Up").is_none());
+            assert!(request.raw_body.is_empty());
+        })
+}
+
+fn email_sign_in() -> Vec<Step> {
+    vec![
+        deletion_probe(),
+        Step::new(
+            "POST",
+            "/v1/login/email/start",
+            json!({"status":"sent", "login_handle":"fixture-email-flow"}),
+        )
+        .expect(|r| assert_eq!(r.body(), &json!({"intent":"account_delete", "email":EMAIL}))),
+        sample("completed-verify").step().expect(|r| {
+            assert_eq!(
+                r.body(),
+                &json!({"login_handle":"fixture-email-flow", "code":"12345678"})
+            )
+        }),
+    ]
+}
+
+fn apple_sign_in() -> [Step; 2] {
+    [
+        Step::new("POST", "/v1/login/apple/start", json!({"authorize_url":"https://appleid.apple.com/auth/authorize?client_id=io.cortexkit.account&redirect_uri=https%3A%2F%2Faccount.cortexkit.io%2Fv1%2Flogin%2Fapple%2Fcallback&response_type=code+id_token&scope=name+email&response_mode=form_post&state=fixture-apple-flow&nonce=fixture-nonce", "login_handle":"fixture-apple-flow"}))
+            .expect(|r| assert_eq!(r.body(), &json!({"intent":"account_delete"}))),
+        Step::new("POST", "/v1/login/verify", json!({"status":"complete", "account_jwt":APPLE_JWT, "attestation":APPLE_ATTESTATION}))
+            .expect(|r| assert_eq!(r.body(), &json!({"login_handle":"fixture-apple-flow", "code":"23456789"}))),
+    ]
+}
+
+fn completed_credentials(name: &str) -> (String, String) {
+    let reply: Value = serde_json::from_str(&sample(name).reply.body).unwrap();
+    (
+        reply["account_jwt"].as_str().unwrap().into(),
+        reply["attestation"].as_str().unwrap().into(),
+    )
+}
+
+fn email_post() -> Step {
+    deletion_post(completed_credentials("completed-verify"), Value::Null)
+}
+
+fn apple_post() -> Step {
+    deletion_post(
+        (
+            completed_credentials("completed-verify").0,
+            APPLE_ATTESTATION.into(),
+        ),
+        Value::Null,
+    )
+}
+
+fn deletion_post((bearer, attestation): (String, String), reply: Value) -> Step {
+    Step::new("POST", "/v1/account/deletion", reply).expect(move |r| {
+        assert!(r.bearer() == Some(&bearer), "wrong deletion bearer");
+        assert!(
+            r.header("CK-Step-Up") == Some(&attestation),
+            "wrong deletion attestation"
+        );
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.raw_body, "{}");
+        assert_eq!(
+            Some(r.raw_body.as_str()),
+            sample("request-pending").request.body.as_deref()
+        );
+    })
+}
+
+fn email_delete(home: &Home, server: &StandIn, input: &str) -> Output {
+    home.run(
+        server,
+        &["delete", "--method", "email", "--email", EMAIL],
+        true,
+        input,
+    )
+}
+
+#[test]
+fn deletion_refuses_nonterminal_or_untyped_confirmation_without_http() {
+    let home = Home::new();
+    let server = StandIn::new(vec![]);
+    for (tty, input, message) in [
+        (false, "delete\n", "requires a terminal"),
+        (true, "no\n", "not confirmed"),
+    ] {
+        let out = home.run(&server, &["delete"], tty, input);
+        assert_exit(&out, 1);
+        assert_line(&out, message);
+    }
+    assert!(server.requests().is_empty());
+    server.finish();
+}
+
+#[test]
+fn old_server_stops_deletion_before_sign_in_and_refuses_cancel_as_unavailable() {
+    let home = Home::new();
+    let server = StandIn::new(vec![deletion_probe().refusal(404, "not_found")]);
+    let out = email_delete(&home, &server, "delete\n");
+    assert_exit(&out, 13);
+    assert_line(
+        &out,
+        "Account deletion isn't available on the account service yet. Nothing was changed.",
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "no sign-in must start on this server"
+    );
+    server.finish();
+
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let mut steps = exchange_steps();
+    steps.push(cancel_step(Value::Null).refusal(404, "not_found"));
+    let server = StandIn::new(steps);
+    let out = home.run(&server, &["delete", "--cancel"], false, "");
+    assert_exit(&out, 13);
+    assert_line(
+        &out,
+        "Account deletion isn't available on the account service yet. Nothing was changed.",
+    );
+    server.finish();
+}
+
+#[test]
+fn lost_create_reply_reuses_the_creating_attestation_once() {
+    let home = Home::new();
+    let mut steps = email_sign_in();
+    steps.push(email_post().disconnect());
+    steps.push(
+        sample("request-repeat-same-attestation")
+            .reply
+            .apply(email_post()),
+    );
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, "delete\n12345678\n\n");
+    assert_exit(&out, 0);
+    for fragment in [
+        "48 hours",
+        "pending",
+        "not before ",
+        "time moves once the last hold clears",
+        "email code",
+        "ck account delete --cancel",
+    ] {
+        assert_line(&out, fragment);
+    }
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "one probe, one sign-in and exactly one replay"
+    );
+    assert_eq!(
+        requests[3].header("CK-Step-Up"),
+        requests[4].header("CK-Step-Up")
+    );
+    server.finish();
+}
+
+#[test]
+fn deleted_response_is_terminal_and_is_not_retried() {
+    let home = Home::new();
+    let mut steps = email_sign_in();
+    steps.push(sample("request-account-deleted").reply.apply(email_post()));
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, "delete\n12345678\n");
+    assert_eq!(
+        server.requests().len(),
+        4,
+        "account_deleted must not be retried"
+    );
+    assert_exit(&out, 5);
+    assert_line(&out, "no longer exists");
+    assert_line(&out, "ck account forget");
+    server.finish();
+}
+
+#[test]
+fn deletion_request_refusals_have_distinct_messages_and_exit_codes() {
+    let home = Home::new();
+    let recorded = [
+        ("request-step-up-required", 8, "fresh sign-in"),
+        (
+            "request-org-admin-required",
+            9,
+            "01KDY02188DE1E710000000010",
+        ),
+        ("request-approval-unavailable", 11, "60 seconds"),
+        ("request-rate-limited", 12, "75355 seconds"),
+    ];
+    let malformed = [
+        (
+            503,
+            json!({"error":"approval_unavailable", "retry_after_s":"27"}),
+        ),
+        (403, json!({"error":"account_deleted", "extra":null})),
+    ];
+    let cases = recorded
+        .into_iter()
+        .map(|(name, code, message)| (sample(name).reply.apply(email_post()), code, message))
+        .chain(malformed.into_iter().map(|(status, reply)| {
+            (
+                deletion_post(completed_credentials("completed-verify"), reply).status(status),
+                1,
+                "invalid deletion response",
+            )
+        }));
+    for (step, code, message) in cases {
+        let mut steps = email_sign_in();
+        steps.push(step);
+        let server = StandIn::new(steps);
+        let out = email_delete(&home, &server, "delete\n12345678\n");
+        assert_exit(&out, code);
+        assert_line(&out, message);
+        if code == 9 {
+            assert_line(
+                &out,
+                "dissolve the organizations or remove their other members",
+            );
+            assert!(!text(&out).contains("hand over"));
+        }
+        server.finish();
+    }
+}
+
+#[test]
+fn github_poll_accepts_closed_deletion_completion_and_reports_immediate_erasure() {
+    let home = Home::new();
+    let server = StandIn::new(vec![
+        deletion_probe(),
+        Step::new("POST", "/v1/login/start", json!({"login_handle":"fixture-browser-flow", "verification_uri":"https://github.com/login/device", "user_code":"ABCD-EFGH", "expires_in":90, "interval":1}))
+            .expect(|r| assert_eq!(r.body(), &json!({"method":"github", "intent":"account_delete"}))),
+        sample("completed-poll").step()
+            .expect(|r| assert_eq!(r.body(), &json!({"login_handle":"fixture-browser-flow"}))),
+        sample("request-erasing").reply.apply(deletion_post(completed_credentials("completed-poll"), Value::Null)),
+    ]);
+    let out = home.run(&server, &["delete", "--method", "github"], true, "delete\n");
+    assert_exit(&out, 0);
+    assert_line(&out, "deleted at once");
+    assert!(!text(&out).contains("Account deletion is pending"));
+    server.finish();
+}
+
+#[test]
+fn passkey_prepare_uses_deletion_intent_and_verify_rejects_an_extra_member() {
+    let home = Home::new();
+    for (extra, code) in [(false, 0), (true, 1)] {
+        let mut reply =
+            json!({"status":"complete", "account_jwt":ACCOUNT_JWT, "attestation":ATTESTATION});
+        if extra {
+            reply["extra"] = Value::Null;
+        }
+        let mut steps = vec![
+            deletion_probe(),
+            Step::new("POST", "/v1/login/passkey/prepare", Value::Null)
+                .expect(|r| assert_eq!(r.body(), &json!({"intent":"account_delete", "mode":"authenticate"})))
+                .reply_with(|r| json!({
+                    "login_handle":"fixture-passkey", "mode":"authenticate",
+                    "browser_url":format!("http://{}/login/passkey#fixture-passkey", r.header("host").unwrap()),
+                })),
+            Step::new("POST", "/v1/login/verify", reply)
+                .expect(|r| assert_eq!(r.body(), &json!({"login_handle":"fixture-passkey", "code":"12345678"}))),
+        ];
+        if !extra {
+            let mut reply = create_reply("pending", "none", Some("security_email_unavailable"));
+            reply["deletion"]["requested_method"] = json!("passkey");
+            steps.push(deletion_post(
+                (ACCOUNT_JWT.into(), ATTESTATION.into()),
+                reply,
+            ));
+        }
+        let server = StandIn::new(steps);
+        let out = home.run(
+            &server,
+            &["delete", "--method", "passkey"],
+            true,
+            "delete\n12345678\n",
+        );
+        assert_exit(&out, code);
+        if extra {
+            assert_line(&out, "invalid deletion sign-in reply");
+            assert_eq!(server.requests().len(), 3);
+        } else {
+            assert_line(&out, "security email notice could not be sent");
+            assert_line(&out, "time moves once the last hold clears");
+        }
+        server.finish();
+    }
+}
+
+#[test]
+fn skipped_apple_step_explains_manual_unlink() {
+    let home = Home::new();
+    let mut steps = email_sign_in();
+    steps.push(sample("request-pending").reply.apply(email_post()));
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, "delete\n12345678\n\n");
+    assert_exit(&out, 0);
+    assert_line(
+        &out,
+        "last email explains how to remove CortexKit in your Apple ID settings",
+    );
+    server.finish();
+}
+
+#[test]
+fn apple_attachment_uses_first_bearer_and_apple_attestation() {
+    let home = Home::new();
+    let mut steps = email_sign_in();
+    steps.push(sample("request-pending").reply.apply(email_post()));
+    steps.extend(apple_sign_in());
+    steps.push(
+        sample("request-apple-second-call")
+            .reply
+            .apply(apple_post()),
+    );
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, "delete\n12345678\ny\n23456789\n");
+    assert_exit(&out, 0);
+    assert_line(&out, "Apple link will be removed automatically");
+    server.finish();
+}
+
+#[test]
+fn lost_apple_reply_reads_once_instead_of_replaying_the_attestation() {
+    let home = Home::new();
+    for (apple, fragment) in [
+        (Some("ready"), "Apple link will be removed automatically"),
+        (Some("offered"), "Apple link was not attached"),
+        (None, "Apple step could not be confirmed"),
+    ] {
+        let mut steps = email_sign_in();
+        steps.push(sample("request-pending").reply.apply(email_post()));
+        steps.extend(apple_sign_in());
+        steps.push(apple_post().disconnect());
+        let bearer = completed_credentials("completed-verify").0;
+        let read = Step::new(
+            "GET",
+            "/v1/account/deletion",
+            json!({"deletion":view("pending", None, Some("coverage_incomplete")), "apple_revocation":apple}),
+        )
+        .expect(move |r| {
+            assert!(r.bearer() == Some(&bearer), "wrong deletion bearer");
+            assert!(r.header("CK-Step-Up").is_none());
+            assert!(r.raw_body.is_empty());
+        });
+        steps.push(match apple {
+            Some("ready") => sample("person-read-pending").reply.apply(read),
+            Some(_) => read,
+            None => read.disconnect(),
+        });
+        let server = StandIn::new(steps);
+        let out = email_delete(&home, &server, "delete\n12345678\ny\n23456789\n");
+        assert_exit(&out, 0);
+        assert_line(&out, fragment);
+        assert_line(&out, "Account deletion is pending");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 8);
+        assert_eq!(
+            (requests[7].method.as_str(), requests[7].path.as_str()),
+            ("GET", "/v1/account/deletion")
+        );
+        server.finish();
+    }
+}
+
+fn exchange_steps() -> Vec<Step> {
+    ["/v1/machine/token/challenge", "/v1/machine/token"]
+        .into_iter()
+        .map(|path| {
+            Step::new("POST", path, Value::Null)
+                .reply_with(move |r| support::account_reply(path, r.body()))
+        })
+        .collect()
+}
+
+fn cancel_step(reply: Value) -> Step {
+    Step::new("POST", "/v1/machine/deletion/cancel", reply).expect(|r| {
+        assert_eq!(r.bearer(), Some(WORKER));
+        assert!(r.header("CK-Step-Up").is_none());
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.body(), &json!({}));
+    })
+}
+
+#[test]
+fn computer_cancel_is_unsigned_and_reports_cancellation_or_refusal() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    for (step, code, fragment) in [
+        (
+            sample("computer-cancel-pending")
+                .reply
+                .apply(cancel_step(Value::Null)),
+            0,
+            "cancelled on request",
+        ),
+        (
+            sample("computer-cancel-cancelled")
+                .reply
+                .apply(cancel_step(Value::Null)),
+            10,
+            "no pending deletion to cancel",
+        ),
+        (
+            sample("computer-cancel-null")
+                .reply
+                .apply(cancel_step(Value::Null)),
+            10,
+            "no pending deletion to cancel",
+        ),
+        (
+            cancel_step(Value::Null).refusal(403, "device_pending"),
+            1,
+            "waiting for approval",
+        ),
+        (
+            cancel_step(Value::Null).refusal(403, "account_deleted"),
+            5,
+            "no longer exists",
+        ),
+    ] {
+        let mut steps = exchange_steps();
+        steps.push(step);
+        let server = StandIn::new(steps);
+        let out = home.run(&server, &["delete", "--cancel"], false, "");
+        assert_exit(&out, code);
+        assert_line(&out, fragment);
+        server.finish();
+    }
+}
+
+fn status_steps() -> Vec<Step> {
+    let mut steps = exchange_steps();
+    steps.extend([
+        Step::new("GET", "/v1/machine/account", json!({"account_id":support::ACCOUNT, "created_at_ms":1796677200000_u64, "methods":[]})),
+        Step::new("GET", "/v1/machine/keys", json!({"keys":[{
+            "key_id":support::MACHINE_ID, "label":"Test computer", "created_at_ms":1796677200000_u64,
+            "last_used_at_ms":null, "revoked_at_ms":null, "public_key":support::PUBLIC,
+            "fingerprint":"21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9"
+        }]})),
+    ]);
+    steps
+}
+
+#[test]
+fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let status_path = "/v1/machine/deletion";
+    for (recorded, fallback, fragment) in [
+        (Some("computer-read-pending"), Value::Null, "not before "),
+        (
+            Some("computer-read-cancelled"),
+            Value::Null,
+            "cancelled on request",
+        ),
+        (
+            None,
+            view("pending", None, Some("security_email_unavailable")),
+            "security email notice could not be sent",
+        ),
+        (
+            None,
+            view("cancelled", Some("org_admin_required"), None),
+            "only admin",
+        ),
+    ] {
+        let deletion = recorded.map_or_else(
+            || fallback.clone(),
+            |name| {
+                let reply: Value = serde_json::from_str(&sample(name).reply.body).unwrap();
+                reply["deletion"].clone()
+            },
+        );
+        for json in [false, true] {
+            let mut steps = status_steps();
+            let step = recorded.map_or_else(
+                || Step::new("GET", status_path, json!({"deletion":fallback})),
+                |name| sample(name).step(),
+            );
+            steps.push(step.expect(|r| {
+                assert_eq!(r.bearer(), Some(WORKER));
+                assert!(r.header("CK-Step-Up").is_none());
+                assert!(r.raw_body.is_empty());
+            }));
+            let server = StandIn::new(steps);
+            let args = if json {
+                &["status", "--json"][..]
+            } else {
+                &["status"][..]
+            };
+            let out = home.run(&server, args, false, "");
+            assert_exit(&out, 0);
+            if json {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["deletion"], deletion);
+            } else {
+                assert_line(&out, fragment);
+                if deletion["state"] == "pending" {
+                    assert_line(&out, "ck account delete --cancel");
+                    assert_line(&out, "time moves once the last hold clears");
+                }
+            }
+            server.finish();
+        }
+    }
+}
+
+#[test]
+fn status_reports_no_deletion_for_the_recorded_null_view() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let mut steps = status_steps();
+    steps.push(sample("computer-read-null").step());
+    let server = StandIn::new(steps);
+    let out = home.run(&server, &["status", "--json"], false, "");
+    assert_exit(&out, 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.get("deletion"), Some(&Value::Null));
+    server.finish();
+}
+
+#[test]
+fn status_stops_on_account_deleted_at_every_account_service_boundary() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    for (index, reply) in [
+        deleted_challenge(),
+        sample("machine-token-account-deleted").step(),
+        sample("machine-account-account-deleted").step(),
+        Step::new("GET", "/v1/machine/keys", Value::Null).refusal(403, "account_deleted"),
+        Step::new("GET", "/v1/machine/deletion", Value::Null).refusal(403, "account_deleted"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut steps = status_steps();
+        steps.truncate(index);
+        steps.push(reply);
+        let server = StandIn::new(steps);
+        let out = home.run(&server, &["status", "--json"], false, "");
+        assert_exit(&out, 5);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["signed_in"], false);
+        assert_eq!(report["error"]["code"], "account_deleted");
+        assert_eq!(report["computer"], Value::Null);
+        assert_line(&out, "ck account forget");
+        assert_eq!(server.requests().len(), index + 1);
+        server.finish();
+    }
+    let server = StandIn::new(vec![deleted_challenge()]);
+    let out = home.run(&server, &["status"], false, "");
+    assert_exit(&out, 5);
+    assert_line(&out, "account no longer exists");
+    server.finish();
+}
+
+#[test]
+fn recorded_opt_in_inbox_displays_both_deletion_notices() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let page = sample("computer-inbox-opt-in");
+    let metadata: Value = serde_json::from_str(&page.reply.body).unwrap();
+    let cursor = metadata["cursor"].as_str().unwrap();
+    let mut steps = exchange_steps();
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments":[], "cursor":null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/removals",
+            json!({"removals":[], "cursor":null}),
+        ),
+        page.step().expect(|r| assert_eq!(r.bearer(), Some(WORKER))),
+        Step::new(
+            "GET",
+            format!("{}&cursor={cursor}", page.request.path),
+            json!({"notices":[], "cursor":cursor}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges":[], "cursor":null}),
+        ),
+    ]);
+    let server = StandIn::new(steps);
+    let out = home.run(&server, &["devices", "list"], false, "");
+    assert_exit(&out, 0);
+    assert_line(&out, "Notice 01VPE31M48D8SCQ0ER3R95JJW9 (sequence 2)");
+    assert_line(&out, "Account deletion is pending (not before ");
+    assert_line(&out, "time moves once the last hold clears");
+    assert_line(&out, "Notice 01VPE31M4867GRWTM3CG8PJ9CZ (sequence 3)");
+    assert_line(&out, "cancelled on request");
+    assert_eq!(server.requests().len(), 7);
+    server.finish();
+}
+
+#[test]
+fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let mut steps = exchange_steps();
+    // With no device approvals in force, the roster has no approval requests; the
+    // inbox still carries pending and cancelled deletion notices on the next pages.
+    let notice = |id, seq, state, reason, version| {
+        json!({
+            "notice_id":id, "server_seq":seq, "kind":"account-deletion-v1", "operation_id":DELETION_ID,
+            "state_version":version, "deletion":view(state, reason, (state == "pending").then_some("coverage_incomplete"))
+        })
+    };
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments":[], "cursor":null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/removals",
+            json!({"removals":[], "cursor":null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices":[notice(NOTICE_ID, "1", "pending", None, "1")], "cursor":"page-1"}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1&cursor=page-1",
+            json!({"notices":[
+            notice("01ARZ3NDEKTSV4RRFFQ69G5FAC", "2", "cancelled", Some("org_admin_required"), "2"),
+            {"notice_id":"01ARZ3NDEKTSV4RRFFQ69G5FAD", "kind":"future-notice", "future":null}
+        ], "cursor":"page-2"}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1&cursor=page-2",
+            json!({"notices":[], "cursor":"page-2"}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges":[], "cursor":null}),
+        ),
+    ]);
+    let server = StandIn::new(steps);
+    let out = home.run(&server, &["devices", "list"], false, "");
+    assert_exit(&out, 0);
+    assert_line(&out, "Account deletion is pending (not before ");
+    assert_line(&out, "time moves once the last hold clears");
+    assert_line(&out, "cancelled because you are the only admin");
+    assert_line(&out, "A notice this version cannot read (future-notice");
+    assert_eq!(server.requests().len(), 8);
+    server.finish();
+}
+
+fn deleted_challenge() -> Step {
+    sample("machine-token-challenge-account-deleted").step()
+}
+
+#[test]
+fn forget_refuses_a_live_account_without_removing_anything() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let state = home.account_dir().join("machine.json");
+    let before = fs::read(&state).unwrap();
+    let server = StandIn::new(exchange_steps());
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert!(
+        state.exists(),
+        "forget removed machine.json for a live account"
+    );
+    assert_eq!(fs::read(state).unwrap(), before);
+    assert_eq!(home.keys(), json!([DELETED_KEY]));
+    assert_exit(&out, 7);
+    assert_line(&out, "ck account devices remove <this-computer-key-id>");
+    server.finish();
+}
+
+#[test]
+fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
+    let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY, LOOKALIKE, OTHER_KEY]);
+    let state = home.account_dir();
+    for name in [
+        "account.jwt",
+        "enrollment.json",
+        "pair-registration.json",
+        "relay.json",
+        "keep-me",
+    ] {
+        write_secret_atomic(&state.join(name), b"test local data").unwrap();
+    }
+    let server = StandIn::new(vec![]);
+    let out = home.run(&server, &["forget"], false, "forget\n");
+    assert_exit(&out, 1);
+    assert_line(&out, "requires a terminal");
+    server.finish();
+
+    let server = StandIn::new(vec![deleted_challenge()]);
+    let out = home.run(&server, &["forget"], true, "no\n");
+    assert_exit(&out, 1);
+    assert_line(&out, "not confirmed");
+    assert_eq!(
+        home.keys(),
+        json!([DELETED_KEY, OLDER_KEY, LOOKALIKE, OTHER_KEY])
+    );
+    assert!(state.join("machine.json").exists());
+    server.finish();
+
+    let mut steps = exchange_steps();
+    steps.pop();
+    steps.push(sample("machine-token-account-deleted").step());
+    let server = StandIn::new(steps);
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 0);
+    assert_line(&out, &format!("this vault record: {DELETED_KEY}"));
+    assert_line(&out, &format!("ck auth remove --id {OLDER_KEY}"));
+    assert!(!text(&out).contains(LOOKALIKE));
+    assert_eq!(home.keys(), json!([OLDER_KEY, LOOKALIKE, OTHER_KEY]));
+    for name in [
+        "machine.json",
+        "account.jwt",
+        "enrollment.json",
+        "pair-registration.json",
+        "relay.json",
+    ] {
+        assert!(!state.join(name).exists(), "{name} was not removed");
+    }
+    assert_eq!(
+        fs::read(state.join("keep-me")).unwrap(),
+        b"test local data\n"
+    );
+    server.finish();
+}
+
+fn enrollment_ceremony() -> (Vec<Step>, String) {
+    let vectors: Value =
+        serde_json::from_str(include_str!("fixtures/machine-key/vectors.json")).unwrap();
+    let lookup = |name| {
+        vectors["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+    };
+    let body = |row: &Value, direction: &str| {
+        serde_json::from_str::<Value>(row[direction]["body"].as_str().unwrap()).unwrap()
+    };
+    let code = body(lookup("enrollment:complete"), "request")["completion_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let steps = [
+        "enrollment:start",
+        "enrollment:challenge",
+        "enrollment:complete",
+        "enroll:accepted",
+    ]
+    .into_iter()
+    .map(|name| {
+        let row = lookup(name);
+        let mut expected = body(row, "request");
+        if name == "enrollment:start" {
+            expected["platform"] = json!(std::env::consts::OS);
+        }
+        let reply = body(row, "reply");
+        let step = Step::new(
+            "POST",
+            row["request"]["path"].as_str().unwrap(),
+            reply.clone(),
+        )
+        .expect(move |r| {
+            assert!(
+                r.body() == &expected,
+                "machine enrollment request did not match the recorded shape"
+            );
+        });
+        if name == "enrollment:start" {
+            step.reply_with(move |request| {
+                let mut reply = reply.clone();
+                let loopback = format!("http://{}", request.header("host").unwrap());
+                reply["approval_url"] = json!(reply["approval_url"].as_str().unwrap().replacen(
+                    "https://account.cortexkit.io",
+                    &loopback,
+                    1
+                ));
+                reply
+            })
+        } else {
+            step
+        }
+    })
+    .collect();
+    (steps, code)
+}
+
+#[test]
+fn deleted_login_stops_then_forget_allows_a_fresh_enrollment() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let path = home.account_dir().join("machine.json");
+    let mut retired = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
+    retired.account = NOTICE_ID.into();
+    retired.save(&path).unwrap();
+    let server = StandIn::new(vec![deleted_challenge(), deleted_challenge()]);
+    let out = home.run(
+        &server,
+        &["login", "--paste", "--account", "Vector-Owner"],
+        false,
+        "",
+    );
+    assert_exit(&out, 5);
+    assert_line(&out, "ck account forget");
+    assert!(path.exists());
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 0);
+    assert!(!path.exists());
+    server.finish();
+
+    let (steps, code) = enrollment_ceremony();
+    let server = StandIn::new(steps);
+    let out = home.run(
+        &server,
+        &["login", "--paste", "--account", "Vector-Owner"],
+        false,
+        &format!("{code}\n"),
+    );
+    assert_exit(&out, 0);
+    assert_line(&out, "Machine enrolled for account");
+    let machine = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
+    assert_ne!(machine.account, retired.account);
+    assert_eq!(machine.vault_key_id.as_deref(), Some(OLDER_KEY));
+    server.finish();
+}
+
+#[test]
+fn machine_registration_refusals_do_not_retry_or_rotate_the_key() {
+    for (http, error, code, fragment) in [
+        (403, "account_deleted", 5, "ck account forget"),
+        (
+            409,
+            "account_deletion_pending",
+            6,
+            "ck account delete --cancel",
+        ),
+    ] {
+        let home = Home::new();
+        let (mut steps, input) = enrollment_ceremony();
+        let refused = steps.pop().unwrap().refusal(http, error);
+        steps.push(refused);
+        let server = StandIn::new(steps);
+        let out = home.run(
+            &server,
+            &["login", "--paste", "--account", "Vector-Owner"],
+            false,
+            &format!("{input}\n"),
+        );
+        assert_exit(&out, code);
+        assert_line(&out, fragment);
+        assert_eq!(server.requests().len(), 4);
+        assert_eq!(home.keys(), json!([OLDER_KEY]));
+        server.finish();
+    }
+}
+
+#[test]
+fn deletion_view_requires_every_member_and_canonical_scalars() {
+    let valid = view("pending", None, None);
+    assert!(serde_json::from_value::<DeletionView>(valid.clone()).is_ok());
+    for name in valid.as_object().unwrap().keys() {
+        let mut incomplete = valid.clone();
+        incomplete.as_object_mut().unwrap().remove(name);
+        assert!(
+            serde_json::from_value::<DeletionView>(incomplete).is_err(),
+            "accepted missing {name}"
+        );
+    }
+    for (name, value) in [
+        ("extra", Value::Null),
+        ("execute_after_ms", json!(123)),
+        ("created_at_ms", json!("001")),
+        ("state_version", json!("0")),
+        ("account", json!(support::ACCOUNT.to_lowercase())),
+        ("requested_method", json!("legacy_unknown")),
+        ("automatic_hold", json!("capacity_unavailable")),
+    ] {
+        let mut malformed = valid.clone();
+        malformed[name] = value;
+        assert!(
+            serde_json::from_value::<DeletionView>(malformed).is_err(),
+            "accepted invalid {name}"
+        );
+    }
+}

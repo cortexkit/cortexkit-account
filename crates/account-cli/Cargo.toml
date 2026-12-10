@@ -1,0 +1,58 @@
+[package]
+name = "cortexkit-account-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Enables deterministic terminal simulation only in the integration-test binary.
+test-seam = []
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ck-account"
+path = "src/main.rs"
+
+[[bin]]
+name = "ckdev-account-test-vault"
+path = "tests/support/vault_main.rs"
+required-features = ["test-seam"]
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+subc-control = "0.33"
+subc-protocol = "0.33"
+subc-transport = "0.14"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+cortexkit-lease = "=0.1.4"
+same-file = "1"
+subc-os = "=0.1.27"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+subc-os = { version = "=0.1.27", features = ["test-support"] }
+
+[dev-dependencies]
+ring = "0.17"
+tempfile = "3"

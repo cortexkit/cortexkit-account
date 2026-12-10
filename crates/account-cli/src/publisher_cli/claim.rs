@@ -1,0 +1,186 @@
+use super::{decode, has_refusal, refusal_code, Error};
+use cortexkit_account_cli::{
+    client::{AccountClient, ClientError, RawReply},
+    deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
+    flow::open_browser,
+    oauth::{authorization_url, Provider},
+};
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::time::{sleep, timeout_at, Duration, Instant};
+use zeroize::Zeroizing;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+// The catalog contract gives a claim attempt ten minutes plus two minutes to finish
+// an in-flight exchange. The account service issues the follow-up for five minutes.
+const CLAIM_TIMEOUT: Duration = Duration::from_secs(12 * 60);
+pub(super) const FOLLOWUP_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Serialize)]
+struct ClaimRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    org: Option<&'a str>,
+    attestation: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Started {
+    attempt_id: String,
+    authorize_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ClaimState {
+    Pending,
+    Claimed,
+    Refused { reason: String },
+    Expired,
+}
+
+pub(super) async fn run(
+    catalog: &AccountClient,
+    scope_path: &str,
+    org: Option<&str>,
+    attestation: Zeroizing<String>,
+    bearer: Zeroizing<String>,
+    no_browser: bool,
+    allow_scope_taken: bool,
+) -> Result<(), Error> {
+    let route = if org.is_some() {
+        "github"
+    } else {
+        "github-user"
+    };
+    let started = catalog
+        .bearer_post_raw(
+            &format!("{scope_path}/claim/{route}"),
+            &ClaimRequest {
+                org,
+                attestation: &attestation,
+            },
+            &bearer,
+        )
+        .await
+        .map_err(Error::CatalogRequest)?;
+    // A scope with a current owner needs no GitHub claim. The key recovery
+    // request still checks that the signed-in account may replace the key.
+    if allow_scope_taken && has_refusal(&started, StatusCode::CONFLICT, "scope_taken") {
+        return Ok(());
+    }
+    let deadline = Instant::now() + CLAIM_TIMEOUT;
+    if started.status != StatusCode::CREATED {
+        return Err(http_refusal(&started));
+    }
+    let started: Started = decode(&started, StatusCode::CREATED, Some(&attestation))?;
+    let url = authorization_url(
+        &started.authorize_url,
+        Provider::CatalogGithub,
+        catalog,
+        None,
+        &[&attestation, &bearer],
+    )
+    .ok_or(Error::ClaimUrl)?;
+    drop(attestation);
+    drop(bearer);
+    if !valid_attempt_id(&started.attempt_id) {
+        return Err(Error::CatalogReply);
+    }
+    println!("Authorize the scope claim with GitHub in your browser.");
+    open_browser(&url, no_browser)?;
+
+    timeout_at(deadline, poll(catalog, &started.attempt_id))
+        .await
+        .map_err(|_| claim_refusal("claim_timed_out"))?
+}
+
+fn valid_attempt_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, ch)| match index {
+            8 | 13 | 18 | 23 => ch == b'-',
+            _ => ch.is_ascii_hexdigit(),
+        })
+}
+
+async fn poll(catalog: &AccountClient, attempt_id: &str) -> Result<(), Error> {
+    let path = format!("/v1/claims/{attempt_id}");
+    loop {
+        let reply = catalog
+            .public_raw::<()>(Method::GET, &path, None)
+            .await
+            .map_err(Error::CatalogRequest)?;
+        if !has_refusal(&reply, StatusCode::TOO_MANY_REQUESTS, "rate_limited") {
+            if has_refusal(&reply, StatusCode::CONFLICT, DELETION_PENDING) {
+                return Err(claim_refusal(DELETION_PENDING));
+            }
+            if reply.status != StatusCode::OK {
+                return Err(http_refusal(&reply));
+            }
+            match decode(&reply, StatusCode::OK, None)? {
+                ClaimState::Pending => {}
+                ClaimState::Claimed => return Ok(()),
+                ClaimState::Refused { reason } => return Err(claim_refusal(&reason)),
+                ClaimState::Expired => return Err(claim_refusal("attempt_expired")),
+            }
+        }
+        sleep(reply.retry_after.map_or(POLL_INTERVAL, Duration::from_secs)).await;
+    }
+}
+
+fn http_refusal(reply: &RawReply) -> Error {
+    match (reply.status, refusal_code(reply).as_deref()) {
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
+        | (StatusCode::FORBIDDEN, Some(ACCOUNT_DELETED)) => super::refusal(reply, None),
+        (
+            StatusCode::BAD_REQUEST,
+            Some(code @ ("name_not_canonical" | "name_invalid" | "statement_invalid")),
+        )
+        | (StatusCode::UNAUTHORIZED, Some(code @ "account_invalid"))
+        | (
+            StatusCode::FORBIDDEN,
+            Some(code @ ("scope_reserved" | "attestation_invalid" | "not_org_admin")),
+        )
+        | (StatusCode::CONFLICT, Some(code @ ("scope_taken" | "attestation_spent")))
+        | (StatusCode::NOT_FOUND, Some(code @ "not_found"))
+        | (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(code @ ("github_unavailable" | "account_unavailable")),
+        ) => claim_refusal(code),
+        _ => Error::UnexpectedStatus(reply.status),
+    }
+}
+
+fn claim_refusal(reason: &str) -> Error {
+    if reason == DELETION_PENDING {
+        return Error::CatalogRequest(ClientError::Terminal(TerminalRefusal::Pending));
+    }
+    let (code, next_step) = match reason {
+        "scope_taken" => ("scope_taken", "The scope has already been claimed. If it is yours, run the command again to register its key; otherwise choose another scope."),
+        "scope_reserved" => ("scope_reserved", "This name is reserved. Choose another scope."),
+        "name_not_canonical" => ("name_not_canonical", "Use the lowercase GitHub login or organization name as the scope and try again."),
+        "name_invalid" => ("name_invalid", "Choose a valid scope using lowercase letters, digits and single hyphens."),
+        "statement_invalid" => ("statement_invalid", "Check the scope and --org arguments, then run the command again."),
+        "account_invalid" => ("account_invalid", "The claim needs a fresh human sign-in. Run the command again."),
+        "attestation_invalid" => ("attestation_invalid", "Run the command again with the correct scope and organization, and sign in to the account that will own the scope."),
+        "attestation_spent" => ("attestation_spent", "Claim approval was already used. Run the command again to check the scope and get a new approval if needed."),
+        "not_org_admin" => ("not_org_admin", "Ask an active admin of the organization to claim this scope."),
+        "github_login_mismatch" => ("github_login_mismatch", "Run the command again and authorize GitHub as the login that matches the scope name."),
+        "github_unavailable" => ("github_unavailable", "GitHub is temporarily unavailable. Try again later."),
+        "github_not_linked" => ("github_not_linked", "Authorize GitHub with a login linked to the signed-in CortexKit account, then try again."),
+        "account_unavailable" => ("account_unavailable", "The CortexKit account service is temporarily unavailable. Try again later."),
+        "invitation_invalid" => ("invitation_invalid", "An invitation conflicts with this claim. Use a valid invitation for the scope, or choose another scope."),
+        "storage_limit" => ("storage_limit", "Claiming this name would exceed your storage limit. The name was not claimed."),
+        "attempt_expired" => ("attempt_expired", "The GitHub step didn't finish in time; run the command again."),
+        "claim_timed_out" => ("claim_timed_out", "The GitHub step didn't finish; run the command again."),
+        "not_found" => ("not_found", "The claim attempt no longer exists. Run the command again."),
+        "attempt_not_pending" => ("attempt_not_pending", "This browser approval is no longer pending. Run the command again to check the scope."),
+        "invalid_state" => ("invalid_state", "Start a new claim and use the new GitHub authorization link."),
+        "missing_code" => ("missing_code", "Start a new claim and complete the GitHub authorization in the browser."),
+        _ => ("claim_refused", "Run the command again and check the GitHub result in the browser."),
+    };
+    Error::Refused {
+        code,
+        next_step: next_step.into(),
+    }
+}

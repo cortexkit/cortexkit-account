@@ -1,0 +1,137 @@
+{
+  "format": "machine-key-account-self-v1",
+  "clock_ms": 1800000000000,
+  "generated_from": "account Worker routes with real D1",
+  "observations": [
+    {
+      "name": "account-self:linked-methods",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/account",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFNQ0M1Uk0wMFZQNFFLN0tHU1NIMjNRMEsiLCJkZXZpY2UiOiIwMU1DQzVSTTAwVlA0UUs3S0dTU0gyM1EwTSIsImlhdCI6MTc5OTk5OTk5OCwiZXhwIjoxODAwMDAwODk4LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxTUNDNVJNMDBWUDRRSzdLR1NTSDIzUTBTIn0.lcxkAzMFGVrz2azCn7K2OSbC67otzFyjDd1ti_Ix4RRXf8sLuytC0HT97Uco-RUQB5YGhGlQqiglVCt6O73qAQ"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"account_id\":\"01MCC5RM00VP4QK7KGSSH23Q0K\",\"created_at_ms\":1799996000000,\"methods\":[{\"kind\":\"github\",\"label\":\"Account.Vector@example.com\"},{\"kind\":\"apple\",\"label\":\"account-vector@privaterelay.appleid.com\"},{\"kind\":\"passkey\",\"label\":\"2 passkeys\"}]}"
+      }
+    },
+    {
+      "name": "account-self:email-only",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/account",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFNQ0M1Uk0wMFZQNFFLN0tHU1NIMjNRME4iLCJkZXZpY2UiOiIwMU1DQzVSTTAwVlA0UUs3S0dTU0gyM1EwUCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxTUNDNVJNMDBWUDRRSzdLR1NTSDIzUTBUIn0.9WOiAZhXeJ6Pf79r0wIMvezBVcx-TVizU_CZEp8USlFHPdvtYNXhgY1meER_lrTr85yXassqcepW5935HKftAA"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"account_id\":\"01MCC5RM00VP4QK7KGSSH23Q0N\",\"created_at_ms\":1799995000000,\"methods\":[{\"kind\":\"email\",\"label\":\"account-vector@example.com\"}]}"
+      }
+    },
+    {
+      "name": "account-self:github-no-email",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/account",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFNQ0M1Uk0wMFZQNFFLN0tHU1NIMjNRMFEiLCJkZXZpY2UiOiIwMU1DQzVSTTAwVlA0UUs3S0dTU0gyM1EwUiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxTUNDNVJNMDBWUDRRSzdLR1NTSDIzUTBWIn0.VmmpuKt8O1npSjw5Wo_CQiUFEqGiwvHvr72SgP_hEVKTJemBurN592243NICzaOd-KtMhUIbMaO2n5t0GNJmDA"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"account_id\":\"01MCC5RM00VP4QK7KGSSH23Q0Q\",\"created_at_ms\":1799994000000,\"methods\":[{\"kind\":\"github\",\"label\":\"GitHub account\"}]}"
+      }
+    },
+    {
+      "name": "account-self:expired-bearer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/account",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFNQ0M1Uk0wMFZQNFFLN0tHU1NIMjNRMEsiLCJkZXZpY2UiOiIwMU1DQzVSTTAwVlA0UUs3S0dTU0gyM1EwTSIsImlhdCI6MTc5OTk5OTEwMCwiZXhwIjoxODAwMDAwMDAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxTUNDNVJNMDBWUDRRSzdLR1NTSDIzUTBXIn0.qkhh4tQarYaO5OT1LTbWPzKRkpj3WUYA8O08ekm-ya2yKu739VQ877sfsHz-aZIV_Ujy20hn4j2OhFrCRfeRAQ"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "keys:expired-bearer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/keys",
+        "headers": {
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFNQ0M1Uk0wMFZQNFFLN0tHU1NIMjNRMEsiLCJkZXZpY2UiOiIwMU1DQzVSTTAwVlA0UUs3S0dTU0gyM1EwTSIsImlhdCI6MTc5OTk5OTEwMCwiZXhwIjoxODAwMDAwMDAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxTUNDNVJNMDBWUDRRSzdLR1NTSDIzUTBXIn0.qkhh4tQarYaO5OT1LTbWPzKRkpj3WUYA8O08ekm-ya2yKu739VQ877sfsHz-aZIV_Ujy20hn4j2OhFrCRfeRAQ"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "worker:revoked-key-challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/token/challenge",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"01MCC5RM00VP4QK7KGSSH23Q0M\",\"aud\":\"cortexkit-account\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer"
+        },
+        "body": "{\"error\":\"machine_revoked\"}"
+      }
+    }
+  ]
+}

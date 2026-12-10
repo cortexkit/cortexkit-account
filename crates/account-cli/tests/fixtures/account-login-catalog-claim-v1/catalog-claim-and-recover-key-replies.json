@@ -1,0 +1,58 @@
+[
+  {
+    "name": "personal-claim-and-recover-key-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\",\"intent\":\"catalog_key\",\"catalog_binding\":{\"action\":\"claim\",\"scope\":\"example-org\"},\"catalog_followup_binding\":{\"action\":\"recover_key\",\"scope\":\"example-org\",\"public_key\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\"}}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}"
+  },
+  {
+    "name": "personal-claim-and-recover-key-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"attestation\":\"<claim_attestation>\",\"followup_attestation\":\"<recover_key_attestation>\",\"account_jwt\":\"<account_jwt>\"}"
+  },
+  {
+    "name": "org-claim-and-recover-key-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\",\"intent\":\"catalog_key\",\"catalog_binding\":{\"org\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"action\":\"claim\",\"scope\":\"example-org\"},\"catalog_followup_binding\":{\"org\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"action\":\"recover_key\",\"scope\":\"example-org\",\"public_key\":\"3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c\"}}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}"
+  },
+  {
+    "name": "org-claim-and-recover-key-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"attestation\":\"<claim_attestation>\",\"followup_attestation\":\"<recover_key_attestation>\",\"account_jwt\":\"<account_jwt>\"}"
+  }
+]

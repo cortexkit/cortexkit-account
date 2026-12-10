@@ -1,0 +1,214 @@
+{
+  "cases": [
+    {
+      "name": "reclaim-storage-limit-start",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/deletion-sample/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "account-deletion-catalog-samples",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTEiLCJzdWIiOiIwMUpHRkpKWjAwREUxRTcxMDAwMDAwMDAwMiIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.3uxrbTMAZkByJDGFXwSXbHaKEzrIObcnUyH0jJje2ETM6niyRJrrmZ2ZR3hmeMTmP9mUSQP9u9lSr76rGeieAQ"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoiZGVsZXRpb24tc2FtcGxlIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMTIifQ.NzYZ0Crfe4OCUCSsXVK5r_kpar0Ay319Bdxv1tTD9xZZuj9ajuegRNEC3K9gSCc-UxKtwu_f4PF-6QizRqD1Dw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"attempt_id\":\"0de1e710-0000-4000-8000-000000000010\",\"authorize_url\":\"https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000010.c4fa7ea478d1c188e0c37f449591c98f6bd0ec489d5c413ffe7649e3478f4052\"}"
+      }
+    },
+    {
+      "name": "reclaim-storage-limit-callback",
+      "request": {
+        "method": "GET",
+        "path": "/v1/github/claim/callback?state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000010.c4fa7ea478d1c188e0c37f449591c98f6bd0ec489d5c413ffe7649e3478f4052&code=test-code",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 303,
+        "headers": {
+          "location": "https://catalog.example.test/v1/github/claim/result?result=refused&reason=storage_limit"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "reclaim-storage-limit-poll",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/0de1e710-0000-4000-8000-000000000010",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"state\":\"refused\",\"reason\":\"storage_limit\"}"
+      }
+    },
+    {
+      "name": "reclaim-start",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/deletion-sample/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "account-deletion-catalog-samples",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjEiLCJzdWIiOiIwMUpHRkpKWjAwREUxRTcxMDAwMDAwMDAwMiIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.Nhw1-gP6xoiTHvX_GmlC78nVGqwXY1Q0O15HSlhoeZMK1258HKLdSiiU0g7YmP3V4hpt8o5YwNhEjZVevD9DBw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoiZGVsZXRpb24tc2FtcGxlIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMjIifQ.bIhSZvfPYs9qy7dl_42TvdfY-q6S0iEh1TfNsrhZlh6SPVr89HsYMX6fkt_uKmGle0f1THHFL8IER6K3PEuoBw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"attempt_id\":\"0de1e710-0000-4000-8000-000000000020\",\"authorize_url\":\"https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000020.a8b496bc6c8e7a86c33e3b868d50656a39b0eafb523415209b188a2c91f9e705\"}"
+      }
+    },
+    {
+      "name": "reclaim-callback",
+      "request": {
+        "method": "GET",
+        "path": "/v1/github/claim/callback?state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000020.a8b496bc6c8e7a86c33e3b868d50656a39b0eafb523415209b188a2c91f9e705&code=test-code",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 303,
+        "headers": {
+          "location": "https://catalog.example.test/v1/github/claim/result?result=claimed"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "reclaim-poll",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/0de1e710-0000-4000-8000-000000000020",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "reclaimed-keys-first-refusal",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/deletion-sample/keys/first",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "account-deletion-catalog-samples"
+        },
+        "body": "{\"public_key\":\"5ce6e98f66d568363fd9caaec922434f3b25f2d206f46b1542a16c1feb1657a8\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJhY3Rpb24iOiJmaXJzdF9rZXkiLCJzY29wZSI6ImRlbGV0aW9uLXNhbXBsZSIsInB1YmxpY19rZXkiOiI1Y2U2ZTk4ZjY2ZDU2ODM2M2ZkOWNhYWVjOTIyNDM0ZjNiMjVmMmQyMDZmNDZiMTU0MmExNmMxZmViMTY1N2E4IiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NiwiZXhwIjoxNzM1Nzg3MzQ2LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMzAifQ.pC30QnXrMyaOJTcquVitK1JzFRqx9MabRss6nZmvryHq61QVlnphu_hE7YCoGvSdyj7XPv4QhlzUmKkLUcZ8AA\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":{\"code\":\"action_not_allowed\",\"message\":\"action not allowed\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "reclaimed-keys-recover",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/deletion-sample/keys/recover",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "account-deletion-catalog-samples"
+        },
+        "body": "{\"public_key\":\"5ce6e98f66d568363fd9caaec922434f3b25f2d206f46b1542a16c1feb1657a8\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDIiLCJhY3Rpb24iOiJyZWNvdmVyX2tleSIsInNjb3BlIjoiZGVsZXRpb24tc2FtcGxlIiwicHVibGljX2tleSI6IjVjZTZlOThmNjZkNTY4MzYzZmQ5Y2FhZWM5MjI0MzRmM2IyNWYyZDIwNmY0NmIxNTQyYTE2YzFmZWIxNjU3YTgiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ2LCJleHAiOjE3MzU3ODczNDYsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAzMSJ9.NeJ--uGiWqzZk7VsVv6LFOfuTW0thgZoUtD4itYo5YysYRi2gglmm-ZFRPBM_6vLvpkbuTPwS2Lm815zA7-7Cw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"key\":{\"public_key\":\"5ce6e98f66d568363fd9caaec922434f3b25f2d206f46b1542a16c1feb1657a8\",\"fingerprint\":\"2efa97b273fada15f8b32c862c7453bf84d29122392e42104be72e225e61620d\",\"valid_from\":\"2025-01-02T03:04:06Z\",\"valid_until\":null,\"revocation\":null,\"rotation\":null,\"cert\":null}}"
+      }
+    },
+    {
+      "name": "reclaimed-scope",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scopes/deletion-sample",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"scope\":\"deletion-sample\",\"visibility\":\"public\",\"verified_by\":\"github-user\",\"keys\":[{\"public_key\":\"e4edae846f1bb8e61bc8c3c049828c031c5525f9aa6137f5258d2df615bef489\",\"fingerprint\":\"92d3e44831c5101ccb3ea2af72a9993d1b0874d3c3dc78a154b06d92df56342c\",\"valid_from\":\"2025-01-01T03:04:05Z\",\"valid_until\":\"2025-01-01T04:04:05Z\",\"revocation\":{\"reason\":\"publisher_account_deleted\",\"compromise_from\":\"2025-01-02T03:04:05Z\"},\"rotation\":null,\"cert\":null},{\"public_key\":\"54276cc1ec661dac7dbd0dde48019a7d8f4983e620623752d3faafb011d2d22b\",\"fingerprint\":\"60844ef7e6bba49e1ce7158562399f7f3a48115d1e4ecf2f901a556065d5cc16\",\"valid_from\":\"2025-01-01T04:04:05Z\",\"valid_until\":\"2025-01-02T03:04:06Z\",\"revocation\":{\"reason\":\"publisher_account_deleted\",\"compromise_from\":\"2025-01-02T03:04:05Z\"},\"rotation\":null,\"cert\":null},{\"public_key\":\"5ce6e98f66d568363fd9caaec922434f3b25f2d206f46b1542a16c1feb1657a8\",\"fingerprint\":\"2efa97b273fada15f8b32c862c7453bf84d29122392e42104be72e225e61620d\",\"valid_from\":\"2025-01-02T03:04:06Z\",\"valid_until\":null,\"revocation\":null,\"rotation\":null,\"cert\":null}]}"
+      }
+    },
+    {
+      "name": "blocked-claim-start",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/deletion-blocked-sample/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "account-deletion-catalog-samples",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDMiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwNDEiLCJzdWIiOiIwMUpHRkpKWjAwREUxRTcxMDAwMDAwMDAwMyIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.iR3oqmDES50sj1sThn6Bd1Sae9ZbMq6FyNTiFg0LW8vGB4g9YEZsyKFbK5uxoZ7qNns5F_N5Z2y5X048fzkNDQ"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMERFMUU3MTAwMDAwMDAwMDMiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoiZGVsZXRpb24tYmxvY2tlZC1zYW1wbGUiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0MiJ9.5pm5Yu1ojSxapRj-51Dd1IZbehLpJs_ZTEbzlOlNW3MIJ5mqXawwFAGgKpyw0pOHa7TxtC0uVvGyXFb5uqIDBw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"attempt_id\":\"0de1e710-0000-4000-8000-000000000040\",\"authorize_url\":\"https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000040.f5ab175ee0c0687b5f098c2c0f13db71ec0f32c08f4d8b9904585cc4ae6df39c\"}"
+      }
+    },
+    {
+      "name": "claim-completion-deletion-pending",
+      "request": {
+        "method": "GET",
+        "path": "/v1/github/claim/callback?state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000040.f5ab175ee0c0687b5f098c2c0f13db71ec0f32c08f4d8b9904585cc4ae6df39c&code=test-code",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":{\"code\":\"account_deletion_pending\",\"message\":\"Account deletion is pending.\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "claim-completion-account-deleted",
+      "request": {
+        "method": "GET",
+        "path": "/v1/github/claim/callback?state=catalog-claim-v1.0de1e710-0000-4000-8000-000000000040.f5ab175ee0c0687b5f098c2c0f13db71ec0f32c08f4d8b9904585cc4ae6df39c&code=test-code",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":{\"code\":\"account_deleted\",\"message\":\"This account has been deleted.\",\"detail\":{}}}"
+      }
+    }
+  ]
+}

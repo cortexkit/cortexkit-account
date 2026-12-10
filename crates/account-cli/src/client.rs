@@ -1,0 +1,741 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use std::time::Duration;
+
+use reqwest::{header::HeaderValue, StatusCode, Url};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::deletion::{self, TerminalRefusal};
+
+pub const ACCOUNT_ORIGIN: &str = "https://account.cortexkit.io";
+pub const RELAY_ORIGIN: &str = "https://hooks.cortexkit.io";
+
+#[cfg(feature = "test-seam")]
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+/// The account service caps the sealed sign-in context at 4096 bytes, so a longer value
+/// cannot be one it issued and is refused rather than carried around.
+const MAX_SIGNIN_CONTEXT_LEN: usize = 4096;
+
+fn install_tls_provider() {
+    // Reqwest needs a provider even when the caller uses a loopback HTTP URL.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
+#[derive(Clone)]
+pub struct AccountClient {
+    base: Url,
+    http: reqwest::Client,
+}
+
+impl AccountClient {
+    pub fn new(base: &str) -> Result<Self, ClientError> {
+        install_tls_provider();
+        // URL parsing discards an empty userinfo marker, so check the raw authority too.
+        let has_userinfo = base.split_once(':').is_some_and(|(_, rest)| {
+            rest.trim_start_matches(['/', '\\', '\t', '\r', '\n'])
+                .split(['/', '\\', '?', '#'])
+                .next()
+                .is_some_and(|authority| authority.contains('@'))
+        });
+        let mut base = Url::parse(base).map_err(ClientError::InvalidBaseUrl)?;
+        #[cfg(feature = "test-seam")]
+        let loopback_http = base.scheme() == "http" && is_loopback(&base);
+        #[cfg(not(feature = "test-seam"))]
+        let loopback_http = false;
+        if base.scheme() != "https" && !loopback_http {
+            return Err(ClientError::InsecureBaseUrl);
+        }
+        if has_userinfo {
+            return Err(ClientError::BaseUrlHasUserinfo);
+        }
+        reject_userinfo(&base)?;
+        if base.query().is_some() || base.fragment().is_some() {
+            return Err(ClientError::BaseUrlHasQueryOrFragment);
+        }
+        let trimmed_path = base.path().trim_end_matches('/').to_string();
+        base.set_path(&trimmed_path);
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent("ck-account/0.1");
+        #[cfg(feature = "test-seam")]
+        let builder = if loopback_http {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let http = builder.build()?;
+        Ok(Self { base, http })
+    }
+
+    pub fn url(&self, path: &str) -> Result<Url, ClientError> {
+        let url = self.base.join(path).map_err(ClientError::InvalidBaseUrl)?;
+        reject_userinfo(&url)?;
+        Ok(url)
+    }
+
+    pub fn shares_origin(&self, candidate: &Url) -> bool {
+        self.base.scheme() == candidate.scheme()
+            && self.base.host_str() == candidate.host_str()
+            && self.base.port_or_known_default() == candidate.port_or_known_default()
+    }
+
+    pub async fn post<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let response = self.http.post(self.url(path)?).json(body).send().await?;
+        self.decode(response).await
+    }
+
+    pub async fn machine_request<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<T, ClientError> {
+        self.machine_json(method, path, body, bearer, step_up).await
+    }
+
+    pub(crate) async fn machine_json<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<T, ClientError> {
+        let mut request = self.http.request(method, self.url(path)?);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        if let Some(attestation) = step_up {
+            request = request.header("CK-Step-Up", step_up_header(attestation)?);
+        }
+        self.decode(request.send().await?).await
+    }
+
+    pub(crate) async fn roster_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: &str,
+        byte_budget: usize,
+    ) -> Result<(T, usize), ClientError> {
+        let response = self
+            .http
+            .get(self.url(path)?)
+            .bearer_auth(bearer)
+            .send()
+            .await?;
+        self.decode_bounded(response, byte_budget.min(MAX_RESPONSE_BYTES))
+            .await
+    }
+
+    /// Sends the JSON bytes saved before a pair registration. The server recognizes
+    /// a retry by its body bytes, not by a reserialized JSON value.
+    pub(crate) async fn post_saved_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<T, ClientError> {
+        let response = self
+            .http
+            .post(self.url(path)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        self.decode(response).await
+    }
+
+    /// Sets the calling machine's label; the success status is the whole result.
+    pub async fn rename_machine(&self, label: &str, bearer: &str) -> Result<(), ClientError> {
+        let response = self
+            .http
+            .put(self.url("/v1/machine/keys/self/label")?)
+            .bearer_auth(bearer)
+            .json(&serde_json::json!({"label": label}))
+            .send()
+            .await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        self.decode::<serde::de::IgnoredAny>(response)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn relay_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        bearer: &str,
+    ) -> Result<(StatusCode, zeroize::Zeroizing<Vec<u8>>), ClientError> {
+        let mut response = self
+            .http
+            .request(method, self.url(path)?)
+            .bearer_auth(bearer)
+            .send()
+            .await?;
+        let status = response.status();
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, bytes))
+    }
+
+    /// A raw machine call whose success body the caller decodes itself, for a route
+    /// with more than one documented success shape. A refusal keeps its status and
+    /// code, and also its `Retry-After` header when the server sends one.
+    pub async fn machine_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<RawReply, ClientError> {
+        let mut request = self.http.request(method, self.url(path)?);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        if let Some(attestation) = step_up {
+            request = request.header("CK-Step-Up", step_up_header(attestation)?);
+        }
+        Self::raw_reply(request.send().await?).await
+    }
+
+    /// Sends a JSON request without account authorization headers.
+    pub async fn public_raw<B: Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<RawReply, ClientError> {
+        self.raw_request(method, path, body, None).await
+    }
+
+    pub async fn bearer_post_raw<B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        bearer: &str,
+    ) -> Result<RawReply, ClientError> {
+        self.raw_request(reqwest::Method::POST, path, Some(body), Some(bearer))
+            .await
+    }
+
+    async fn raw_request<B: Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+        bearer: Option<&str>,
+    ) -> Result<RawReply, ClientError> {
+        let mut request = self.http.request(method, self.url(path)?);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        Self::raw_reply(request.send().await?).await
+    }
+
+    async fn raw_reply(mut response: reqwest::Response) -> Result<RawReply, ClientError> {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok());
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if let Some(terminal) = deletion::terminal_reply(status, &bytes) {
+            return Err(ClientError::Terminal(terminal));
+        }
+        Ok(RawReply {
+            status,
+            retry_after,
+            body: bytes,
+        })
+    }
+
+    async fn decode<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<T, ClientError> {
+        self.decode_bounded(response, MAX_RESPONSE_BYTES)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn decode_bounded<T: DeserializeOwned>(
+        &self,
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<(T, usize), ClientError> {
+        let status = response.status();
+        // The shared rate limit may clear after the advertised wait. Never echo the URL.
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            eprintln!(
+                "ck account: the account service answered 429; {}",
+                match retry_after {
+                    Some(seconds) => format!("the server asks to wait {seconds} s (Retry-After)"),
+                    None => "the server gave no Retry-After".into(),
+                }
+            );
+        }
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            return Err(api_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes)
+            .map(|value| (value, bytes.len()))
+            .map_err(ClientError::MalformedResponse)
+    }
+}
+
+fn step_up_header(attestation: &str) -> Result<HeaderValue, ClientError> {
+    let mut value =
+        HeaderValue::from_str(attestation).map_err(|_| ClientError::InvalidCredential)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn reject_userinfo(url: &Url) -> Result<(), ClientError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ClientError::BaseUrlHasUserinfo);
+    }
+    Ok(())
+}
+
+/// A response whose success body the caller decodes itself, for a route with more
+/// than one documented success shape.
+pub struct RawReply {
+    pub status: StatusCode,
+    pub retry_after: Option<u64>,
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+impl RawReply {
+    /// The documented refusal of a non-success reply, or `http_error` when the body is
+    /// not the closed `{error}` object.
+    pub fn refusal(&self) -> Option<(StatusCode, String, Option<u64>)> {
+        if self.status.is_success() {
+            return None;
+        }
+        let code = refusal_code(&self.body);
+        Some((self.status, code, self.retry_after))
+    }
+}
+
+fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
+    if let Some(terminal) = deletion::terminal_reply(status, bytes) {
+        return ClientError::Terminal(terminal);
+    }
+    let code = refusal_code(bytes);
+    ClientError::Api { status, code }
+}
+
+fn refusal_code(bytes: &[u8]) -> String {
+    serde_json::from_slice::<WireError>(bytes)
+        .ok()
+        .and_then(|wire| refusal_text(&wire.error).map(|_| wire.error))
+        .unwrap_or_else(|| "http_error".into())
+}
+
+pub fn refusal_text(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "account_check_unavailable" => "The account could not be checked right now.",
+        "account_not_active" => "The account is inactive.",
+        "activation_pending" => "Activation is pending.",
+        "apple_receipt_expired" => "Apple sign-in confirmation expired.",
+        "approval_unavailable" => "Approval is temporarily unavailable.",
+        "attestation_expired" => "Sign-in confirmation expired.",
+        "attestation_spent" => "Sign-in confirmation was already used.",
+        "auth_attempt_expired" => "The sign-in attempt expired.",
+        "auth_attempt_spent" => "The sign-in attempt was already used.",
+        "auth_failed" => "Authentication failed.",
+        "auth_method_mismatch" => "The sign-in method did not match.",
+        "authentication_unavailable" => "Authentication is temporarily unavailable.",
+        "browser_session_required" => "A verified browser session is required.",
+        "challenge_expired" => "The challenge expired.",
+        "challenge_spent" => "The challenge has already been used.",
+        "completion_expired" => "The completion code expired.",
+        "completion_spent" => "The completion code was already used.",
+        "consent_denied" => "Sign-in consent was denied.",
+        "credential_limit" => "The account has reached its credential limit.",
+        "device_approval_required" => "Another device must approve this action.",
+        "device_pending" => "The device is awaiting approval.",
+        "email_code_expired" => "The email confirmation code expired.",
+        "email_code_locked" => "Too many email confirmation attempts.",
+        "enrollment_cancelled" => "The enrollment was cancelled.",
+        "enrollment_conflict" => "The enrollment conflicts with another request.",
+        "enrollment_method_unsupported" => "This sign-in method is not enabled for enrollment.",
+        "enrollment_not_found" => "The enrollment was not found.",
+        "exchange_disabled" => "Credential issuance is disabled.",
+        "fresh_login_required" => "Sign in again to continue.",
+        "invalid_code" => "The confirmation code was refused.",
+        "invalid_label" | "label_invalid" => "The computer name was refused.",
+        "invalid_request" => "The request was invalid.",
+        "issuance_expired" => "Credential issuance expired.",
+        "key_already_enrolled" => "The computer key is already enrolled.",
+        "key_limit" => "The account has reached its computer key limit.",
+        "machine_action_forbidden" => "This computer is not allowed to perform the action.",
+        "machine_not_found" => "The computer was not found.",
+        "machine_revoked" => "The computer was revoked.",
+        "not_found" => "The requested resource was not found.",
+        "permit_expired" => "The credential permit expired.",
+        "permit_spent" => "The credential permit was already used.",
+        "primary_not_active" => "The primary account is inactive.",
+        "principal_mismatch" => "The authenticated identity did not match.",
+        "provider_denied" => "The sign-in provider denied the request.",
+        "provider_error" => "The sign-in provider could not complete the request.",
+        "rate_limited" => "The service is receiving too many requests.",
+        "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
+        "replacement_conflict" => "The computer replacement conflicts with another request.",
+        "revocation_fence" => "The installation changed during sign-in.",
+        "sequence_exhausted" => "The requested sequence is exhausted.",
+        "signature_invalid" => "The service refused the request's signature.",
+        "step_up_required" => "Fresh sign-in confirmation is required.",
+        "unauthorized" => "The service did not authorize the request.",
+        _ => return None,
+    })
+}
+
+fn refusal_diagnostic(code: &str) -> String {
+    match refusal_text(code) {
+        Some(text) => format!("{text} [{code}]"),
+        None => "No recognized refusal reason was provided.".into(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceStart {
+    #[serde(deserialize_with = "secret")]
+    pub login_handle: Zeroizing<String>,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub interval: u64,
+    pub expires_in: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailStart {
+    #[serde(deserialize_with = "secret")]
+    pub login_handle: Zeroizing<String>,
+    pub status: String,
+    // The service may also send its code expiry, which it enforces at verification.
+    #[serde(rename = "expires_in")]
+    _expires_in: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppleStart {
+    #[serde(deserialize_with = "secret")]
+    pub login_handle: Zeroizing<String>,
+    #[serde(deserialize_with = "secret")]
+    pub authorize_url: Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyPrepare {
+    #[serde(deserialize_with = "secret")]
+    pub login_handle: Zeroizing<String>,
+    #[serde(deserialize_with = "secret")]
+    pub browser_url: Zeroizing<String>,
+    pub mode: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkPrepare {
+    #[serde(deserialize_with = "secret")]
+    pub link_handle: Zeroizing<String>,
+    // Older link prepares did not include the server-enforced expiration duration.
+    #[serde(rename = "expires_in")]
+    _expires_in: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowResult {
+    pub status: String,
+    pub retry_after: Option<u64>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub account_jwt: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub link_authorization: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub link_token: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub attestation: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub followup_attestation: Option<Zeroizing<String>>,
+    pub confirmation: Option<String>,
+    pub email_hint: Option<String>,
+    pub error_code: Option<String>,
+    #[serde(default, deserialize_with = "optional_signin_context")]
+    pub signin_context: Option<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyResult {
+    pub status: String,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub account_jwt: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub link_authorization: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub link_token: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub attestation: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub followup_attestation: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "optional_signin_context")]
+    pub signin_context: Option<Zeroizing<String>>,
+}
+
+struct Token(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Token {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Zeroizing::new(String::deserialize(deserializer)?);
+        if value.is_empty() || value.len() > MAX_TOKEN_BYTES {
+            return Err(serde::de::Error::custom("invalid credential length"));
+        }
+        Ok(Self(value))
+    }
+}
+
+pub(crate) fn secret<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<String>, D::Error> {
+    Token::deserialize(deserializer).map(|token| token.0)
+}
+
+pub(crate) fn optional_secret<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<Token>::deserialize(deserializer).map(|value| value.map(|token| token.0))
+}
+
+/// The sign-in context the account service issues beside a human JWT is opaque to this
+/// client, and it is stored exactly as sent. Its shape is two base64url segments joined
+/// by a dot, with no padding, so a value that has extra `=` padding or `+`/`/` characters
+/// cannot be one the service minted and is treated as a protocol error.
+fn validate_signin_context(value: &str) -> Result<(), ClientError> {
+    let malformed = || ClientError::MalformedSigninContext;
+    if value.is_empty() || value.len() > MAX_SIGNIN_CONTEXT_LEN {
+        return Err(malformed());
+    }
+    let mut segments = value.split('.');
+    let (Some(payload), Some(signature), None) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(malformed());
+    };
+    for segment in [payload, signature] {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            || URL_SAFE_NO_PAD.decode(segment).is_err()
+        {
+            return Err(malformed());
+        }
+    }
+    Ok(())
+}
+
+struct SigninContext(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for SigninContext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Zeroizing::new(String::deserialize(deserializer)?);
+        validate_signin_context(&value).map_err(serde::de::Error::custom)?;
+        Ok(Self(value))
+    }
+}
+
+/// A missing member is an older reply without provenance, which is not malformed; a
+/// member of the wrong type or an ill-formed value is a protocol error.
+fn optional_signin_context<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<SigninContext>::deserialize(deserializer).map(|value| value.map(|context| context.0))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkResult {
+    pub status: String,
+    pub operation_id: String,
+    pub account_id: String,
+    pub absorbed_account_id: String,
+    pub primary_method: String,
+    pub secondary_method: String,
+    #[serde(default, deserialize_with = "optional_secret")]
+    pub account_jwt: Option<Zeroizing<String>>,
+    pub error_code: Option<String>,
+}
+
+impl std::fmt::Debug for LinkResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LinkResult([redacted])")
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireError {
+    error: String,
+    // Some refusal routes also return a human message or a numeric retry hint.
+    // Neither field is authoritative for the local refusal message.
+    #[serde(rename = "message")]
+    _message: Option<String>,
+    #[serde(rename = "retry_after_s")]
+    _retry_after_s: Option<u64>,
+}
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("{0}")]
+    Terminal(#[source] TerminalRefusal),
+    #[error("invalid account-service URL: {0}")]
+    InvalidBaseUrl(url::ParseError),
+    #[error("account-service URL must use HTTPS")]
+    InsecureBaseUrl,
+    #[error("account-service URL must not contain userinfo")]
+    BaseUrlHasUserinfo,
+    #[error("account-service URL must not contain a query or fragment")]
+    BaseUrlHasQueryOrFragment,
+    #[error("account-service response exceeded 1 MiB")]
+    ResponseTooLarge,
+    #[error("account-service returned malformed JSON")]
+    MalformedResponse(serde_json::Error),
+    #[error("account service returned a malformed sign-in context")]
+    MalformedSigninContext,
+    #[error("account service refused the request ({status}). {}", refusal_diagnostic(.code))]
+    Api { status: StatusCode, code: String },
+    #[error("account-service request failed: {}", if .0.is_timeout() { "request timed out" } else { "connection or request error" })]
+    Transport(reqwest::Error),
+    #[error("invalid credential for account-service request")]
+    InvalidCredential,
+}
+
+impl From<reqwest::Error> for ClientError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.without_url())
+    }
+}
+
+// `reqwest::Url` re-exports the `url` type but not its error module through a stable path.
+mod url {
+    pub use reqwest::Url;
+    pub type ParseError = <Url as std::str::FromStr>::Err;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_refusals_hide_unrecognized_text_and_require_an_exact_error() {
+        for body in [
+            br#"{"error":"secret.account.jwt"}"#.as_slice(),
+            br#"{"error":"machine_revoked","error":"auth_failed"}"#,
+            br#"{"error":"machine_revoked","extra":"secret.account.jwt"}"#,
+        ] {
+            let error = api_error(StatusCode::FORBIDDEN, body);
+            assert!(matches!(&error, ClientError::Api { code, .. } if code == "http_error"));
+            assert!(!error.to_string().contains("secret.account.jwt"));
+        }
+        let error = api_error(StatusCode::FORBIDDEN, br#"{"error":"machine_revoked"}"#);
+        assert!(error.to_string().contains("The computer was revoked."));
+    }
+
+    #[test]
+    fn ordinary_credentials_cannot_be_empty_or_unbounded() {
+        assert!(
+            serde_json::from_str::<VerifyResult>(r#"{"status":"complete","account_jwt":""}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<VerifyResult>(
+            r#"{"status":"complete","account_jwt":"a","account_jwt":"b"}"#
+        )
+        .is_err());
+        let long =
+            serde_json::json!({"status":"complete","account_jwt":"x".repeat(MAX_TOKEN_BYTES + 1)});
+        assert!(serde_json::from_value::<VerifyResult>(long).is_err());
+    }
+
+    #[test]
+    fn step_up_headers_and_link_jwts_are_redacted_in_debug() {
+        let marker = "secret.account.jwt";
+        let value = step_up_header(marker).unwrap();
+        assert!(value.is_sensitive());
+        assert_eq!(value.to_str().unwrap(), marker);
+        assert!(!format!("{value:?}").contains(marker));
+        let reply: LinkResult = serde_json::from_value(serde_json::json!({
+            "status":"committed", "operation_id":"operation", "account_id":"primary",
+            "absorbed_account_id":"secondary", "primary_method":"email", "secondary_method":"github",
+            "account_jwt":marker,
+        })).unwrap();
+        assert!(!format!("{reply:?}").contains(marker));
+    }
+}

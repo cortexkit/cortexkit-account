@@ -1,0 +1,11 @@
+{
+  "version": "cortexkit-account/link-client-proof/v1",
+  "action": 1,
+  "token_jti": "00000000-0000-4000-8000-000000000001",
+  "link_handle": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "method": "google",
+  "client_pubkey": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+  "client_nonce": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+  "client_signature": "rmoXENoR4H4k0MF4ZbY2c65j46adVPZKr6vyTP8e9RMXBxsMOLrMEeOetvE7p383NraKkjqW2XZ4lIPahDOkAQ",
+  "transcript": "Y29ydGV4a2l0LWFjY291bnQvbGluay1jbGllbnQtcHJvb2YvdjEAAQAAACQwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEAAAArQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQAAAAZnb29nbGUJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ"
+}

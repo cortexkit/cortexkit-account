@@ -1,0 +1,398 @@
+{
+  "format": "machine-key-self-label-put-v1",
+  "clock_ms": 1800000000000,
+  "generated_from": "account Worker routes with real D1",
+  "observations": [
+    {
+      "name": "success:off",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"Renamed computer\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000020\",\"label\":\"Renamed computer\"}"
+      }
+    },
+    {
+      "name": "same-label:off",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"Renamed computer\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000020\",\"label\":\"Renamed computer\"}"
+      }
+    },
+    {
+      "name": "empty",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "too-long",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"ééééééééééééééééééééééééééééééééé\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "control",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"computer\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "surrogate",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"computer\\ud800\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "pipe",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"one|two\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "malformed-json",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "duplicate-member",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"One\",\"l\\u0061bel\":\"Two\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "target-key-member",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMCIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIn0.Jf7kIYxTEqN8XrOPz3FtNKVtHAEqTA9z_i5H85IvwyoNPaWWLroO2kCVQyTRap7d5Blin3aNqFcZ37F9f-1LDA"
+        },
+        "body": "{\"label\":\"Other name\",\"key_id\":\"01V00000000000000000000030\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "human-account-token",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDEwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDA0MSJ9.8Fa-2f0o1p8X4ijXegt5QWGXpsViu4ZBAMD08hj2JAEhhpTtAlthg97STTScfWcoCMXLsu4G0fFROOsMF7dlCQ"
+        },
+        "body": "{\"label\":\"Other name\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "retired-key",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAzMSIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDMxIn0.NvBebKOv-Wi63E-T3HH6SkqMx7LTsrRqzcke69rCdYQbRxfZjpq13wSuAkP7NMU2k2n-hP0WVzryYGfI-5XFBw"
+        },
+        "body": "{\"label\":\"Other name\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"machine_revoked\"}"
+      }
+    },
+    {
+      "name": "missing-key",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTAiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAzMiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDMyIn0.8OBZfCP-VjjHO31sdqmsTskaJEP5IdtDOcUO0tbaW4QvdRlGIXN102xaSCjFp8wNfMZfyOEIPL_2twz6YwCDAg"
+        },
+        "body": "{\"label\":\"Other name\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"error\":\"machine_not_found\"}"
+      }
+    },
+    {
+      "name": "success:preparing",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMSIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIxIn0.uWvRle-AVSExAxJVEI5s9THGY58OVywI-yeQXOQ2gAH1pXHhKZHLZoJ-N1mGwFXjM8AX-qjHRWQ-73aJHgL_BA"
+        },
+        "body": "{\"label\":\"🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000021\",\"label\":\"🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿\"}"
+      }
+    },
+    {
+      "name": "same-label:preparing",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTEiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMSIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIxIn0.uWvRle-AVSExAxJVEI5s9THGY58OVywI-yeQXOQ2gAH1pXHhKZHLZoJ-N1mGwFXjM8AX-qjHRWQ-73aJHgL_BA"
+        },
+        "body": "{\"label\":\"🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000021\",\"label\":\"🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿🌿\"}"
+      }
+    },
+    {
+      "name": "success:enforced",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTIiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIyIn0.LsEuFbLtj_KFQPRJHDaYI6Y-MTtdYCvMELtj2S2QMYkTX83dqKRaZwp1tXGK2zWtttZT_nNLKzvNvvjBmuzCBQ"
+        },
+        "body": "{\"label\":\"Renamed computer\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000022\",\"label\":\"Renamed computer\"}"
+      }
+    },
+    {
+      "name": "same-label:enforced",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/machine/keys/self/label",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTIiLCJkZXZpY2UiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAyMiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwOTAwLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxVjAwMDAwMDAwMDAwMDAwMDAwMDAwMDIyIn0.LsEuFbLtj_KFQPRJHDaYI6Y-MTtdYCvMELtj2S2QMYkTX83dqKRaZwp1tXGK2zWtttZT_nNLKzvNvvjBmuzCBQ"
+        },
+        "body": "{\"label\":\"Renamed computer\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"key_id\":\"01V00000000000000000000022\",\"label\":\"Renamed computer\"}"
+      }
+    }
+  ]
+}

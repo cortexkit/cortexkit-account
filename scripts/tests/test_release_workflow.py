@@ -1,0 +1,404 @@
+"""Exercise the release workflow's actual shell blocks with local fixtures."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = (ROOT / '.github/workflows/release.yml').read_text()
+RUNNERS = {
+    'darwin-arm64': ('macos-latest', 'ARM64', 'aarch64-apple-darwin'),
+    'linux-x64': ('ubuntu-latest', 'X64', 'x86_64-unknown-linux-gnu'),
+    'linux-arm64': ('ubuntu-24.04-arm', 'ARM64', 'aarch64-unknown-linux-gnu'),
+    'windows-x64': ('windows-latest', 'X64', 'x86_64-pc-windows-msvc'),
+    'windows-arm64': ('windows-11-arm', 'ARM64', 'aarch64-pc-windows-msvc'),
+}
+SHA = 'a' * 40
+
+
+def steps():
+    # Split only at the workflow's step boundaries. Preserve the shell block's
+    # indentation for heredocs; actionlint separately checks the YAML structure.
+    return re.findall(r'^ {6}- (name: [^\n]+|uses: [^\n]+)\n((?:^ {8}[^\n]*\n|^\n)*)',
+                      WORKFLOW, re.M)
+
+
+def step(name):
+    return dict(steps())['name: ' + name]
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.env = dict(os.environ, HOME=str(self.root), PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+
+    def executable(self, name, body):
+        path = self.bin / name
+        path.write_text('#!/bin/bash\nset -eu\n' + body + '\n')
+        path.chmod(0o700)
+        return path
+
+    def run_step(self, name, cwd=None, **env):
+        body = step(name).split('        run: |\n', 1)[1]
+        return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', textwrap.dedent(body)],
+                              cwd=cwd or self.root, env=dict(self.env, **env), text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def assert_refused(self, result, why):
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(why, result.stdout)
+
+    def release_matrix(self):
+        output = self.root / 'matrix-output'
+        output.write_text('')
+        self.assert_ok(self.run_step('Define release platforms', GITHUB_OUTPUT=str(output)))
+        key, value = output.read_text().strip().split('=', 1)
+        self.assertEqual(key, 'matrix')
+        return value
+
+    def test_release_matrix_and_native_tests_cover_all_five_platforms(self):
+        rows = json.loads(self.release_matrix())['include']
+        self.assertCountEqual([row['platform'] for row in rows], RUNNERS.keys())
+        for row in rows:
+            self.assertEqual((row['runner'], row['arch'], row['host']), RUNNERS[row['platform']])
+            if row['platform'].startswith('linux-'):
+                self.assertEqual(row['rust_target'], row['host'])
+                self.assertRegex(row['zig_sha256'], r'^[0-9a-f]{64}$')
+                self.assertRegex(row['zigbuild_sha256'], r'^[0-9a-f]{64}$')
+        body = step('Test workspace')
+        self.assertNotIn('        if:', body)
+        self.assertIn('cargo test --locked --workspace --features test-seam', body)
+        self.assertIn('matrix: ${{ fromJSON(needs.prepare.outputs.asset_matrix) }}', WORKFLOW)
+        self.assertIn('ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}',
+                      step('Verify uploaded asset names and checksums'))
+
+    def test_release_checks_pinned_linux_tools_before_unpacking(self):
+        expected = {
+            'linux-x64': ('02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239',
+                          'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'),
+            'linux-arm64': ('958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f',
+                            '5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429'),
+        }
+        rows = json.loads(self.release_matrix())['include']
+        self.assertEqual({row['platform']: (row['zig_sha256'], row['zigbuild_sha256'])
+                          for row in rows if 'rust_target' in row}, expected)
+        install = step('Install Zig and cargo-zigbuild')
+        for line in ("if: runner.os == 'Linux'", "ZIG_VERSION: '0.15.2'", "CARGO_ZIGBUILD_VERSION: '0.23.0'",
+                     'ZIG_SHA256: ${{ matrix.zig_sha256 }}', 'CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}'):
+            self.assertIn(line, install)
+        checksums = 'sha256sum --check <<EOF\n          $ZIG_SHA256  $zig.tar.xz\n          $CARGO_ZIGBUILD_SHA256  $zigbuild.tar.xz'
+        self.assertLess(install.index(checksums), install.index('tar -xJf'))
+
+    def test_linux_build_targets_glibc_2_28_and_checks_the_binary_before_packaging(self):
+        rows = json.loads(self.release_matrix())['include']
+        self.executable('cargo', 'printf "%s\n" "$CK_BUILD_REV" "$@"')
+        for row in rows:
+            platform = row['platform']
+            runner_os = {'linux': 'Linux', 'darwin': 'macOS', 'windows': 'Windows'}[platform.split('-')[0]]
+            target = row.get('rust_target', '')
+            with self.subTest(platform=platform):
+                result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
+                                       CK_BUILD_REV=SHA)
+                self.assert_ok(result)
+                args = (['zigbuild', '--locked', '--release', '--target', f'{target}.2.28'] if target else
+                        ['build', '--locked', '--release'])
+                self.assertEqual(result.stdout.splitlines(), [SHA, *args, '--bin', 'ck-account'])
+        labels = [label.removeprefix('name: ') for label, _ in steps()]
+        check = 'Check Linux glibc requirements'
+        self.assertIn("if: runner.os == 'Linux'", step(check))
+        self.assertNotIn('continue-on-error', step(check))
+        self.assertIn('python3 scripts/check-release-glibc.py "$RELEASE_DIR/ck-account"', step(check))
+        self.assertLess(labels.index('Build release binaries'), labels.index(check))
+        for label in ('Package assets', 'Upload to the release', 'Upload rehearsal archives'):
+            self.assertLess(labels.index(check), labels.index(label))
+
+    def test_rehearsal_never_calls_gh_release_and_verify_gates_publish(self):
+        release_steps = [(label, body) for label, body in steps() if re.search(r'\bgh\s+release\b', body)]
+        self.assertCountEqual([label for label, _ in release_steps], [
+            'name: Create the release if it does not exist', 'name: Upload release manifest',
+            'name: Upload to the release', 'name: Download draft release assets', 'name: Undraft the release',
+        ])
+        for label, body in release_steps:
+            self.assertIn('        if: ${{ !inputs.rehearse }}\n', body, label)
+        self.assertIn('  verify:\n', WORKFLOW)
+        self.assertIn('    needs: [prepare, assets]\n', WORKFLOW.split('  verify:\n')[1].split('  publish:\n')[0])
+        publish = WORKFLOW.split('  publish:\n')[1]
+        self.assertIn('    if: ${{ !inputs.rehearse }}\n', publish)
+        self.assertIn('    needs: [prepare, verify]\n', publish)
+        for label in ('Upload rehearsal manifest', 'Upload rehearsal archives', 'Download rehearsal artifacts'):
+            self.assertIn('        if: inputs.rehearse\n', step(label))
+        for label in ('Build release binaries', 'Package assets', 'Verify packaged versions and revisions',
+                      'Verify uploaded asset names and checksums'):
+            self.assertNotIn('        if:', step(label))
+
+    def test_build_uses_only_the_ancestry_checked_commit_and_serializes_by_tag(self):
+        self.assertIn('  group: release-${{ inputs.tag || github.ref_name }}\n  cancel-in-progress: false', WORKFLOW)
+        self.assertIn('      contents: write\n', WORKFLOW)
+        self.assertIn('permissions:\n  contents: read\n', WORKFLOW)
+        assets = WORKFLOW.split('  assets:\n')[1].split('  verify:\n')[0]
+        self.assertIn('    needs: prepare\n', assets)
+        self.assertIn('      fail-fast: false\n', assets)
+        self.assertIn('          ref: ${{ needs.prepare.outputs.checked_sha }}\n', assets)
+        self.assertIn('CHECKED_SHA: ${{ needs.prepare.outputs.checked_sha }}', step('Resolve the built revision'))
+        self.assertIn('CK_BUILD_REV: ${{ steps.rev.outputs.sha }}', step('Build release binaries'))
+
+    def test_workflow_inputs_are_data_not_shell_source(self):
+        for label, body in steps():
+            if '        run: ' in body:
+                self.assertNotRegex(body.split('        run: ', 1)[1], r'\$\{\{\s*(?:inputs\.|github\.ref_name)', label)
+
+    def test_manual_release_requires_a_tag_and_tag_must_match_crate(self):
+        self.assert_refused(self.run_step('Require a tag for a manual release', TAG=''), 'specify an existing tag')
+        self.assert_ok(self.run_step('Require a tag for a manual release', TAG='v0.1.0'))
+        for tag in ('master', '0.1.0', 'v0.1.0/extra'):
+            self.assert_refused(self.run_step('Require a version tag before resolving it', TAG=tag),
+                                'v-prefixed crate version tag')
+        self.assert_ok(self.run_step('Require a version tag before resolving it', TAG='v0.1.0-rc.1'))
+        self.assert_refused(self.run_step('Refuse a tag that disagrees with the crate version',
+                                         TAG='v0.1.1', CRATE_VERSION='0.1.0'), 'disagrees with crate version')
+        self.assert_ok(self.run_step('Refuse a tag that disagrees with the crate version',
+                                     TAG='v0.1.0', CRATE_VERSION='0.1.0'))
+
+    def test_release_dev_marker_refuses_public_release_but_warns_in_rehearsal(self):
+        (self.root / 'crates').mkdir()
+        (self.root / 'docs').mkdir()
+        marker = self.root / 'crates' / 'development.rs'
+        marker.write_text('// remove before the next public release\n')
+        self.assert_refused(self.run_step('Refuse development-only code', REHEARSE='false'), 'marked for removal')
+        result = self.run_step('Refuse development-only code', REHEARSE='true')
+        self.assert_ok(result)
+        self.assertIn('crates/development.rs:1:', result.stdout)
+        self.assertIn('::warning::', result.stdout)
+        marker.unlink()
+        self.assert_ok(self.run_step('Refuse development-only code', REHEARSE='false'))
+
+    def test_release_refuses_off_master_and_mismatched_asset_or_publish_revisions(self):
+        self.executable('git', f'''case "$*" in
+            'fetch --quiet origin master') exit 0 ;;
+            'rev-parse HEAD') echo {SHA} ;;
+            'rev-parse --short HEAD') echo {SHA[:7]} ;;
+            'merge-base --is-ancestor '*) [ "$ON_MASTER" = true ] ;;
+            *) exit 99 ;;
+        esac''')
+        output = self.root / 'checked-output'
+        self.assert_refused(self.run_step('Refuse a commit that is not on master', ON_MASTER='false',
+                                         GITHUB_OUTPUT=str(output)), 'not an ancestor of origin/master')
+        self.assertFalse(output.exists())
+        self.assert_ok(self.run_step('Refuse a commit that is not on master', ON_MASTER='true', GITHUB_OUTPUT=str(output)))
+        self.assertEqual(output.read_text(), f'sha={SHA}\n')
+        for label in ('Resolve the built revision', 'Refuse publication if the tag moved'):
+            with self.subTest(label=label):
+                self.assert_refused(self.run_step(label, CHECKED_SHA='b' * 40, GITHUB_OUTPUT=str(output)), 'REFUSING:')
+                self.assert_ok(self.run_step(label, CHECKED_SHA=SHA, GITHUB_OUTPUT=str(output)))
+
+    def test_packaged_binary_has_the_expected_version_and_full_checked_revision(self):
+        library = self.root / 'scripts/lib'
+        library.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/lib/ckdev-binary.sh', library / 'ckdev-binary.sh')
+        self.executable('git', f'[[ "$*" == "rev-parse HEAD" ]] && echo {SHA}')
+        for runner, platform, ext in (('Linux', 'linux-x64', ''), ('Windows', 'windows-arm64', '.exe')):
+            with self.subTest(platform=platform):
+                binary = self.executable('ck-account' + ext, '''[ "$*" = --version ] || exit 99
+printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
+                self.assert_ok(self.run_step('Package assets', RUNNER_OS=runner, PLATFORM=platform,
+                                             RELEASE_DIR=str(binary.parent)))
+                archive = self.root / 'dist' / f'ck-account-{platform}.zip'
+                with zipfile.ZipFile(archive) as zipped:
+                    self.assertEqual(zipped.namelist(), [binary.name])
+                    self.assertEqual(zipped.read(binary.name), binary.read_bytes())
+                self.assertEqual(Path(str(archive) + '.sha256').read_text(),
+                                 f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+                for version, revision, refusal in (
+                    ('1.2.3', SHA, None),
+                    ('1.2.30', SHA, 'does not report crate version'),
+                    ('1.2.3', 'unknown', 'cannot name its own revision'),
+                    ('1.2.3', SHA[:7] + 'b' * 33, 'not the checked-out source'),
+                ):
+                    with self.subTest(version=version, revision=revision):
+                        result = self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
+                                               CRATE_VERSION='1.2.3', STUB_VERSION=version, STUB_REV=revision)
+                        if refusal:
+                            self.assert_refused(result, refusal)
+                        else:
+                            self.assert_ok(result)
+                shutil.rmtree(self.root / 'dist')
+
+    def test_manifest_upload_has_the_exact_workspace_core_floor_shape(self):
+        output = self.root / 'core-output'
+        self.assert_ok(self.run_step('Resolve minimum core version', cwd=ROOT, GITHUB_OUTPUT=str(output)))
+        key, core = output.read_text().strip().split('=', 1)
+        self.assertEqual(key, 'requires_core')
+        self.assertRegex(core, r'^\d+\.\d+\.\d+$')
+        self.assertIn('REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}', step('Generate release manifest'))
+        self.assert_ok(self.run_step('Generate release manifest', REQUIRES_CORE=core))
+        self.executable('gh', '''printf '%s\n' "$@" > "$HOME/upload-args"
+cp release-manifest.json "$HOME/uploaded-manifest"''')
+        self.assert_ok(self.run_step('Upload release manifest', TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo'))
+        self.assertEqual((self.root / 'uploaded-manifest').read_bytes(), f'{{"requires_core":"{core}"}}\n'.encode())
+        self.assertEqual((self.root / 'upload-args').read_text().splitlines(), [
+            'release', 'upload', 'v0.1.0', 'release-manifest.json', '--repo', 'scratch/repo', '--clobber',
+        ])
+
+    def test_draft_requires_tracked_release_notes_and_explicit_replacement(self):
+        self.executable('gh', '''case "$*" in
+            *"--json isDraft"*) echo false ;;
+            *"release view"*) [ "$PUBLISHED" = true ] ;;
+            *"release create"*"--draft --verify-tag"*|*"release edit"*"--draft=true"*)
+                cp release-notes.txt "$HOME/captured-notes" ;;
+            *) exit 99 ;;
+        esac''')
+        env = dict(TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo', REPLACE_PUBLISHED='false',
+                   PUBLISHED='false', REQUIRES_CORE='9.8.7')
+        label = 'Create the release if it does not exist'
+        self.assert_refused(self.run_step(label, **env), 'missing or empty tracked release notes')
+        capture = self.root / 'captured-notes'
+        self.assertFalse(capture.exists())
+        notes = self.root / '.cortexkit/release-notes/v0.1.0.md'
+        notes.parent.mkdir(parents=True)
+        extra = '# Release-specific notes\n\n`ck account status`\n'
+        notes.write_text(extra)
+        self.assert_ok(self.run_step(label, **env))
+        captured = capture.read_text()
+        for phrase in ('SHA-256', 'sidecar', 'ad-hoc signed, not notarized', 'quarantine',
+                       'Gatekeeper', 'curl', 'REQUIRES subc-core 9.8.7 OR NEWER'):
+            self.assertIn(phrase, captured)
+        self.assertTrue(captured.endswith(extra))
+        env['PUBLISHED'] = 'true'
+        capture.unlink()
+        self.assert_refused(self.run_step(label, **env), 'is published; set replace_published explicitly')
+        self.assertFalse(capture.exists())
+        env['REPLACE_PUBLISHED'] = 'true'
+        self.assert_ok(self.run_step(label, **env))
+        self.assertEqual(capture.read_text(), captured)
+
+    def uploaded_release(self):
+        assets = self.root / 'uploaded'
+        assets.mkdir()
+        for platform in RUNNERS:
+            name = f'ck-account-{platform}.zip'
+            payload = (name + ' uploaded bytes').encode()
+            (assets / name).write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            (assets / (name + '.sha256')).write_text(f'{digest}  {name}\n')
+        (assets / 'release-manifest.json').write_text('{"requires_core":"9.8.7"}\n')
+        return assets, dict(ASSET_DIR=str(assets), ASSET_MATRIX=self.release_matrix(), REQUIRES_CORE='9.8.7')
+
+    def test_asset_gate_requires_all_uploaded_files_and_checks_their_bytes(self):
+        assets, env = self.uploaded_release()
+        label = 'Verify uploaded asset names and checksums'
+        self.assert_ok(self.run_step(label, **env))
+        for asset in sorted(assets.iterdir()):
+            with self.subTest(asset=asset.name):
+                original = asset.read_bytes()
+                asset.unlink()
+                self.assert_refused(self.run_step(label, **env), f'missing {asset.name}')
+                if asset.suffix == '.zip':
+                    asset.write_bytes(original + b'changed after upload')
+                    self.assert_refused(self.run_step(label, **env), f'{asset.name}: FAILED')
+                asset.write_bytes(original)
+        self.assert_ok(self.run_step(label, **env))
+
+    def test_asset_gate_rejects_a_sidecar_for_another_zip_but_allows_crlf(self):
+        assets, env = self.uploaded_release()
+        label = 'Verify uploaded asset names and checksums'
+        filename = 'ck-account-windows-arm64.zip.sha256'
+        path = assets / filename
+        path.write_bytes(path.read_bytes().replace(b'  ', b' *', 1).replace(b'\n', b'\r\n'))
+        self.assert_ok(self.run_step(label, **env))
+        path.write_bytes((assets / 'ck-account-linux-arm64.zip.sha256').read_bytes())
+        self.assert_refused(self.run_step(label, **env), f'{filename} must describe ck-account-windows-arm64.zip')
+
+    def test_asset_gate_refuses_a_wrong_or_empty_manifest(self):
+        assets, env = self.uploaded_release()
+        for invalid in ('', '{"requires_core":"0.0.0"}', '{"requires_core":"9.8.7"}\n{}'):
+            with self.subTest(manifest=invalid):
+                (assets / 'release-manifest.json').write_text(invalid)
+                self.assert_refused(self.run_step('Verify uploaded asset names and checksums', **env),
+                                    'does not match the minimum core version')
+
+    def test_verify_downloads_draft_bytes_and_publish_preserves_the_body(self):
+        _, env = self.uploaded_release()
+        self.executable('gh', '''case "$*" in
+            *"--json body"*) echo "Permanent notes plus tracked release notes." ;;
+            *"release download"*)
+                shift 3
+                destination=.; patterns=()
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --dir) destination="$2"; shift 2 ;;
+                        --pattern) patterns+=("$2"); shift 2 ;;
+                        --repo) shift 2 ;;
+                        *) exit 99 ;;
+                    esac
+                done
+                mkdir -p "$destination"
+                for pattern in "${patterns[@]}"; do
+                    cp "$HOME/uploaded/"$pattern "$destination/"
+                done ;;
+            *"release edit"*"--draft=false"*) cp release-notes.txt "$HOME/published-notes" ;;
+            *) exit 99 ;;
+        esac''')
+        env.update(ASSET_DIR=str(self.root / 'downloaded'), TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo')
+        for label in ('Download draft release assets', 'Verify uploaded asset names and checksums', 'Undraft the release'):
+            self.assert_ok(self.run_step(label, **env))
+        self.assertEqual((self.root / 'published-notes').read_text(), 'Permanent notes plus tracked release notes.\n')
+
+    def test_local_staging_refuses_dirty_source_and_hashes_after_signing(self):
+        scripts = self.root / 'scripts'
+        (scripts / 'lib').mkdir(parents=True)
+        for relative in ('release-build.sh', 'lib/ckdev-binary.sh'):
+            shutil.copyfile(ROOT / 'scripts' / relative, scripts / relative)
+        self.executable('uname', '[[ "$*" == -s ]] && echo Darwin')
+        self.executable('git', f'''case "$*" in
+            'status --porcelain') [ "$DIRTY" = false ] || echo ' M changed' ;;
+            'status --short'|'fetch --quiet origin master'|'merge-base --is-ancestor '*) exit 0 ;;
+            'symbolic-ref -q --short HEAD') echo master ;;
+            'rev-parse HEAD') echo {SHA} ;;
+            *) exit 99 ;;
+        esac''')
+        self.executable('cargo', fr'''[ "$CK_BUILD_REV" = {SHA} ]
+[ "$*" = 'build --locked --release --bin ck-account' ]
+mkdir -p "$CARGO_TARGET_DIR/release"
+cat > "$CARGO_TARGET_DIR/release/ck-account" <<EOF
+#!/bin/bash
+[ "\$*" = --version ] || exit 99
+echo 'ck-account 1.2.3 ($CK_BUILD_REV)'
+EOF
+chmod +x "$CARGO_TARGET_DIR/release/ck-account"
+''')
+        self.executable('codesign', '''case "$*" in
+            '--force --sign - --options runtime --identifier ck-account '*) printf '# signed\n' >> "${@: -1}" ;;
+            '-dv '*) printf 'Identifier=ck-account\nflags=%s\n' "$RUNTIME" ;;
+            *) exit 99 ;;
+        esac''')
+
+        def stage(dirty, runtime):
+            return subprocess.run(['bash', str(scripts / 'release-build.sh')], cwd=self.root,
+                                  env=dict(self.env, DIRTY=dirty, RUNTIME=runtime), text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+        self.assert_refused(stage('true', 'runtime'), 'tree has uncommitted changes')
+        self.assertFalse((self.root / 'target').exists())
+        self.assert_refused(stage('false', 'none'), 'signed without the hardened runtime')
+        self.assertEqual(list((self.root / 'target/staged').iterdir()), [])
+        self.assert_ok(stage('false', 'runtime'))
+        binary, = (self.root / 'target/staged').glob(f'{SHA}.*/ck-account')
+        self.assertTrue(binary.read_bytes().endswith(b'# signed\n'))
+        self.assertEqual(binary.with_suffix('.sha256').read_text(),
+                         f'{hashlib.sha256(binary.read_bytes()).hexdigest()}  ck-account\n')

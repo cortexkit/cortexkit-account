@@ -1,0 +1,1733 @@
+//! Account-facing relay operations shared by the CLI and desktop clients.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use crate::relay_wire::{Consumer, Installation, LastClose, Timestamp};
+use crate::{
+    client::AccountClient,
+    helper::{self, Helper},
+    machine::{self, Machine},
+    machine_signer::VaultSigner,
+    relay_secret::Secret,
+    relay_vault::Vault,
+    relay_wire::{self as wire, Attempt, AttemptResult, AttemptState, RemoteStatus},
+    secret_file::{default_jwt_path, write_secret_atomic},
+};
+
+/// All account-facing relay paths live here so route renames stay localized.
+pub const ROUTES: Routes = Routes {
+    connect: "/v1/relay/{source}/connect",
+    attempt: "/v1/relay/{source}/connect/{id}",
+    status: "/v1/relay/{source}/status",
+    credentials: "/v1/relay/{source}/credentials",
+    credential: "/v1/relay/{source}/credentials/{id}",
+    installation: "/v1/relay/{source}/installations/{id}",
+};
+
+const MAX_STATE_BYTES: usize = 1024 * 1024;
+
+pub struct Routes {
+    pub connect: &'static str,
+    pub attempt: &'static str,
+    pub status: &'static str,
+    pub credentials: &'static str,
+    pub credential: &'static str,
+    pub installation: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Github,
+    GithubApps,
+}
+
+impl Source {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "github" => Some(Self::Github),
+            "github-apps" => Some(Self::GithubApps),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::GithubApps => "github-apps",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::GithubApps => "GitHub Apps",
+        }
+    }
+}
+
+fn route(template: &str, source: Source, id: &str) -> String {
+    template
+        .replace("{source}", source.as_str())
+        .replace("{id}", id)
+}
+
+/// Supply alternate paths, process adapters, and timing for offline callers.
+pub struct Config {
+    pub base_url: String,
+    pub account_base_url: String,
+    /// Non-secret machine enrollment metadata, never a saved human JWT.
+    pub session_path: PathBuf,
+    pub state_path: PathBuf,
+    #[cfg(feature = "test-seam")]
+    pub auth_bin: Option<PathBuf>,
+    pub poll_interval: Duration,
+    pub poll_timeout: Duration,
+    pub open_browser: Box<dyn Fn(&reqwest::Url) -> bool + Send + Sync>,
+}
+
+#[derive(Debug, Error, Serialize)]
+#[serde(tag = "error", rename_all = "snake_case")]
+pub enum Error {
+    #[error("{}", crate::deletion::DELETED_MESSAGE)]
+    AccountDeleted,
+    #[error("{}", crate::deletion::PENDING_MESSAGE)]
+    AccountDeletionPending,
+    #[error("Run `ck account login` first.")]
+    NoSession,
+    #[error("The machine token was refused. Retry with a fresh possession proof.")]
+    Unauthorized,
+    #[error("{message}")]
+    Machine { message: String },
+    #[error("{message}")]
+    Refused { reason: String, message: String },
+    #[error("{message}")]
+    Retryable { reason: String, message: String },
+    #[error("Could not reach the webhook relay. Please try again.")]
+    Transport,
+    #[error("The webhook relay returned an unreadable response. Please try again.")]
+    InvalidResponse,
+    #[error("The github-apps status reply has no credentials array. Update the webhook relay before trying again.")]
+    MissingCredentials,
+    #[error("--add-repositories is only supported for github, not github-apps.")]
+    AddRepositoriesUnsupported,
+    #[error("Could not read or save relay connection state.")]
+    State,
+    #[cfg(windows)]
+    #[error("LOCALAPPDATA is unavailable; cannot locate CortexKit account state")]
+    LocalAppDataUnavailable,
+    #[error("Could not run ck-auth. Repair the CortexKit installation and try again.")]
+    AuthUnavailable,
+    #[error("{message}")]
+    Helper {
+        #[source]
+        message: helper::Error,
+    },
+    #[error("{message}")]
+    Vault { message: String },
+    #[error("Could not send the relay credential to ck-auth over stdin.")]
+    Payload,
+    #[error("The relay returned an unsafe authorization link.")]
+    UnsafeUrl,
+    #[error("{message}\nCould not finish removing the unused relay credential. Run Disconnect GitHub to retry.")]
+    Cleanup { message: String },
+    #[error("{message}\nCould not finish removing the unused relay credential. Run `ck account relay disconnect github-apps` to retry.")]
+    GithubAppsCleanup { message: String },
+    #[error("Another relay operation is running. Try again after it finishes.")]
+    Busy,
+    #[error("The machine token was refused. Run connect again for a fresh possession proof.")]
+    ResumeLogin,
+    #[error("The GitHub install wasn't finished. Run connect again to retry.")]
+    TimedOut,
+    #[error("{message}\nRun connect again to retry.")]
+    AttemptEnded { reason: String, message: String },
+    #[error("{source_name} is not supported yet. Only github is supported.")]
+    Unsupported { source_name: String },
+}
+
+impl Error {
+    pub fn terminal(&self) -> Option<crate::deletion::TerminalRefusal> {
+        use crate::deletion::TerminalRefusal;
+        match self {
+            Self::AccountDeleted => Some(TerminalRefusal::Deleted),
+            Self::AccountDeletionPending => Some(TerminalRefusal::Pending),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::deletion::TerminalRefusal> for Error {
+    fn from(terminal: crate::deletion::TerminalRefusal) -> Self {
+        use crate::deletion::TerminalRefusal;
+        match terminal {
+            TerminalRefusal::Deleted => Self::AccountDeleted,
+            TerminalRefusal::Pending => Self::AccountDeletionPending,
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct State {
+    #[serde(default)]
+    sources: BTreeMap<String, SourceState>,
+}
+
+/// Keep replaced relay credential ids until revocation succeeds, even across restarts.
+#[derive(Default, Deserialize, Serialize)]
+struct SourceState {
+    current: Option<String>,
+    #[serde(default)]
+    ids: Vec<String>,
+    // Keep existing string-id journals readable; missing metadata means unknown parentage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    parent_key_ids: BTreeMap<String, String>,
+    #[serde(default)]
+    attempt: Option<SavedAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_mint: Option<PendingMint>,
+}
+
+// Old journals may contain an authorization URL. Ignore it on read and never
+// serialize it again; polling a live attempt needs only the public id and expiry.
+#[derive(Clone, Deserialize, Serialize)]
+struct SavedAttempt {
+    attempt_id: String,
+    expires_at: wire::Timestamp,
+}
+
+impl SourceState {
+    fn forget(&mut self, id: &str) {
+        self.ids.retain(|saved| saved != id);
+        self.parent_key_ids.remove(id);
+        if self.current.as_deref() == Some(id) {
+            self.current = None;
+        }
+    }
+}
+
+fn unconfirmed_revoke(ids: &[String], other_failure: Option<&Error>) -> Error {
+    let ids = ids
+        .iter()
+        .map(|id| wire::display_text(id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut message = format!("Relay credential removal is unconfirmed for {ids}. Cleanup remains journaled because the parent machine key is different or unknown.");
+    if let Some(error) = other_failure {
+        message.push_str(&format!(" Other credential cleanup also failed: {error}"));
+    }
+    Error::Refused {
+        reason: "credential_unconfirmed".into(),
+        message,
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingMint {
+    request_id: String,
+    parent_key_id: String,
+}
+
+struct CleanupContext<'a> {
+    current_key_id: &'a str,
+    remote: &'a RemoteStatus,
+}
+
+fn pending_child<'a>(
+    pending: &PendingMint,
+    cleanup: &CleanupContext<'a>,
+) -> Result<Option<&'a wire::Credential>, Error> {
+    let refuse = |message: &str| Error::Refused {
+        reason: "mint_unconfirmed".into(),
+        message: format!(
+            "The relay credential mint result is unconfirmed: {message}. \
+             The pending mint remains journaled; no lost child was removed."
+        ),
+    };
+    let mut matches = cleanup
+        .remote
+        .credentials
+        .iter()
+        .filter(|c| c.request_id.as_deref() == Some(pending.request_id.as_str()));
+    let Some(child) = matches.next() else {
+        // No live child remains to remove, even if its mint used a retired key.
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(refuse(
+            "status lists more than one child for the mint request",
+        ));
+    }
+    match child.parent_key_id.as_deref() {
+        None => return Err(refuse("the matching child has a null parent machine key")),
+        Some(parent) if parent != pending.parent_key_id => {
+            return Err(refuse(
+                "the matching child belongs to a different parent machine key",
+            ));
+        }
+        Some(parent) if parent != cleanup.current_key_id => {
+            return Err(refuse(
+                "this computer re-enrolled with a different machine key",
+            ));
+        }
+        Some(_) => {}
+    }
+    Ok(Some(child))
+}
+
+fn require_confirmed_mint(state: &State, source: Source) -> Result<(), Error> {
+    if state
+        .sources
+        .get(source.as_str())
+        .is_some_and(|s| s.pending_mint.is_some())
+    {
+        return Err(Error::Refused {
+            reason: "mint_unconfirmed".into(),
+            message: format!("The relay credential mint result is unconfirmed. Cleanup remains journaled and needs the account service to confirm ownership before another mint or disconnect. Run `ck account relay status{argument}` to see the current state.", argument = match source {
+                Source::Github => "",
+                Source::GithubApps => " github-apps",
+            }),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ConnectOptions {
+    pub rotate: bool,
+    pub add_repositories: bool,
+    /// Abandon a saved, unfinished GitHub authorization and start a new one.
+    pub restart: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Progress {
+    Message { message: String },
+}
+
+fn say(progress: &mut impl FnMut(Progress), message: &str) {
+    progress(Progress::Message {
+        message: message.into(),
+    });
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, Error> {
+        let session_path = default_jwt_path()
+            .map_err(|_| {
+                #[cfg(windows)]
+                {
+                    Error::LocalAppDataUnavailable
+                }
+                #[cfg(not(windows))]
+                {
+                    Error::State
+                }
+            })?
+            .with_file_name("machine.json");
+        let state_path = session_path
+            .parent()
+            .ok_or(Error::State)?
+            .join("relay.json");
+        Ok(Self {
+            base_url: crate::client::RELAY_ORIGIN.into(),
+            account_base_url: crate::client::ACCOUNT_ORIGIN.into(),
+            session_path,
+            state_path,
+            #[cfg(feature = "test-seam")]
+            auth_bin: None,
+            poll_interval: Duration::from_secs(2),
+            poll_timeout: Duration::from_secs(15 * 60),
+            open_browser: Box::new(crate::flow::try_open_browser),
+        })
+    }
+}
+
+impl From<helper::Error> for Error {
+    fn from(message: helper::Error) -> Self {
+        Self::Helper { message }
+    }
+}
+
+pub struct Relay {
+    config: Config,
+    client: AccountClient,
+    helper: Helper,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Connected,
+    AlreadyConnected,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConnectOutcome {
+    pub source: String,
+    pub state: ConnectionState,
+    pub message: String,
+    pub installation_count: usize,
+    pub repository_count: u64,
+    /// Every linked installation, ordered by installation id.
+    pub installations: Vec<Installation>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusState {
+    Connected,
+    NeedsAttention,
+    NotConnected,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusOutcome {
+    pub source: String,
+    pub state: StatusState,
+    pub message: String,
+    pub credential_recorded: bool,
+    pub credential_present: bool,
+    pub credential_live: bool,
+    /// Every relay credential the relay reports live for this account.
+    pub live_credential_ids: Vec<String>,
+    pub this_computer_credential_ids: Vec<String>,
+    pub other_computers_credential_ids: Vec<String>,
+    pub legacy_credential_ids: Vec<String>,
+    /// Legacy ids whose saved mint replies prove they belong to this computer.
+    pub journaled_legacy_credential_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_mint_message: Option<String>,
+    pub plexus_grant: bool,
+    pub installation_count: usize,
+    pub repository_count: u64,
+    pub consumer: Consumer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plexus: Option<crate::plexus_relay::Status>,
+}
+
+impl StatusOutcome {
+    /// Prefer Plexus's reported state over the account service's consumer socket view.
+    pub fn with_plexus(mut self, status: crate::plexus_relay::Status) -> Self {
+        self.plexus = Some(status);
+        self.summarize();
+        self
+    }
+
+    /// Replace the account service's consumer socket snapshot without calling the bus.
+    pub fn with_consumer(mut self, consumer: Consumer) -> Self {
+        self.consumer = consumer.sanitized();
+        self.summarize();
+        self
+    }
+
+    fn summarize(&mut self) {
+        let source = Source::parse(&self.source).unwrap_or(Source::Github);
+        let label = source.label();
+        if let Some(message) = &self.pending_mint_message {
+            self.state = StatusState::NeedsAttention;
+            self.message = format!("{label} needs attention ({message})");
+            return;
+        }
+        if let Some(message) = self.plexus.as_ref().and_then(|s| s.attention()) {
+            self.state = StatusState::NeedsAttention;
+            self.message = format!("{label} needs attention ({message})");
+            return;
+        }
+        let missing = if !self.credential_recorded {
+            Some("no credential recorded")
+        } else if !self.credential_present {
+            Some("credential missing from the vault")
+        } else if !self.credential_live {
+            Some("relay credential is no longer live")
+        } else if self.this_computer_credential_ids.len() > 1 {
+            Some("more than one relay credential is live for this computer")
+        } else if !self.legacy_credential_ids.is_empty() {
+            Some(if self.journaled_legacy_credential_ids.is_empty() {
+                "a legacy relay credential predates machine sign-in and is not removed automatically"
+            } else if self.journaled_legacy_credential_ids.len() == self.legacy_credential_ids.len()
+            {
+                "a journaled legacy relay credential predates machine sign-in; disconnect or connect --rotate removes it"
+            } else {
+                "legacy relay credentials predate machine sign-in; disconnect or connect --rotate removes journaled ones; unjournaled ones are not removed automatically"
+            })
+        } else if !self.plexus_grant {
+            Some("Plexus read access is missing")
+        } else if source == Source::Github && self.installation_count == 0 {
+            Some("GitHub App installation is missing")
+        } else if self.plexus.as_ref().is_some_and(|s| s.is_connected()) {
+            None
+        } else if !self.consumer.connected {
+            Some(
+                self.consumer
+                    .last_close
+                    .as_ref()
+                    .map_or("Plexus is not connected", |close| close.reason.as_str()),
+            )
+        } else {
+            None
+        };
+        if !self.credential_recorded
+            && !self.credential_present
+            && self.installation_count == 0
+            && self.this_computer_credential_ids.len() <= 1
+            && self.legacy_credential_ids.is_empty()
+        {
+            self.state = StatusState::NotConnected;
+            self.message = format!("{label}: not connected");
+        } else if let Some(missing) = missing {
+            self.state = StatusState::NeedsAttention;
+            self.message = format!("{label} needs attention ({missing})");
+        } else {
+            self.state = StatusState::Connected;
+            self.message = match source {
+                Source::Github => format!(
+                    "{label}: connected ({} repositories)",
+                    self.repository_count
+                ),
+                Source::GithubApps => format!("{label}: connected"),
+            };
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DisconnectOutcome {
+    pub source: String,
+    pub message: String,
+}
+
+struct StateLock {
+    _file: fs::File,
+    #[cfg(unix)]
+    _parent: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    _parent: crate::secret_file::Parent,
+}
+
+impl Relay {
+    /// Unbinding changes routing for every machine, so it always needs a fresh human ceremony.
+    pub async fn unbind(
+        &self,
+        installation_id: u64,
+        paste: bool,
+        no_browser: bool,
+    ) -> Result<(), Error> {
+        let (jwt, _) = self.jwt().await?;
+        let status = self.remote(Source::Github, &jwt).await?;
+        let installation = status
+            .installations
+            .iter()
+            .find(|i| i.installation_id == installation_id)
+            .ok_or(Error::InvalidResponse)?;
+        let generation = installation
+            .binding_gen
+            .filter(|g| *g > 0 && *g <= 9_007_199_254_740_991)
+            .ok_or_else(|| machine_error(machine::Error::MissingGeneration))?;
+        let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
+        let account =
+            AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+        let human = crate::flow::authenticate(
+            &account,
+            crate::flow::LoginMethod::Github,
+            None,
+            false,
+            crate::flow::Binding::Ordinary,
+            no_browser,
+        )
+        .await
+        .map_err(|e| machine_error(e.into()))?
+        .token;
+        let signer = crate::machine_signer::StepUpSigner::generate();
+        use crate::machine_signer::MachineSigner;
+        let public = signer.public_key().map_err(machine_error)?;
+        let handoff = machine::Handoff::new(paste).map_err(machine_error)?;
+        let target = serde_json::json!({"account":machine.account,"source":Source::Github.as_str(),"installation_id":installation_id,"binding_gen":generation});
+        println!("Unbinding affects every machine on this account. Incoming unbound events drop, not pause.");
+        let start = machine::start_step_up(&account, &human, &public, &target, &handoff)
+            .await
+            .map_err(machine_error)?;
+        let code = handoff
+            .receive(&account, &start, no_browser)
+            .await
+            .map_err(machine_error)?;
+        let completed = machine::complete(
+            &account,
+            &signer,
+            &public,
+            &start.flow_id,
+            &code,
+            &machine.account,
+        )
+        .await
+        .map_err(machine_error)?;
+        machine::redeem_unbind(
+            &self.client,
+            installation_id,
+            &completed.authorization,
+            &completed,
+        )
+        .await
+        .map_err(machine_error)
+    }
+
+    pub fn new(config: Config) -> Result<Self, Error> {
+        let client = AccountClient::new(&config.base_url).map_err(|_| Error::UnsafeUrl)?;
+        let helper = Helper::Auth;
+        #[cfg(feature = "test-seam")]
+        let helper = config.auth_bin.clone().map_or(helper, Helper::AuthOverride);
+        Ok(Self {
+            config,
+            client,
+            helper,
+        })
+    }
+
+    fn source(&self, source: &str) -> Result<Source, Error> {
+        Source::parse(source).ok_or_else(|| Error::Unsupported {
+            source_name: source.into(),
+        })
+    }
+
+    async fn jwt(&self) -> Result<(Secret, String), Error> {
+        let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
+        // Keep the authenticating key with the token if the session file later changes.
+        let key_id = machine
+            .key_id
+            .clone()
+            .ok_or_else(|| machine_error(machine::Error::NotEnrolled))?;
+        let client =
+            AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+        let signer = VaultSigner::with_helper(self.helper.clone())
+            .for_machine(machine.vault_key_id.as_deref())
+            .map_err(machine_error)?;
+        Ok((
+            Secret(
+                machine
+                    .exchange(&client, &signer, machine::RELAY_AUD)
+                    .await
+                    .map_err(machine_error)?,
+            ),
+            key_id,
+        ))
+    }
+
+    fn load(&self) -> Result<State, Error> {
+        use crate::secret_file::{self, SecretFileError};
+        let bytes = secret_file::with_state_file(&self.config.state_path, |file| {
+            secret_file::read_state(&file, MAX_STATE_BYTES).map_err(SecretFileError::from)
+        });
+        match bytes {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::State),
+            Err(SecretFileError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(State::default())
+            }
+            Err(_) => Err(Error::State),
+        }
+    }
+
+    fn save(&self, state: &State) -> Result<(), Error> {
+        let bytes = serde_json::to_vec(state).map_err(|_| Error::State)?;
+        // The atomic writer adds a newline, which also counts against the reader's limit.
+        if bytes.len() >= MAX_STATE_BYTES {
+            return Err(Error::State);
+        }
+        write_secret_atomic(&self.config.state_path, &bytes).map_err(|_| Error::State)
+    }
+
+    #[cfg(unix)]
+    fn lock(&self) -> Result<StateLock, Error> {
+        use std::os::fd::AsRawFd;
+
+        let path = self.config.state_path.with_extension("lock");
+        let (parent, name) = crate::secret_file::open_parent(&path).map_err(|_| Error::State)?;
+        let file = crate::secret_file::open_state_lock(&parent, &name).map_err(|_| Error::State)?;
+        // A fork can keep a copy of the lock descriptor until the child execs.
+        // Wait briefly for that copy to close before reporting a competing operation.
+        let deadline = Instant::now() + LOCK_WAIT;
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if Instant::now() >= deadline {
+                return Err(Error::Busy);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(StateLock {
+            _file: file,
+            _parent: parent,
+        })
+    }
+
+    #[cfg(windows)]
+    fn lock(&self) -> Result<StateLock, Error> {
+        let parent = crate::secret_file::Parent::open(&self.config.state_path, true)
+            .map_err(|_| Error::State)?;
+        let path = parent
+            .leaf(&self.config.state_path.with_extension("lock"))
+            .map_err(|_| Error::State)?;
+        let file = crate::secret_file::private_lock(&path).map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                Error::Busy
+            } else {
+                Error::State
+            }
+        })?;
+        Ok(StateLock {
+            _file: file,
+            _parent: parent,
+        })
+    }
+
+    fn vault(&self) -> Vault<'_> {
+        Vault {
+            helper: &self.helper,
+        }
+    }
+
+    async fn remote(&self, source: Source, jwt: &Secret) -> Result<RemoteStatus, Error> {
+        let remote =
+            wire::status(&self.client, jwt, &route(ROUTES.status, source, ""), source).await?;
+        if remote.source != source.as_str()
+            || remote.credentials.iter().any(|credential| {
+                safe_segment(&credential.id).is_err()
+                    || crate::display::contains_secret(&credential.id, &[&jwt.0])
+            })
+            || remote
+                .installations
+                .iter()
+                .any(|installation| !public_login(&installation.account_login, jwt))
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(remote)
+    }
+
+    pub async fn status(
+        &self,
+        source: &str,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<StatusOutcome, Error> {
+        let source = self.source(source)?;
+        let source_name = source.as_str();
+        let (jwt, current_key_id) = self.jwt().await?;
+        let _lock = self.lock()?;
+        let state = self.load()?;
+        let remote = self.remote(source, &jwt).await?;
+        let id = state
+            .sources
+            .get(source_name)
+            .and_then(|s| s.current.as_ref());
+        let mut mine = Vec::new();
+        let mut others = Vec::new();
+        let mut legacy = Vec::new();
+        let mut journaled_legacy = Vec::new();
+        for credential in &remote.credentials {
+            let group = match credential.parent_key_id.as_deref() {
+                Some(parent) if parent == current_key_id => &mut mine,
+                Some(_) => &mut others,
+                None => {
+                    if state
+                        .sources
+                        .get(source_name)
+                        .is_some_and(|s| s.ids.contains(&credential.id))
+                    {
+                        journaled_legacy.push(wire::display_text(&credential.id));
+                    }
+                    &mut legacy
+                }
+            };
+            group.push(wire::display_text(&credential.id));
+        }
+        let pending_mint_message = state.sources.get(source_name).and_then(|s| {
+            s.pending_mint.as_ref().map(|pending| {
+                let matches = remote.credentials.iter().filter(|c| c.request_id.as_deref() == Some(&pending.request_id)).count();
+                match pending_child(pending, &CleanupContext { current_key_id: &current_key_id, remote: &remote }) {
+                    Ok(Some(_)) => "The lost relay credential is live; the next connect or disconnect removes it before continuing.".into(),
+                    Ok(None) => "Status shows no lost relay credential; the next connect or disconnect clears the pending mint, or removes the lost child if it appears.".into(),
+                    Err(error) => format!("Status shows {matches} matching lost relay credentials. {error}"),
+                }
+            })
+        });
+        let mut outcome = StatusOutcome {
+            source: source_name.into(),
+            state: StatusState::NotConnected,
+            message: String::new(),
+            credential_recorded: id.is_some(),
+            credential_present: self.vault().present(&format!("relay:{source_name}"))?,
+            credential_live: id.is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id)),
+            live_credential_ids: remote
+                .credentials
+                .iter()
+                .map(|c| wire::display_text(&c.id))
+                .collect(),
+            this_computer_credential_ids: mine,
+            other_computers_credential_ids: others,
+            legacy_credential_ids: legacy,
+            journaled_legacy_credential_ids: journaled_legacy,
+            pending_mint_message,
+            plexus_grant: self.vault().granted(&format!("relay:{source_name}"))?,
+            installation_count: remote.installations.len(),
+            repository_count: remote
+                .installations
+                .iter()
+                .map(|i| i.repository_count)
+                .try_fold(0_u64, u64::checked_add)
+                .ok_or(Error::InvalidResponse)?,
+            consumer: remote.consumer.sanitized(),
+            plexus: None,
+        };
+        outcome.summarize();
+        say(
+            &mut progress,
+            if outcome.credential_recorded && outcome.credential_present && outcome.credential_live
+            {
+                "Relay credential: recorded, present in the vault, and live"
+            } else {
+                "Relay credential: missing or not live"
+            },
+        );
+        let legacy_label = if outcome.journaled_legacy_credential_ids.is_empty() {
+            "legacy, predating machine sign-in; not removed automatically".into()
+        } else if outcome.journaled_legacy_credential_ids.len()
+            == outcome.legacy_credential_ids.len()
+        {
+            "legacy, predating machine sign-in; disconnect or connect --rotate removes these journaled credentials".into()
+        } else {
+            format!("legacy, predating machine sign-in; journaled [{}]: disconnect or connect --rotate removes them; unjournaled credentials are not removed automatically", outcome.journaled_legacy_credential_ids.join(", "))
+        };
+        for (label, ids) in [
+            ("this computer", &outcome.this_computer_credential_ids),
+            ("other computers", &outcome.other_computers_credential_ids),
+            (legacy_label.as_str(), &outcome.legacy_credential_ids),
+        ] {
+            say(
+                &mut progress,
+                &format!(
+                    "Relay credentials ({label}): {} live ({})",
+                    ids.len(),
+                    ids.join(", ")
+                ),
+            );
+        }
+        if let Some(message) = &outcome.pending_mint_message {
+            say(&mut progress, message);
+        }
+        say(
+            &mut progress,
+            if outcome.plexus_grant {
+                "Plexus read access: granted"
+            } else {
+                "Plexus read access: missing"
+            },
+        );
+        if source == Source::Github {
+            say(
+                &mut progress,
+                &format!(
+                    "GitHub installations: {} ({} repositories)",
+                    outcome.installation_count, outcome.repository_count
+                ),
+            );
+        }
+        Ok(outcome)
+    }
+}
+
+fn machine_error(error: machine::Error) -> Error {
+    if let Some(terminal) = crate::deletion::TerminalRefusal::from_error(&error) {
+        return terminal.into();
+    }
+    if matches!(&error, machine::Error::Client(crate::client::ClientError::Api {code, ..}) if matches!(code.as_str(), "machine_revoked" | "machine_not_found"))
+    {
+        return Error::Machine {
+            message: "This machine key is retired. Run `ck account login` to enroll a new key."
+                .into(),
+        };
+    }
+    if matches!(error, machine::Error::NotEnrolled) {
+        Error::NoSession
+    } else {
+        Error::Machine {
+            message: error.to_string(),
+        }
+    }
+}
+
+impl Relay {
+    async fn reconcile(
+        &self,
+        source: Source,
+        jwt: &Secret,
+        state: &mut State,
+        cleanup: &CleanupContext<'_>,
+    ) -> Result<(), Error> {
+        let source_name = source.as_str();
+        let pending = state
+            .sources
+            .get(source_name)
+            .and_then(|s| s.pending_mint.as_ref());
+        // Validate before changing any journal entries: ambiguous parentage must
+        // preserve the evidence needed to resolve a lost reply.
+        let lost_id = pending
+            .map(|p| pending_child(p, cleanup))
+            .transpose()?
+            .flatten()
+            .map(|c| c.id.clone());
+        let mut changed = pending.is_some();
+        if let Some(id) = &lost_id {
+            state
+                .sources
+                .entry(source_name.into())
+                .or_default()
+                .parent_key_ids
+                .insert(id.clone(), cleanup.current_key_id.into());
+        }
+        // Parentless credentials without a saved mint reply may serve an unknown
+        // consumer, so only children of the current machine key are adopted.
+        for child in &cleanup.remote.credentials {
+            if child.parent_key_id.as_deref() == Some(cleanup.current_key_id) {
+                let record = state.sources.entry(source_name.into()).or_default();
+                if !record.ids.contains(&child.id) {
+                    record.ids.push(child.id.clone());
+                    record
+                        .parent_key_ids
+                        .insert(child.id.clone(), cleanup.current_key_id.into());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            state
+                .sources
+                .entry(source_name.into())
+                .or_default()
+                .pending_mint = None;
+            // Persist ownership before DELETE so an interrupted cleanup remains
+            // retryable, including children committed after an earlier status read.
+            self.save(state)?;
+        }
+        if let Some(id) = lost_id {
+            // The lost plaintext cannot be recovered. Free its live-credential
+            // slot before requesting a new permit or minting a replacement.
+            self.revoke(
+                source,
+                jwt,
+                &id,
+                state,
+                cleanup.current_key_id,
+                Some(cleanup.remote),
+            )
+            .await?;
+            state
+                .sources
+                .entry(source_name.into())
+                .or_default()
+                .forget(&id);
+            self.save(state)?;
+        }
+        Ok(())
+    }
+
+    pub async fn connect(
+        &self,
+        source: &str,
+        options: ConnectOptions,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<ConnectOutcome, Error> {
+        let source = self.source(source)?;
+        if source == Source::GithubApps && options.add_repositories {
+            return Err(Error::AddRepositoriesUnsupported);
+        }
+        let source_name = source.as_str();
+        let (jwt, current_key_id) = self.jwt().await?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let remote = self.remote(source, &jwt).await?;
+        let cleanup = CleanupContext {
+            current_key_id: &current_key_id,
+            remote: &remote,
+        };
+        self.reconcile(source, &jwt, &mut state, &cleanup).await?;
+        let vault_id = format!("relay:{source_name}");
+        let present = self.vault().present(&vault_id)?;
+        let granted = self.vault().granted(&vault_id)?;
+        let old_id = state
+            .sources
+            .get(source_name)
+            .and_then(|s| s.current.clone());
+        let live = old_id
+            .as_ref()
+            .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
+        let mut installations = remote.installations.clone();
+        if live
+            && present
+            && granted
+            && (source == Source::GithubApps || !installations.is_empty())
+            && !options.rotate
+            && !options.add_repositories
+        {
+            return connect_outcome(
+                source_name,
+                installations,
+                ConnectionState::AlreadyConnected,
+            );
+        }
+
+        if source == Source::Github && (installations.is_empty() || options.add_repositories) {
+            let result = self
+                .authorize(&jwt, &mut state, options.restart, &mut progress)
+                .await?;
+            // One connect can link several installations; each replaces any earlier
+            // record of the same installation.
+            for linked in result
+                .checked_installations()
+                .ok_or(Error::InvalidResponse)?
+            {
+                if !public_login(&linked.account_login, &jwt) {
+                    return Err(Error::InvalidResponse);
+                }
+                installations.retain(|i| i.installation_id != linked.installation_id);
+                installations.push(linked);
+            }
+            installations.sort_by_key(|i| i.installation_id);
+        }
+        if options.rotate || !live || !present {
+            say(
+                &mut progress,
+                "Saving this machine's relay credential in the vault...",
+            );
+            self.mint_store(
+                source,
+                &jwt,
+                &cleanup,
+                &mut state,
+                options.rotate || present,
+            )
+            .await?;
+        }
+        if !granted {
+            say(
+                &mut progress,
+                "Granting Plexus read access to the relay credential...",
+            );
+            self.vault().grant("grant", &vault_id)?;
+        }
+        // A connected attempt is no longer resumable once the local setup succeeds.
+        if let Some(record) = state.sources.get_mut(source_name) {
+            record.attempt = None;
+        }
+        self.save(&state)?;
+        connect_outcome(source_name, installations, ConnectionState::Connected)
+    }
+
+    async fn authorize(
+        &self,
+        jwt: &Secret,
+        state: &mut State,
+        restart: bool,
+        progress: &mut impl FnMut(Progress),
+    ) -> Result<AttemptResult, Error> {
+        let source = Source::Github.as_str();
+        if restart {
+            if let Some(record) = state.sources.get_mut(source) {
+                record.attempt = None;
+            }
+            self.save(state)?;
+        }
+        let mut attempt = state
+            .sources
+            .get(source)
+            .and_then(|s| s.attempt.clone())
+            .filter(|a| settle_deadline(a.expires_at.millis()) > now_millis());
+        // A resumed attempt can be completed in the original tab. If that tab is
+        // gone, start a new attempt rather than persisting the old authorization URL.
+        if attempt.is_some() {
+            say(
+                progress,
+                "Resuming the GitHub connection you started earlier.",
+            );
+            say(
+                progress,
+                &format!(
+                    "Waiting for GitHub. If the original browser tab is closed, press Ctrl-C and run `ck account relay connect {source} --restart`."
+                ),
+            );
+        }
+        let started = Instant::now();
+        let mut restarted = false;
+        loop {
+            if attempt.is_none() {
+                say(progress, "Connect GitHub: opening GitHub authorization...");
+                let new: Attempt = wire::request(
+                    &self.client,
+                    jwt,
+                    Method::POST,
+                    &route(ROUTES.connect, Source::Github, ""),
+                    false,
+                )
+                .await?
+                .ok_or(Error::InvalidResponse)?;
+                safe_segment(&new.attempt_id)?;
+                if crate::display::contains_secret(&new.attempt_id, &[&jwt.0]) {
+                    return Err(Error::InvalidResponse);
+                }
+                let url = crate::oauth::authorization_url(
+                    &new.authorize_url,
+                    crate::oauth::Provider::RelayGithub,
+                    &self.client,
+                    None,
+                    &[jwt.0.as_str()],
+                )
+                .ok_or(Error::UnsafeUrl)?;
+                let saved = SavedAttempt {
+                    attempt_id: new.attempt_id,
+                    expires_at: new.expires_at,
+                };
+                state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
+                self.save(state)?;
+                (self.config.open_browser)(&url);
+                say(
+                    progress,
+                    "Waiting for you to finish in your browser. Press Ctrl-C to stop.",
+                );
+                attempt = Some(saved);
+            }
+            let active = attempt.as_ref().ok_or(Error::InvalidResponse)?;
+            safe_segment(&active.attempt_id)?;
+            let remaining = Duration::from_millis(
+                settle_deadline(active.expires_at.millis()).saturating_sub(now_millis()),
+            )
+            .min(self.config.poll_timeout.saturating_sub(started.elapsed()));
+            if remaining.is_zero() {
+                state.sources.entry(source.into()).or_default().attempt = None;
+                self.save(state)?;
+                return Err(Error::TimedOut);
+            }
+            let response = tokio::time::timeout(
+                remaining,
+                wire::request::<AttemptResult>(
+                    &self.client,
+                    jwt,
+                    Method::GET,
+                    &route(ROUTES.attempt, Source::Github, &active.attempt_id),
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| Error::TimedOut)?;
+            let result = match response {
+                Err(Error::Unauthorized) => return Err(Error::ResumeLogin),
+                Err(Error::Refused { reason, .. })
+                    if reason == "attempt_not_found" && !restarted =>
+                {
+                    state.sources.entry(source.into()).or_default().attempt = None;
+                    self.save(state)?;
+                    attempt = None;
+                    restarted = true;
+                    continue;
+                }
+                other => other?.ok_or(Error::InvalidResponse)?,
+            };
+            if result.attempt_id != active.attempt_id {
+                return Err(Error::InvalidResponse);
+            }
+            match result.state {
+                AttemptState::Connected => return Ok(result),
+                AttemptState::Refused => {
+                    state.sources.entry(source.into()).or_default().attempt = None;
+                    self.save(state)?;
+                    let (reason, message) =
+                        wire::refusal_text(result.reason.as_deref().ok_or(Error::InvalidResponse)?);
+                    return Err(Error::AttemptEnded {
+                        reason: reason.into(),
+                        message: message.into(),
+                    });
+                }
+                AttemptState::Expired => {
+                    state.sources.entry(source.into()).or_default().attempt = None;
+                    self.save(state)?;
+                    let (reason, message) = wire::refusal_text("expired");
+                    return Err(Error::AttemptEnded {
+                        reason: reason.into(),
+                        message: message.into(),
+                    });
+                }
+                AttemptState::Pending => {
+                    let remaining = Duration::from_millis(
+                        settle_deadline(result.expires_at.millis().min(active.expires_at.millis()))
+                            .saturating_sub(now_millis()),
+                    )
+                    .min(self.config.poll_timeout.saturating_sub(started.elapsed()));
+                    if remaining.is_zero() {
+                        return Err(Error::TimedOut);
+                    }
+                    tokio::time::sleep(self.config.poll_interval.min(remaining)).await;
+                }
+            }
+        }
+    }
+
+    async fn mint_store(
+        &self,
+        source: Source,
+        jwt: &Secret,
+        cleanup: &CleanupContext<'_>,
+        state: &mut State,
+        replace: bool,
+    ) -> Result<(), Error> {
+        require_confirmed_mint(state, source)?;
+        let source_name = source.as_str();
+        let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
+        let account =
+            AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+        let request_id = machine::request_id();
+        let permit = machine
+            .permit_for_source(
+                &account,
+                &VaultSigner::with_helper(self.helper.clone())
+                    .for_machine(machine.vault_key_id.as_deref())
+                    .map_err(machine_error)?,
+                source,
+                &request_id,
+            )
+            .await
+            .map_err(machine_error)?;
+        // A permit is one-use and cannot recover a lost plaintext response. Journal
+        // the possible child before POST so interruption cannot silently consume
+        // another live-credential slot on retry. Status parentage lets a later
+        // command revoke the lost child without recovering its plaintext.
+        state
+            .sources
+            .entry(source_name.into())
+            .or_default()
+            .pending_mint = Some(PendingMint {
+            request_id: request_id.clone(),
+            parent_key_id: machine
+                .key_id
+                .clone()
+                .ok_or_else(|| machine_error(machine::Error::NotEnrolled))?,
+        });
+        self.save(state)?;
+        #[derive(Serialize)]
+        struct MintRequest<'a> {
+            permit: &'a str,
+            request_id: &'a str,
+        }
+        let minted = match wire::mint(
+            &self.client,
+            jwt,
+            &route(ROUTES.credentials, source, ""),
+            &MintRequest {
+                permit: &permit,
+                request_id: &request_id,
+            },
+        )
+        .await
+        {
+            Ok(minted) => minted,
+            Err(error) => {
+                if matches!(
+                    error,
+                    Error::Refused { .. } | Error::Retryable { .. } | Error::Unauthorized
+                ) {
+                    // An explicit refusal confirms no child was minted. Transport or
+                    // decoding failures leave the result indeterminate and journaled.
+                    state
+                        .sources
+                        .entry(source_name.into())
+                        .or_default()
+                        .pending_mint = None;
+                    self.save(state)?;
+                }
+                return Err(error);
+            }
+        };
+        safe_segment(&minted.id)?;
+        if crate::display::contains_secret(&minted.id, &[&jwt.0, &permit, &minted.credential.0]) {
+            return Err(Error::InvalidResponse);
+        }
+        let record = state.sources.entry(source_name.into()).or_default();
+        record.ids.push(minted.id.clone());
+        record.parent_key_ids.insert(
+            minted.id.clone(),
+            record
+                .pending_mint
+                .as_ref()
+                .ok_or(Error::State)?
+                .parent_key_id
+                .clone(),
+        );
+        record.pending_mint = None;
+        // Journal ownership before invoking another process so a crash or cleanup
+        // failure can be completed by disconnect without touching others' ids.
+        let cleanup_error = |error: &Error| match source {
+            Source::Github => Error::Cleanup {
+                message: error.to_string(),
+            },
+            Source::GithubApps => Error::GithubAppsCleanup {
+                message: error.to_string(),
+            },
+        };
+        if let Err(error) = self.save(state) {
+            self.revoke(source, jwt, &minted.id, state, cleanup.current_key_id, None)
+                .await
+                .map_err(|revoke| {
+                    if revoke.terminal().is_some() {
+                        revoke
+                    } else {
+                        cleanup_error(&error)
+                    }
+                })?;
+            return Err(error);
+        }
+        if let Err(error) =
+            self.vault()
+                .put(&format!("relay:{source_name}"), &minted.credential, replace)
+        {
+            self.revoke(source, jwt, &minted.id, state, cleanup.current_key_id, None)
+                .await
+                .map_err(|revoke| {
+                    if revoke.terminal().is_some() {
+                        revoke
+                    } else {
+                        cleanup_error(&error)
+                    }
+                })?;
+            state
+                .sources
+                .entry(source_name.into())
+                .or_default()
+                .forget(&minted.id);
+            self.save(state)?;
+            return Err(error);
+        }
+        state.sources.entry(source_name.into()).or_default().current = Some(minted.id.clone());
+        self.save(state)?;
+        // The old bearers stay live until the new one is durably in the vault and its
+        // id is recorded. Then every other id this machine journaled is revoked, not
+        // only the previous `current`: an id whose revoke failed on an earlier run is
+        // still live (a consumer may be connected on it), and a later rotate that
+        // revoked only `current` would leave it live for good.
+        let stale: Vec<String> = state
+            .sources
+            .get(source_name)
+            .map(|s| {
+                s.ids
+                    .iter()
+                    .filter(|id| *id != &minted.id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in stale {
+            self.revoke(
+                source,
+                jwt,
+                &id,
+                state,
+                cleanup.current_key_id,
+                Some(cleanup.remote),
+            )
+            .await?;
+            state
+                .sources
+                .entry(source_name.into())
+                .or_default()
+                .forget(&id);
+            self.save(state)?;
+        }
+        Ok(())
+    }
+
+    async fn revoke(
+        &self,
+        source: Source,
+        jwt: &Secret,
+        id: &str,
+        state: &State,
+        current_key_id: &str,
+        snapshot: Option<&RemoteStatus>,
+    ) -> Result<(), Error> {
+        let listed = snapshot.and_then(|status| status.credentials.iter().find(|c| c.id == id));
+        // The journal proves this computer minted a legacy bearer. A different
+        // non-null parent instead requires the original machine key to revoke it.
+        if listed
+            .and_then(|c| c.parent_key_id.as_deref())
+            .is_some_and(|parent| parent != current_key_id)
+        {
+            return Err(unconfirmed_revoke(&[id.into()], None));
+        }
+        safe_segment(id)?;
+        // With a status snapshot, a 404 is confirmed: the guard above has already
+        // refused another machine key's child, so the id is absent from status,
+        // this machine's child, or a parentless one it journaled. Callers pass no
+        // snapshot when revoking a credential minted after status was read (the
+        // rollback after a failed vault write), because that snapshot cannot list
+        // it. Then a 404 is accepted only if the journal records the current
+        // machine key as parent.
+        match wire::revoke(&self.client, jwt, &route(ROUTES.credential, source, id)).await? {
+            wire::Revocation::Revoked => Ok(()),
+            wire::Revocation::NotFound
+                if snapshot.is_some()
+                    || state
+                        .sources
+                        .get(source.as_str())
+                        .and_then(|s| s.parent_key_ids.get(id))
+                        .is_some_and(|parent| parent == current_key_id) =>
+            {
+                Ok(())
+            }
+            wire::Revocation::NotFound => Err(unconfirmed_revoke(&[id.into()], None)),
+        }
+    }
+
+    pub async fn disconnect(
+        &self,
+        source: &str,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<DisconnectOutcome, Error> {
+        let source = self.source(source)?;
+        let source_name = source.as_str();
+        let (jwt, current_key_id) = self.jwt().await?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let remote = self.remote(source, &jwt).await?;
+        let cleanup = CleanupContext {
+            current_key_id: &current_key_id,
+            remote: &remote,
+        };
+        self.reconcile(source, &jwt, &mut state, &cleanup).await?;
+        say(
+            &mut progress,
+            &format!(
+                "Disconnect {}: removing this machine's connection...",
+                source.label()
+            ),
+        );
+        let ids = state
+            .sources
+            .get(source_name)
+            .map(|s| s.ids.clone())
+            .unwrap_or_default();
+        let mut unconfirmed = Vec::new();
+        let mut first_failure = None;
+        for id in ids {
+            match self
+                .revoke(source, &jwt, &id, &state, &current_key_id, Some(&remote))
+                .await
+            {
+                Ok(()) => {}
+                Err(Error::Refused { reason, .. }) if reason == "credential_unconfirmed" => {
+                    unconfirmed.push(id);
+                    continue;
+                }
+                Err(error) if error.terminal().is_some() => return Err(error),
+                Err(error) => {
+                    first_failure.get_or_insert(error);
+                    continue;
+                }
+            }
+            if let Some(record) = state.sources.get_mut(source_name) {
+                record.forget(&id);
+            }
+            self.save(&state)?;
+        }
+        if !unconfirmed.is_empty() {
+            return Err(unconfirmed_revoke(&unconfirmed, first_failure.as_ref()));
+        }
+        if let Some(error) = first_failure {
+            return Err(error);
+        }
+        let vault_id = format!("relay:{source_name}");
+        if self.vault().granted(&vault_id)? {
+            self.vault().grant("revoke-grant", &vault_id)?;
+        }
+        if self.vault().present(&vault_id)? {
+            self.vault().command(&["remove", "--id", &vault_id], None)?;
+        }
+        state.sources.remove(source_name);
+        self.save(&state)?;
+        let message = match source {
+            Source::Github => "Disconnected. The GitHub App is still installed in your GitHub settings; uninstall it there if you no longer want it.",
+            Source::GithubApps => "Disconnected GitHub Apps from this machine.",
+        };
+        Ok(DisconnectOutcome {
+            source: source_name.into(),
+            message: message.into(),
+        })
+    }
+}
+
+fn connect_outcome(
+    source: &str,
+    mut installations: Vec<Installation>,
+    state: ConnectionState,
+) -> Result<ConnectOutcome, Error> {
+    for installation in &mut installations {
+        installation.account_login = wire::display_text(&installation.account_login);
+    }
+    let repository_count = installations
+        .iter()
+        .try_fold(0_u64, |total, i| total.checked_add(i.repository_count))
+        .ok_or(Error::InvalidResponse)?;
+    // Keep each installation's repository count next to its login.
+    let listed = installations
+        .iter()
+        .map(|i| format!("{} ({} repositories)", i.account_login, i.repository_count))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let verb = match state {
+        ConnectionState::AlreadyConnected => "Already connected",
+        ConnectionState::Connected => "Connected",
+    };
+    let message = match Source::parse(source) {
+        Some(Source::GithubApps) => format!("{verb} GitHub Apps"),
+        _ => format!("{verb} GitHub: {listed}"),
+    };
+    Ok(ConnectOutcome {
+        source: source.into(),
+        state,
+        message,
+        installation_count: installations.len(),
+        repository_count,
+        installations,
+    })
+}
+
+fn safe_segment(id: &str) -> Result<(), Error> {
+    if (1..=128).contains(&id.len())
+        && !crate::display::contains_secret(id, &[])
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidResponse)
+    }
+}
+
+fn public_login(login: &str, jwt: &Secret) -> bool {
+    (1..=39).contains(&login.len())
+        && login
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !crate::display::contains_secret(login, &[&jwt.0])
+}
+
+/// How long past an attempt's `expires_at` the relay keeps it `pending` so a slow
+/// GitHub callback can still finish. Polling stops at the deadline, not at
+/// `expires_at`, or an install completed in that window would go unrecorded.
+const ATTEMPT_SETTLE_GRACE_MS: u64 = 2 * 60 * 1000;
+
+/// How long `lock` waits for the state lock before reporting another run as busy.
+#[cfg(unix)]
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+fn settle_deadline(expires_at_ms: u64) -> u64 {
+    expires_at_ms.saturating_add(ATTEMPT_SETTLE_GRACE_MS)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod plexus_status_tests {
+    use super::*;
+    use crate::plexus_relay::{Status, UnavailableReason};
+    use serde_json::json;
+
+    fn provisioned(consumer_connected: bool) -> StatusOutcome {
+        StatusOutcome {
+            source: "github".into(),
+            state: StatusState::NotConnected,
+            message: String::new(),
+            credential_recorded: true,
+            credential_present: true,
+            credential_live: true,
+            live_credential_ids: vec!["credential-id".into()],
+            this_computer_credential_ids: vec!["credential-id".into()],
+            other_computers_credential_ids: vec![],
+            legacy_credential_ids: vec![],
+            journaled_legacy_credential_ids: vec![],
+            pending_mint_message: None,
+            plexus_grant: true,
+            installation_count: 1,
+            repository_count: 3,
+            consumer: serde_json::from_value(json!({
+                "connected": consumer_connected, "connected_at": null, "last_close": null
+            }))
+            .unwrap(),
+            plexus: None,
+        }
+    }
+
+    #[test]
+    fn plexus_report_overrides_the_account_socket_summary() {
+        let rejected = provisioned(true).with_plexus(Status::Reported {
+            source: "github".into(),
+            state: "credential_rejected".into(),
+            last_event_at: None,
+            message: Some("The relay rejected the credential.".into()),
+        });
+        assert_eq!(
+            rejected.message,
+            "GitHub needs attention (The relay rejected the credential.)"
+        );
+        assert!(matches!(rejected.state, StatusState::NeedsAttention));
+        let connected = provisioned(false).with_plexus(Status::Reported {
+            source: "github".into(),
+            state: "connected".into(),
+            last_event_at: Some("2026-10-08T21:00:00Z".into()),
+            message: None,
+        });
+        assert_eq!(connected.message, "GitHub: connected (3 repositories)");
+        assert!(matches!(connected.state, StatusState::Connected));
+        let value = serde_json::to_value(connected).unwrap();
+        assert_eq!(value["plexus"]["state"], "connected");
+        assert_eq!(value["plexus"]["last_event_at"], "2026-10-08T21:00:00Z");
+    }
+
+    #[test]
+    fn unavailable_plexus_keeps_the_account_result_and_adds_json_reason() {
+        let status = provisioned(true).with_plexus(Status::Unavailable {
+            reason: UnavailableReason::BusUnreachable,
+            message: "Plexus status isn't available: the local bus could not be reached".into(),
+        });
+        assert_eq!(status.message, "GitHub: connected (3 repositories)");
+        let value = serde_json::to_value(status).unwrap();
+        assert_eq!(value["plexus"]["availability"], "unavailable");
+        assert_eq!(value["plexus"]["reason"], "bus_unreachable");
+    }
+}
+
+#[cfg(test)]
+mod connect_outcome_tests {
+    use super::*;
+
+    /// One connect can link several GitHub installations; the outcome names each one.
+    #[test]
+    fn connected_message_lists_every_installation() {
+        let installations = vec![
+            Installation {
+                binding_gen: None,
+                installation_id: 1,
+                account_login: "example-org".into(),
+                repository_count: 36,
+            },
+            Installation {
+                binding_gen: None,
+                installation_id: 2,
+                account_login: "example-user".into(),
+                repository_count: 3,
+            },
+        ];
+        let outcome = connect_outcome("github", installations, ConnectionState::Connected).unwrap();
+        assert_eq!(
+            outcome.message,
+            "Connected GitHub: example-org (36 repositories), example-user (3 repositories)"
+        );
+        assert_eq!(outcome.installation_count, 2);
+        assert_eq!(outcome.repository_count, 39);
+        assert_eq!(outcome.installations.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod state_reader_tests {
+    use super::*;
+
+    fn relay_at(path: PathBuf) -> Relay {
+        Relay::new(Config {
+            base_url: "https://hooks.cortexkit.io".into(),
+            account_base_url: "https://account.cortexkit.io".into(),
+            session_path: path.with_file_name("machine.json"),
+            state_path: path,
+            #[cfg(feature = "test-seam")]
+            auth_bin: None,
+            poll_interval: Duration::from_secs(1),
+            poll_timeout: Duration::from_secs(1),
+            open_browser: Box::new(|_| false),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn relay_refuses_valid_json_padded_past_the_size_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("state/relay.json");
+        let relay = relay_at(path.clone());
+        let mut bytes = serde_json::to_vec(&State::default()).unwrap();
+        bytes.resize(MAX_STATE_BYTES - 1, b' ');
+        write_secret_atomic(&path, &bytes).unwrap();
+        assert!(relay.load().is_ok());
+        bytes.push(b' ');
+        write_secret_atomic(&path, &bytes).unwrap();
+        assert!(matches!(relay.load(), Err(Error::State)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_rejects_state_and_lock_fifos_without_waiting_for_a_peer() {
+        use crate::secret_file::test_helpers::{fifo, promptly};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("relay.json");
+        fifo(&path);
+        fifo(&path.with_extension("lock"));
+        let (load, lock) = promptly(move || {
+            let relay = relay_at(path);
+            (relay.load(), relay.lock())
+        });
+        assert!(matches!(load, Err(Error::State)));
+        assert!(matches!(lock, Err(Error::State)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_rejects_a_symlinked_parent_for_both_state_and_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let real = root.join("real/relay.json");
+        relay_at(real.clone()).save(&State::default()).unwrap();
+        std::os::unix::fs::symlink(real.parent().unwrap(), root.join("alias")).unwrap();
+        let relay = relay_at(root.join("alias/relay.json"));
+        assert!(matches!(relay.load(), Err(Error::State)));
+        assert!(matches!(relay.lock(), Err(Error::State)));
+        assert!(!real.with_extension("lock").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn journal_and_lock_are_private_and_a_second_operation_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state/relay.json");
+        let relay = relay_at(path.clone());
+        let lock = relay.lock().unwrap();
+        assert!(matches!(relay.lock(), Err(Error::Busy)));
+        relay.save(&State::default()).unwrap();
+        assert!(relay.load().unwrap().sources.is_empty());
+        subc_os::windows_acl::test_support::assert_owner_only(&path, false, true);
+        subc_os::windows_acl::test_support::assert_owner_only(
+            &path.with_extension("lock"),
+            false,
+            true,
+        );
+        drop(lock);
+        drop(relay.lock().unwrap());
+        subc_os::windows_acl::test_support::apply_sddl(&path, "D:P(A;;FA;;;WD)", false).unwrap();
+        assert!(matches!(relay.load(), Err(Error::State)));
+    }
+}

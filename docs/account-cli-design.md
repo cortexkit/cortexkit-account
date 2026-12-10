@@ -1,0 +1,464 @@
+# `ck account` CLI and Secure Account-Link Design
+
+The original human-token `login` interface was superseded by machine enrollment.
+The account-link protocol below retains its original design context.
+
+## 1. Goal
+
+Provide a first-party native `ck account` CLI for CortexKit human identity. It replaces hand-written login scripts, writes short-lived CortexKit account JWTs safely to files, and orchestrates one sender-constrained account merge at a time.
+
+The account service remains the only provider-token holder. The CLI receives only CortexKit artifacts.
+
+## 2. Binary and ownership
+
+- Binary: `ck-account`; the fleet dispatcher exposes `ck account` by executing `ck-<domain>` from `PATH`.
+- Owner: `cortexkit-account`, never the provider-credential vault.
+- Implementation: native Rust crate `crates/account-cli` in a root Cargo workspace.
+- Install: see the README for signed releases. The `ck` dispatcher discovers the binary on `PATH`.
+- CI: Rust format, clippy, tests and a release-build install smoke.
+
+A Node wrapper is rejected because the command must work outside a configured mise shell and project checkout.
+
+## 3. Machine login and explicit human tokens
+
+```text
+ck account login [--method github|passkey|apple] [--paste]
+                 [--no-browser] [--base-url URL]
+ck account human-token [--method github|google|email|apple|passkey]
+                       [--email ADDRESS] --output PATH
+                       [--signin-context-output PATH]
+                       [--no-browser] [--base-url URL]
+```
+
+- `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
+  and waits for device approval when necessary. It does not write a human JWT or accept
+  `--email`, `--register-passkey`, or `--output`. By default, the browser returns its
+  single-use completion code to the CLI's numeric loopback listener; `--paste` instead
+  asks the person to paste that code for a headless ceremony. Cancelled enrollment recovery is retired before
+  a fresh explicit login, using the same key and respecting the service's cooldown.
+- Machine metadata and the owner-only pending enrollment token live under
+  `$XDG_STATE_HOME/cortexkit/account/`, else `~/.local/state/cortexkit/account/`.
+  Ordinary commands never silently fall back to a saved human JWT.
+  Pending tokens are bound to their issuing account-service origin and are not sent
+  to another `--base-url`. Older records without an origin must be recovered by
+  `login` with the enrolling machine key, rather than reusing an unbound bearer.
+- `human-token` defaults to GitHub and explicitly writes a short-lived human token to the required `--output`.
+  Its optional sign-in context is bound to that token, expires after five minutes, and
+  must use a distinct output path. JWTs are never printed; `--output -` refuses.
+- No supported CLI command exposes passkey registration. Passkey authentication uses
+  an existing passkey through the account service's browser page.
+- Output traverses every path component with descriptor-relative `openat(..., O_NOFOLLOW)`, creates missing directories as 0700 without chmodding existing ancestors, and writes through a same-directory 0600 temporary file followed by file sync, atomic `renameat`, and parent-directory sync. Symlink ancestors, parent traversal, foreign destinations, and non-regular destinations refuse.
+- The initial binary supports macOS and Linux only. Other targets fail at compilation, before an authentication ceremony can begin. Windows remains disabled until native browser launch and ACL-equivalent secret persistence are implemented and tested.
+
+Human-token and account-link authentication drivers (not machine enrollment):
+
+1. GitHub/Google: `/v1/login/start`, then `/v1/login/poll`, respecting initial interval and every `retry_after`. GitHub uses a GitHub App user token, which does not use OAuth scopes. The App registration carries **Email addresses: Read-only**, allowing link ceremonies to fetch the verified primary address required for explicit merge confirmation.
+2. Email: `/v1/login/email/start`, prompt code, `/v1/login/verify`.
+3. Apple: `/v1/login/apple/start`, browser, paste code, verify with the CLI-held handle.
+4. Passkey: `/v1/login/passkey/prepare` returns a CLI-held handle and fragment URL; the page runs the fixed mode and displays only the code.
+
+Browser-open failure is non-terminal. Every server-returned browser URL is origin- and path-pinned before display or launch: GitHub and Google device pages, Apple's authorization endpoint, or the account service's own passkey page with the exact prepared-handle fragment. Production requires HTTPS; only the account-service base URL may use HTTP on loopback during tests.
+
+## 4. One merge per invocation
+
+```text
+ck account link --primary METHOD --secondary METHOD
+                [--primary-email ADDRESS]
+                [--secondary-email ADDRESS]
+                [--output PATH]
+                [--no-browser]
+                [--base-url URL]
+```
+
+There is no `--primary-jwt-file`, multi-secondary transaction claim, or `--yes` bypass.
+
+Before authentication, the CLI explains that the primary survives, the secondary's identities/passkeys move, the emptied secondary is deleted, and stateful secondaries refuse. After both proofs, it shows the signed display summaries and requires a real TTY plus literal `LINK`.
+
+## 5. Sender-constrained preparation
+
+Before primary login, the CLI:
+
+1. creates an ephemeral Ed25519 keypair in memory;
+2. POSTs `/v1/account/link/prepare`:
+
+```json
+{
+  "secondary_method": "google",
+  "client_pubkey": "<base64url 32-byte Ed25519 public key>"
+}
+```
+
+Response:
+
+```json
+{
+  "link_handle": "<32-byte CSPRNG base64url>",
+  "expires_in": 600
+}
+```
+
+The server stores phase-tagged pending state in `CodeChallengeDO(link_handle)`:
+
+```json
+{
+  "phase": "link_prepared",
+  "secondary_method": "google",
+  "client_pubkey": "...",
+  "expires_at_ms": 0
+}
+```
+
+This handle is fixed before either identity authenticates. It is the exact secondary login handle. The ephemeral private key is never persisted, exported, or placed in argv.
+
+### 5.1 Client-proof transcript
+
+Every privileged transition carries:
+
+```json
+{
+  "client_nonce": "<base64url 32 random bytes>",
+  "client_signature": "<base64url Ed25519 signature>"
+}
+```
+
+Signature bytes are:
+
+```text
+"cortexkit-account/link-client-proof/v1\0"
+|| action_u8
+|| u32be(len(token_jti)) || token_jti
+|| u32be(len(link_handle)) || link_handle
+|| u32be(len(method)) || method
+|| client_nonce_32
+```
+
+Actions: `1=secondary_start`, `2=secondary_confirm`, `3=merge_commit`. The transcript fields are exact per action:
+
+- action 1: `token_jti = link_authorization.jti`, `method = link_authorization.secondary_method`;
+- action 2: `token_jti = stored primary_authorization_jti`, `method = stored secondary_method`;
+- action 3: `token_jti = link_token.jti`, `method = link_token.secondary_method`.
+
+Any request/stored/token mismatch refuses before a phase transition or code consume. All strings must be ASCII, newline-free, and length-bounded before transcript construction. Verification uses the public key bound into the signed primary authorization and link token.
+
+The prepared handle is single-use for secondary start, confirmation code is single-use, and merge is idempotent, so a nonce ledger is unnecessary. Domain/action separation prevents cross-transition replay. Stealing either token without the ephemeral private key is insufficient.
+
+## 6. Fresh primary authorization
+
+Every primary login starts with:
+
+```json
+{
+  "intent": "link_primary",
+  "link_primary_binding": { "link_handle": "..." }
+}
+```
+
+Surfaces: device `/v1/login/start`, email start, Apple start, and passkey prepare. The start handler peeks the prepared state and stores the binding through the exact method-specific flow/challenge state.
+
+Completion returns `link_authorization`:
+
+```text
+typ: JWT
+iss: https://account.cortexkit.io
+aud: cortexkit-account:link-primary
+purpose: link_primary
+sub/account_id: primary account ULID
+primary_method/email: display-only authenticated-session metadata
+secondary_method: from prepared state
+link_handle: exact prepared handle
+client_pubkey: exact prepared key
+jti: CSPRNG
+exp: now + 5 minutes
+```
+
+The token is memory-only. It cannot be substituted for a general account JWT or link token.
+
+## 7. Exact secondary-start DTO and transition
+
+The secondary begins through its normal method endpoint with:
+
+```json
+{
+  "link_authorization": "<JWT>",
+  "link_handle": "...",
+  "client_nonce": "...",
+  "client_signature": "...",
+  "method_specific_fields": "..."
+}
+```
+
+The server:
+
+1. verifies link-authorization issuer/audience/purpose/expiry;
+2. requires handle, method, and client key to equal its claims and prepared state;
+3. verifies action-1 client proof;
+4. atomically consumes `phase=link_prepared` and transitions to the method's started state before any provider network call;
+5. on provider-start failure, records `phase=link_failed`; retry requires a new prepare and primary login (fail-closed, no ambiguous live authorization);
+6. on success, uses this exact `link_handle` as the login/challenge DO address.
+
+The old poll-time/verify-time unbound `intent:"link"` path is deleted.
+
+## 8. Method state propagation
+
+Every stored state carries the immutable link binding `{primary account/summary, primary authorization jti, link_handle, secondary_method, client_pubkey}`.
+
+- Device `LoginFlowDO.FlowState`: binding stored by `init`, never selected at poll.
+- Email/Apple `CodeChallengeDO.Challenge`: binding survives code issuance.
+- Passkey prepared state transitions to WebAuthn challenge state and then code challenge state without dropping binding.
+
+Each surface has a propagation test that fails if a conditional spread passes a value not declared/stored by the target type.
+
+Known regression to fix in the same server batch: `handleStart` currently passes `raiseCeilingBinding`, but `LoginFlowDO.InitArgs/init` do not declare/store it. The device-flow `raise_ceiling` path silently degrades to a plain account JWT. Add the field to `InitArgs`, `FlowState`, and `init`, and prove an end-to-end device-flow test returns an attestation.
+
+## 9. Secondary confirmation and protocol vocabulary
+
+Closed statuses become:
+
+```text
+pending | slow_down | confirmation_required | complete | expired | denied | provider_error
+```
+
+`confirmation_required` response:
+
+```json
+{
+  "status": "confirmation_required",
+  "confirmation": "email",
+  "email_hint": "u***@example.com",
+  "retry_after": 0
+}
+```
+
+### 9.1 Device-flow primary and secondary confirmations
+
+A device-flow primary authorization also requires a provider-verified email and an explicit code naming the requested secondary method before `link_authorization` is issued. This closes attacker-initiated device-flow fixation: ownership of the ephemeral CLI key is not enough if a victim is tricked into approving the provider user code; the victim must also read a first-party merge warning and return its code.
+
+After GitHub/Google secondary identity extraction, the service requires a provider-verified email. It writes a code challenge under the same `link_handle` carrying identity + immutable link binding, sends an email naming the primary display summary, and returns `confirmation_required`. Missing email returns terminal `link_confirmation_unavailable` and no link token.
+
+The CLI submits to existing `POST /v1/login/verify`:
+
+```json
+{
+  "login_handle": "...",
+  "code": "12345678",
+  "client_nonce": "...",
+  "client_signature": "..."
+}
+```
+
+The handler verifies action-2 proof before consuming the code. Success returns `{status:"complete", link_token}`.
+
+### 9.2 Email/Apple/passkey secondary
+
+Their existing victim-controlled code/page is the explicit confirmation channel. Copy names the primary summary. Verify requires action-2 proof and returns `link_token`.
+
+Display emails are signed, escaped, and explicitly non-authoritative. Apple unsigned first-login user metadata may be shown only as untrusted display text and never participates in authority or routing.
+
+## 10. CLI-held passkey outer binding
+
+Normal passkey CLI login uses `/v1/login/passkey/prepare` with `{mode}`. Link primary uses `{mode,intent:"link_primary",link_handle}`. Link secondary uses the sender-constrained DTO from §7.
+
+Prepare returns:
+
+```json
+{
+  "login_handle": "...",
+  "browser_url": "https://account.cortexkit.io/login/passkey#<handle>",
+  "expires_in": 600
+}
+```
+
+The fragment is removed immediately with `history.replaceState` before any network call and never appears in referrers or server logs. The CSP allows no third-party scripts/loads. On user gesture, the page POSTs the handle to passkey start. Start consumes the expected phase, fixes mode/binding, and stores the WebAuthn challenge. Callback consumes it and writes the code challenge.
+
+Direct browser mode may retain standalone buttons, but CLI mode uses only a pre-held prepared handle. Competing handle/code cross-redemption must fail.
+
+## 11. Bound link token
+
+Secondary completion issues:
+
+```text
+aud: cortexkit-account:link
+purpose: link
+sub/account_id: secondary account ULID
+target_account_id: primary account ULID
+primary_authorization_jti
+link_handle
+client_pubkey
+primary_method/email (display only)
+secondary_method/email (display only)
+jti: merge operation id
+exp: now + 5 minutes
+```
+
+All authority fields are checked before merge. Display fields never drive database selection.
+
+## 12. Idempotently recoverable merge
+
+`POST /v1/account/link` accepts:
+
+```json
+{
+  "link_token": "...",
+  "client_nonce": "...",
+  "client_signature": "..."
+}
+```
+
+It verifies action-3 proof. General account JWTs are absent from the contract.
+
+Replace `consumed_link_tokens` with:
+
+```sql
+CREATE TABLE account_link_operations (
+  jti                  TEXT PRIMARY KEY,
+  primary_account_id   TEXT NOT NULL,
+  secondary_account_id TEXT NOT NULL,
+  status               TEXT NOT NULL CHECK (status = 'committed'),
+  committed_at         INTEGER NOT NULL,
+  result_expires_at    INTEGER NOT NULL
+);
+CREATE INDEX idx_account_link_result_expiry ON account_link_operations(result_expires_at);
+
+CREATE TABLE account_link_notices (
+  jti              TEXT PRIMARY KEY REFERENCES account_link_operations(jti) ON DELETE CASCADE,
+  account_id       TEXT NOT NULL,
+  secondary_method TEXT NOT NULL,
+  created_at       INTEGER NOT NULL,
+  sent_at          INTEGER,
+  attempt_count    INTEGER NOT NULL DEFAULT 0,
+  lease_token      TEXT,
+  lease_until      INTEGER,
+  last_error       TEXT
+);
+```
+
+Response for a first commit or an unexpired duplicate recovery:
+
+```json
+{
+  "status": "committed",
+  "operation_id": "<jti>",
+  "account_id": "<primary>",
+  "absorbed_account_id": "<secondary>",
+  "primary_method": "github",
+  "secondary_method": "google",
+  "account_jwt": "<fresh primary JWT>"
+}
+```
+
+The signed link-token JTI is the operation ID. Before any commit batch, the endpoint verifies the JWT and action-3 client proof, then SELECTs `account_link_operations` by JTI. If a committed row exists and its primary/secondary IDs exactly equal the signed claims, it takes a READ-ONLY recovery path and never re-runs the commit batch into the JTI primary key. Otherwise, operation insert, exact-account guards, stateful-secondary guard, identity/passkey moves, secondary deletion, and committed result occur in one D1 batch. Every mutation is guarded on the exact operation/account tuple.
+
+### 12.1 Retry and expiry
+
+- Duplicate request with the same signed token returns the retained committed result through the read-only path.
+- Valid action-3 client proof under the token's `client_pubkey` is mandatory for BOTH ordinary commit and duplicate/expired recovery. Token possession alone never retrieves a result.
+- Verification first checks signature/issuer/audience/purpose and extracts authority claims without relaxing them. If expired, it may only read a matching committed row whose primary/secondary/jti equal the signed claims and whose `result_expires_at` is live. It cannot execute statements.
+- An uncommitted expired token refuses.
+- Recovery reconstructs display methods from the signed link-token claims. An unexpired duplicate may receive a fresh `account_jwt` only when the primary remains active and class=human. Once the link token expires, recovery returns committed metadata without a JWT and `fresh_login_required`; it never extends a five-minute merge authority into a 24-hour login capability. An inactive primary returns `primary_not_active`.
+- Result rows retain 24 hours and sweep opportunistically.
+- The CLI retries transport loss with the same token and proof key, then reports only the authoritative outcome.
+
+## 13. Normative stateful-secondary manifest
+
+Both accounts must be active human accounts. The primary may own arbitrary state. The current operation row cannot disqualify itself because the state guard is evaluated by the `INSERT ... SELECT` before that row exists. Any prior merge operation or forensic-notice row naming the secondary blocks absorption, preserving historical attribution. The secondary must be absent from every account-bearing column outside identity/passkey rows:
+
+```text
+orgs.org_daemon_account_id
+orgs.created_by
+membership_grants.account_id
+membership_grants.minted_by
+delegation_grants.gateway_principal
+delegation_grants.subject_account
+delegation_grants.approved_by
+intent_first_seen.subject_account
+intent_first_seen.gateway_principal
+service_principals.account_id
+service_principals.created_by
+service_challenges.service_account
+mint_anomaly_counters.gateway_principal
+link_records.account_id
+link_audit.account_id
+account_link_operations.primary_account_id
+account_link_operations.secondary_account_id
+account_link_notices.account_id
+usage_emissions.account_id
+usage_chain_heads.account_id
+usage_facts.account_id
+usage_watermarks.account_id
+usage_limits.account_id
+```
+
+`mint_anomaly_counters` is diagnostics-only but still blocks, preserving attribution rather than silently orphaning it. The S1 operation predicate is generated from this manifest and tests enumerate it, so a schema addition requires updating both.
+
+### 13.1 Stale writer closure
+
+Usage tables have no foreign keys. EVERY writer to them must include `EXISTS active human account(account_id)` in its guarded authority statement, including batch ingest, direct fact/watermark/head upserts, corrections, and usage-limit PUT/clear; every dependent statement keys off that guard. Ordering then converges:
+
+- usage first creates state, link S1 refuses;
+- link first deletes the identity-only secondary, later usage guard refuses.
+
+Foreign-key account tables already reject writes after deletion. Non-FK diagnostics/link-audit writers are structurally downstream of service/link rows that block the merge.
+
+## 14. Post-commit notification
+
+The guarded merge batch also inserts `account_link_notices`. After commit, `waitUntil` claims that row with a 60-second lease and sends the forensic notice to known account emails. Each notice includes the immutable operation JTI as a security-event ID, so at-least-once retries are visibly the same merge. Success records `sent_at`; failure clears the lease and records `delivery_failed`. An idempotent operation recovery retries a pending row, while `/status` exposes the pending count. This remains detective control and never rolls back a committed merge, but delivery failure is durable and observable rather than discarded.
+
+## 15. Security invariants
+
+1. No provider token reaches the CLI.
+2. General account JWTs cannot authorize merges.
+3. Primary authorization binds exact pre-created handle, method, and ephemeral client key.
+4. Every privileged transition proves possession of that key with a domain-separated signature.
+5. Secondary authentication is bound to the exact primary before provider auth.
+6. Device secondaries require provider-verified email confirmation naming the target.
+7. Link-token authority claims are signed and exact-match checked.
+8. Merge outcome is recoverable after response loss.
+9. Stateful secondary accounts are never partially migrated.
+10. Secrets never appear in argv/stdout/panic/browser query/logs.
+11. Merge requires TTY plus literal `LINK`, with no bypass.
+12. Passkey registration is prepare-time fixed and never defaults from authentication.
+
+Residual: compromise of the live CLI process can steal both ephemeral key and tokens. That process is the active user agent and is in the trusted computing base; token-only theft is structurally insufficient.
+
+## 16. Test gate
+
+Authoritative Worker tests:
+
+- token-only primary authorization theft fails without client-key proof;
+- wrong key, action, handle, method, target, nonce length, or transcript encoding refuses;
+- prepared handle is one-use; start failure burns it; no ambiguous live flow remains;
+- all four start surfaces preserve primary/secondary binding end to end;
+- device confirmation is closed-vocabulary, attempt-capped, target-naming, and email-required;
+- passkey fragment is erased before fetch; competing prepared flow cannot redeem;
+- target mismatch refuses;
+- response-loss retry returns exact committed result; expired token can read only matching retained result;
+- every manifest column independently produces `account_in_use` and zero row movement;
+- concurrent usage-vs-link orderings converge as §13.1;
+- `raiseCeilingBinding` device-flow regression test returns a raise attestation, not account JWT;
+- D1 batch fault injection proves all statements roll back together.
+
+Rust tests:
+
+- all normal login flows and closed poll statuses;
+- ephemeral key never persisted and token-only retry cannot sign;
+- exact proof transcript vectors shared with Worker;
+- link follows prepare -> fresh primary -> bound secondary -> confirmation -> idempotent commit;
+- TTY/LINK gate cannot be bypassed by redirected stdin;
+- output symlink/non-regular refusal, old-file preservation, Unix 0600, and durability-unknown classification;
+- captured output never contains artifacts.
+
+Full gate:
+
+```text
+cargo fmt --check --manifest-path crates/account-cli/Cargo.toml
+cargo clippy --manifest-path crates/account-cli/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path crates/account-cli/Cargo.toml
+```
+
+## 17. Rollout
+
+1. Build/install `ck-account`; verify dispatcher help.
+2. Live GitHub login to a disposable JWT path and verify claims without printing token.
+3. Live passkey proves CLI-held outer binding.
+4. Deploy server/client without merging production identities.
+5. Before any merge, check which account holds state and choose it as the primary.

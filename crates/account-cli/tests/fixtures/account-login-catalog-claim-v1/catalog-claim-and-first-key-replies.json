@@ -1,0 +1,58 @@
+[
+  {
+    "name": "personal-claim-and-first-key-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\",\"intent\":\"catalog_key\",\"catalog_binding\":{\"action\":\"claim\",\"scope\":\"example-org\"},\"catalog_followup_binding\":{\"action\":\"first_key\",\"scope\":\"example-org\",\"public_key\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"}}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}"
+  },
+  {
+    "name": "personal-claim-and-first-key-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"attestation\":\"<claim_attestation>\",\"followup_attestation\":\"<first_key_attestation>\",\"account_jwt\":\"<account_jwt>\"}"
+  },
+  {
+    "name": "org-claim-and-first-key-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\",\"intent\":\"catalog_key\",\"catalog_binding\":{\"org\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"action\":\"claim\",\"scope\":\"example-org\"},\"catalog_followup_binding\":{\"org\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"action\":\"first_key\",\"scope\":\"example-org\",\"public_key\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\"}}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}"
+  },
+  {
+    "name": "org-claim-and-first-key-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"attestation\":\"<claim_attestation>\",\"followup_attestation\":\"<first_key_attestation>\",\"account_jwt\":\"<account_jwt>\"}"
+  }
+]

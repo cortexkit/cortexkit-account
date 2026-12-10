@@ -1,0 +1,8 @@
+.cortexkit/*
+!.cortexkit/release-notes/
+!.cortexkit/skills/
+!.cortexkit/rules/
+.alfonso/
+*.key
+target/
+.DS_Store

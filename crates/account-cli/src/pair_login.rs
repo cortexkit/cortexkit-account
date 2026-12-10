@@ -1,0 +1,559 @@
+//! One sign-in that adds a new computer to the account twice over: its vault machine
+//! key on the account service and its Connected Devices keys on rendezvous, approved
+//! together with one code in the paired-device sign-in flow.
+//!
+//! The order matters because the sign-in's authorization lives five minutes and is
+//! spent exactly once:
+//! 1. Connected Devices stages its keys before the browser opens, so a stopped
+//!    Connected Devices fails before the person signs in.
+//! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start.
+//! 3. Rendezvous issues a challenge; this computer checks that its fingerprint and
+//!    metadata hash match what it sent, signs it with the vault key, and Connected
+//!    Devices signs it with its own keys.
+//! 4. The registration body is saved owner-only before it is sent, because a lost reply
+//!    is recovered only by resending exactly those bytes.
+//! 5. The reply is stored as this computer's pending enrollment, including the
+//!    Connected Devices half to hand over. The approval wait then hands it over and
+//!    collects the vault key once the request is active.
+
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use crate::{
+    client::{AccountClient, ClientError},
+    connected_devices::{JoinSteps, Material, ProofRequest, StepError},
+    device_scalar::{validate_ed25519, validate_hex32},
+    device_transcript::{
+        pair_machine_transcript, PairApprovalFingerprint, PairChallenge, PairKeys, PairMetadata,
+    },
+    enrollment_state::{PairPending, PairRegistration, Pending},
+    machine::{self, ConfirmedEnrollment, Error, Machine, Paths},
+    machine_signer::MachineSigner,
+    notice::EnrollmentView,
+};
+
+const RENDEZVOUS_ORIGIN: &str = "https://rdv.cortexkit.io";
+
+pub struct Rendezvous(AccountClient);
+
+impl Rendezvous {
+    /// Helper output and saved registration state can name a destination but cannot
+    /// authorize it to receive enrollment credentials.
+    pub fn new(origin: &str) -> Result<Self, PairError> {
+        let url = reqwest::Url::parse(origin).map_err(|_| PairError::UntrustedRendezvous)?;
+        let trusted = url.origin().ascii_serialization() == RENDEZVOUS_ORIGIN;
+        #[cfg(feature = "test-seam")]
+        let trusted = trusted || crate::client::is_loopback(&url);
+        if !trusted || url.path() != "/" {
+            return Err(PairError::UntrustedRendezvous);
+        }
+        Ok(Self(AccountClient::new(origin)?))
+    }
+}
+
+/// The keys and descriptive fields Connected Devices staged for this computer, checked
+/// before any sign-in starts.
+pub struct Staged {
+    pub material: Material,
+    /// The vault key Connected Devices recorded for this pair, which every later step
+    /// must name again.
+    pub machine_key_id: String,
+}
+
+impl Staged {
+    /// Asks Connected Devices for its staged keys and checks them against this
+    /// computer: the platform must be the one this build signs in as, and its Ed25519
+    /// key must differ from the vault key, because each signs a different statement.
+    pub fn fetch(
+        join: &impl JoinSteps,
+        machine_key_id: &str,
+        machine_public: &str,
+    ) -> Result<Self, PairError> {
+        let material = join.material(machine_key_id).map_err(PairError::Step)?;
+        validate_hex32("x25519_pubkey_hex", &material.x25519_pubkey_hex)
+            .map_err(|_| PairError::Step(StepError::Invalid))?;
+        validate_ed25519("ed25519_pubkey_hex", &material.ed25519_pubkey_hex)
+            .map_err(|_| PairError::Step(StepError::Invalid))?;
+        if material.platform != machine::build_platform()
+            || material.ed25519_pubkey_hex == machine_public
+        {
+            return Err(PairError::Step(StepError::Invalid));
+        }
+        Ok(Self {
+            material,
+            machine_key_id: machine_key_id.into(),
+        })
+    }
+
+    /// Validate the rendezvous origin before starting the sign-in.
+    pub fn rendezvous(&self) -> Result<Rendezvous, PairError> {
+        Rendezvous::new(&self.material.rendezvous_url)
+    }
+
+    fn keys(&self, machine_public: &str) -> PairKeys {
+        PairKeys {
+            machine_ed25519_hex: machine_public.into(),
+            x25519_hex: self.material.x25519_pubkey_hex.clone(),
+            ed25519_hex: self.material.ed25519_pubkey_hex.clone(),
+        }
+    }
+
+    fn metadata(&self, name: &str) -> PairMetadata {
+        PairMetadata {
+            capabilities: self.material.capabilities.clone(),
+            name: name.into(),
+            platform: self.material.platform.clone(),
+            push_seal_pubkey_hex: self.material.push_seal_pubkey_hex.clone(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PairError {
+    #[error(transparent)]
+    Machine(#[from] Error),
+    #[error(transparent)]
+    Step(StepError),
+    #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
+    Mismatch,
+    #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
+    UntrustedRendezvous,
+    #[error("This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours to finish it; no second sign-in is needed.")]
+    ReplyLost,
+    #[error("This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")]
+    ReplyUnconfirmed,
+    #[error("The saved pair registration is outside its retry window. Cannot safely resume or replace it.")]
+    RegistrationTime,
+}
+
+impl PairError {
+    /// Once the send may have committed, preserve both its journal and the staged keys.
+    pub fn may_be_committed(&self) -> bool {
+        matches!(self, Self::ReplyLost | Self::ReplyUnconfirmed)
+    }
+}
+
+impl From<ClientError> for PairError {
+    fn from(error: ClientError) -> Self {
+        Self::Machine(Error::Client(error))
+    }
+}
+
+/// The `/v1/machine/complete` result plus the start's flow id, for the steps that run
+/// after the sign-in.
+pub struct SignedIn<'a> {
+    pub flow_id: &'a str,
+    pub completed: ConfirmedEnrollment,
+}
+
+/// Runs steps 3 and 4 after the sign-in: checks the sign-in result, gets and signs the
+/// rendezvous challenge, saves the registration body and sends it. Returns the stored
+/// pending enrollment, whose Connected Devices half the approval wait hands over.
+#[allow(clippy::too_many_arguments)]
+pub async fn register(
+    client: &AccountClient,
+    rendezvous: &Rendezvous,
+    join: &impl JoinSteps,
+    signer: &impl MachineSigner,
+    public: &str,
+    label: &str,
+    staged: &Staged,
+    signed_in: SignedIn<'_>,
+    paths: &Paths,
+    registration_path: &std::path::Path,
+) -> Result<Pending, PairError> {
+    let SignedIn { flow_id, completed } = signed_in;
+    let ConfirmedEnrollment {
+        identity,
+        credentials: completed,
+    } = completed;
+    let claims = machine::enrollment_claims(&completed.attestation)?;
+    let method = identity.method().as_str();
+    let account = identity.account;
+    if claims.purpose != "machine_enroll"
+        || claims.flow != flow_id
+        || claims.key_fingerprint != machine::fingerprint(public)?
+        || claims.label_hash != machine::label_hash(label)?
+        || claims.replaces.is_some()
+    {
+        return Err(Error::Invalid.into());
+    }
+    check_authorization(
+        &completed.authorization,
+        &account,
+        flow_id,
+        &claims.jti,
+        public,
+    )?;
+
+    // Only the non-secret metadata is saved now; the key id arrives with the collect.
+    // No attestation id is kept, because a pair is recovered by resending its
+    // registration, never through the machine-only recovery route.
+    let state = Machine {
+        account: account.clone(),
+        key_id: None,
+        public_key_hex: public.into(),
+        label: label.into(),
+        vault_key_id: Some(signer.credential_id().into()),
+        enrollment_jti: None,
+        signin_method: Some(method.into()),
+    };
+
+    let material = &staged.material;
+    #[derive(serde::Serialize)]
+    struct PairStart<'a> {
+        enrollment_authorization: &'a str,
+        attestation: &'a str,
+        machine_ed25519_pubkey_hex: &'a str,
+        x25519_pubkey_hex: &'a str,
+        ed25519_pubkey_hex: &'a str,
+        platform: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        push_seal_pubkey_hex: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capabilities: Option<&'a [String]>,
+    }
+    let body = PairStart {
+        enrollment_authorization: &completed.authorization,
+        attestation: &completed.attestation,
+        machine_ed25519_pubkey_hex: public,
+        x25519_pubkey_hex: &material.x25519_pubkey_hex,
+        ed25519_pubkey_hex: &material.ed25519_pubkey_hex,
+        platform: &material.platform,
+        push_seal_pubkey_hex: material.push_seal_pubkey_hex.as_deref(),
+        capabilities: material.capabilities.as_deref(),
+    };
+    let challenge: PairChallenge = rendezvous
+        .0
+        .machine_json(
+            reqwest::Method::POST,
+            "/v1/device/pair/challenge",
+            Some(&body),
+            None,
+            None,
+        )
+        .await?;
+    if challenge.account != account || challenge.flow_id != flow_id {
+        return Err(PairError::Mismatch);
+    }
+    if !machine::challenge_still_live(&challenge.expires_at_ms, machine::now_ms()) {
+        return Err(PairError::Mismatch);
+    }
+    let keys = staged.keys(public);
+    let metadata = staged.metadata(label);
+    // Refuses a challenge whose fingerprint or metadata hash differs from what this
+    // computer sent, before the vault key signs anything.
+    let line =
+        pair_machine_transcript(&challenge, &keys, &metadata).map_err(|_| PairError::Mismatch)?;
+    let machine_sig = signer.sign(&line)?;
+    if machine_sig.public_key_hex != public {
+        return Err(Error::Vault.into());
+    }
+    let proofs = join
+        .proofs(&ProofRequest {
+            account: challenge.account.clone(),
+            flow_id: challenge.flow_id.clone(),
+            challenge_id: challenge.challenge_id.clone(),
+            nonce: challenge.nonce.clone(),
+            expires_at_ms: challenge.expires_at_ms.clone(),
+            server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
+            pair_approval_fingerprint: challenge.pair_approval_fingerprint.clone(),
+            metadata_sha256: challenge.metadata_sha256.clone(),
+            machine_key_id: staged.machine_key_id.clone(),
+            machine_ed25519_pubkey_hex: public.into(),
+            name: label.into(),
+        })
+        .map_err(PairError::Step)?;
+    #[derive(serde::Serialize)]
+    struct RegistrationBody<'a> {
+        enrollment_authorization: &'a str,
+        challenge_id: &'a str,
+        machine_sig_hex: &'a str,
+        device_ed25519_sig_hex: &'a str,
+        device_x25519_proof_hex: &'a str,
+    }
+    let body = Zeroizing::new(
+        serde_json::to_string(&RegistrationBody {
+            enrollment_authorization: &completed.authorization,
+            challenge_id: &challenge.challenge_id,
+            machine_sig_hex: &machine_sig.signature_hex,
+            device_ed25519_sig_hex: &proofs.device_ed25519_sig_hex,
+            device_x25519_proof_hex: &proofs.device_x25519_proof_hex,
+        })
+        .map_err(|_| Error::Invalid)?,
+    );
+    let registration = PairRegistration {
+        write_id: String::new(),
+        saved_at_ms: machine::now_ms(),
+        rendezvous_origin: rendezvous.0.url("/")?.origin().ascii_serialization(),
+        service_origin: client.url("/")?.origin().ascii_serialization(),
+        account,
+        challenge_id: challenge.challenge_id,
+        machine_ed25519_pubkey_hex: public.into(),
+        x25519_pubkey_hex: keys.x25519_hex,
+        ed25519_pubkey_hex: keys.ed25519_hex,
+        body,
+    };
+    state.save(&paths.machine)?;
+    let registration = crate::enrollment_state::save_registration(registration_path, registration)?;
+    send_journal(
+        client,
+        rendezvous,
+        &registration,
+        paths,
+        registration_path,
+        true,
+    )
+    .await
+}
+
+/// Sends a saved registration body, resending the same bytes once if the reply is
+/// lost, and stores the answer. The saved body is removed only after the pending
+/// enrollment that replaces it is on disk.
+pub async fn send_registration(
+    client: &AccountClient,
+    rendezvous: &Rendezvous,
+    registration: &PairRegistration,
+    paths: &Paths,
+    registration_path: &std::path::Path,
+) -> Result<Pending, PairError> {
+    send_journal(
+        client,
+        rendezvous,
+        registration,
+        paths,
+        registration_path,
+        false,
+    )
+    .await
+}
+
+async fn send_journal(
+    client: &AccountClient,
+    rendezvous: &Rendezvous,
+    registration: &PairRegistration,
+    paths: &Paths,
+    registration_path: &std::path::Path,
+    fresh: bool,
+) -> Result<Pending, PairError> {
+    if registration.service_origin != client.url("/")?.origin().ascii_serialization() {
+        return Err(Error::Invalid.into());
+    }
+    // Rendezvous already pins the trusted service. Also keep a test registration
+    // bound to its original loopback origin when more than one test server is running.
+    let saved = reqwest::Url::parse(&registration.rendezvous_origin)
+        .map_err(|_| PairError::UntrustedRendezvous)?;
+    if saved.origin() != rendezvous.0.url("/")?.origin() {
+        return Err(PairError::UntrustedRendezvous);
+    }
+    if machine::now_ms()
+        .checked_sub(registration.saved_at_ms)
+        .is_none_or(|age| age >= crate::enrollment_state::PAIR_RETRY_WINDOW_MS)
+    {
+        return Err(PairError::RegistrationTime);
+    }
+    let state = Machine::load(&paths.machine)?;
+    if state.account != registration.account
+        || state.public_key_hex != registration.machine_ed25519_pubkey_hex
+        || state.signin_method.is_none()
+    {
+        return Err(Error::InvalidIdentity.into());
+    }
+    for attempt in 0..2 {
+        match rendezvous
+            .0
+            .post_saved_json::<Registered>("/v1/device/pair", registration.body.as_bytes())
+            .await
+        {
+            Ok(reply) => {
+                let pending = store_reply(
+                    registration,
+                    state.signin_method.as_deref(),
+                    reply,
+                    &paths.enrollment,
+                )
+                .map_err(|_| PairError::ReplyUnconfirmed)?;
+                crate::enrollment_state::clear_registration(registration_path, registration)
+                    .map_err(|_| PairError::ReplyUnconfirmed)?;
+                return Ok(pending);
+            }
+            Err(ClientError::Transport(_)) => continue,
+            Err(error) if fresh && attempt == 0 && definitive_refusal(&error) => {
+                crate::enrollment_state::clear_registration(registration_path, registration)
+                    .map_err(|_| PairError::ReplyUnconfirmed)?;
+                return Err(error.into());
+            }
+            Err(_) => return Err(PairError::ReplyUnconfirmed),
+        }
+    }
+    Err(PairError::ReplyLost)
+}
+
+fn definitive_refusal(error: &ClientError) -> bool {
+    matches!(error, ClientError::Terminal(_))
+        || matches!(error, ClientError::Api { status, code }
+            if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
+}
+
+/// The registration reply. It has these members in every account mode, whether the
+/// request activated at once or waits for approval.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registered {
+    status: String,
+    enrollment: EnrollmentView,
+    #[serde(deserialize_with = "crate::client::secret")]
+    device_enrollment_token: Zeroizing<String>,
+    #[serde(deserialize_with = "crate::client::secret")]
+    machine_enrollment_token: Zeroizing<String>,
+    #[serde(rename = "retry_after_s")]
+    _retry_after_s: u64,
+}
+
+fn store_reply(
+    registration: &PairRegistration,
+    signin_method: Option<&str>,
+    reply: Registered,
+    enrollment_path: &std::path::Path,
+) -> Result<Pending, PairError> {
+    let view = &reply.enrollment;
+    view.validate().map_err(|_| PairError::Mismatch)?;
+    let fingerprint = PairApprovalFingerprint::from_public_keys_hex(
+        &registration.machine_ed25519_pubkey_hex,
+        &registration.x25519_pubkey_hex,
+        &registration.ed25519_pubkey_hex,
+    )
+    .map_err(|_| PairError::Mismatch)?
+    .to_hex();
+    if !matches!(reply.status.as_str(), "pending" | "active")
+        || reply.status != view.state
+        || view.roster != "pair"
+        || view.account != registration.account
+        || signin_method != Some(view.signin_method.as_str())
+        || view.fingerprint != fingerprint
+        || view.vault_key_hex() != Some(registration.machine_ed25519_pubkey_hex.as_str())
+        || view.x25519_pubkey_hex.as_deref() != Some(registration.x25519_pubkey_hex.as_str())
+        || view.ed25519_pubkey_hex != registration.ed25519_pubkey_hex
+    {
+        return Err(PairError::Mismatch);
+    }
+    // Connected Devices gets the reply without the vault's token, plus the challenge
+    // it signed proofs for, which it checks before it saves anything.
+    #[derive(serde::Serialize)]
+    struct Handoff<'a> {
+        status: &'a str,
+        enrollment: &'a EnrollmentView,
+        device_enrollment_token: &'a str,
+        challenge_id: &'a str,
+    }
+    let handoff = Handoff {
+        status: &reply.status,
+        enrollment: view,
+        device_enrollment_token: &reply.device_enrollment_token,
+        challenge_id: &registration.challenge_id,
+    };
+    let pending = Pending {
+        service_origin: Some(registration.service_origin.clone()),
+        loaded: None,
+        write_id: None,
+        account: registration.account.clone(),
+        device_id: view.enrollment_id.clone(),
+        target_machine_key_id: Some(crate::enrollment_state::view_machine_key_id(view).into()),
+        ed25519_pubkey_hex: registration.machine_ed25519_pubkey_hex.clone(),
+        approval_fingerprint: fingerprint,
+        enrollment_token: reply.machine_enrollment_token,
+        token_expires_at_ms: Some(
+            machine::now_ms().saturating_add(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS),
+        ),
+        pair: Some(PairPending {
+            x25519_pubkey_hex: registration.x25519_pubkey_hex.clone(),
+            ed25519_pubkey_hex: registration.ed25519_pubkey_hex.clone(),
+            handoff: Some(Zeroizing::new(
+                serde_json::to_string(&handoff).map_err(|_| Error::Invalid)?,
+            )),
+            vault_collected: false,
+            collected_key_id: None,
+            registration_id: Some(registration.write_id.clone()),
+        }),
+    };
+    Ok(crate::enrollment_state::save_loaded(
+        enrollment_path,
+        &pending,
+    )?)
+}
+
+/// Reads the account-sealed sign-in authorization's payload, without its seal, only to
+/// refuse one that was not issued for this pair: the server checks the seal, but this
+/// computer should not sign for a flow, key or account it did not start.
+fn check_authorization(
+    authorization: &str,
+    account: &str,
+    flow_id: &str,
+    jti: &str,
+    public: &str,
+) -> Result<(), Error> {
+    let mut parts = authorization.split('.');
+    let (Some("ckma1"), Some(payload), Some(seal), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Error::Invalid);
+    };
+    if seal.is_empty() {
+        return Err(Error::Invalid);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Authorization {
+        pair: bool,
+        account: String,
+        flow_id: String,
+        jti: String,
+        key_fingerprint: String,
+        #[serde(rename = "v")]
+        _version: Option<u64>,
+        #[serde(rename = "kid")]
+        _kid: Option<String>,
+        #[serde(rename = "purpose")]
+        _purpose: Option<String>,
+        #[serde(rename = "expires_at_ms")]
+        _expires_at_ms: Option<u64>,
+    }
+    let payload: Authorization = machine::decode_json(payload)?;
+    if !payload.pair
+        || payload.account != account
+        || payload.flow_id != flow_id
+        || payload.jti != jti
+        || payload.key_fingerprint != machine::fingerprint(public)?
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_registration_rejects_duplicate_nested_members_before_binding() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/device-approval-pair/pair-flow.json"
+        ))
+        .unwrap();
+        let recorded = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|case| case["reply"]["body"].as_str())
+            .find(|body| body.contains("machine_enrollment_token"))
+            .unwrap();
+        assert!(serde_json::from_str::<Registered>(recorded).is_ok());
+        let duplicate = recorded.replacen(
+            r#""enrollment":{"enrollment_id":"#,
+            r#""enrollment":{"enrollment_id":"shadow","enrollment_id":"#,
+            1,
+        );
+        assert_ne!(recorded, duplicate);
+        assert!(serde_json::from_str::<Registered>(&duplicate).is_err());
+    }
+}

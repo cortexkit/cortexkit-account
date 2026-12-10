@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli:
+    name: Account CLI (ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Check tracked CortexKit layout
+        run: scripts/check-cortexkit-layout.sh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features test-seam -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --features test-seam
+
+      - name: Build and verify the release account CLI without test seams
+        run: |
+          cargo build --locked --release --no-default-features -p cortexkit-account-cli --bin ck-account
+          cargo test --locked --release --no-default-features -p cortexkit-account-cli --test release_parity
+          install -d "$RUNNER_TEMP/cortexkit-share/bin" "$RUNNER_TEMP/cortexkit-path"
+          install -m 0755 target/release/ck-account "$RUNNER_TEMP/cortexkit-share/bin/ck-account"
+          ln -s "$RUNNER_TEMP/cortexkit-share/bin/ck-account" "$RUNNER_TEMP/cortexkit-path/ck-account"
+          PATH="$RUNNER_TEMP/cortexkit-path:$PATH" ck-account --help

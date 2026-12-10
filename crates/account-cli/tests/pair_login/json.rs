@@ -1,0 +1,1136 @@
+//! Replays the pair protocol through the executable, reading each event from a
+//! pipe with stdin still open. In particular, the browser redirect is sent only
+//! after the parent has seen both the link and the sign-in wait event.
+
+use super::{body, flow, run_dir, seed, Replay, Run, MACHINE_KEY_ID};
+use crate::support::{
+    platform, read_http,
+    standin::{StandIn, Step},
+    test_platform,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_account_cli::{
+    deletion,
+    device_transcript::PairMetadata,
+    enrollment_state::{self, PairPending, PairRegistration, Pending},
+    machine::{self, hex, Machine},
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{Ipv4Addr, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+const ACCOUNT: &str = "01K00000000000000000000F02";
+const GITHUB_LOGIN: &str = "pair-vector";
+const CODE: &str = "6240-0849-9931";
+const PHRASE: &str = "0123-4567-89ab";
+
+fn refused(code: &str, message: &str) -> Value {
+    json!({"event": "refused", "code": code, "message": message})
+}
+
+fn code_event() -> Value {
+    json!({"event": "code", "code": CODE, "sensitive": true})
+}
+
+fn approval_wait() -> Value {
+    json!({"event": "waiting", "for": "approval"})
+}
+
+fn done() -> Value {
+    json!({"event": "done", "account": ACCOUNT})
+}
+
+fn s<'a>(value: &'a Value, field: &str) -> &'a str {
+    value[field].as_str().unwrap()
+}
+
+struct Stream {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Stream {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || loop {
+            let mut line = String::new();
+            if stdout.read_line(&mut line).unwrap() == 0 || send.send(line).is_err() {
+                break;
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn expect(&self, expected: Value) {
+        // A real approval poll can take up to 72 seconds including jitter.
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(100))
+            .unwrap_or_else(|error| {
+                panic!("expected stream event {expected}: {error}");
+            });
+        assert!(line.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+    }
+
+    fn finish(&mut self, tail: Vec<Value>, status: i32) {
+        for expected in tail {
+            self.expect(expected);
+        }
+        assert_eq!(
+            self.lines.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "stdout must end after the final event"
+        );
+        assert_eq!(self.child.wait().unwrap().code(), Some(status));
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(!stderr.contains(CODE));
+        assert!(!stderr.contains(PHRASE));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct PairReplay {
+    replay: Replay,
+    run: Run,
+    ck: PathBuf,
+}
+
+impl PairReplay {
+    fn new() -> Self {
+        let replay = Replay {
+            flow: flow(),
+            mode: "enforced",
+        };
+        let run = run_dir();
+        let ck = platform::native_vault(
+            run._dir.path(),
+            json!({
+                "mode": "pair-login",
+                "seed": replay.computer()["machine_ed25519_seed_hex"]
+            }),
+        );
+        fs::write(
+            run._dir.path().join("key-present"),
+            json!([MACHINE_KEY_ID]).to_string(),
+        )
+        .unwrap();
+        Self { replay, run, ck }
+    }
+
+    fn script_path(&self) -> PathBuf {
+        self.run._dir.path().join("callosum-steps.json")
+    }
+
+    fn command(&self, base: &str, steps: Vec<Value>, expected_account: Option<&str>) -> Command {
+        fs::write(self.script_path(), json!(steps).to_string()).unwrap();
+        let mut command = self.cli(base);
+        command
+            .args(["login", "--pair", "--json"])
+            .env(
+                "CK_ACCOUNT_TEST_SYSTEM_NAME",
+                s(self.replay.computer(), "name"),
+            )
+            .env("CK_AUTH_BIN", &self.ck)
+            .env("CK_BIN", &self.ck);
+        if let Some(expected) = expected_account {
+            command.args(["--account", expected]);
+        }
+        command
+    }
+
+    fn cli(&self, base: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .args(["--base-url", base])
+            .env(platform::STATE_ENV, self.run._dir.path())
+            .env("CK_AUTH_BIN", &self.ck);
+        command
+    }
+
+    fn finish_script(&self) {
+        assert_eq!(fs::read_to_string(self.script_path()).unwrap(), "[]");
+    }
+
+    fn challenge(&self) -> Value {
+        let mut challenge = body(self.replay.case("pair challenge"), "reply");
+        // The recording came from a Mac. For the other platforms only the metadata
+        // hash changes, which also changes the vault proof bound to that hash.
+        let metadata = PairMetadata {
+            capabilities: Some(vec!["device-approval-v1".into()]),
+            name: s(self.replay.computer(), "name").into(),
+            platform: test_platform().into(),
+            push_seal_pubkey_hex: None,
+        };
+        let hash = metadata.sha256_hex();
+        let original = s(&challenge, "metadata_sha256");
+        challenge["transcript_body"] =
+            json!(s(&challenge, "transcript_body").replace(original, &hash));
+        challenge["metadata_sha256"] = json!(hash);
+        challenge
+    }
+
+    fn challenge_step(&self, reply: Value) -> Step {
+        let mut request = body(self.replay.case("pair challenge"), "request");
+        request["platform"] = json!(test_platform());
+        Step::new("POST", "/v1/device/pair/challenge", reply)
+            .expect(move |req| assert_eq!(req.body(), &request))
+    }
+
+    fn key(&self) -> SigningKey {
+        seed(s(self.replay.computer(), "machine_ed25519_seed_hex"))
+    }
+
+    fn pair_step(&self) -> Step {
+        let mut request = body(self.replay.case("pair"), "request");
+        if test_platform() != "macos" {
+            let transcript = format!(
+                "ck-pair-machine-v1|{}",
+                s(&self.challenge(), "transcript_body")
+            );
+            request["machine_sig_hex"] =
+                json!(hex(&self.key().sign(transcript.as_bytes()).to_bytes()));
+        }
+        Step::new("POST", "/v1/device/pair", self.registered())
+            .expect(move |req| assert_eq!(req.body(), &request))
+    }
+
+    fn registered(&self) -> Value {
+        let mut registered = self.replay.registered();
+        registered["enrollment"]["platform"] = json!(test_platform());
+        registered
+    }
+
+    fn handoff(&self) -> Value {
+        let registered = self.registered();
+        json!({
+            "status": registered["status"],
+            "enrollment": registered["enrollment"],
+            "device_enrollment_token": registered["device_enrollment_token"],
+            "challenge_id": self.challenge()["challenge_id"]
+        })
+    }
+
+    fn material(&self, base: &str) -> Value {
+        let request = body(self.replay.case("pair challenge"), "request");
+        step(
+            "material",
+            json!({"machine_key_id": MACHINE_KEY_ID}),
+            json!({
+                "x25519_pubkey_hex": request["x25519_pubkey_hex"],
+                "ed25519_pubkey_hex": request["ed25519_pubkey_hex"],
+                "platform": test_platform(),
+                "capabilities": request["capabilities"],
+                "rendezvous_url": base
+            }),
+        )
+    }
+
+    fn proofs(&self) -> Value {
+        let challenge = self.challenge();
+        let request = body(self.replay.case("pair"), "request");
+        step(
+            "proofs",
+            json!({
+                "account": challenge["account"],
+                "flow_id": challenge["flow_id"],
+                "challenge_id": challenge["challenge_id"],
+                "nonce": challenge["nonce"],
+                "expires_at_ms": challenge["expires_at_ms"],
+                "server_eph_x25519_pubkey": challenge["server_eph_x25519_pubkey"],
+                "pair_approval_fingerprint": challenge["pair_approval_fingerprint"],
+                "metadata_sha256": challenge["metadata_sha256"],
+                "machine_key_id": MACHINE_KEY_ID,
+                "machine_ed25519_pubkey_hex": self.replay.computer()["device"]["machine_ed25519_hex"],
+                "name": self.replay.computer()["name"]
+            }),
+            json!({
+                "device_ed25519_sig_hex": request["device_ed25519_sig_hex"],
+                "device_x25519_proof_hex": request["device_x25519_proof_hex"]
+            }),
+        )
+    }
+
+    fn adopt(&self) -> Value {
+        step(
+            "adopt",
+            self.handoff(),
+            json!({
+                "enrollment_id": self.registered()["enrollment"]["enrollment_id"], "already_saved": false
+            }),
+        )
+    }
+
+    fn status(&self, state: &str) -> Value {
+        step(
+            "status",
+            Value::Null,
+            json!({"state": state,
+                "enrollment_id": self.registered()["enrollment"]["enrollment_id"],
+                "account": ACCOUNT
+            }),
+        )
+    }
+
+    fn poll(&self, view: Value) -> Step {
+        let bearer = format!(
+            "Bearer {}",
+            s(&self.registered(), "machine_enrollment_token")
+        );
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{}", s(&view, "enrollment_id")),
+            json!({"enrollment": view, "retry_after_s": 1}),
+        )
+        .expect(move |req| assert_eq!(req.header("authorization"), Some(bearer.as_str())))
+    }
+
+    fn pending_poll(&self) -> Step {
+        self.poll(self.registered()["enrollment"].clone())
+    }
+
+    fn collect_steps(&self) -> [Step; 3] {
+        let mut active = body(
+            self.replay.case("status after both halves collected"),
+            "reply",
+        )["enrollment"]
+            .clone();
+        active["platform"] = json!(test_platform());
+        [
+            self.poll(active),
+            self.recorded_post("after approval: machine collect challenge"),
+            self.recorded_post("after approval: machine collect"),
+        ]
+    }
+
+    fn recorded_post(&self, name: &str) -> Step {
+        let case = self.replay.case(name);
+        let body = body(case, "request");
+        let bearer = s(&case["request"], "authorization").to_owned();
+        assert_eq!(case["request"]["method"], "POST");
+        Step::new("POST", s(&case["request"], "path"), Value::Null)
+            .status(case["reply"]["status"].as_u64().unwrap() as u16)
+            .raw_reply(s(&case["reply"], "body"))
+            .expect(move |req| {
+                assert_eq!(req.body(), &body);
+                assert_eq!(req.header("authorization"), Some(bearer.as_str()));
+            })
+    }
+
+    fn store_pending(&self, account_origin: &str) {
+        let registered = self.registered();
+        let view = &registered["enrollment"];
+        let public = s(&view["machine"], "ed25519_pubkey_hex");
+        Machine {
+            account: ACCOUNT.into(),
+            key_id: None,
+            public_key_hex: public.into(),
+            label: s(view, "device_name").into(),
+            vault_key_id: Some(MACHINE_KEY_ID.into()),
+            enrollment_jti: None,
+            signin_method: Some("github".into()),
+        }
+        .save(&self.run.paths.machine)
+        .unwrap();
+        enrollment_state::save_loaded(
+            &self.run.paths.enrollment,
+            &Pending {
+                service_origin: Some(account_origin.into()),
+                loaded: None,
+                write_id: None,
+                account: ACCOUNT.into(),
+                device_id: s(view, "enrollment_id").into(),
+                target_machine_key_id: Some(s(&view["machine"], "key_id").into()),
+                ed25519_pubkey_hex: public.into(),
+                approval_fingerprint: s(view, "fingerprint").into(),
+                enrollment_token: Zeroizing::new(s(&registered, "machine_enrollment_token").into()),
+                token_expires_at_ms: Some(
+                    machine::now_ms()
+                        + cortexkit_account_cli::approval::ENROLLMENT_TOKEN_LIFETIME_MS,
+                ),
+                pair: Some(PairPending {
+                    x25519_pubkey_hex: s(view, "x25519_pubkey_hex").into(),
+                    ed25519_pubkey_hex: s(view, "ed25519_pubkey_hex").into(),
+                    handoff: Some(Zeroizing::new(self.handoff().to_string())),
+                    vault_collected: false,
+                    collected_key_id: None,
+                    registration_id: None,
+                }),
+            },
+        )
+        .unwrap();
+    }
+}
+
+fn step(name: &str, input: Value, reply: Value) -> Value {
+    json!({"step": name, "input": input, "reply": reply, "exit": 0})
+}
+
+fn cancel() -> Value {
+    step("cancel", Value::Null, json!({}))
+}
+
+fn join_error(name: &str, input: Value, exit: i32, code: &str, message: &str) -> Value {
+    json!({"step": name, "input": input, "exit": exit,
+        "reply": {"error": {"code": code, "message": message}}})
+}
+
+fn approval_url(base: &str, flow_id: &str, open_token: &str) -> String {
+    format!("{base}/v1/machine/enroll?flow_id={flow_id}&open_token={open_token}")
+}
+
+struct Fresh {
+    server: StandIn,
+    redirect: Arc<Mutex<Option<(u16, String)>>>,
+    flow_id: String,
+    open_token: String,
+    completion_code: String,
+}
+
+impl Fresh {
+    fn new(replay: &PairReplay, confirm: bool, later_steps: Vec<Step>) -> Self {
+        Self::with_confirmed_account(replay, confirm, later_steps, ACCOUNT)
+    }
+
+    fn with_confirmed_account(
+        replay: &PairReplay,
+        confirm: bool,
+        later_steps: Vec<Step>,
+        account: &str,
+    ) -> Self {
+        let flow_id = replay.replay.flow_id();
+        let open_token = URL_SAFE_NO_PAD.encode([29; 32]);
+        let code_bytes = [30; 32];
+        let completion_code = URL_SAFE_NO_PAD.encode(code_bytes);
+        let fingerprint = machine::fingerprint(s(
+            &replay.replay.computer()["device"],
+            "machine_ed25519_hex",
+        ))
+        .unwrap();
+        let code_hash = machine::hash(&code_bytes);
+        let challenge_payload = json!({
+            "purpose": "machine_complete", "account": account, "flow_id": flow_id,
+            "key_fingerprint": fingerprint, "completion_code_hash": code_hash,
+            "signed_in_as": {"method": "github", "email": null, "github_login": GITHUB_LOGIN}
+        });
+        let challenge = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(challenge_payload.to_string()),
+            URL_SAFE_NO_PAD.encode([31; 32])
+        );
+        let redirect = Arc::new(Mutex::new(None));
+        let redirect_for_start = Arc::clone(&redirect);
+        let start_body = json!({
+            "method": "github", "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
+            "label": replay.replay.computer()["name"], "replaces": null, "platform": test_platform(),
+            "pair": true, "handoff_mode": "loopback"
+        });
+        let start_flow = flow_id.clone();
+        let start_token = open_token.clone();
+        let complete_body = json!({"flow_id": flow_id, "completion_code": completion_code});
+        let challenge_body = complete_body.clone();
+        let mut steps = vec![
+            Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+                .expect(move |req| {
+                    let mut received = req.body().clone();
+                    let port = u16::try_from(
+                        received
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("loopback_port")
+                            .unwrap()
+                            .as_u64()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let secret = received
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("handoff_secret")
+                        .unwrap();
+                    *redirect_for_start.lock().unwrap() =
+                        Some((port, secret.as_str().unwrap().into()));
+                    assert_eq!(received, start_body);
+                })
+                .reply_with(move |req| {
+                    let base = format!("http://{}", req.header("host").unwrap());
+                    json!({"flow_id": start_flow, "open_token": start_token,
+                        "approval_url": approval_url(&base, &start_flow, &start_token),
+                        "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 120_000
+                    })
+                }),
+            Step::new(
+                "POST",
+                "/v1/machine/complete/challenge",
+                json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 120_000}),
+            )
+            .expect(move |req| assert_eq!(req.body(), &challenge_body)),
+        ];
+        if confirm {
+            let transcript = format!("cortexkit-machine-complete|v1|account.cortexkit.io|{account}|{flow_id}|{fingerprint}|{code_hash}|{challenge}");
+            let mut request = complete_body;
+            request["challenge"] = json!(challenge);
+            request["sig_hex"] = json!(hex(&replay.key().sign(transcript.as_bytes()).to_bytes()));
+            let completed = replay.replay.completed();
+            steps.push(
+                Step::new(
+                    "POST",
+                    "/v1/machine/complete",
+                    json!({
+                        "enrollment_authorization": completed.authorization.as_str(),
+                        "attestation": completed.attestation.as_str()
+                    }),
+                )
+                .expect(move |req| assert_eq!(req.body(), &request)),
+            );
+        }
+        steps.extend(later_steps);
+        Self {
+            server: StandIn::new(steps),
+            redirect,
+            flow_id,
+            open_token,
+            completion_code,
+        }
+    }
+
+    fn hand_back(&self, stream: &Stream) {
+        stream.expect(json!({"event": "link", "url": approval_url(&self.server.base, &self.flow_id, &self.open_token),
+            "comparison_phrase": PHRASE, "sensitive": true}));
+        stream.expect(json!({"event": "waiting", "for": "sign_in"}));
+        let (port, secret) = self.redirect.lock().unwrap().take().unwrap();
+        let callback = format!(
+            "/machine-enroll/complete?flow={}&secret={secret}&code={}",
+            self.flow_id, self.completion_code
+        );
+        assert!(callback_get(port, &callback).starts_with("HTTP/1.1 303"));
+        assert!(callback_get(port, "/machine-enroll/done").starts_with("HTTP/1.1 200"));
+    }
+
+    fn run(
+        self,
+        replay: &PairReplay,
+        after_material: Vec<Value>,
+        account: Option<&str>,
+        tail: Vec<Value>,
+        exit: i32,
+    ) {
+        let mut script = vec![replay.material(&self.server.base)];
+        script.extend(after_material);
+        let mut stream = Stream::start(&mut replay.command(&self.server.base, script, account));
+        self.hand_back(&stream);
+        stream.finish(tail, exit);
+        replay.finish_script();
+        self.server.finish();
+    }
+}
+
+fn callback_get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    read_http(&mut stream)
+}
+
+#[test]
+fn streams_full_pair_success() {
+    let replay = PairReplay::new();
+    let mut steps = vec![
+        replay.challenge_step(replay.challenge()),
+        replay.pair_step(),
+        replay.pending_poll(),
+    ];
+    steps.extend(replay.collect_steps());
+    Fresh::new(&replay, true, steps).run(
+        &replay,
+        vec![
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ],
+        Some(GITHUB_LOGIN),
+        vec![code_event(), approval_wait(), done()],
+        0,
+    );
+    assert!(Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .key_id
+        .is_some());
+    assert!(enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn streams_resume_without_signing_in_again() {
+    let replay = PairReplay::new();
+    let mut steps = vec![replay.pending_poll()];
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    Stream::start(&mut replay.command(
+        &server.base,
+        vec![
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ],
+        None,
+    ))
+    .finish(
+        vec![
+            json!({"event": "resumed"}),
+            code_event(),
+            approval_wait(),
+            done(),
+        ],
+        0,
+    );
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn streams_missing_expected_account_instead_of_prompting_for_consent() {
+    let replay = PairReplay::new();
+    Fresh::new(&replay, false, vec![]).run(&replay, vec![cancel()], None,
+        vec![refused("needs_account", "Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")], 1);
+    assert!(!replay.run.paths.machine.exists());
+}
+
+#[test]
+fn completion_attestation_must_name_the_confirmed_account() {
+    let replay = PairReplay::new();
+    Fresh::with_confirmed_account(&replay, true, vec![], "01K00000000000000000000F99").run(
+        &replay,
+        vec![cancel()],
+        Some(GITHUB_LOGIN),
+        vec![refused(
+            "invalid_identity",
+            "The enrollment does not match the confirmed account or method; refusing to continue.",
+        )],
+        1,
+    );
+    assert!(!replay.run.paths.machine.exists());
+    assert!(!replay.run.paths.enrollment.exists());
+}
+
+#[test]
+fn explicit_account_must_match_saved_pair_and_active_machine() {
+    for pair_pending in [true, false] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(if pair_pending {
+            vec![]
+        } else {
+            vec![Step::new(
+                "POST",
+                "/v1/machine/token/challenge",
+                json!({
+                    "challenge": "not-for-the-requested-account", "expires_at_ms": machine::now_ms() + 60_000,
+                }),
+            )]
+        });
+        replay.store_pending(&server.base);
+        if !pair_pending {
+            let (mut machine, pending) = (
+                Machine::load(&replay.run.paths.machine).unwrap(),
+                enrollment_state::load(&replay.run.paths.enrollment)
+                    .unwrap()
+                    .unwrap(),
+            );
+            machine.key_id.clone_from(&pending.target_machine_key_id);
+            machine.save(&replay.run.paths.machine).unwrap();
+            enrollment_state::clear(&replay.run.paths.enrollment, &pending).unwrap();
+        }
+        Stream::start(&mut replay.command(&server.base, vec![], Some("01K00000000000000000000F99")))
+            .finish(vec![refused("account_mismatch", &format!("Account mismatch: expected 01K00000000000000000000F99, but the sign-in used {ACCOUNT}; refusing to sign."))], 1);
+        replay.finish_script();
+        assert_eq!(
+            enrollment_state::load(&replay.run.paths.enrollment)
+                .unwrap()
+                .is_some(),
+            pair_pending
+        );
+        server.finish();
+    }
+}
+
+#[test]
+fn streams_pair_mismatch_before_requesting_proofs() {
+    let replay = PairReplay::new();
+    let mut challenge = replay.challenge();
+    challenge["pair_approval_fingerprint"] = json!("ab".repeat(32));
+    Fresh::new(&replay, true, vec![replay.challenge_step(challenge)]).run(&replay, vec![cancel()], Some(GITHUB_LOGIN),
+        vec![refused("pair_mismatch", "The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")], 1);
+}
+
+#[test]
+fn streams_answered_registration_refusals() {
+    for (http, wire_code, stream_code, message, exit) in [
+        (
+            401,
+            "auth_failed",
+            "service_refused",
+            "account service refused the request (401 Unauthorized). Authentication failed. [auth_failed]",
+            1,
+        ),
+        (
+            403,
+            "account_deleted",
+            "account_deleted",
+            deletion::DELETED_MESSAGE,
+            5,
+        ),
+        (
+            409,
+            "account_deletion_pending",
+            "account_deletion_pending",
+            deletion::PENDING_MESSAGE,
+            6,
+        ),
+    ] {
+        let replay = PairReplay::new();
+        let steps = vec![
+            replay.challenge_step(replay.challenge()),
+            replay.pair_step().refusal(http, wire_code),
+        ];
+        Fresh::new(&replay, true, steps).run(
+            &replay,
+            vec![replay.proofs(), cancel()],
+            Some(GITHUB_LOGIN),
+            vec![refused(stream_code, message)],
+            exit,
+        );
+        assert!(
+            enrollment_state::load_registration(&replay.run.registration)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn streams_lost_registration_reply_and_keeps_it_for_retry() {
+    let replay = PairReplay::new();
+    let steps = vec![
+        replay.challenge_step(replay.challenge()),
+        replay.pair_step().disconnect(),
+        replay.pair_step().disconnect(),
+    ];
+    Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
+        vec![refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours to finish it; no second sign-in is needed.")], 1);
+    assert!(
+        enrollment_state::load_registration(&replay.run.registration)
+            .unwrap()
+            .is_some()
+    );
+}
+
+const UNTRUSTED_URL: &str = "https://rdv.cortexkit.io.invalid";
+const UNTRUSTED_RDV_MESSAGE: &str =
+    "Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.";
+
+#[test]
+fn refuses_untrusted_join_material_before_starting_sign_in() {
+    let replay = PairReplay::new();
+    let account = StandIn::new(vec![]);
+    let mut command = replay.command(
+        &account.base,
+        vec![replay.material(UNTRUSTED_URL)],
+        Some(GITHUB_LOGIN),
+    );
+    Stream::start(&mut command).finish(
+        vec![refused("untrusted_rendezvous", UNTRUSTED_RDV_MESSAGE)],
+        1,
+    );
+    replay.finish_script();
+    account.finish();
+}
+
+#[test]
+fn resume_refuses_untrusted_saved_origin_without_erasing_the_registration() {
+    let replay = PairReplay::new();
+    let account = StandIn::new(vec![]);
+    let proxy = StandIn::new(vec![]);
+    let path = &replay.run.registration;
+    let request = body(replay.replay.case("pair challenge"), "request");
+    for saved_at_ms in [machine::now_ms(), 0] {
+        enrollment_state::save_registration(
+            path,
+            PairRegistration {
+                write_id: String::new(),
+                saved_at_ms,
+                rendezvous_origin: UNTRUSTED_URL.into(),
+                service_origin: account.base.clone(),
+                account: ACCOUNT.into(),
+                challenge_id: s(&replay.challenge(), "challenge_id").into(),
+                machine_ed25519_pubkey_hex: s(&request, "machine_ed25519_pubkey_hex").into(),
+                x25519_pubkey_hex: s(&request, "x25519_pubkey_hex").into(),
+                ed25519_pubkey_hex: s(&request, "ed25519_pubkey_hex").into(),
+                body: Zeroizing::new(body(replay.replay.case("pair"), "request").to_string()),
+            },
+        )
+        .unwrap();
+        let original = fs::read(path).unwrap();
+        let mut command = replay.command(&account.base, vec![], Some(GITHUB_LOGIN));
+        command
+            .env("HTTPS_PROXY", &proxy.base)
+            .env("https_proxy", &proxy.base)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+        Stream::start(&mut command).finish(
+            vec![refused("untrusted_rendezvous", UNTRUSTED_RDV_MESSAGE)],
+            1,
+        );
+        assert_eq!(fs::read(path).unwrap(), original);
+        replay.finish_script();
+    }
+    account.finish();
+    proxy.finish();
+}
+
+#[test]
+fn streams_foreign_or_unidentified_active_status_as_refusal() {
+    for status in [
+        json!({"state": "active", "account": "01K00000000000000000000F99"}),
+        json!({"state": "active"}),
+    ] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![]);
+        replay.store_pending(&server.base);
+        let script = vec![replay.adopt(), step("status", Value::Null, status)];
+        Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
+            json!({"event": "resumed"}),
+            refused("join_unreadable", "Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry."),
+        ], 1);
+        replay.finish_script();
+        server.finish();
+    }
+}
+
+#[test]
+fn status_must_name_the_pending_account_before_collect() {
+    let replay = PairReplay::new();
+    let mut view = replay.registered()["enrollment"].clone();
+    view["account"] = json!("01K00000000000000000000F99");
+    view["state"] = json!("active");
+    let server = StandIn::new(vec![replay.poll(view)]);
+    replay.store_pending(&server.base);
+    Stream::start(&mut replay.command(
+        &server.base,
+        vec![replay.adopt(), replay.status("pending")],
+        None,
+    ))
+    .finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused(
+                "invalid_machine_response",
+                "Invalid machine proof or server response.",
+            ),
+        ],
+        1,
+    );
+    replay.finish_script();
+    assert!(Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .key_id
+        .is_none());
+    assert!(enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .is_some());
+    server.finish();
+}
+
+#[test]
+fn saved_pair_identity_and_issuer_are_checked_before_adoption() {
+    for wrong_issuer in [false, true] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![]);
+        replay.store_pending(&server.base);
+        let path = &replay.run.paths.enrollment;
+        let mut pending = enrollment_state::load(path).unwrap().unwrap();
+        let refusal = if wrong_issuer {
+            pending.service_origin = Some("https://other.invalid".into());
+            refused(
+                "invalid_machine_response",
+                "Invalid machine proof or server response.",
+            )
+        } else {
+            pending.account = "01K00000000000000000000F99".into();
+            refused("invalid_identity", "The enrollment does not match the confirmed account or method; refusing to continue.")
+        };
+        enrollment_state::save(path, &pending).unwrap();
+        Stream::start(&mut replay.command(&server.base, vec![], None)).finish(vec![refusal], 1);
+        replay.finish_script();
+        server.finish();
+    }
+}
+
+#[test]
+fn expired_possession_challenge_does_not_send_collect() {
+    let replay = PairReplay::new();
+    let name = "after approval: machine collect challenge";
+    let mut challenge = body(replay.replay.case(name), "reply");
+    challenge["expires_at_ms"] = json!((machine::now_ms() - 60_000).to_string());
+    let [poll, _, _] = replay.collect_steps();
+    let server = StandIn::new(vec![
+        poll,
+        replay.recorded_post(name).raw_reply(challenge.to_string()),
+    ]);
+    replay.store_pending(&server.base);
+    Stream::start(&mut replay.command(
+        &server.base,
+        vec![replay.adopt(), replay.status("pending")],
+        None,
+    ))
+    .finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused(
+                "invalid_machine_response",
+                "Invalid machine proof or server response.",
+            ),
+        ],
+        1,
+    );
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
+    let wrong_state = {
+        let replay = PairReplay::new();
+        let mut reply = replay.registered();
+        reply["status"] = json!("active");
+        reply.to_string()
+    };
+    for reply in [wrong_state, "not JSON".into(), "x".repeat(1024 * 1024 + 1)] {
+        let replay = PairReplay::new();
+        let steps = vec![
+            replay.challenge_step(replay.challenge()),
+            replay.pair_step().raw_reply(reply),
+        ];
+        Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
+            vec![refused("pair_reply_unconfirmed", "This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")], 1);
+        assert!(
+            enrollment_state::load_registration(&replay.run.registration)
+                .unwrap()
+                .is_some()
+        );
+        assert!(enrollment_state::load(&replay.run.paths.enrollment)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(replay.collect_steps().into());
+    replay.store_pending(&server.base);
+    let script = vec![
+        replay.adopt(),
+        replay.status("pending"),
+        join_error(
+            "status",
+            Value::Null,
+            3,
+            "join_cancelled",
+            "the join was cancelled",
+        ),
+    ];
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused("join_ended", "Connected Devices says this computer's join ended (join_cancelled): the join was cancelled"),
+        ],
+        3,
+    );
+    replay.finish_script();
+    let base = server.base.clone();
+    server.finish();
+
+    Stream::start(&mut replay.command(&base, vec![replay.status("active")], None))
+        .finish(vec![json!({"event": "resumed"}), done()], 0);
+    replay.finish_script();
+}
+
+#[test]
+fn device_reconciliation_leaves_pair_state_owned_by_login() {
+    for (collected, lock_held) in [(false, false), (true, false), (true, true)] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![]);
+        replay.store_pending(&server.base);
+        let path = &replay.run.paths.enrollment;
+        let mut pending = enrollment_state::load(path).unwrap().unwrap();
+        if collected {
+            let pair = pending.pair.as_mut().unwrap();
+            pair.handoff = None;
+            if lock_held {
+                // New-format collect is already durable; owner is about to check
+                // Connected Devices and has not published the machine as active.
+                pair.collected_key_id
+                    .clone_from(&pending.target_machine_key_id);
+            } else {
+                // Older clients saved the machine before the pair could finish.
+                pair.vault_collected = true;
+                pending.target_machine_key_id = Some(pending.device_id.clone());
+                let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+                machine.key_id.clone_from(&pending.target_machine_key_id);
+                machine.save(&replay.run.paths.machine).unwrap();
+            }
+            enrollment_state::save(path, &pending).unwrap();
+        }
+        let _owner = lock_held.then(|| enrollment_state::TransitionLock::acquire(path).unwrap());
+        let saved = fs::read(path).unwrap();
+        let id = pending.device_id.as_str();
+        for args in [vec!["devices", "list"], vec!["link", "cancel", id]] {
+            let out = replay.cli(&server.base).args(&args).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}");
+            assert!(text.contains("ck account login --pair"), "{args:?}: {text}");
+            assert_eq!(fs::read(path).unwrap(), saved, "{args:?}");
+        }
+        server.finish();
+    }
+}
+
+#[test]
+fn resumes_pair_after_committed_collect_lost_its_reply() {
+    let replay = PairReplay::new();
+    let [poll, proof, collect] = replay.collect_steps();
+    let mut steps = vec![poll, proof, collect.disconnect()];
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    let mut first = Stream::start(&mut replay.command(
+        &server.base,
+        vec![replay.adopt(), replay.status("pending")],
+        None,
+    ));
+    first.expect(json!({"event": "resumed"}));
+    let line = first.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["code"],
+        "transport_error"
+    );
+    first.finish(vec![], 1);
+    replay.finish_script();
+    let pending = enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .unwrap();
+    assert!(pending.pair.unwrap().collected_key_id.is_none());
+    Stream::start(&mut replay.command(&server.base, vec![replay.status("active")], None))
+        .finish(vec![json!({"event": "resumed"}), done()], 0);
+    replay.finish_script();
+    assert_eq!(
+        Machine::load(&replay.run.paths.machine).unwrap().key_id,
+        pending.target_machine_key_id
+    );
+    assert!(enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .is_none());
+    server.finish();
+}
+
+#[test]
+fn streams_connected_devices_refusals_with_setup_exit_codes() {
+    for (exit, code, message) in [
+        (
+            3,
+            "connected_devices_refused",
+            "Connected Devices refused this step (helper_refused): No recognized refusal reason was provided.",
+        ),
+        (
+            4,
+            "connected_devices_unavailable",
+            "Connected Devices is not available right now (helper_refused): No recognized refusal reason was provided.",
+        ),
+    ] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![]);
+        let script = vec![join_error(
+            "material",
+            json!({"machine_key_id": MACHINE_KEY_ID}),
+            exit,
+            "blocked",
+            "fixture refusal",
+        )];
+        Stream::start(&mut replay.command(&server.base, script, None))
+            .finish(vec![refused(code, message)], exit);
+        replay.finish_script();
+        server.finish();
+    }
+}
+
+#[test]
+fn streams_cancelled_approval_with_setup_exit_code() {
+    let replay = PairReplay::new();
+    let mut view = replay.registered()["enrollment"].clone();
+    view["state"] = json!("cancelled");
+    let server = StandIn::new(vec![replay.poll(view)]);
+    replay.store_pending(&server.base);
+    let script = vec![replay.adopt(), replay.status("pending")];
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
+        json!({"event": "resumed"}),
+        refused("enrollment_cancelled", "Another device cancelled this computer's request, and cancellation is final. Run `ck account login` to start a new request."),
+    ], 3);
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn streams_paste_refusal_without_reading_stdin() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    Stream::start(replay.command(&server.base, vec![], None).arg("--paste")).finish(
+        vec![refused(
+            "paste_requires_input",
+            "JSON pair login cannot read a pasted completion code; run without --paste.",
+        )],
+        1,
+    );
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn json_without_pair_is_a_usage_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["login", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--pair"));
+}

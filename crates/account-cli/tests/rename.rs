@@ -1,0 +1,461 @@
+#![cfg(unix)]
+
+mod support;
+
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fs,
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use support::{
+    platform,
+    standin::{StandIn, Step},
+};
+
+const NAME: &str = "Studio Mac";
+const LABEL_PATH: &str = "/v1/machine/keys/self/label";
+const RECORDING: &[u8] =
+    include_bytes!("fixtures/machine-key-self-label-v1/self-label-put-replies.json");
+const SOURCE: &str = include_str!("fixtures/machine-key-self-label-v1/SOURCE");
+const DEVICE_SCRIPT: &str = r#"#!/bin/sh
+: >> "$RENAME_CALLS"
+[ "$#" -eq 3 ] && [ "$1" = callosum ] && [ "$2" = rename ] && [ "$3" = "$RENAME_EXPECTED_NAME" ] || exit 99
+if read -r unexpected; then exit 99; fi
+printf '%s\n' "$3" >> "$RENAME_CALLS"
+case "$RENAME_EXIT" in
+    1) printf '%s\n' '{"error":{"code":"write_failed","message":"Could not save the name"}}';;
+    3) printf '%s\n' '{"error":{"code":"device_removed","message":"This device was removed","detail":{"revoked":true}}}';;
+    4) printf '%s\n' '{"error":{"code":"not_running","message":"Connected Devices is not running"}}';;
+esac
+exit "$RENAME_EXIT"
+"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    vault: PathBuf,
+    ck: PathBuf,
+    calls: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = platform::tempdir();
+        let account = dir.path().join("cortexkit/account");
+        fs::create_dir_all(&account).unwrap();
+        support::machine()
+            .save(&account.join("machine.json"))
+            .unwrap();
+        let vault = dir.path().join("ck-auth");
+        executable(
+            &vault,
+            &format!(
+                "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n{}",
+                support::signing_script()
+            ),
+        );
+        let ck = dir.path().join("ck");
+        executable(&ck, DEVICE_SCRIPT);
+        let calls = dir.path().join("rename-calls");
+        Self {
+            dir,
+            vault,
+            ck,
+            calls,
+        }
+    }
+
+    fn command(&self, server: &StandIn) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .args(["--base-url", &server.base])
+            .env(platform::STATE_ENV, self.dir.path())
+            .env("CK_AUTH_BIN", &self.vault)
+            .env("CK_BIN", &self.ck)
+            .env("RENAME_CALLS", &self.calls);
+        command
+    }
+
+    fn run(&self, server: &StandIn, name: impl AsRef<OsStr>, device_exit: i32) -> Output {
+        self.command(server)
+            .args(["rename", "--"])
+            .arg(name.as_ref())
+            .env("RENAME_EXPECTED_NAME", name.as_ref())
+            .env("RENAME_EXIT", device_exit.to_string())
+            .output()
+            .unwrap()
+    }
+}
+
+fn executable(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn token_steps() -> Vec<Step> {
+    vec![
+        Step::new("POST", "/v1/machine/token/challenge", Value::Null)
+            .expect(|request| {
+                assert_eq!(
+                    request.body(),
+                    &json!({"key_id":support::MACHINE_ID,"aud":"cortexkit-account"})
+                );
+                assert!(request.bearer().is_none());
+            })
+            .reply_with(|request| support::account_reply(&request.path, request.body())),
+        Step::new("POST", "/v1/machine/token", Value::Null)
+            .expect(|request| {
+                assert_eq!(request.body().as_object().unwrap().len(), 4);
+                assert_eq!(request.body()["key_id"], support::MACHINE_ID);
+                assert_eq!(request.body()["aud"], "cortexkit-account");
+                assert!(request.bearer().is_none());
+            })
+            .reply_with(|request| support::account_reply(&request.path, request.body())),
+    ]
+}
+
+fn steps(status: u16, reply: Value) -> Vec<Step> {
+    let mut steps = token_steps();
+    steps.push(
+        Step::new("PUT", LABEL_PATH, reply)
+            .status(status)
+            .expect(|request| {
+                assert_eq!(request.raw_body, r#"{"label":"Studio Mac"}"#);
+                assert_eq!(request.bearer(), Some("worker.account.jwt"));
+                assert!(request.header("CK-Step-Up").is_none());
+            }),
+    );
+    steps
+}
+
+fn stdout(output: &Output, code: i32) -> &str {
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    stdout
+}
+
+#[derive(Deserialize)]
+struct Recording {
+    observations: Vec<Observation>,
+}
+
+#[derive(Deserialize)]
+struct Observation {
+    name: String,
+    request: RecordedRequest,
+    reply: RecordedReply,
+}
+
+#[derive(Deserialize)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct RecordedReply {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+fn observations() -> Vec<Observation> {
+    let recording: Recording = serde_json::from_slice(RECORDING).unwrap();
+    assert_eq!(recording.observations.len(), 17);
+    recording.observations
+}
+
+#[test]
+fn recorded_self_label_replies_match_source_sha256() {
+    const SHA256: &str = "16d455b6fa1d4883ae59cdfe5542ae289b1e24fa1a7ab1ce9acb738b87ac5c3c";
+    assert_eq!(format!("{:x}", Sha256::digest(RECORDING)), SHA256);
+    assert_eq!(
+        SOURCE.lines().find_map(|line| line.strip_prefix("sha256=")),
+        Some(SHA256)
+    );
+}
+
+const LOCAL_CASES: [&str; 5] = ["empty", "too-long", "control", "surrogate", "pipe"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelBody {
+    label: String,
+}
+
+fn replay_label(case: &str, recorded_body: &str) -> String {
+    // These requests cannot come from rename's one valid name argument. Send
+    // a valid label so the CLI can still see and report their recorded replies.
+    if LOCAL_CASES.contains(&case) || matches!(case, "malformed-json" | "duplicate-member") {
+        return NAME.to_owned();
+    }
+    if case == "target-key-member" {
+        // Rename addresses the calling machine, so keep the label but not the target.
+        let body: Value = serde_json::from_str(recorded_body).unwrap();
+        return body["label"].as_str().unwrap().to_owned();
+    }
+    serde_json::from_str::<LabelBody>(recorded_body)
+        .unwrap()
+        .label
+}
+
+fn recorded_refusal(case: &str) -> Option<&'static str> {
+    Some(match case {
+        "success:off" | "success:preparing" | "success:enforced" | "same-label:off"
+        | "same-label:preparing" | "same-label:enforced" => return None,
+        "empty" | "too-long" | "control" | "surrogate" | "pipe" | "malformed-json"
+        | "duplicate-member" | "target-key-member" => {
+            "Use a name with 1 to 64 UTF-8 bytes and no control characters or '|'. (invalid_request, HTTP 400)"
+        }
+        "human-account-token" => {
+            "The account service couldn't authenticate this computer. Run `ck account login` first. (auth_failed, HTTP 401)"
+        }
+        "retired-key" => {
+            "This computer is no longer enrolled. Run `ck account login` first. (machine_revoked, HTTP 401)"
+        }
+        "missing-key" => {
+            "This computer is no longer enrolled. Run `ck account login` first. (machine_not_found, HTTP 401)"
+        }
+        _ => panic!("unexpected recorded observation {case}"),
+    })
+}
+
+#[test]
+fn rename_replays_all_recorded_self_label_replies() {
+    for Observation {
+        name: case,
+        request,
+        reply,
+    } in observations()
+    {
+        let name = replay_label(&case, &request.body);
+        let mut step = Step::new("PUT", &request.path, Value::Null)
+            .status(reply.status)
+            .raw_reply(reply.body);
+        for (header, value) in reply.headers {
+            step = step.header(header, value);
+        }
+        let mut steps = token_steps();
+        steps.push(step);
+        let server = StandIn::new(steps);
+        let fixture = Fixture::new();
+        let output = fixture.run(&server, &name, 0);
+
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            3,
+            "{case}: expected token exchange and one PUT"
+        );
+        let put = &requests[2];
+        assert_eq!(put.method, request.method, "{case}");
+        assert_eq!(put.path, request.path, "{case}");
+        assert_eq!(
+            put.header("Content-Type"),
+            Some(request.headers["Content-Type"].as_str()),
+            "{case}"
+        );
+        let sent: LabelBody = serde_json::from_str(&put.raw_body)
+            .unwrap_or_else(|error| panic!("{case}: expected only a label member: {error}"));
+        assert_eq!(sent.label, name, "{case}");
+        assert!(put.header("CK-Step-Up").is_none(), "{case}");
+        server.finish();
+
+        let (exit, account) = match recorded_refusal(&case) {
+            None => (0, format!("Account: renamed to {name}")),
+            Some(reason) => (3, format!(
+                "Account: couldn't rename this computer: {reason}; run the same `ck account rename` command again to finish."
+            )),
+        };
+        assert_eq!(output.status.code(), Some(exit), "{case}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{account}\nConnected Devices: renamed\n"),
+            "{case}"
+        );
+        assert_eq!(output.stderr, b"", "{case}");
+        assert_eq!(
+            fs::read_to_string(&fixture.calls).unwrap(),
+            format!("{name}\n"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn rename_updates_both_halves_without_approval() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(200, json!({"future_field":{"anything":true}})));
+    let output = fixture.run(&server, NAME, 0);
+    assert_eq!(
+        stdout(&output, 0),
+        "Account: renamed to Studio Mac\nConnected Devices: renamed\n"
+    );
+    assert_eq!(fs::read_to_string(&fixture.calls).unwrap(), "Studio Mac\n");
+    server.finish();
+}
+
+#[test]
+fn device_unavailable_says_to_rerun_and_the_same_name_finishes() {
+    let fixture = Fixture::new();
+    let mut replies = steps(200, json!({"label":NAME}));
+    replies.extend(steps(204, Value::Null));
+    let server = StandIn::new(replies);
+
+    let output = fixture.run(&server, NAME, 4);
+    let text = stdout(&output, 4);
+    assert!(
+        text.starts_with("Account: renamed to Studio Mac\n"),
+        "{text}"
+    );
+    assert!(text.contains("Connected Devices is not running"), "{text}");
+    assert!(
+        text.contains("run the same `ck account rename` command again to finish"),
+        "{text}"
+    );
+
+    let output = fixture.run(&server, NAME, 0);
+    assert_eq!(
+        stdout(&output, 0),
+        "Account: renamed to Studio Mac\nConnected Devices: renamed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&fixture.calls).unwrap(),
+        "Studio Mac\nStudio Mac\n"
+    );
+    server.finish();
+}
+
+#[test]
+fn device_refusal_exits_three_after_account_success() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(200, Value::Null));
+    let output = fixture.run(&server, NAME, 3);
+    assert_eq!(stdout(&output, 3), "Account: renamed to Studio Mac\nConnected Devices: rename refused: This device was removed\n");
+    server.finish();
+}
+
+fn surrogate_arg() -> OsString {
+    // UTF-8 cannot represent U+D800. Unix argv can carry its would-be bytes.
+    OsString::from_vec(b"computer\xed\xa0\x80".to_vec())
+}
+
+fn assert_invalid_utf8_argument(output: &Output) {
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(
+        stderr.starts_with("error: invalid UTF-8 was detected in one or more arguments\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn recorded_invalid_labels_do_not_contact_account_or_connected_devices() {
+    let observations = observations();
+    for case in LOCAL_CASES {
+        let observation = observations.iter().find(|item| item.name == case).unwrap();
+        assert_eq!(observation.reply.status, 400, "{case}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&observation.reply.body).unwrap(),
+            json!({"error": "invalid_request"}),
+            "{case}"
+        );
+        let server = StandIn::new(vec![]);
+        let fixture = Fixture::new();
+        if case == "surrogate" {
+            assert_eq!(observation.request.body, r#"{"label":"computer\ud800"}"#);
+            assert_invalid_utf8_argument(&fixture.run(&server, surrogate_arg(), 0));
+        } else {
+            let body: LabelBody = serde_json::from_str(&observation.request.body).unwrap();
+            let output = fixture.run(&server, body.label, 0);
+            assert_eq!(
+                stdout(&output, 3),
+                "Account: name refused; use 1 to 64 UTF-8 bytes without control characters or '|'.\n\
+                 Connected Devices: not attempted because the name is invalid.\n",
+                "{case}"
+            );
+            assert_eq!(output.stderr, b"", "{case}");
+        }
+        assert!(server.requests().is_empty(), "{case}: contacted Account");
+        assert!(!fixture.calls.exists(), "{case}: called Connected Devices");
+        server.finish();
+    }
+}
+
+#[test]
+fn login_reports_invalid_utf8_arguments_without_panicking() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(vec![]);
+    let output = fixture
+        .command(&server)
+        .args(["login", "--account"])
+        .arg(surrogate_arg())
+        .output()
+        .unwrap();
+    assert_invalid_utf8_argument(&output);
+    assert!(server.requests().is_empty());
+    assert!(!fixture.calls.exists());
+    server.finish();
+}
+
+#[test]
+fn account_refusal_still_attempts_connected_devices_and_wins_over_unavailable() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(403, json!({"error":"machine_revoked"})));
+    let output = fixture.run(&server, NAME, 4);
+    let text = stdout(&output, 3);
+    let (account, devices) = text.split_once('\n').unwrap();
+    assert!(
+        account.contains("This computer is no longer enrolled"),
+        "{text}"
+    );
+    assert!(account.contains("command again to finish"), "{text}");
+    assert!(
+        devices.contains("Connected Devices is not running"),
+        "{text}"
+    );
+    assert_eq!(fs::read_to_string(&fixture.calls).unwrap(), "Studio Mac\n");
+    server.finish();
+}
+
+#[test]
+fn rename_does_not_echo_unrecognized_account_error_strings() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(
+        401,
+        json!({"error": "worker.account.jwt", "detail": "untrusted reply text"}),
+    ));
+    let output = fixture.run(&server, NAME, 0);
+    assert_eq!(
+        stdout(&output, 3),
+        "Account: couldn't rename this computer: the account service didn't accept the update (HTTP 401); run the same `ck account rename` command again to finish.\n\
+         Connected Devices: renamed\n"
+    );
+    assert_eq!(output.stderr, b"");
+    server.finish();
+}
+
+#[test]
+fn device_exit_one_is_a_failure_not_unavailable() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(200, Value::Null));
+    let output = fixture.run(&server, NAME, 1);
+    let text = stdout(&output, 1);
+    assert!(text.contains("Could not save the name"), "{text}");
+    server.finish();
+}

@@ -1,0 +1,1072 @@
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+compile_error!("ck-account supports macOS, Linux and Windows");
+
+mod deletion_cli;
+mod devices_cli;
+mod login_output;
+mod publisher_cli;
+mod relay_cli;
+mod rename_cli;
+
+use std::{
+    io::{self, IsTerminal},
+    path::PathBuf,
+};
+
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use cortexkit_account_cli::{
+    client::{AccountClient, ClientError, LinkPrepare, LinkResult, ACCOUNT_ORIGIN, RELAY_ORIGIN},
+    connected_devices::{ConnectedDevices, JoinSteps},
+    deletion::{self, DeletionError, TerminalRefusal},
+    devices::Devices,
+    flow::{
+        authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
+    },
+    machine::{self, Handoff, Machine, Start},
+    machine_identity,
+    machine_signer::{MachineSigner, VaultSigner},
+    pair_login,
+    proof::{ProofAction, ProofError, ProofKey},
+    secret_file::{default_jwt_path, write_secret_atomic, SecretFileError},
+    status,
+};
+
+// One summary per command, shared by clap's command list and the status command's
+// help. Users reach this binary as `ck account`, so every usage line and hint names
+// that command, never the `ck-account` file.
+const STATUS_SUMMARY: &str = "Show the signed-in account and this computer";
+const STATUS_LONG: &str = "Show the signed-in account and this computer.\n\n\
+With --json, prints one object with this shape (null fields remain present):\n\
+{\"signed_in\": bool, \"account_id\": string|null, \"methods\": [{\"kind\",\"label\"}]|null, \"computer\": {\"label\",\"key_id\",\"created_at_ms\",\"last_used_at_ms\",\"revoked\": bool}|null, \"deletion\": object|null, \"reachable\": bool, \"error\": {\"code\",\"message\"}|null}.\n\
+Times are Unix milliseconds or null when no live key record was read. A removed\n\
+computer or a service failure prints an error object and exits 1; no local machine\n\
+file prints signed_in=false and exits 0. If only deletion status is unavailable, the\n\
+account details are still shown and the command exits 0. A deletion request shows when\n\
+it can start and how to cancel, or why it was cancelled. A deleted account\n\
+prints signed_in=false and exits 5. Run `ck account forget` to clear it before\n\
+running `ck account login` again.";
+const LOGIN_SUMMARY: &str =
+    "Enroll this machine once with GitHub, passkey or Apple for persistent account access";
+const RENAME_SUMMARY: &str = "Rename this computer on your account and in Connected Devices";
+const RENAME_LONG: &str = "Rename this computer on your account and in Connected Devices. \
+No approval is needed.\n\n\
+The name must be 1 to 64 UTF-8 bytes without control characters or '|'. \
+If only one update succeeds, run the same command again to finish.\n\n\
+Exits 0 when both updates succeed, 3 if either is refused, 4 if Connected Devices \
+is unavailable and neither is refused, or 1 for other failures.";
+const LINK_SUMMARY: &str = "Merge a second account into your main account";
+const DEVICES_SUMMARY: &str = "Review device requests, removals and this computer's notices";
+const RELAY_SUMMARY: &str = "Connect a relay event source, check its status, or disconnect it";
+const HUMAN_TOKEN_SUMMARY: &str =
+    "Sign in once and write a short-lived token, plus the sign-in context for enrolling a computer";
+
+#[derive(Parser)]
+#[command(
+    name = "ck account",
+    bin_name = "ck account",
+    about = "CortexKit account",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    /// Account-service origin. HTTP is accepted only on loopback for tests.
+    #[cfg(feature = "test-seam")]
+    #[arg(long, default_value = ACCOUNT_ORIGIN, global = true)]
+    base_url: String,
+    /// Webhook relay origin. HTTP is accepted only on loopback for tests.
+    #[cfg(feature = "test-seam")]
+    #[arg(long, default_value = RELAY_ORIGIN, global = true)]
+    relay_base_url: String,
+    /// Print browser URLs instead of attempting to open them.
+    #[arg(long, global = true)]
+    no_browser: bool,
+    /// Paste a browser completion code instead of receiving its local redirect for
+    /// machine enrollment or device approval, including `devices remove`.
+    #[arg(long, global = true)]
+    paste: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = STATUS_SUMMARY, long_about = STATUS_LONG)]
+    Status {
+        /// Print the stable JSON status object instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = deletion_cli::DELETE_SUMMARY, long_about = deletion_cli::DELETE_HELP)]
+    Delete {
+        /// Cancel a pending deletion using this computer's connection.
+        #[arg(long, conflicts_with_all = ["method", "email"])]
+        cancel: bool,
+        /// Sign-in method for requesting deletion. Prompts when omitted.
+        #[arg(long, value_enum)]
+        method: Option<LoginMethod>,
+        /// Address to sign in with, for the email method.
+        #[arg(long)]
+        email: Option<String>,
+    },
+    #[command(about = deletion_cli::FORGET_SUMMARY, long_about = deletion_cli::FORGET_HELP)]
+    Forget,
+    #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
+    Login {
+        /// Sign-in method for enrollment: github (default), passkey or apple.
+        #[arg(long, value_enum)]
+        method: Option<LoginMethod>,
+        /// Paste the browser's completion code instead of receiving its local redirect.
+        #[arg(long)]
+        paste: bool,
+        /// Expected sign-in: GitHub login (optional @), email address (including an Apple sign-in email),
+        /// or account identifier (ULID) for passkey or Apple without an email.
+        /// A match skips confirmation; required when stdin or stdout is not a terminal.
+        #[arg(long)]
+        account: Option<String>,
+        /// Also join this computer to Connected Devices in the same sign-in, so one
+        /// approval adds both.
+        #[arg(long)]
+        pair: bool,
+        /// With --pair, stream JSON lines without prompting or opening a browser.
+        #[arg(long, requires = "pair")]
+        json: bool,
+    },
+    #[command(about = publisher_cli::SUMMARY, long_about = publisher_cli::HELP)]
+    PublisherKey(publisher_cli::Command),
+    #[command(about = RENAME_SUMMARY, long_about = RENAME_LONG)]
+    Rename {
+        /// New name. Quote it if it contains spaces.
+        name: String,
+    },
+    #[command(about = LINK_SUMMARY)]
+    Link {
+        #[arg(long, value_enum)]
+        primary: Option<LoginMethod>,
+        #[arg(long, value_enum)]
+        secondary: Option<LoginMethod>,
+        #[arg(long)]
+        primary_email: Option<String>,
+        #[arg(long)]
+        secondary_email: Option<String>,
+        #[arg(long, value_parser = output_path)]
+        output: Option<PathBuf>,
+        #[command(subcommand)]
+        command: Option<LinkCommand>,
+    },
+    #[command(about = DEVICES_SUMMARY)]
+    Devices {
+        #[command(subcommand)]
+        command: devices_cli::Command,
+    },
+    #[command(about = RELAY_SUMMARY)]
+    Relay {
+        #[command(subcommand)]
+        command: relay_cli::Command,
+    },
+    /// Some services, such as adding a device to the rendezvous roster or enrolling a
+    /// computer on an enforced account, accept only material from a person who just
+    /// signed in, never a machine-minted one, so that a stolen machine key can't do them.
+    /// This runs one ordinary sign-in and writes that token to a file for the other tool
+    /// to read, and, when asked, the matching sign-in context for enrolling a computer.
+    /// It needs no vault and no machine key. Both files expire quickly: the token after
+    /// 15 minutes, and the sign-in context after five.
+    #[command(name = "human-token", about = HUMAN_TOKEN_SUMMARY)]
+    HumanToken {
+        #[arg(long, value_enum, default_value_t = LoginMethod::Github)]
+        method: LoginMethod,
+        /// Address to sign in with, for the email method.
+        #[arg(long)]
+        email: Option<String>,
+        /// File to write the token to (owner-only). Stdout is refused.
+        #[arg(long, value_parser = output_path)]
+        output: PathBuf,
+        /// File to write this sign-in's context to (owner-only), for enrolling a computer
+        /// on an account that requires device approval. Both outputs must share one folder.
+        /// Stdout is refused.
+        #[arg(long, value_parser = output_path)]
+        signin_context_output: Option<PathBuf>,
+    },
+}
+
+/// `ck account link cancel` vetoes a held account merge with this computer's key.
+#[derive(Subcommand)]
+enum LinkCommand {
+    /// Veto a held account merge. The merge id comes from the link command's output.
+    Cancel {
+        /// The held merge's id.
+        merge_id: String,
+    },
+}
+
+fn output_path(raw: &str) -> Result<PathBuf, String> {
+    if raw == "-" {
+        return Err("JWT output must be a file, not stdout".into());
+    }
+    Ok(PathBuf::from(raw))
+}
+
+#[tokio::main]
+async fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // The `ck` dispatcher runs exactly `ck-account --ck-domain` and routes `ck account`
+    // here only if that exits 0 within 2 seconds with one non-empty line, the headline
+    // shown beside the domain in `ck --help`. Answer before parsing anything, so the
+    // probe needs no config, session or network. Only the exact one-argument form is the
+    // probe; `--ck-domain` inside a longer command line is not.
+    let mut args = std::env::args_os().skip(1);
+    if let (Some(arg), None) = (args.next(), args.next()) {
+        if arg == "--ck-domain" {
+            println!("CortexKit account: login, link, relay connect");
+            return;
+        }
+        if arg == "--version" || arg == "-V" {
+            println!(
+                "ck-account {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("CK_BUILD_REV").unwrap_or("unknown")
+            );
+            return;
+        }
+    }
+    match run(Cli::parse()).await {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            if let Some(terminal) = TerminalRefusal::from_error(&error) {
+                eprintln!("ck account: {terminal}");
+            } else {
+                eprintln!("ck account: {error}");
+            }
+            std::process::exit(exit_code(&error));
+        }
+    }
+}
+
+/// Exit codes `ck setup` reads after `ck account login --pair`: 3 when the request
+/// ended and a new run starts a new one (an approving device cancelled it, or Connected
+/// Devices refused or ended its half), 4 when Connected Devices was unavailable before
+/// any sign-in started. Every other failure is 1, and running the command again
+/// finishes a request that is still in flight.
+fn exit_code(error: &AppError) -> i32 {
+    use cortexkit_account_cli::connected_devices::StepError;
+    if let Some(terminal) = TerminalRefusal::from_error(error) {
+        return terminal.exit_code();
+    }
+    match error {
+        AppError::Deletion(error) => error.exit_code(),
+        AppError::ForgetRefused => deletion::EXIT_FORGET_REFUSED,
+        AppError::Relay(error) if error.terminal().is_some() => {
+            error.terminal().expect("terminal refusal").exit_code()
+        }
+        AppError::Machine(
+            machine::Error::EnrollmentCancelled
+            | machine::Error::JoinEnded { .. }
+            | machine::Error::JoinRefused { .. },
+        ) => 3,
+        AppError::Pair(pair_login::PairError::Step(StepError::Refused { .. })) => 3,
+        AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. })) => 4,
+        _ => 1,
+    }
+}
+
+async fn run(cli: Cli) -> Result<i32, AppError> {
+    #[cfg(feature = "test-seam")]
+    let (base_url, relay_base_url) = (cli.base_url.as_str(), cli.relay_base_url.as_str());
+    #[cfg(not(feature = "test-seam"))]
+    let (base_url, relay_base_url) = (ACCOUNT_ORIGIN, RELAY_ORIGIN);
+    let command = match cli.command {
+        Some(Command::Rename { name }) => return Ok(rename_cli::run(base_url, &name).await),
+        Some(Command::PublisherKey(command)) => {
+            if cli.paste {
+                return Err(AppError::Usage(
+                    "Publisher key sign-in does not use a local redirect; run without --paste."
+                        .into(),
+                ));
+            }
+            publisher_cli::run(command, base_url, cli.no_browser).await?;
+            return Ok(0);
+        }
+        Some(Command::Login {
+            method,
+            paste,
+            account,
+            pair,
+            json,
+        }) => {
+            let output = login_output::Output::new(json);
+            let options = LoginOptions {
+                method,
+                paste: paste || (json && cli.paste),
+                no_browser: cli.no_browser,
+                expected_account: account.as_deref(),
+                pair,
+                output: &output,
+            };
+            let result = async {
+                let client = AccountClient::new(base_url)?;
+                login(&client, options).await
+            }
+            .await;
+            return output.finish(result);
+        }
+        Some(command) => command,
+        None => return Ok(status::run(&AccountClient::new(base_url)?, false, true).await?),
+    };
+    let client = AccountClient::new(base_url)?;
+    match command {
+        Command::Rename { .. } => unreachable!("rename reports its own account client errors"),
+        Command::PublisherKey(_) => {
+            unreachable!("publisher-key checks the catalog before signing in")
+        }
+        Command::Status { json } => {
+            return Ok(status::run(&client, json, false).await?);
+        }
+        Command::Delete { cancel: true, .. } => deletion_cli::cancel(&client).await?,
+        Command::Delete { method, email, .. } => {
+            deletion_cli::request(&client, method, email.as_deref(), cli.no_browser).await?;
+        }
+        Command::Forget => deletion_cli::forget(&client).await?,
+        Command::Relay { command } => {
+            relay_cli::run(command, relay_base_url, base_url, cli.no_browser).await?;
+        }
+        Command::HumanToken {
+            method,
+            email,
+            output,
+            signin_context_output,
+        } => {
+            let context = match signin_context_output {
+                Some(path) => {
+                    let pair =
+                        cortexkit_account_cli::secret_file::OutputPair::prepare(&output, &path)?;
+                    Some((path, pair))
+                }
+                None => None,
+            };
+            let signed_in = authenticate(
+                &client,
+                method,
+                email.as_deref(),
+                false,
+                Binding::Ordinary,
+                cli.no_browser,
+            )
+            .await?;
+            human_token(signed_in, output, context)?;
+        }
+        Command::Login { .. } => unreachable!("login reports its own account client errors"),
+        Command::Devices { command } => {
+            devices_cli::run(command, &client, base_url, cli.no_browser, cli.paste).await?;
+        }
+        Command::Link {
+            command: Some(LinkCommand::Cancel { merge_id }),
+            ..
+        } => {
+            let devices = Devices {
+                client: &client,
+                base_url,
+                no_browser: cli.no_browser,
+                paste: cli.paste,
+            };
+            devices.merge_cancel(&merge_id).await?;
+        }
+        Command::Link {
+            command: None,
+            primary,
+            secondary,
+            primary_email,
+            secondary_email,
+            output,
+        } => {
+            let primary = choose_method(primary, "Primary method (this account survives)")?;
+            let secondary =
+                choose_method(secondary, "Secondary method (this account is absorbed)")?;
+            if primary == secondary {
+                return Err(AppError::Usage(
+                    "primary and secondary methods must differ; linking is for consolidating identities".into(),
+                ));
+            }
+            require_link_confirmation(
+                "This permanently moves the secondary account's identities into the primary and deletes the empty secondary account. Type LINK to begin: ",
+            )?;
+
+            let key = ProofKey::generate();
+            let prepared: LinkPrepare = client
+                .post(
+                    "/v1/account/link/prepare",
+                    &json!({
+                        "secondary_method": secondary.as_str(),
+                        "client_pubkey": key.public_key_base64url(),
+                    }),
+                )
+                .await?;
+            let authorization = authenticate(
+                &client,
+                primary,
+                primary_email.as_deref(),
+                false,
+                Binding::Primary {
+                    link_handle: &prepared.link_handle,
+                },
+                cli.no_browser,
+            )
+            .await?
+            .token;
+            let authorization_claims = decode_link_claims(&authorization)?;
+            let link_token = authenticate(
+                &client,
+                secondary,
+                secondary_email.as_deref(),
+                false,
+                Binding::Secondary {
+                    link_handle: &prepared.link_handle,
+                    authorization: &authorization,
+                    key: &key,
+                    claims: &authorization_claims,
+                },
+                cli.no_browser,
+            )
+            .await?
+            .token;
+            let link_claims = decode_link_claims(&link_token)?;
+            println!(
+                "Ready to move {}{} into primary {}{}.",
+                cortexkit_account_cli::display::label(
+                    &link_claims.secondary_method,
+                    16,
+                    &[&link_token, &authorization]
+                ),
+                display_email(
+                    link_claims.secondary_email.as_deref(),
+                    &[&link_token, &authorization]
+                ),
+                link_claims
+                    .primary_method
+                    .as_deref()
+                    .filter(|method| method.parse::<LoginMethod>().is_ok())
+                    .unwrap_or(primary.as_str()),
+                display_email(
+                    link_claims.primary_email.as_deref(),
+                    &[&link_token, &authorization]
+                ),
+            );
+            require_link_confirmation("Type LINK again to commit this exact merge: ")?;
+
+            let commit_proof = key.sign(
+                ProofAction::MergeCommit,
+                &link_claims.jti,
+                &link_claims.link_handle,
+                &link_claims.secondary_method,
+            )?;
+            #[derive(serde::Serialize)]
+            struct LinkCommit<'a> {
+                link_token: &'a str,
+                client_nonce: &'a str,
+                client_signature: &'a str,
+            }
+            let body = LinkCommit {
+                link_token: &link_token,
+                client_nonce: &commit_proof.client_nonce,
+                client_signature: &commit_proof.client_signature,
+            };
+            let first = client
+                .post::<LinkResult, _>("/v1/account/link", &body)
+                .await;
+            // A committed merge without a live session is reported as its own sentence,
+            // whether it arrived on the first reply or on the reconciliation retry.
+            let result = match first {
+                Ok(result) => link_committed(result)?,
+                Err(ClientError::Transport(_)) => {
+                    eprintln!(
+                        "Merge response was lost; reconciling with the same signed operation."
+                    );
+                    link_committed(client.post("/v1/account/link", &body).await?)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let secrets = [
+                link_token.as_str(),
+                authorization.as_str(),
+                result
+                    .account_jwt
+                    .as_ref()
+                    .map_or("", |value| value.as_str()),
+            ];
+            let label = |value| cortexkit_account_cli::display::label(value, 64, &secrets);
+            println!(
+                "Merged {} account {} into {} account {} (operation {}).",
+                label(&result.secondary_method),
+                label(&result.absorbed_account_id),
+                label(&result.primary_method),
+                label(&result.account_id),
+                label(&result.operation_id)
+            );
+            let token = result.account_jwt.ok_or_else(|| {
+                AppError::Usage("the link reply carried no account session".into())
+            })?;
+            persist(token, output)?;
+        }
+    }
+    Ok(0)
+}
+
+struct LoginOptions<'a> {
+    method: Option<LoginMethod>,
+    paste: bool,
+    no_browser: bool,
+    expected_account: Option<&'a str>,
+    pair: bool,
+    output: &'a login_output::Output,
+}
+
+/// Enrolls this computer, or picks up the request it left waiting.
+async fn login(
+    client: &AccountClient,
+    LoginOptions {
+        method,
+        paste,
+        no_browser,
+        expected_account,
+        pair,
+        output,
+    }: LoginOptions<'_>,
+) -> Result<String, AppError> {
+    use login_output::Refusal;
+    if paste && output.is_json() {
+        return Err(Refusal::PasteRequiresInput.into());
+    }
+    let method = method.unwrap_or(LoginMethod::Github);
+    if !matches!(
+        method,
+        LoginMethod::Github | LoginMethod::Passkey | LoginMethod::Apple
+    ) {
+        return Err(Refusal::UnsupportedMethod.into());
+    }
+    // The account and the approving devices show this computer by its own name, so the
+    // person never types one. A name the account cannot store refuses before any
+    // sign-in starts, and is not echoed, because it may hold terminal controls.
+    let label = machine::system_name().ok_or(Refusal::MissingMachineName)?;
+    if machine::label_hash(&label).is_err() {
+        return Err(Refusal::InvalidMachineName.into());
+    }
+    let label = label.as_str();
+    let path = machine::state_path()?;
+    use cortexkit_account_cli::enrollment_state;
+    let enrollment_path = enrollment_state::path()?;
+    let paths = machine::Paths {
+        machine: path.clone(),
+        enrollment: enrollment_path.clone(),
+    };
+    let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
+    let mut signer = VaultSigner::from_env()?;
+    let join = ConnectedDevices;
+    let registration_path = enrollment_state::registration_path()?;
+    // A computer-pair request in flight is finished before anything else, with or
+    // without --pair, so a plain login never starts a second request beside it.
+    if let Some(account) = resume_pair(
+        client,
+        &join,
+        &signer,
+        &paths,
+        &registration_path,
+        output,
+        expected_account,
+    )
+    .await?
+    {
+        return Ok(account);
+    }
+    let mut previous_account = None;
+    let existing = match Machine::load(&path) {
+        Ok(mut state) => {
+            signer = signer.for_machine(state.vault_key_id.as_deref())?;
+            if state.key_id.is_none() && state.enrollment_jti.is_none() {
+                None
+            } else if state.key_id.is_none() {
+                // A saved tuple means this key's reply was lost; recovering it either
+                // yields the active key or the pending request it shares.
+                match state
+                    .recover_for_login(client, &signer, &path, &enrollment_path, expected_account)
+                    .await
+                {
+                    Ok(outcome) => {
+                        if let machine::EnrollmentOutcome::Pending(pending) = outcome {
+                            output.resumed(false)?;
+                            output.human_line(format_args!(
+                                "This computer's request is still waiting for approval ({}).",
+                                pending.approval_fingerprint
+                            ));
+                            return wait_for_approval(
+                                client,
+                                &signer,
+                                &path,
+                                &enrollment_path,
+                                output,
+                            )
+                            .await;
+                        }
+                        Some(state)
+                    }
+                    Err(machine::Error::Client(ClientError::Api {
+                        status: reqwest::StatusCode::NOT_FOUND,
+                        code,
+                    })) if code == "enrollment_not_found" => None,
+                    Err(machine::Error::EnrollmentCancelled) => None,
+                    Err(machine::Error::Client(ClientError::Api { code, .. }))
+                        if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
+                    {
+                        previous_account = Some(state.account.clone());
+                        signer = next_machine_signer(&signer, output)?;
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                Some(state)
+            }
+        }
+        Err(machine::Error::NotEnrolled) => {
+            signer = signer.for_machine(None)?;
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(state) = existing.as_ref() {
+        match state
+            .exchange_for_login(client, &signer, machine::ACCOUNT_AUD, expected_account)
+            .await
+        {
+            Ok(_) => {
+                output.human_line(format_args!(
+                    "This machine is already enrolled for account {}.",
+                    state.account
+                ));
+                return Ok(state.account.clone());
+            }
+            Err(machine::Error::Client(ClientError::Api { code, .. }))
+                if code == "device_pending" =>
+            {
+                machine_identity::require_saved_account(expected_account, &state.account)?;
+                output.resumed(false)?;
+                // The key is stored but the account has not approved it yet.
+                let stored = cortexkit_account_cli::enrollment_state::load(&enrollment_path)?;
+                if stored.is_none() {
+                    return Err(Refusal::MissingEnrollmentToken.into());
+                }
+                return wait_for_approval(client, &signer, &path, &enrollment_path, output).await;
+            }
+            Err(machine::Error::Client(ClientError::Api { code, .. }))
+                if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
+            {
+                previous_account = Some(state.account.clone());
+                signer = next_machine_signer(&signer, output)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if pair {
+        let public = signer.ensure_key()?;
+        signer.grant_connected_devices_read(output.is_json())?;
+        // Connected Devices stages its keys before the browser opens, so a stopped or
+        // already-joined Connected Devices fails before the person signs in.
+        let staged = pair_login::Staged::fetch(&join, signer.credential_id(), &public)?;
+        let rendezvous = staged.rendezvous()?;
+        // Until the registration may have reached the account, a failure leaves nothing
+        // there, so Connected Devices drops the keys it staged for this attempt.
+        let signed_up = async {
+            let handoff = if output.is_json() {
+                Handoff::loopback()?
+            } else {
+                Handoff::new(paste)?
+            };
+            let mut body = json!({
+                "method": method.as_str(),
+                "ed25519_pubkey_hex": public,
+                "label": label,
+                "replaces": null,
+                "platform": machine::build_platform(),
+                "pair": true,
+            });
+            handoff.fields(&mut body);
+            let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+            let code = output.receive(handoff, client, &start, no_browser).await?;
+            let completed = machine::complete_enrollment(
+                client,
+                &signer,
+                &public,
+                &start.flow_id,
+                &code,
+                &machine_identity::Confirmation {
+                    confirmer: output,
+                    expected_account,
+                    previous_account: previous_account.as_deref(),
+                    expected_method: Some(method),
+                },
+            )
+            .await?;
+            pair_login::register(
+                client,
+                &rendezvous,
+                &join,
+                &signer,
+                &public,
+                label,
+                &staged,
+                pair_login::SignedIn {
+                    flow_id: &start.flow_id,
+                    completed,
+                },
+                &paths,
+                &registration_path,
+            )
+            .await?;
+            Ok::<(), AppError>(())
+        }
+        .await;
+        if let Err(error) = signed_up {
+            if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
+                let _ = join.cancel();
+            }
+            return Err(error);
+        }
+        let mut state = Machine::load(&path)?;
+        state
+            .wait_for_join(client, &signer, &enrollment_path, output, &join)
+            .await?;
+        Ok(state.account)
+    } else {
+        let public = signer.ensure_key()?;
+        let handoff = Handoff::new(paste)?;
+        let mut body = json!({
+            "method": method.as_str(),
+            "ed25519_pubkey_hex": public,
+            "label": label,
+            "replaces": null,
+            "platform": machine::build_platform(),
+        });
+        handoff.fields(&mut body);
+        let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+        let code = handoff.receive(client, &start, no_browser).await?;
+        let outcome = machine::enroll(
+            client,
+            &signer,
+            &public,
+            label,
+            &start,
+            &code,
+            &paths,
+            &machine_identity::Confirmation {
+                confirmer: &machine_identity::LiveConfirmer,
+                expected_account,
+                previous_account: previous_account.as_deref(),
+                expected_method: Some(method),
+            },
+        )
+        .await?;
+        match outcome {
+            machine::EnrollmentOutcome::Active(state) => {
+                println!("Machine enrolled for account {}. Ordinary commands will not ask you to log in again.", state.account);
+                Ok(state.account)
+            }
+            machine::EnrollmentOutcome::Pending(pending) => {
+                let _ = pending;
+                wait_for_approval(client, &signer, &path, &enrollment_path, output).await
+            }
+        }
+    }
+}
+
+/// Finishes a computer-pair request this computer already started: resends a
+/// registration whose reply was lost (the server answers the same bytes for 24 hours),
+/// then waits on the stored pair, handing over its Connected Devices half. Returns
+/// the account if a pair was found and finished.
+async fn resume_pair(
+    client: &AccountClient,
+    join: &ConnectedDevices,
+    signer: &VaultSigner,
+    paths: &machine::Paths,
+    registration_path: &std::path::Path,
+    output: &login_output::Output,
+    expected_account: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    use cortexkit_account_cli::enrollment_state;
+    // Validate the saved destination before clearing a journal or resending its credentials.
+    let registration = enrollment_state::load_registration(registration_path)?
+        .map(|saved| pair_login::Rendezvous::new(&saved.rendezvous_origin).map(|rdv| (saved, rdv)))
+        .transpose()?;
+    let pending = enrollment_state::load(&paths.enrollment)?;
+    if registration.is_none() && pending.as_ref().is_none_or(|p| p.pair.is_none()) {
+        return Ok(None);
+    }
+    let mut state = Machine::load(&paths.machine)?;
+    machine_identity::require_saved_account(expected_account, &state.account)?;
+    let signer = signer.for_machine(state.vault_key_id.as_deref())?;
+    if let Some(pending) = &pending {
+        pending.check_origin(client)?;
+        if pending.pair.is_none() || !enrollment_state::belongs_to(pending, &state) {
+            return Err(machine::Error::EnrollmentIdentityMismatch.into());
+        }
+    }
+    if let Some((registration, rendezvous)) = registration {
+        if registration.account != state.account
+            || registration.machine_ed25519_pubkey_hex != state.public_key_hex
+            || registration.service_origin != client.url("/")?.origin().ascii_serialization()
+            || !signer.is_key(&state.public_key_hex)?
+        {
+            return Err(machine::Error::EnrollmentIdentityMismatch.into());
+        }
+        if let Some(pending) = pending {
+            if pending
+                .pair
+                .and_then(|pair| pair.registration_id)
+                .as_deref()
+                != Some(registration.write_id.as_str())
+            {
+                return Err(machine::Error::EnrollmentIdentityMismatch.into());
+            }
+            // The matching pending generation proves the registration reply is durable.
+            enrollment_state::clear_registration(registration_path, &registration)?;
+            output.resumed(false)?;
+        } else {
+            output.resumed(true)?;
+            pair_login::send_registration(
+                client,
+                &rendezvous,
+                &registration,
+                paths,
+                registration_path,
+            )
+            .await?;
+        }
+    } else {
+        output.resumed(false)?;
+    }
+    state
+        .wait_for_join(client, &signer, &paths.enrollment, output, join)
+        .await?;
+    Ok(Some(state.account))
+}
+
+async fn wait_for_approval(
+    client: &AccountClient,
+    signer: &VaultSigner,
+    path: &std::path::Path,
+    enrollment_path: &std::path::Path,
+    output: &login_output::Output,
+) -> Result<String, AppError> {
+    let mut state = Machine::load(path)?;
+    state
+        .wait_for_approval(client, signer, enrollment_path, output)
+        .await?;
+    Ok(state.account)
+}
+
+/// The committed link result, once it is known to carry a live session. The merge is
+/// recorded either way, so a reply without a usable session is refused before anything
+/// says the merge succeeded, and the person is told what happened and what to do next.
+fn link_committed(mut result: LinkResult) -> Result<LinkResult, AppError> {
+    if result.status != "committed" {
+        return Err(AppError::Usage(
+            "The account service did not confirm the merge.".into(),
+        ));
+    }
+    match result.error_code.take() {
+        None if result.account_jwt.is_some() => Ok(result),
+        // The primary account stopped being active between the two sign-ins, so the server
+        // records the merge but issues no session for it.
+        Some(code) if code == "primary_not_active" => Err(AppError::Usage(
+            "The link was recorded, but the primary account is not active, so no session was saved. Sign in to the primary account again once it is active.".into(),
+        )),
+        // The link token expired before the result was read, and the server never extends
+        // a merge authorization into a new sign-in.
+        Some(code) if code == "fresh_login_required" => Err(AppError::Usage(
+            "The link was recorded, but the link token expired before the reply arrived, so no session was saved. Run `ck account human-token --output <path>` for a fresh human sign-in; the merge is already recorded.".into(),
+        )),
+        Some(_) => Err(AppError::Usage(
+            "The link was recorded, but the account service refused to issue a session.".into(),
+        )),
+        None => Err(AppError::Usage(
+            "The link was recorded, but the reply carried no account session, so no session was saved. Run `ck account human-token --output <path>` for a fresh human sign-in; the merge is already recorded.".into(),
+        )),
+    }
+}
+
+/// Writes the token, and the sign-in context when one was asked for. The context is
+/// sealed to this exact token, so the person is told to enroll now rather than keep the
+/// pair around: they expire in five minutes.
+fn human_token(
+    signed_in: Authenticated,
+    output: PathBuf,
+    signin_context_output: Option<(PathBuf, cortexkit_account_cli::secret_file::OutputPair)>,
+) -> Result<(), AppError> {
+    let Authenticated {
+        token,
+        signin_context,
+        ..
+    } = signed_in;
+    let Some((context_output, pair)) = signin_context_output else {
+        return persist(token, Some(output));
+    };
+    let Some(context) = signin_context else {
+        return Err(AppError::MissingSigninContext);
+    };
+    pair.publish(token.as_bytes(), context.as_bytes())?;
+    println!("Account JWT written securely to {}", output.display());
+    println!(
+        "Sign-in context written securely to {}",
+        context_output.display()
+    );
+    println!(
+        "Enroll this computer now; the context stays valid for five minutes. Pass both files to `ck callosum enroll --account-file ... --signin-context-file ...`."
+    );
+    Ok(())
+}
+
+fn persist(token: Zeroizing<String>, output: Option<PathBuf>) -> Result<(), AppError> {
+    let path = output.map(Ok).unwrap_or_else(default_jwt_path)?;
+    write_secret_atomic(&path, token.as_bytes())?;
+    println!("Account JWT written securely to {}", path.display());
+    Ok(())
+}
+
+fn next_machine_signer(
+    signer: &VaultSigner,
+    output: &login_output::Output,
+) -> Result<VaultSigner, AppError> {
+    use cortexkit_account_cli::machine_signer::MachineSigner;
+    output.human_line(format_args!("The old machine key is retired. To remove its vault record yourself: ck auth remove --id {}", signer.credential_id()));
+    Ok(signer.next_machine()?)
+}
+
+fn choose_method(value: Option<LoginMethod>, label: &str) -> Result<LoginMethod, AppError> {
+    if let Some(method) = value {
+        return Ok(method);
+    }
+    println!("{label}:");
+    for (index, method) in [
+        LoginMethod::Github,
+        LoginMethod::Google,
+        LoginMethod::Email,
+        LoginMethod::Apple,
+        LoginMethod::Passkey,
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("  {}. {}", index + 1, method.as_str());
+    }
+    let selected = prompt("Select 1-5: ")?;
+    match selected.as_str() {
+        "1" => Ok(LoginMethod::Github),
+        "2" => Ok(LoginMethod::Google),
+        "3" => Ok(LoginMethod::Email),
+        "4" => Ok(LoginMethod::Apple),
+        "5" => Ok(LoginMethod::Passkey),
+        _ => Err(AppError::Usage("method selection must be 1-5".into())),
+    }
+}
+
+fn require_link_confirmation(label: &str) -> Result<(), AppError> {
+    #[cfg(feature = "test-seam")]
+    let test_terminal = std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some();
+    #[cfg(not(feature = "test-seam"))]
+    let test_terminal = false;
+    if !io::stdin().is_terminal() && !test_terminal {
+        return Err(AppError::LinkRequiresTty);
+    }
+    if prompt(label)? != "LINK" {
+        return Err(AppError::LinkNotConfirmed);
+    }
+    Ok(())
+}
+
+fn display_email(email: Option<&str>, secrets: &[&str]) -> String {
+    email
+        .map(|value| {
+            format!(
+                " ({})",
+                cortexkit_account_cli::display::label(value, 254, secrets)
+            )
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Error)]
+enum AppError {
+    #[error(transparent)]
+    LoginRefusal(#[from] login_output::Refusal),
+    #[error(transparent)]
+    Deletion(#[from] DeletionError),
+    #[error("This computer's account was not confirmed deleted. To stop using an active account here, run `ck account devices remove <this-computer-key-id>`.")]
+    ForgetRefused,
+    #[error(transparent)]
+    Machine(#[from] machine::Error),
+    #[error(transparent)]
+    Pair(#[from] pair_login::PairError),
+    #[error(transparent)]
+    PublisherKey(#[from] publisher_cli::Error),
+    #[error(transparent)]
+    Relay(#[from] cortexkit_account_cli::relay::Error),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error(transparent)]
+    Flow(#[from] FlowError),
+    #[error(transparent)]
+    Proof(#[from] ProofError),
+    #[error(transparent)]
+    SecretFile(#[from] SecretFileError),
+    #[error(transparent)]
+    Devices(#[from] cortexkit_account_cli::devices::DevicesError),
+    #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
+    MissingSigninContext,
+    #[error("account linking requires an interactive terminal")]
+    LinkRequiresTty,
+    #[error("account linking was not confirmed")]
+    LinkNotConfirmed,
+    #[error("{0}")]
+    Usage(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdout_is_not_a_valid_secret_destination() {
+        assert!(output_path("-").is_err());
+    }
+
+    #[test]
+    fn display_email_is_additive() {
+        assert_eq!(
+            display_email(Some("a@example.com"), &[]),
+            " (a@example.com)"
+        );
+        assert_eq!(display_email(None, &[]), "");
+        assert_eq!(
+            display_email(Some("secret.jwt\u{202e}@example.com"), &["secret.jwt"]),
+            " ([unavailable])"
+        );
+    }
+
+    #[test]
+    fn committed_links_without_a_session_name_the_human_token_command() {
+        for error in [None, Some("fresh_login_required")] {
+            let reply: LinkResult = serde_json::from_value(json!({
+                "status": "committed", "operation_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW", "absorbed_account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+                "primary_method": "github", "secondary_method": "email", "account_jwt": null, "error_code": error,
+            })).unwrap();
+            let message = link_committed(reply).unwrap_err().to_string();
+            assert!(
+                message.contains("ck account human-token --output <path>"),
+                "{message}"
+            );
+            assert!(message.contains("merge is already recorded"), "{message}");
+            assert!(!message.contains("ck account login"), "{message}");
+        }
+    }
+}

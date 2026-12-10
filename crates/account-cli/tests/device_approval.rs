@@ -1,0 +1,2367 @@
+//! Device approval through `ck account`: every new route against a strict stand-in
+//! built from section 14's shapes, the signed bodies checked against the frozen
+//! transcript families, and the pending login path with its approve, cancel and wait
+//! outcomes.
+// The native Windows vault fixture is built only with the opt-in test seam.
+#![cfg(any(unix, all(windows, feature = "test-seam")))]
+
+mod support;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_account_cli::machine::hex;
+use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use support::platform;
+use support::standin::*;
+
+use cortexkit_account_cli::{
+    approval::{DeleteReply, KeyResult},
+    devices::{
+        confirm_code, next_poll_seconds, pending_notice, Devices, DevicesError, Terminal,
+        ERROR_POLL_SECONDS, LOGIN_POLL_SECONDS,
+    },
+    machine::{self, Machine},
+    machine_signer::{MachineSigner, Signature},
+};
+
+/// Signs with the test machine key in process.
+struct TestSigner;
+
+impl MachineSigner for TestSigner {
+    fn public_key(&self) -> Result<String, machine::Error> {
+        Ok(public_key(SEED))
+    }
+    fn sign(&self, payload: &[u8]) -> Result<Signature, machine::Error> {
+        Ok(Signature {
+            key_id: "21fe31dfa154a261".into(),
+            public_key_hex: public_key(SEED),
+            signature_hex: hex(&ed25519_dalek::Signer::sign(&signing_key(), payload).to_bytes()),
+        })
+    }
+}
+
+/// A terminal with no person at it: answers are queued, waits are recorded rather
+/// than slept, and the clock advances by each recorded wait.
+struct Scripted {
+    answers: Mutex<Vec<String>>,
+    waited: Mutex<Vec<u64>>,
+    now: Cell<u64>,
+}
+
+impl Scripted {
+    fn new(answers: &[&str]) -> Self {
+        Self {
+            answers: Mutex::new(answers.iter().map(|a| (*a).to_owned()).collect()),
+            waited: Mutex::new(Vec::new()),
+            now: Cell::new(1_800_000_000_000),
+        }
+    }
+
+    fn waited(&self) -> Vec<u64> {
+        self.waited.lock().unwrap().clone()
+    }
+}
+
+impl Terminal for Scripted {
+    fn prompt(&self, _label: &str) -> Result<String, DevicesError> {
+        let mut answers = self.answers.lock().unwrap();
+        if answers.is_empty() {
+            return Err(DevicesError::NeedsTerminal);
+        }
+        Ok(answers.remove(0))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+
+    async fn wait(&self, seconds: u64) {
+        self.waited.lock().unwrap().push(seconds);
+        self.now.set(self.now.get() + seconds * 1000);
+    }
+
+    fn interactive(&self) -> bool {
+        true
+    }
+}
+
+/// A stand-in `ck-auth` that signs with the test machine key in a subprocess, so the
+/// commands run the same `VaultSigner` path a person's vault does. Only `sign` is
+/// answered: the vault key's public key is read from that one reply.
+#[cfg(unix)]
+fn fake_vault(root: &std::path::Path) -> PathBuf {
+    let script = root.join("ck-auth");
+    let log = root.join("signed-payloads");
+    let exe = format!("{:?}", std::env::current_exe().unwrap().to_string_lossy());
+    let content = format!(
+        r#"#!/usr/bin/env python3
+import subprocess, sys
+args = sys.argv[1:]
+assert args[0] == "sign", args
+assert args[1] == "--id" and args[3:] == ["--payload-file", "-"], args
+assert args[2] == "signing:ck-account-machine:1", args
+payload = sys.stdin.buffer.read()
+with open({log:?}, "ab") as log:
+    log.write(payload + b"\n")
+r = subprocess.run([{exe}, "--ignored", "--exact", "device_vault_signing_subprocess", "--nocapture"], input=payload, capture_output=True, check=True)
+lines = (r.stdout + r.stderr).decode().splitlines()
+print(next(l for l in lines if l.startswith("{{")))
+"#,
+    );
+    fs::write(&script, content).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+#[cfg(windows)]
+fn fake_vault(root: &std::path::Path) -> PathBuf {
+    platform::native_vault(root, json!({"mode":"device", "seed":hex(&SEED)}))
+}
+
+// Unix scripts call this libtest entry point; Windows uses the native fixture.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn device_vault_signing_subprocess() {
+    use std::io::Read;
+
+    let mut payload = Vec::new();
+    std::io::stdin().read_to_end(&mut payload).unwrap();
+    let signature = TestSigner.sign(&payload).unwrap();
+    println!(
+        "{}",
+        json!({
+            "key_id": signature.key_id,
+            "public_key_hex": signature.public_key_hex,
+            "signature_hex": signature.signature_hex,
+        })
+    );
+}
+
+fn temp_state_home() -> tempfile::TempDir {
+    let dir = platform::tempdir();
+    fs::create_dir_all(dir.path().join("cortexkit/account")).unwrap();
+    dir
+}
+
+fn machine_state() -> Machine {
+    Machine {
+        account: ACCOUNT.into(),
+        key_id: Some(KEY_ID.into()),
+        public_key_hex: COMPUTER_PUBLIC.into(),
+        label: "Vector workstation".into(),
+        vault_key_id: Some("signing:ck-account-machine:1".into()),
+        enrollment_jti: None,
+        signin_method: None,
+    }
+}
+
+fn pending_state(
+    token: &str,
+    expires: Option<u64>,
+) -> cortexkit_account_cli::enrollment_state::Pending {
+    cortexkit_account_cli::enrollment_state::Pending {
+        service_origin: None,
+        loaded: None,
+        write_id: None,
+        target_machine_key_id: None,
+        account: ACCOUNT.into(),
+        device_id: ENROLLMENT_ID.into(),
+        ed25519_pubkey_hex: public_key(SEED),
+        approval_fingerprint: fingerprint(&public_key(SEED)),
+        enrollment_token: zeroize::Zeroizing::new(token.to_owned()),
+        token_expires_at_ms: expires,
+        pair: None,
+    }
+}
+
+fn bind_pending(home: &StateHome, client: &cortexkit_account_cli::client::AccountClient) {
+    let path = home.enrollment_path();
+    let mut pending = cortexkit_account_cli::enrollment_state::load(&path)
+        .unwrap()
+        .unwrap();
+    pending.service_origin = Some(client.url("/").unwrap().origin().ascii_serialization());
+    cortexkit_account_cli::enrollment_state::save(&path, &pending).unwrap();
+}
+
+fn unhex32(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn verify(payload: Vec<u8>, signature_hex: &str, public_hex: &str) {
+    let key_bytes: [u8; 32] = unhex32(public_hex).try_into().unwrap();
+    let signature = ed25519_dalek::Signature::from_slice(&unhex32(signature_hex)).unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)
+        .unwrap()
+        .verify_strict(&payload, &signature)
+        .expect("the signature must verify over the exact transcript");
+}
+
+fn action_challenge(view: &Value, action: &str) -> Value {
+    let transcript = format!(
+        "cortexkit-machine-{action}|v1|account.cortexkit.io|{ACCOUNT}|0|{}|{ENROLLMENT_ID}|{}|{}|{}|-|-|-|machine|{KEY_ID}|3|-|{CHALLENGE_ID}|{NONCE}|1800000300000",
+        view["roster"].as_str().unwrap(),
+        view["state_version"].as_str().unwrap(),
+        view["device_id"].as_str().unwrap(),
+        view["fingerprint"].as_str().unwrap(),
+    );
+    let mut challenge = json!({
+        "challenge_id": CHALLENGE_ID,
+        "nonce": NONCE,
+        "expires_at_ms": "1800000300000",
+        "account": ACCOUNT,
+        "lifecycle_generation": "0",
+        "enrollment_id": view["enrollment_id"],
+        "enrollment_version": view["state_version"],
+        "action": action,
+        "target_roster": view["roster"],
+        "target_device_id": view["device_id"],
+        "target_approval_fingerprint": view["fingerprint"],
+        "ed25519_pubkey_hex": view["ed25519_pubkey_hex"],
+        "approver_roster": "machine",
+        "approver_device_id": KEY_ID,
+        "approver_generation": "3",
+        "actor_key_id": "-",
+        "predecessor": Value::Null,
+        "transcript": transcript
+    });
+    if let Some(x) = view.get("x25519_pubkey_hex") {
+        challenge["x25519_pubkey_hex"] = x.clone();
+    }
+    challenge
+}
+
+fn possession(purpose: &str) -> Value {
+    json!({
+        "purpose": purpose,
+        "challenge_id": CHALLENGE_ID,
+        "nonce": NONCE,
+        "expires_at_ms": "1800000300000",
+        "account": ACCOUNT,
+        "lifecycle_generation": "0",
+        "enrollment_id": ENROLLMENT_ID,
+        "enrollment_version": "1",
+        "target_approval_generation": "1",
+        "owner_generation": "2",
+        "target_roster": "machine",
+        "target_device_id": KEY_ID,
+        "target_approval_fingerprint": fingerprint(&public_key(SEED)),
+        "ed25519_pubkey_hex": public_key(SEED),
+        "transcript": format!(
+            "cortexkit-machine-{purpose}|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+            fingerprint(&public_key(SEED))
+        )
+    })
+}
+
+fn token_steps() -> Vec<support::standin::Step> {
+    vec![
+        Step::new("POST", "/v1/machine/token/challenge", token_challenge())
+        .expect(|request| {
+            exactly(request.body(), &["key_id", "aud"]);
+            assert_eq!(request.body()["aud"], "cortexkit-account");
+        }),
+        Step::new("POST", "/v1/machine/token", json!({"jwt": WORKER_JWT})).expect(|request| {
+            exactly(request.body(), &["key_id", "aud", "challenge", "sig_hex"]);
+            let expected = format!(
+                "cortexkit-device-auth|v1|account.cortexkit.io|{ACCOUNT}|{KEY_ID}|{}|cortexkit-account",
+                sealed_worker_challenge()
+            );
+            verify(
+                expected.into_bytes(),
+                request.body()["sig_hex"].as_str().unwrap(),
+                &public_key(SEED),
+            );
+        }),
+    ]
+}
+
+fn devices<'a>(
+    server: &'a StandIn,
+    client: &'a cortexkit_account_cli::client::AccountClient,
+) -> Devices<'a> {
+    Devices {
+        client,
+        base_url: &server.base,
+        no_browser: true,
+        paste: true,
+    }
+}
+
+/// Pins the state folder this command reads. The commands take their paths from the
+/// environment, as the real binary does, so one test at a time sets it.
+struct StateHome {
+    _dir: tempfile::TempDir,
+    _environment: MutexGuard<'static, ()>,
+    old_state_home: Option<OsString>,
+    old_auth_bin: Option<OsString>,
+}
+
+static STATE_ENVIRONMENT: Mutex<()> = Mutex::new(());
+
+impl StateHome {
+    fn with_machine() -> Self {
+        let home = Self::without_machine();
+        machine_state().save(&home.machine_path()).unwrap();
+        home
+    }
+
+    fn without_machine() -> Self {
+        // Drop restores both variables even after a test panics, so a previous
+        // failure must not prevent the next test from getting its own state folder.
+        let environment = STATE_ENVIRONMENT
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let old_state_home = std::env::var_os(platform::STATE_ENV);
+        let old_auth_bin = std::env::var_os("CK_AUTH_BIN");
+        let dir = temp_state_home();
+        let vault = fake_vault(dir.path());
+        std::env::set_var(platform::STATE_ENV, dir.path());
+        std::env::set_var("CK_AUTH_BIN", vault);
+        Self {
+            _dir: dir,
+            _environment: environment,
+            old_state_home,
+            old_auth_bin,
+        }
+    }
+
+    fn machine_path(&self) -> PathBuf {
+        self._dir.path().join("cortexkit/account/machine.json")
+    }
+
+    fn enrollment_path(&self) -> PathBuf {
+        self._dir.path().join("cortexkit/account/enrollment.json")
+    }
+}
+
+impl Drop for StateHome {
+    fn drop(&mut self) {
+        for (name, old) in [
+            (platform::STATE_ENV, &self.old_state_home),
+            ("CK_AUTH_BIN", &self.old_auth_bin),
+        ] {
+            match old {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
+    let home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut steps = token_steps();
+    steps.push(
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments": [view.clone()], "cursor": null}),
+        )
+        .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
+    );
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/removals",
+        json!({"removals": [], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/notices?accept=account-deletion-v1",
+        json!({"notices": [], "cursor": null}),
+    ));
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"),
+            action_challenge(&view, "approve"),
+        )
+        .expect(|request| {
+            exactly(
+                request.body(),
+                &[
+                    "action",
+                    "target_roster",
+                    "target_approval_fingerprint",
+                    "enrollment_version",
+                ],
+            );
+            assert_eq!(request.body()["action"], "approve");
+            assert_eq!(request.body()["enrollment_version"], "1");
+            assert_eq!(request.body()["target_roster"], "machine");
+        }),
+    );
+    let target_for_signature = target.clone();
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{ENROLLMENT_ID}/approve"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, &target, "active")}),
+        )
+        .expect(move |request| {
+            exactly(request.body(), &["challenge_id", "signature"]);
+            let expected = format!(
+                "cortexkit-machine-approve|v1|account.cortexkit.io|{ACCOUNT}|0|machine|{ENROLLMENT_ID}|1|{OTHER_KEY_ID}|{}|-|-|-|machine|{KEY_ID}|3|-|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                fingerprint(&target_for_signature)
+            );
+            verify(
+                expected.into_bytes(),
+                request.body()["signature"].as_str().unwrap(),
+                &public_key(SEED),
+            );
+        }),
+    );
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let terminal = Scripted::new(&[&code(&target)]);
+    let outcome = devices(&server, &client)
+        .approve(ENROLLMENT_ID, &terminal)
+        .await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(terminal.waited().is_empty());
+    server.finish();
+    let _ = home;
+}
+
+/// The retyped code is the one thing standing between a person and approving a request
+/// they did not expect, so a mismatch refuses before any challenge is requested.
+#[tokio::test]
+async fn approve_refuses_a_retyped_code_that_does_not_match() {
+    let _home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [view], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/removals",
+        json!({"removals": [], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/notices?accept=account-deletion-v1",
+        json!({"notices": [], "cursor": null}),
+    ));
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let wrong = if code(&target) == "0000-0000-0000" {
+        "1111-1111-1111"
+    } else {
+        "0000-0000-0000"
+    };
+    let terminal = Scripted::new(&[wrong]);
+    let error = devices(&server, &client)
+        .approve(ENROLLMENT_ID, &terminal)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DevicesError::CodeMismatch),
+        "a wrong code must refuse approval: {error}"
+    );
+    server.finish();
+}
+
+#[test]
+fn a_matching_code_is_accepted_in_any_group_form_only() {
+    let terminal = Scripted::new(&[
+        "5409-6318-7797",
+        "540963187797",
+        "5409 6318 7797",
+        "5409-6318-7798",
+        "yes",
+    ]);
+    for _ in 0..3 {
+        confirm_code("540963187797".into(), &terminal).unwrap();
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            confirm_code("540963187797".into(), &terminal),
+            Err(DevicesError::CodeMismatch)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn list_acks_every_notice_with_its_own_family_body() {
+    let _home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let enrollment = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let removal = machine_removal("pending");
+    let merge = merge_view("pending");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [enrollment.clone()], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/removals",
+        json!({"removals": [removal.clone()], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/notices?accept=account-deletion-v1",
+        json!({"notices": [
+            notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1"),
+            notice("device-removal-v1", removal, REMOVAL_ID, "1"),
+            notice("device-merge-v1", merge.clone(), MERGE_ID, "2")
+        ], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/merges",
+        json!({"merges": [merge], "cursor": null}),
+    ));
+    let ack = json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"});
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/notices/{NOTICE_ID}/ack"),
+            ack.clone(),
+        )
+        .expect(|request| {
+            // The machine inbox ack has exactly these four members in the frozen
+            // device-approval design's public-route inventory,
+            // unlike the separate WebSocket control-frame acknowledgements.
+            exactly(
+                request.body(),
+                &["server_seq", "kind", "operation_id", "state_version"],
+            );
+            assert_eq!(request.body()["operation_id"], ENROLLMENT_ID);
+            assert_eq!(request.body()["state_version"], "1");
+            assert_eq!(request.body()["server_seq"], "7");
+            assert_eq!(request.body()["kind"], "device-approval-v1");
+        }),
+    );
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/notices/{NOTICE_ID}/ack"),
+            ack.clone(),
+        )
+        .expect(|request| {
+            exactly(
+                request.body(),
+                &["server_seq", "kind", "operation_id", "state_version"],
+            );
+            assert_eq!(request.body()["operation_id"], REMOVAL_ID);
+            assert_eq!(request.body()["state_version"], "1");
+            assert_eq!(request.body()["server_seq"], "7");
+            assert_eq!(request.body()["kind"], "device-removal-v1");
+        }),
+    );
+    steps.push(
+        Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), ack).expect(|request| {
+            exactly(
+                request.body(),
+                &["server_seq", "kind", "operation_id", "state_version"],
+            );
+            assert_eq!(request.body()["operation_id"], MERGE_ID);
+            assert_eq!(request.body()["state_version"], "2");
+            assert_eq!(request.body()["server_seq"], "7");
+            assert_eq!(request.body()["kind"], "device-merge-v1");
+        }),
+    );
+    let server = StandIn::new(steps);
+    let client = server.client();
+    devices(&server, &client)
+        .list(&Scripted::new(&[]))
+        .await
+        .unwrap();
+    server.finish();
+}
+
+#[test]
+fn devices_list_shows_held_links_even_when_the_notice_inbox_is_empty() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments": [], "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/removals",
+            json!({"removals": [], "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices": [], "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges": [merge_view("pending")], "cursor": null}),
+        )
+        .expect(|request| {
+            assert_eq!(request.bearer(), Some(WORKER_JWT));
+            assert!(request.raw_body.is_empty());
+            assert!(request.query.is_none());
+        }),
+    ]);
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &server.base,
+            "--no-browser",
+            "devices",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Held account merge:"), "{text}");
+    assert!(text.contains(MERGE_ID), "{text}");
+    assert!(text.contains(ACCOUNT), "{text}");
+    assert!(text.contains("01GRZ3NDEKTSV4RRFFQ69G5FAV"), "{text}");
+    assert!(text.contains("State: pending"), "{text}");
+    assert!(text.contains("No notices."), "{text}");
+    server.finish();
+}
+
+/// The notice cursor is a resume position that the server returns with every page,
+/// including the empty one after the last notice. Reading stops at that empty page;
+/// following the cursor until it disappears would repeat the request without end.
+#[test]
+fn devices_list_stops_reading_notices_at_the_first_empty_page() {
+    let _home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let enrollment = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut steps = token_steps();
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments": [], "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/removals",
+            json!({"removals": [], "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices": [notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor": "seq-7"}),
+        )
+        .expect(|request| assert_eq!(request.query.as_deref(), Some("accept=account-deletion-v1"))),
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1&cursor=seq-7",
+            json!({"notices": [], "cursor": "seq-7"}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges": [], "cursor": null}),
+        ),
+        Step::new(
+            "POST",
+            format!("/v1/machine/notices/{NOTICE_ID}/ack"),
+            json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"}),
+        ),
+    ]);
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &server.base,
+            "--no-browser",
+            "devices",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.finish();
+}
+
+fn reject_notice_opt_in() -> Step {
+    Step::new(
+        "GET",
+        "/v1/machine/notices?accept=account-deletion-v1",
+        Value::Null,
+    )
+    .refusal(400, "invalid_request")
+}
+
+#[test]
+fn devices_list_falls_back_to_legacy_notice_pages_once() {
+    let _home = StateHome::with_machine();
+    let enrollment = machine_enrollment(ENROLLMENT_ID, &public_key([9; 32]), "pending");
+    let mut steps = token_steps();
+    steps.extend([
+        Step::new("GET", "/v1/machine/approvals", json!({"enrollments":[], "cursor":null})),
+        Step::new("GET", "/v1/machine/removals", json!({"removals":[], "cursor":null})),
+        reject_notice_opt_in(),
+        Step::new("GET", "/v1/machine/notices", json!({
+            "notices":[notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor":"seq-7"
+        })).expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
+        Step::new("GET", "/v1/machine/notices?cursor=seq-7", json!({"notices":[], "cursor":"seq-7"})),
+        Step::new("GET", "/v1/machine/merges", json!({"merges":[], "cursor":null})),
+        Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), json!({
+            "acknowledged":true, "notice_id":NOTICE_ID, "server_seq":"7"
+        })).expect(|request| assert_eq!(request.body(), &json!({
+            "server_seq":"7", "kind":"device-approval-v1", "operation_id":ENROLLMENT_ID, "state_version":"1"
+        }))),
+    ]);
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!("Device request {ENROLLMENT_ID}")),
+        "{text}"
+    );
+    assert_eq!(server.requests().len(), 9);
+    server.finish();
+}
+
+#[tokio::test]
+async fn held_link_list_is_closed_requires_null_cursor_and_decimal_strings() {
+    use cortexkit_account_cli::approval::Principal;
+
+    let valid = json!({"merges": [merge_view("pending"), merge_view("closing")], "cursor": null});
+    let mut malformed = Vec::new();
+    for field in [
+        "primary_lifecycle_generation",
+        "secondary_lifecycle_generation",
+        "state_version",
+        "created_at_ms",
+        "execute_after_ms",
+    ] {
+        let mut reply = valid.clone();
+        reply["merges"][0][field] = json!(1);
+        malformed.push(reply);
+    }
+    for cursor in [json!("next-page"), json!(0), json!({})] {
+        let mut reply = valid.clone();
+        reply["cursor"] = cursor;
+        malformed.push(reply);
+    }
+    for field in ["cursor", "merges"] {
+        let mut reply = valid.clone();
+        reply.as_object_mut().unwrap().remove(field);
+        malformed.push(reply);
+    }
+    for field in ["merge_id", "automatic_hold"] {
+        let mut reply = valid.clone();
+        reply["merges"][0].as_object_mut().unwrap().remove(field);
+        malformed.push(reply);
+    }
+    let mut extra_top = valid.clone();
+    extra_top["extra"] = json!(true);
+    malformed.push(extra_top);
+    let mut extra_view = valid.clone();
+    extra_view["merges"][0]["extra"] = json!(true);
+    malformed.push(extra_view);
+    let mut foreign_account = valid.clone();
+    foreign_account["merges"][0]["primary_account"] = json!(OTHER_KEY_ID);
+    malformed.push(foreign_account);
+    let mut terminal = valid.clone();
+    terminal["merges"][0]["state"] = json!("cancelled");
+    malformed.push(terminal);
+
+    for (reply, accepted) in [(json!({"merges": [], "cursor": null}), true), (valid, true)]
+        .into_iter()
+        .chain(malformed.into_iter().map(|reply| (reply, false)))
+    {
+        let expected = reply.clone();
+        let mut steps = token_steps();
+        steps.push(
+            Step::new("GET", "/v1/machine/merges", reply).expect(|request| {
+                assert_eq!(request.bearer(), Some(WORKER_JWT));
+                assert!(request.raw_body.is_empty());
+                assert!(request.query.is_none());
+            }),
+        );
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let principal = Principal::new(&client, machine_state(), &TestSigner)
+            .await
+            .unwrap();
+        let result = principal.merges(&client).await;
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "reply: {expected}; result: {result:?}"
+        );
+        if let Ok(merges) = result {
+            assert_eq!(merges.len(), expected["merges"].as_array().unwrap().len());
+        }
+        server.finish();
+    }
+}
+
+/// The held-link list is pinned to recorded replies from the account service's merge routes,
+/// not to hand-written ones, so a field the server adds or retypes fails here first.
+#[tokio::test]
+async fn held_link_list_decodes_recorded_merge_replies() {
+    use cortexkit_account_cli::approval::Principal;
+    use sha2::{Digest, Sha256};
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/device-approval-server/merge-list-replies.json");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(
+        hex(&Sha256::digest(&bytes)),
+        "120b91e7a156c88109d8d056c855626d6b0dc549487b5394b9418ffc345392d1",
+        "the vendored file must stay byte-identical to the recorded service replies"
+    );
+    let cases: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    let mut seen = Vec::new();
+    for case in cases
+        .iter()
+        .filter(|case| case["route"] == "/v1/machine/merges")
+    {
+        assert_eq!(case["status"], 200);
+        let reply: Value = serde_json::from_str(case["reply_bytes"].as_str().unwrap()).unwrap();
+        let mut steps = token_steps();
+        steps.push(Step::new("GET", "/v1/machine/merges", reply.clone()));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let principal = Principal::new(&client, machine_state(), &TestSigner)
+            .await
+            .unwrap();
+        let merges = principal
+            .merges(&client)
+            .await
+            .unwrap_or_else(|error| panic!("case {}: {error:?}", case["case"]));
+        assert_eq!(merges.len(), reply["merges"].as_array().unwrap().len());
+        server.finish();
+        seen.push(case["case"].as_str().unwrap().to_owned());
+    }
+    seen.sort();
+    assert_eq!(seen, ["empty", "non-enforced", "two-item"]);
+}
+
+/// Receipt is not approval: an ack for a notice whose view names another operation is
+/// refused, and the page is not acknowledged at all.
+#[tokio::test]
+async fn a_notice_whose_view_names_another_operation_is_never_acknowledged() {
+    let _home = StateHome::with_machine();
+    let enrollment = machine_enrollment(ENROLLMENT_ID, &public_key([9; 32]), "pending");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/removals",
+        json!({"removals": [], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/notices?accept=account-deletion-v1",
+        json!({"notices": [notice("device-approval-v1", enrollment, REMOVAL_ID, "1")], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/merges",
+        json!({"merges": [], "cursor": null}),
+    ));
+    // No ack step: the stand-in answers 599 to any request past its steps.
+    let server = StandIn::new(steps);
+    let client = server.client();
+    devices(&server, &client)
+        .list(&Scripted::new(&[]))
+        .await
+        .unwrap();
+    server.finish();
+}
+
+/// Both worker-token and relay-permit steps answer a pending key with 403
+/// `device_pending`; the CLI must say the computer is waiting, with its code.
+#[tokio::test]
+async fn device_pending_on_the_exchange_shows_the_waiting_computer_not_an_auth_failure() {
+    let home = StateHome::with_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/token/challenge",
+        message_refusal("device_pending"),
+    )
+    .status(403)]);
+    let client = server.client();
+    let error = devices(&server, &client)
+        .list(&Scripted::new(&[]))
+        .await
+        .unwrap_err();
+    let text = pending_notice(&error).expect("a pending refusal has its own sentence");
+    assert!(text.contains("waiting for approval"), "{text}");
+    assert!(text.contains(&code(&public_key(SEED))), "{text}");
+    assert!(
+        !text.contains("auth"),
+        "a pending key is not an authentication failure: {text}"
+    );
+    server.finish();
+}
+
+#[tokio::test]
+async fn device_pending_on_either_permit_step_is_reported_as_pending() {
+    let _home = StateHome::with_machine();
+    for path in [
+        "/v1/machine/relay-credential/challenge",
+        "/v1/machine/relay-credential/authorize",
+    ] {
+        let mut steps = token_steps();
+        if path.ends_with("/authorize") {
+            steps.push(Step::new(
+                "POST",
+                "/v1/machine/relay-credential/challenge",
+                relay_challenge("01HRZ3NDEKTSV4RRFFQ69G5FAV"),
+            ));
+        }
+        steps.push(Step::new("POST", path, message_refusal("device_pending")).status(403)
+            .expect(move |request| {
+                assert_eq!(request.bearer(), Some(WORKER_JWT));
+                assert_eq!(request.body()["key_id"], KEY_ID);
+                assert_eq!(request.body()["source"], "github");
+                assert_eq!(request.body()["request_id"], "01HRZ3NDEKTSV4RRFFQ69G5FAV");
+                if path.ends_with("/authorize") {
+                    exactly(request.body(), &["key_id", "source", "request_id", "challenge", "sig_hex"]);
+                    let expected = format!("cortexkit-relay-credential-mint|v1|account.cortexkit.io|{ACCOUNT}|{KEY_ID}|github|01HRZ3NDEKTSV4RRFFQ69G5FAV|{}", request.body()["challenge"].as_str().unwrap());
+                    verify(expected.into_bytes(), request.body()["sig_hex"].as_str().unwrap(), COMPUTER_PUBLIC);
+                } else {
+                    exactly(request.body(), &["key_id", "source", "request_id"]);
+                }
+            }));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let error = machine_state()
+            .permit(&client, &TestSigner, "01HRZ3NDEKTSV4RRFFQ69G5FAV")
+            .await
+            .expect_err("a pending key cannot mint a permit");
+        let machine::Error::Client(client_error) = &error else {
+            panic!("expected the server's own refusal, got {error}");
+        };
+        let cortexkit_account_cli::client::ClientError::Api { status, code } = client_error else {
+            panic!("expected the server's own refusal, got {error}");
+        };
+        assert_eq!(status.as_u16(), 403);
+        assert_eq!(code, "device_pending");
+        let mapped = cortexkit_account_cli::devices::pending_notice(&DevicesError::Approval(
+            cortexkit_account_cli::approval::ApprovalError::Client(
+                cortexkit_account_cli::client::ClientError::Api {
+                    status: *status,
+                    code: code.clone(),
+                },
+            ),
+        ))
+        .expect("the permit refusal maps to the waiting sentence");
+        assert!(mapped.contains("waiting for approval"), "{mapped}");
+        assert!(
+            mapped.contains(&support::standin::code(COMPUTER_PUBLIC)),
+            "{mapped}"
+        );
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn the_protected_delete_uses_the_fresh_human_bearer_and_its_step_up_only() {
+    let server = StandIn::new(vec![Step::new(
+        "DELETE",
+        format!("/v1/machine/keys/{OTHER_KEY_ID}"),
+        json!({"status": "pending", "removal": machine_removal("pending")}),
+    )
+    .expect(|request| {
+        assert_eq!(request.bearer(), Some("human.account.jwt"));
+        assert_eq!(request.header("ck-step-up"), Some("step-up.attestation"));
+        assert!(request.raw_body.is_empty(), "DELETE carries no body");
+        assert_ne!(request.bearer(), Some(WORKER_JWT));
+    })]);
+    let reply = server
+        .client()
+        .machine_raw(
+            reqwest::Method::DELETE,
+            &format!("/v1/machine/keys/{OTHER_KEY_ID}"),
+            None,
+            Some("human.account.jwt"),
+            Some("step-up.attestation"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        DeleteReply::decode(&reply.body).unwrap(),
+        DeleteReply::Pending(_)
+    ));
+    server.finish();
+}
+
+#[tokio::test]
+async fn a_delete_refused_as_device_approval_required_is_never_retried_with_the_machine_credential()
+{
+    let server = StandIn::new(vec![Step::new(
+        "DELETE",
+        format!("/v1/machine/keys/{OTHER_KEY_ID}"),
+        message_refusal("device_approval_required"),
+    )
+    .status(403)]);
+    let reply = server
+        .client()
+        .machine_raw(
+            reqwest::Method::DELETE,
+            &format!("/v1/machine/keys/{OTHER_KEY_ID}"),
+            None,
+            Some("human.account.jwt"),
+            Some("step-up.attestation"),
+        )
+        .await
+        .unwrap();
+    let (status, code, _) = reply.refusal().expect("a refusal");
+    assert_eq!(status.as_u16(), 403);
+    assert_eq!(code, "device_approval_required");
+    server.finish();
+}
+
+fn protected_removal_server(reply: Value, status: u16) -> StandIn {
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+
+    let ceremony = Arc::new(Mutex::new(json!({})));
+    let started = Arc::clone(&ceremony);
+    let challenged = Arc::clone(&ceremony);
+    let completed = Arc::clone(&ceremony);
+    let mut claims = machine::jwt_claims(
+        support::vectors()["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "machine_revoke_other:attestation")
+            .unwrap()["compact"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    claims["account"] = json!(ACCOUNT);
+    claims["target"] = json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID});
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"test-key-1","typ":"ck-step-up+jwt"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let attestation = format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(support::key().sign(signing_input.as_bytes()).to_bytes())
+    );
+    let issued = attestation.clone();
+
+    StandIn::new(vec![
+        Step::new("POST", "/v1/login/start", json!({
+            "login_handle": "fresh-removal-login", "user_code": "ABCD-EFGH",
+            "verification_uri": "https://github.com/login/device", "interval": 1, "expires_in": 60,
+        })).expect(|request| {
+            assert_eq!(request.body(), &json!({"method": "github"}));
+            assert_eq!(request.bearer(), None);
+        }),
+        Step::new("POST", "/v1/login/poll", json!({"status": "complete", "account_jwt": "fresh.human.jwt"}))
+            .expect(|request| {
+                assert_eq!(request.body(), &json!({"login_handle": "fresh-removal-login"}));
+                assert_eq!(request.bearer(), None);
+            }),
+        Step::new("POST", "/v1/machine/step-up/start", Value::Null).reply_with(move |request| {
+            exactly(request.body(), &["method", "ed25519_pubkey_hex", "operation", "target", "mutation_body", "handoff_mode"]);
+            assert_eq!(request.bearer(), Some("fresh.human.jwt"));
+            assert_eq!(request.body()["method"], "github");
+            assert_eq!(request.body()["operation"], "machine_revoke_other");
+            assert_eq!(request.body()["target"], json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID}));
+            assert_eq!(request.body()["mutation_body"], json!({}));
+            assert_eq!(request.body()["handoff_mode"], "paste");
+            let public = request.body()["ed25519_pubkey_hex"].as_str().unwrap();
+            assert_ne!(public, COMPUTER_PUBLIC, "step-up uses an ephemeral key, not the vault key");
+            started.lock().unwrap()["public"] = json!(public);
+            json!({
+                "flow_id": CHALLENGE_ID, "open_token": NONCE,
+                "approval_url": format!("http://{}/v1/machine/enroll?flow_id={CHALLENGE_ID}&open_token={NONCE}", request.header("host").unwrap()),
+                "comparison_phrase": "1234-abcd-5678", "paste_user_code": "ABCD-EFGH",
+                "expires_at_ms": machine::now_ms() + 300_000,
+            })
+        }),
+        Step::new("POST", "/v1/machine/complete/challenge", Value::Null).reply_with(move |request| {
+            assert_eq!(request.body(), &json!({"flow_id": CHALLENGE_ID, "completion_code": NONCE}));
+            assert_eq!(request.bearer(), None);
+            let mut ceremony = challenged.lock().unwrap();
+            let public = ceremony["public"].as_str().unwrap();
+            let payload = json!({
+                "v": 1, "kid": "test", "purpose": "machine_complete", "account": ACCOUNT,
+                "key_fingerprint": hex(&Sha256::digest(unhex32(public))), "nonce": NONCE,
+                "issued_at_ms": 1800000000000u64, "expires_at_ms": 1800000300000u64,
+                "flow_id": CHALLENGE_ID, "completion_code_hash": hex(&Sha256::digest([0; 32])),
+                "signed_in_as": {"email": null, "github_login": "Vector-Owner", "method": "github"},
+            });
+            let sealed = format!("{}.{NONCE}", URL_SAFE_NO_PAD.encode(payload.to_string()));
+            ceremony["challenge"] = json!(sealed);
+            json!({"challenge": sealed, "expires_at_ms": 1800000300000u64})
+        }),
+        Step::new("POST", "/v1/machine/complete", json!({"jwt": "stepup.human.jwt", "attestation": issued}))
+            .expect(move |request| {
+                exactly(request.body(), &["flow_id", "completion_code", "challenge", "sig_hex"]);
+                assert_eq!(request.bearer(), None);
+                assert_eq!(request.body()["flow_id"], CHALLENGE_ID);
+                assert_eq!(request.body()["completion_code"], NONCE);
+                let ceremony = completed.lock().unwrap();
+                assert_eq!(request.body()["challenge"], ceremony["challenge"]);
+                let public = ceremony["public"].as_str().unwrap();
+                let transcript = format!("cortexkit-machine-complete|v1|account.cortexkit.io|{ACCOUNT}|{CHALLENGE_ID}|{}|{}|{}",
+                    hex(&Sha256::digest(unhex32(public))), hex(&Sha256::digest([0; 32])), ceremony["challenge"].as_str().unwrap());
+                verify(transcript.into_bytes(), request.body()["sig_hex"].as_str().unwrap(), public);
+            }),
+        Step::new("DELETE", format!("/v1/machine/keys/{OTHER_KEY_ID}"), reply).status(status)
+            .expect(move |request| {
+                assert_eq!(request.bearer(), Some("fresh.human.jwt"));
+                assert_ne!(request.bearer(), Some(WORKER_JWT));
+                assert_ne!(request.bearer(), Some("stepup.human.jwt"));
+                assert_eq!(request.header("ck-step-up"), Some(attestation.as_str()));
+                assert!(request.raw_body.is_empty());
+            }),
+    ])
+}
+
+fn run_protected_removal(server: &StandIn) -> std::process::Output {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &server.base,
+            "--no-browser",
+            "--paste",
+            "devices",
+            "remove",
+            OTHER_KEY_ID,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{NONCE}\n").as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
+    let _home = StateHome::with_machine();
+    let server = protected_removal_server(
+        json!({"status": "pending", "removal": machine_removal("pending")}),
+        200,
+    );
+    let output = run_protected_removal(&server);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("The removal is pending. It has not happened yet."),
+        "{text}"
+    );
+    assert!(!text.contains("fresh.human.jwt"));
+    assert!(!text.contains("stepup.human.jwt"));
+    assert_eq!(server.requests().len(), 6);
+    server.finish();
+}
+
+#[test]
+fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
+    let _home = StateHome::with_machine();
+    let server = protected_removal_server(message_refusal("device_approval_required"), 403);
+    let output = run_protected_removal(&server);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("device_approval_required"));
+    assert_eq!(
+        server.requests().len(),
+        6,
+        "a refusal must not retry with any other credential"
+    );
+    server.finish();
+}
+
+#[tokio::test]
+async fn the_keys_union_decodes_all_three_shapes_and_refuses_a_number_or_extra_member() {
+    let pending = machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "pending");
+    let chained = json!({
+        "status": "pending",
+        "enrollment": pending,
+        "enrollment_token": "opaque",
+        "retry_after_s": 60
+    });
+    assert!(matches!(
+        KeyResult::decode(chained.clone()).unwrap(),
+        KeyResult::Pending(_)
+    ));
+    let active = json!({
+        "status": "active",
+        "enrollment_id": ENROLLMENT_ID,
+        "key_id": KEY_ID,
+        "created_at_ms": 1800000000000u64
+    });
+    assert!(matches!(
+        KeyResult::decode(active.clone()).unwrap(),
+        KeyResult::Active(_)
+    ));
+    let cancelled = json!({
+        "status": "cancelled",
+        "enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "cancelled")
+    });
+    assert!(matches!(
+        KeyResult::decode(cancelled).unwrap(),
+        KeyResult::Cancelled(_)
+    ));
+    // A JSON number where section 14 wants a decimal string is refused.
+    let mut numeric = chained;
+    numeric["enrollment"]["created_at_ms"] = json!(1800000000000u64);
+    assert!(KeyResult::decode(numeric).is_err());
+    // A JSON number for retry_after_s is refused too: only a small integer is allowed.
+    let mut bad_retry = json!({
+        "status": "pending",
+        "enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "pending"),
+        "enrollment_token": "opaque",
+        "retry_after_s": "60"
+    });
+    bad_retry["retry_after_s"] = json!("60");
+    assert!(KeyResult::decode(bad_retry).is_err());
+    // An unknown member is never accepted.
+    let mut extra = active;
+    extra["device_token"] = json!("nope");
+    assert!(KeyResult::decode(extra).is_err());
+}
+
+/// An account that does not enforce device approval commits the key and answers with no
+/// `status` and no `enrollment_id`. That reply is an active result, not a malformed one,
+/// and nothing may be made up to fill the missing enrollment.
+#[test]
+fn an_account_without_device_approval_answers_an_active_key_without_a_status() {
+    let result = KeyResult::decode(json!({"key_id": KEY_ID, "created_at_ms": 1805000000000u64}))
+        .expect("the status-less reply is an active key");
+    match result {
+        KeyResult::Active(active) => {
+            assert_eq!(active.key_id, KEY_ID);
+            assert_eq!(active.enrollment_id, None);
+            assert_eq!(active.created_at_ms, 1805000000000);
+        }
+        other => panic!("expected an active key, got {other:?}"),
+    }
+    // The closed shape still holds: a member outside it, a bad key id and a timestamp
+    // that is not a JSON number are all refused.
+    assert!(
+        KeyResult::decode(json!({ "key_id": KEY_ID, "created_at_ms": 1, "status": null })).is_err()
+    );
+    assert!(KeyResult::decode(json!({ "key_id": "not-a-ulid", "created_at_ms": 1 })).is_err());
+    assert!(KeyResult::decode(json!({ "key_id": KEY_ID, "created_at_ms": "1" })).is_err());
+    assert!(
+        KeyResult::decode(json!({ "key_id": KEY_ID, "created_at_ms": 1, "pending": true }))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn pending_login_collects_on_approval_and_deletes_the_token() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("enroll.token.value", None),
+    )
+    .unwrap();
+    let mut state = Machine {
+        account: ACCOUNT.into(),
+        key_id: None,
+        public_key_hex: COMPUTER_PUBLIC.into(),
+        label: "Vector workstation".into(),
+        vault_key_id: Some("signing:ck-account-machine:1".into()),
+        enrollment_jti: None,
+        signin_method: None,
+    };
+    state.save(&home.machine_path()).unwrap();
+    let server = StandIn::new(vec![
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "active"), "retry_after_s": 60}),
+        )
+        .expect(|request| assert_eq!(request.bearer(), Some("enroll.token.value"))),
+        Step::new(
+            "POST",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"),
+            possession("collect"),
+        )
+        .expect(|request| {
+            exactly(request.body(), &["purpose"]);
+            assert_eq!(request.body()["purpose"], "collect");
+        }),
+        Step::new(
+            "POST",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}/collect"),
+            json!({"status": "active", "enrollment_id": ENROLLMENT_ID, "key_id": KEY_ID, "created_at_ms": 1800000000000u64}),
+        )
+        .expect(|request| {
+            exactly(request.body(), &["challenge_id", "sig_hex"]);
+            let expected = format!(
+                "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                fingerprint(&public_key(SEED))
+            );
+            verify(
+                expected.into_bytes(),
+                request.body()["sig_hex"].as_str().unwrap(),
+                &public_key(SEED),
+            );
+        }),
+    ]);
+    bind_pending(&home, &server.client());
+    state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &Scripted::new(&[]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.key_id.as_deref(), Some(KEY_ID));
+    assert!(
+        !home.enrollment_path().exists(),
+        "the enrollment token is deleted on collect"
+    );
+    let saved = fs::read_to_string(home.machine_path()).unwrap();
+    assert!(!saved.contains("enroll.token.value"));
+    server.finish();
+}
+
+#[tokio::test]
+async fn deleted_account_stops_enrollment_reads_and_collect() {
+    use cortexkit_account_cli::deletion::TerminalRefusal;
+    for collect in [false, true] {
+        let home = StateHome::without_machine();
+        cortexkit_account_cli::enrollment_state::save(
+            &home.enrollment_path(),
+            &pending_state("enroll.token.value", None),
+        )
+        .unwrap();
+        let mut state = Machine {
+            account: ACCOUNT.into(),
+            key_id: None,
+            public_key_hex: COMPUTER_PUBLIC.into(),
+            label: "Vector workstation".into(),
+            vault_key_id: Some("signing:ck-account-machine:1".into()),
+            enrollment_jti: None,
+            signin_method: None,
+        };
+        state.save(&home.machine_path()).unwrap();
+        let status = Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({
+                "enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "active"), "retry_after_s":60,
+            }),
+        );
+        let steps = if collect {
+            vec![
+                status,
+                Step::new(
+                    "POST",
+                    format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"),
+                    possession("collect"),
+                ),
+                Step::new(
+                    "POST",
+                    format!("/v1/machine/enrollments/{ENROLLMENT_ID}/collect"),
+                    Value::Null,
+                )
+                .refusal(403, "account_deleted"),
+            ]
+        } else {
+            vec![status.refusal(403, "account_deleted")]
+        };
+        let server = StandIn::new(steps);
+        bind_pending(&home, &server.client());
+        let error = state
+            .wait_for_approval(
+                &server.client(),
+                &TestSigner,
+                &home.enrollment_path(),
+                &Scripted::new(&[]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            TerminalRefusal::from_error(&error),
+            Some(TerminalRefusal::Deleted)
+        );
+        assert_eq!(server.requests().len(), if collect { 3 } else { 1 });
+        assert!(home.enrollment_path().exists());
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn pending_login_collects_when_the_48_hour_wait_passes() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("wait.token", None),
+    )
+    .unwrap();
+    let mut state = machine_state();
+    state.key_id = None;
+    state.save(&home.machine_path()).unwrap();
+    let terminal = Scripted::new(&[]);
+    let deadline = terminal.now_ms() + 60_000;
+    let mut pending = machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "pending");
+    pending["activate_after_ms"] = json!(deadline.to_string());
+    pending["created_at_ms"] = json!((deadline - 48 * 60 * 60 * 1000).to_string());
+    let mut active = pending.clone();
+    active["state"] = json!("active");
+    active["installation_acknowledged"] = json!(true);
+    active["access_ready"] = json!(true);
+    let server = StandIn::new(vec![
+        Step::new("GET", format!("/v1/machine/enrollments/{ENROLLMENT_ID}"), json!({"enrollment": pending, "retry_after_s": 60})),
+        Step::new("GET", format!("/v1/machine/enrollments/{ENROLLMENT_ID}"), json!({"enrollment": active, "retry_after_s": 60})),
+        Step::new("POST", format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"), possession("collect"))
+            .expect(|request| {
+                assert_eq!(request.body(), &json!({"purpose": "collect"}));
+                assert_eq!(request.bearer(), Some("wait.token"));
+            }),
+        Step::new("POST", format!("/v1/machine/enrollments/{ENROLLMENT_ID}/collect"), json!({
+            "status": "active", "enrollment_id": ENROLLMENT_ID, "key_id": KEY_ID, "created_at_ms": 1800000000000u64,
+        })).expect(|request| {
+            exactly(request.body(), &["challenge_id", "sig_hex"]);
+            assert_eq!(request.bearer(), Some("wait.token"));
+            let expected = format!("cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000", fingerprint(COMPUTER_PUBLIC));
+            verify(expected.into_bytes(), request.body()["sig_hex"].as_str().unwrap(), COMPUTER_PUBLIC);
+        }),
+    ]);
+    bind_pending(&home, &server.client());
+    state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &terminal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.waited().len(), 1);
+    assert!((60..=72).contains(&terminal.waited()[0]));
+    assert!(terminal.now_ms() >= deadline);
+    assert_eq!(state.key_id.as_deref(), Some(KEY_ID));
+    assert!(!home.enrollment_path().exists());
+    server.finish();
+}
+
+#[tokio::test]
+async fn pending_login_reports_a_cancelled_request_as_final() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = Machine {
+        account: ACCOUNT.into(),
+        key_id: None,
+        public_key_hex: COMPUTER_PUBLIC.into(),
+        label: "Vector workstation".into(),
+        vault_key_id: Some("signing:ck-account-machine:1".into()),
+        enrollment_jti: Some(ENROLLMENT_ID.into()),
+        signin_method: None,
+    };
+    state.save(&home.machine_path()).unwrap();
+    let server = StandIn::new(vec![Step::new(
+        "GET",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+        json!({"enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "cancelled"), "retry_after_s": 60}),
+    )]);
+    bind_pending(&home, &server.client());
+    let error = state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &Scripted::new(&[]),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, machine::Error::EnrollmentCancelled),
+        "{error}"
+    );
+    assert!(error.to_string().contains("final"), "{error}");
+    assert!(!home.enrollment_path().exists());
+    assert!(Machine::load(&home.machine_path())
+        .unwrap()
+        .enrollment_jti
+        .is_none());
+    server.finish();
+}
+
+#[tokio::test]
+async fn pending_bearers_are_not_sent_to_another_or_unknown_origin() {
+    use cortexkit_account_cli::approval::{ApprovalError, Enrollment};
+    let server = StandIn::new(vec![]);
+    for origin in [None, Some("https://account.cortexkit.io".to_owned())] {
+        let home = StateHome::without_machine();
+        let mut state = pending_state("issuer-bound-token", None);
+        state.service_origin = origin;
+        let mut enrollment = Enrollment::from_stored(state, home.enrollment_path());
+        assert!(matches!(
+            enrollment.status(&server.client()).await,
+            Err(ApprovalError::Machine(machine::Error::Invalid))
+        ));
+        assert!(matches!(
+            enrollment.refresh(&server.client(), &TestSigner).await,
+            Err(ApprovalError::Machine(machine::Error::Invalid))
+        ));
+        assert!(matches!(
+            enrollment.collect(&server.client(), &TestSigner).await,
+            Err(ApprovalError::Machine(machine::Error::Invalid))
+        ));
+    }
+    server.finish();
+}
+
+#[tokio::test]
+async fn an_old_active_session_does_not_clear_a_successors_pending_record() {
+    let home = StateHome::with_machine();
+    let mut successor = pending_state("successor", None);
+    successor.ed25519_pubkey_hex = public_key([9; 32]);
+    successor.approval_fingerprint = fingerprint(&successor.ed25519_pubkey_hex);
+    cortexkit_account_cli::enrollment_state::save(&home.enrollment_path(), &successor).unwrap();
+    let mut session = cortexkit_account_cli::devices::Session::load().unwrap();
+    let server = StandIn::new(vec![]);
+    session
+        .reconcile(&server.client(), &Scripted::new(&[]))
+        .await
+        .unwrap();
+    let saved = cortexkit_account_cli::enrollment_state::load(&home.enrollment_path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.ed25519_pubkey_hex, successor.ed25519_pubkey_hex);
+    server.finish();
+}
+
+/// A pending status keeps waiting, and a token near expiry is refreshed first with the
+/// target key's own proof.
+#[tokio::test]
+async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("old.token", Some(1_800_000_000_001)),
+    )
+    .unwrap();
+    let mut state = Machine {
+        account: ACCOUNT.into(),
+        key_id: None,
+        public_key_hex: COMPUTER_PUBLIC.into(),
+        label: "Vector workstation".into(),
+        vault_key_id: Some("signing:ck-account-machine:1".into()),
+        enrollment_jti: None,
+        signin_method: None,
+    };
+    state.save(&home.machine_path()).unwrap();
+    let server = StandIn::new(vec![
+        Step::new(
+            "POST",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"),
+            possession("refresh"),
+        )
+        .expect(|request| {
+            assert_eq!(request.body()["purpose"], "refresh");
+            assert_eq!(request.bearer(), Some("old.token"));
+        }),
+        Step::new(
+            "POST",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}/refresh"),
+            json!({"enrollment_token": "fresh.token", "expires_at_ms": "1900000000000"}),
+        )
+        .expect(|request| {
+            exactly(request.body(), &["challenge_id", "sig_hex"]);
+            let expected = format!(
+                "cortexkit-machine-refresh|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                fingerprint(&public_key(SEED))
+            );
+            verify(
+                expected.into_bytes(),
+                request.body()["sig_hex"].as_str().unwrap(),
+                &public_key(SEED),
+            );
+        }),
+        // The refreshed token is used for the status read that follows.
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "cancelled"), "retry_after_s": 60}),
+        )
+        .expect(|request| assert_eq!(request.bearer(), Some("fresh.token"))),
+    ]);
+    bind_pending(&home, &server.client());
+    let error = state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &Scripted::new(&[]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    server.finish();
+}
+
+#[tokio::test]
+async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = Machine {
+        account: ACCOUNT.into(),
+        key_id: None,
+        public_key_hex: COMPUTER_PUBLIC.into(),
+        label: "Vector workstation".into(),
+        vault_key_id: Some("signing:ck-account-machine:1".into()),
+        enrollment_jti: None,
+        signin_method: None,
+    };
+    state.save(&home.machine_path()).unwrap();
+    // The stand-in closes the connection without replying, so the status read fails in
+    // transport. The wait then backs off, and the next read finds the request cancelled.
+    let server = StandIn::new(vec![
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            Value::Null,
+        )
+        .disconnect(),
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "cancelled"), "retry_after_s": 60}),
+        ),
+    ]);
+    let terminal = Scripted::new(&[]);
+    let client = server.client();
+    bind_pending(&home, &server.client());
+    let error = state
+        .wait_for_approval(&client, &TestSigner, &home.enrollment_path(), &terminal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert_eq!(terminal.waited(), [ERROR_POLL_SECONDS]);
+    server.finish();
+}
+
+#[test]
+fn poll_delays_stay_inside_the_documented_bounds() {
+    for jitter in 0..40u64 {
+        let next = next_poll_seconds(LOGIN_POLL_SECONDS, 0, 0, jitter);
+        assert!((48..=72).contains(&next), "{next}");
+    }
+    assert_eq!(
+        next_poll_seconds(LOGIN_POLL_SECONDS, 0, 1, 0),
+        ERROR_POLL_SECONDS
+    );
+    assert!(next_poll_seconds(LOGIN_POLL_SECONDS, 90, 0, 0) >= 90);
+    assert!(next_poll_seconds(LOGIN_POLL_SECONDS, 400, 1, 0) >= 400);
+}
+
+#[test]
+fn the_test_public_key_constant_matches_the_test_signing_key() {
+    assert_eq!(COMPUTER_PUBLIC, public_key(SEED));
+}
+
+#[test]
+fn start_always_sends_the_build_platform() {
+    let platform = machine::build_platform();
+    assert!(
+        matches!(platform, "macos" | "linux" | "windows"),
+        "{platform}"
+    );
+}
+
+/// A stored enrollment names a different key than this computer's. It is never adopted:
+/// collection would prove a key this computer does not hold.
+#[test]
+fn a_stored_enrollment_for_another_key_does_not_belong_to_this_computer() {
+    let other = cortexkit_account_cli::enrollment_state::Pending {
+        service_origin: None,
+        loaded: None,
+        write_id: None,
+        target_machine_key_id: None,
+        account: ACCOUNT.into(),
+        device_id: ENROLLMENT_ID.into(),
+        ed25519_pubkey_hex: public_key([9; 32]),
+        approval_fingerprint: fingerprint(&public_key([9; 32])),
+        enrollment_token: zeroize::Zeroizing::new("x".into()),
+        token_expires_at_ms: None,
+        pair: None,
+    };
+    assert!(!cortexkit_account_cli::enrollment_state::belongs_to(
+        &other,
+        &machine_state()
+    ));
+    let mine = cortexkit_account_cli::enrollment_state::Pending {
+        device_id: KEY_ID.into(),
+        ..pending_state("t", None)
+    };
+    assert!(cortexkit_account_cli::enrollment_state::belongs_to(
+        &mine,
+        &machine_state()
+    ));
+}
+
+// Start with recorded signing challenges so wrong-reply cases remain otherwise
+// signable. The stand-in machine uses the same test key under its own device ID.
+fn reply_vector(family: &str, action: Option<&str>) -> Value {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval/machine.json"
+    ))
+    .unwrap();
+    let mut challenge = recorded["vectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["family"] == family && action.is_none_or(|a| v["challenge"]["action"] == a))
+        .unwrap()["challenge"]
+        .clone();
+    let actor = if family == "A" {
+        "approver_device_id"
+    } else {
+        "actor_device_id"
+    };
+    challenge[actor] = json!(KEY_ID);
+    challenge
+}
+
+fn reply_enrollment(c: &Value, state: &str) -> Value {
+    let mut view = machine_enrollment(
+        c["enrollment_id"].as_str().unwrap(),
+        c["ed25519_pubkey_hex"].as_str().unwrap(),
+        state,
+    );
+    view["device_id"] = c["target_device_id"].clone();
+    view["state_version"] = c["enrollment_version"].clone();
+    view["predecessor"] = c["predecessor"].clone();
+    view
+}
+
+fn reply_removal(c: &Value, state: &str) -> Value {
+    let mut view = machine_removal(state);
+    for field in [
+        "account",
+        "removal_id",
+        "kind",
+        "target_roster",
+        "target_device_id",
+        "target_approval_generation",
+        "target_approval_fingerprint",
+        "ed25519_pubkey_hex",
+    ] {
+        view[field] = c[field].clone();
+    }
+    view["state_version"] = c["removal_version"].clone();
+    view
+}
+
+fn reply_merge(c: &Value, state: &str) -> Value {
+    let mut view = merge_view(state);
+    for field in [
+        "merge_id",
+        "primary_account",
+        "secondary_account",
+        "primary_lifecycle_generation",
+        "secondary_lifecycle_generation",
+    ] {
+        view[field] = c[field].clone();
+    }
+    view["state_version"] = c["merge_version"].clone();
+    view
+}
+
+fn reply_roster(enrollments: Vec<Value>, removals: Vec<Value>) -> Vec<Step> {
+    reply_roster_for_server(enrollments, removals, false)
+}
+
+fn reply_roster_for_server(
+    enrollments: Vec<Value>,
+    removals: Vec<Value>,
+    legacy: bool,
+) -> Vec<Step> {
+    let mut steps = vec![
+        Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments": enrollments, "cursor": null}),
+        ),
+        Step::new(
+            "GET",
+            "/v1/machine/removals",
+            json!({"removals": removals, "cursor": null}),
+        ),
+    ];
+    let inbox = if legacy {
+        steps.push(reject_notice_opt_in());
+        "/v1/machine/notices"
+    } else {
+        "/v1/machine/notices?accept=account-deletion-v1"
+    };
+    steps.push(Step::new(
+        "GET",
+        inbox,
+        json!({"notices":[], "cursor":null}),
+    ));
+    steps
+}
+
+fn reply_nothing_signed(home: &StateHome, domain: &str, server: &StandIn) {
+    let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
+    assert!(!signed.contains(domain), "unexpected signing: {signed}");
+    assert!(!server.requests().iter().any(|r| {
+        r.method == "POST"
+            && (r.path.ends_with("/approve")
+                || r.path.ends_with("/cancel")
+                || r.path == "/v1/machine/removals/self")
+    }));
+}
+
+#[tokio::test]
+async fn reply_action_context_is_bound_before_signing() {
+    for action in ["approve", "cancel"] {
+        for mismatch in ["challenge-account", "view-account", "both-accounts"] {
+            let home = StateHome::with_machine();
+            let mut challenge = reply_vector("A", Some(action));
+            let mut view = reply_enrollment(&challenge, "pending");
+            let id = challenge["enrollment_id"].as_str().unwrap().to_owned();
+            let other = json!("01K00000000000000000000080");
+            if mismatch != "view-account" {
+                challenge["account"] = other.clone();
+            }
+            if mismatch != "challenge-account" {
+                view["account"] = other;
+            }
+            let mut steps = token_steps();
+            let mut roster = reply_roster(vec![view.clone()], vec![]);
+            if mismatch != "challenge-account" {
+                roster.truncate(1);
+            }
+            steps.extend(roster);
+            // A bad roster account can be refused before fetching the challenge.
+            if mismatch == "challenge-account" {
+                steps.push(Step::new(
+                    "POST",
+                    format!("/v1/machine/approvals/{id}/challenge"),
+                    challenge,
+                ));
+            }
+            let server = StandIn::new(steps);
+            let client = server.client();
+            let command = devices(&server, &client);
+            let terminal = Scripted::new(&[&code(view["ed25519_pubkey_hex"].as_str().unwrap())]);
+            let outcome = if action == "approve" {
+                command.approve(&id, &terminal).await
+            } else {
+                command.cancel(&id).await
+            };
+            assert!(outcome.is_err(), "{action}/{mismatch} accepted");
+            reply_nothing_signed(&home, &format!("cortexkit-machine-{action}|"), &server);
+            server.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reply_removal_context_is_bound_before_signing() {
+    for mismatch in ["account", "generation", "both-accounts", "version"] {
+        let home = StateHome::with_machine();
+        let mut challenge = reply_vector("D", Some("cancel"));
+        let mut view = reply_removal(&challenge, "pending");
+        let id = challenge["removal_id"].as_str().unwrap().to_owned();
+        match mismatch {
+            "account" => challenge["account"] = json!("01K00000000000000000000080"),
+            "both-accounts" => {
+                challenge["account"] = json!("01K00000000000000000000080");
+                view["account"] = challenge["account"].clone();
+            }
+            "generation" => challenge["target_approval_generation"] = json!("6"),
+            _ => challenge["removal_version"] = json!("8"),
+        }
+        let mut steps = token_steps();
+        let mut roster = reply_roster(vec![], vec![view]);
+        if mismatch == "both-accounts" {
+            roster.truncate(2);
+        }
+        steps.extend(roster);
+        if mismatch != "both-accounts" {
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/removals/{id}/challenge"),
+                challenge,
+            ));
+        }
+        let server = StandIn::new(steps);
+        let client = server.client();
+        assert!(devices(&server, &client).removal_cancel(&id).await.is_err());
+        reply_nothing_signed(&home, "cortexkit-machine-removal-cancel|", &server);
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn reply_merge_detail_and_actor_are_bound_before_signing() {
+    for mismatch in ["id", "accounts", "actor-account"] {
+        let home = StateHome::with_machine();
+        let mut challenge = reply_vector("M", None);
+        let mut view = reply_merge(&challenge, "pending");
+        let id = challenge["merge_id"].as_str().unwrap().to_owned();
+        match mismatch {
+            "id" => view["merge_id"] = json!(MERGE_ID),
+            "accounts" => view["primary_account"] = json!("01K00000000000000000000080"),
+            _ => challenge["actor_account"] = challenge["secondary_account"].clone(),
+        }
+        let mut steps = token_steps();
+        steps.push(Step::new(
+            "GET",
+            format!("/v1/machine/merges/{id}"),
+            json!({"merge": view}),
+        ));
+        if mismatch == "actor-account" {
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/merges/{id}/challenge"),
+                challenge,
+            ));
+        }
+        let server = StandIn::new(steps);
+        let client = server.client();
+        assert!(devices(&server, &client).merge_cancel(&id).await.is_err());
+        reply_nothing_signed(&home, "cortexkit-machine-merge-cancel|", &server);
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn reply_self_removal_is_bound_before_signing() {
+    for mismatch in ["target", "account", "public-key", "generation", "matching"] {
+        let home = StateHome::with_machine();
+        let mut challenge = reply_vector("D", Some("authorize"));
+        challenge["target_device_id"] = json!(KEY_ID);
+        challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+        match mismatch {
+            "target" => challenge["target_device_id"] = json!(OTHER_KEY_ID),
+            "account" => challenge["account"] = json!("01K00000000000000000000080"),
+            "generation" => challenge["target_approval_generation"] = json!("6"),
+            "public-key" => {
+                challenge["ed25519_pubkey_hex"] = json!(public_key([9; 32]));
+                challenge["target_approval_fingerprint"] = json!(fingerprint(&public_key([9; 32])));
+            }
+            _ => {}
+        }
+        let mut steps = token_steps();
+        steps.push(Step::new(
+            "POST",
+            "/v1/machine/removals/self/challenge",
+            challenge.clone(),
+        ));
+        if mismatch == "matching" {
+            steps.push(Step::new(
+                "POST",
+                "/v1/machine/removals/self",
+                json!({"removal": reply_removal(&challenge, "retiring")}),
+            ));
+        }
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let outcome = devices(&server, &client)
+            .remove(KEY_ID, &Scripted::new(&[]))
+            .await;
+        if mismatch == "matching" {
+            assert!(outcome.is_ok(), "{outcome:?}");
+        } else {
+            assert!(outcome.is_err());
+            reply_nothing_signed(&home, "cortexkit-machine-removal-authorize|", &server);
+        }
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn reply_action_completion_requires_matching_identity_and_terminal_state() {
+    for action in ["approve", "cancel"] {
+        for mismatch in ["state", "id", "account", "target", "malformed", "matching"] {
+            let home = StateHome::with_machine();
+            let challenge = reply_vector("A", Some(action));
+            let view = reply_enrollment(&challenge, "pending");
+            let id = challenge["enrollment_id"].as_str().unwrap().to_owned();
+            let mut completed = reply_enrollment(
+                &challenge,
+                if action == "approve" {
+                    "active"
+                } else {
+                    "cancelled"
+                },
+            );
+            completed["state_version"] = json!("99");
+            match mismatch {
+                "state" => completed["state"] = json!("pending"),
+                "id" => completed["enrollment_id"] = json!(ENROLLMENT_ID),
+                "account" => completed["account"] = json!("01K00000000000000000000080"),
+                "target" => completed["device_id"] = json!(OTHER_KEY_ID),
+                "malformed" => completed["state_version"] = json!(99),
+                _ => {}
+            }
+            let pending = if action == "cancel" {
+                cortexkit_account_cli::enrollment_state::save(
+                    &home.enrollment_path(),
+                    &pending_state("preserved-token", None),
+                )
+                .unwrap();
+                Some(fs::read(home.enrollment_path()).unwrap())
+            } else {
+                None
+            };
+            let stored = fs::read(home.machine_path()).unwrap();
+            let mut steps = token_steps();
+            steps.extend(reply_roster_for_server(
+                vec![view.clone()],
+                vec![],
+                mismatch == "matching",
+            ));
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/approvals/{id}/challenge"),
+                challenge,
+            ));
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/approvals/{id}/{action}"),
+                json!({"enrollment": completed}),
+            ));
+            let server = StandIn::new(steps);
+            let client = server.client();
+            let command = devices(&server, &client);
+            let terminal = Scripted::new(&[&code(view["ed25519_pubkey_hex"].as_str().unwrap())]);
+            let outcome = if action == "approve" {
+                command.approve(&id, &terminal).await
+            } else {
+                command.cancel(&id).await
+            };
+            if mismatch == "matching" {
+                assert!(outcome.is_ok(), "{outcome:?}");
+            } else {
+                let error = outcome.expect_err(mismatch).to_string();
+                assert!(error.contains("unconfirmed"), "{error}");
+                assert_eq!(fs::read(home.machine_path()).unwrap(), stored);
+                if let Some(pending) = pending {
+                    assert_eq!(fs::read(home.enrollment_path()).unwrap(), pending);
+                }
+            }
+            server.finish();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reply_veto_completion_requires_matching_identity_and_cancelled_state() {
+    for family in ["M", "D"] {
+        for mismatch in [
+            "pending",
+            "closing",
+            "merged",
+            "unknown",
+            "id",
+            "account",
+            "generation",
+            "malformed",
+            "matching",
+        ] {
+            let home = StateHome::with_machine();
+            let challenge = reply_vector(family, (family == "D").then_some("cancel"));
+            let id_field = if family == "D" {
+                "removal_id"
+            } else {
+                "merge_id"
+            };
+            let id = challenge[id_field].as_str().unwrap().to_owned();
+            let mut completed = if family == "D" {
+                reply_removal(&challenge, "cancelled")
+            } else {
+                reply_merge(&challenge, "cancelled")
+            };
+            completed["state_version"] = json!("99");
+            match mismatch {
+                "id" => completed[id_field] = json!(MERGE_ID),
+                "account" => {
+                    completed[if family == "D" {
+                        "account"
+                    } else {
+                        "secondary_account"
+                    }] = json!("01K00000000000000000000080")
+                }
+                "generation" => {
+                    completed[if family == "D" {
+                        "target_approval_generation"
+                    } else {
+                        "secondary_lifecycle_generation"
+                    }] = json!("12")
+                }
+                "malformed" => completed["state_version"] = json!(99),
+                "matching" => {}
+                state => completed["state"] = json!(state),
+            }
+            let mut steps = token_steps();
+            let route = if family == "D" {
+                steps.extend(reply_roster_for_server(
+                    vec![],
+                    vec![reply_removal(&challenge, "pending")],
+                    mismatch == "matching",
+                ));
+                "removals"
+            } else {
+                steps.push(Step::new(
+                    "GET",
+                    format!("/v1/machine/merges/{id}"),
+                    json!({"merge": reply_merge(&challenge, "pending")}),
+                ));
+                "merges"
+            };
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/{route}/{id}/challenge"),
+                challenge,
+            ));
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/{route}/{id}/cancel"),
+                if family == "D" {
+                    json!({"removal": completed})
+                } else {
+                    json!({"merge": completed})
+                },
+            ));
+            let server = StandIn::new(steps);
+            let client = server.client();
+            let command = devices(&server, &client);
+            let outcome = if family == "D" {
+                command.removal_cancel(&id).await
+            } else {
+                command.merge_cancel(&id).await
+            };
+            if mismatch == "matching" {
+                assert!(outcome.is_ok(), "{outcome:?}");
+            } else {
+                let error = outcome.expect_err(mismatch).to_string();
+                assert!(error.contains("unconfirmed"), "{error}");
+            }
+            server.finish();
+            let _ = home;
+        }
+    }
+}
+
+#[test]
+fn reply_rejected_notices_escape_both_untrusted_fields() {
+    for field in ["kind", "notice_id"] {
+        let _home = StateHome::with_machine();
+        let mut rejected = notice(
+            "device-approval-v1",
+            machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "pending"),
+            ENROLLMENT_ID,
+            "1",
+        );
+        rejected[field] = json!("\u{1b}[2J\u{1b}[Hnotice-marker\nforged-line");
+        let mut steps = token_steps();
+        steps.extend(reply_roster(vec![], vec![]));
+        steps[4] = Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices": [rejected], "cursor": null}),
+        );
+        steps.push(Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges": [], "cursor": null}),
+        ));
+        let server = StandIn::new(steps);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args([
+                "--base-url",
+                &server.base,
+                "--no-browser",
+                "devices",
+                "list",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("notice-marker"), "{text:?}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains("\nforged-line"),
+            "{text:?}"
+        );
+        assert!(!server.requests().iter().any(|r| r.path.ends_with("/ack")));
+        server.finish();
+    }
+}
+
+#[test]
+fn reply_delete_union_rejects_duplicates_and_non_success_shapes() {
+    let removal = machine_removal("pending");
+    let pending = format!(r#"{{"status":"pending","removal":{removal}}}"#);
+    assert!(matches!(
+        DeleteReply::decode(pending.as_bytes()).unwrap(),
+        DeleteReply::Pending(_)
+    ));
+    for state in ["retiring", "removed", "rotated"] {
+        let valid = json!({"status": "retiring", "removal": machine_removal(state)});
+        assert!(matches!(
+            DeleteReply::decode(valid.to_string().as_bytes()).unwrap(),
+            DeleteReply::Retiring(_)
+        ));
+    }
+    let revoked = r#"{"revoked":true,"relay_propagation":"pending"}"#;
+    assert!(matches!(
+        DeleteReply::decode(revoked.as_bytes()).unwrap(),
+        DeleteReply::Revoked
+    ));
+    for invalid in [
+        r#"{"revoked":false,"revoked":true,"relay_propagation":"pending"}"#.to_owned(),
+        r#"{"revoked":true,"relay_propagation":"pending","relay_propagation":"pending"}"#
+            .to_owned(),
+        r#"{"revoked":true,"relay_propagation":null}"#.to_owned(),
+        r#"{"revoked":true,"relay_propagation":"complete"}"#.to_owned(),
+        r#"{"revoked":true,"relay_propagation":{}}"#.to_owned(),
+        r#"{"revoked":true,"relay_propagation":"pending","extra":null}"#.to_owned(),
+        format!(r#"{{"status":"pending","status":"pending","removal":{removal}}}"#),
+        format!(r#"{{"status":"pending","removal":{removal},"removal":{removal}}}"#),
+        pending.replacen(
+            "\"account\":",
+            "\"account\":\"01K00000000000000000000080\",\"account\":",
+            1,
+        ),
+        format!(r#"{{"status":"pending","removal":{removal},"extra":null}}"#),
+        format!(r#"{{"status":"pending","removal":{removal},"revoked":null}}"#),
+        pending.replace("\"state\":\"pending\"", "\"state\":\"cancelled\""),
+    ] {
+        assert!(
+            DeleteReply::decode(invalid.as_bytes()).is_err(),
+            "accepted {invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reply_withdraw_completion_requires_matching_enrolling_key_and_cancelled_state() {
+    for mismatch in ["state", "id", "account", "key", "matching"] {
+        let home = StateHome::with_machine();
+        let mut completed = machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "cancelled");
+        match mismatch {
+            "state" => completed["state"] = json!("active"),
+            "id" => completed["enrollment_id"] = json!(REMOVAL_ID),
+            "account" => completed["account"] = json!("01K00000000000000000000080"),
+            "key" => {
+                completed = machine_enrollment(ENROLLMENT_ID, &public_key([9; 32]), "cancelled")
+            }
+            _ => {}
+        }
+        let server = StandIn::new(vec![
+            Step::new(
+                "POST",
+                format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"),
+                possession("withdraw"),
+            ),
+            Step::new(
+                "POST",
+                format!("/v1/machine/enrollments/{ENROLLMENT_ID}/cancel"),
+                json!({"enrollment": completed}),
+            ),
+        ]);
+        // The pending bearer is only ever sent to the origin that issued it, so the
+        // saved record names the stand-in's origin.
+        let mut pending = pending_state("enrollment-token", None);
+        pending.service_origin = Some(
+            server
+                .client()
+                .url("/")
+                .unwrap()
+                .origin()
+                .ascii_serialization(),
+        );
+        cortexkit_account_cli::enrollment_state::save(&home.enrollment_path(), &pending).unwrap();
+        let stored = fs::read(home.enrollment_path()).unwrap();
+        let enrollment = cortexkit_account_cli::approval::Enrollment::from_stored(
+            pending,
+            home.enrollment_path(),
+        );
+        let outcome = enrollment.cancel(&server.client(), &TestSigner).await;
+        if mismatch == "matching" {
+            assert!(outcome.is_ok(), "{outcome:?}");
+        } else {
+            let error = outcome.expect_err(mismatch).to_string();
+            assert!(error.contains("unconfirmed"), "{error}");
+        }
+        assert_eq!(fs::read(home.enrollment_path()).unwrap(), stored);
+        server.finish();
+    }
+}

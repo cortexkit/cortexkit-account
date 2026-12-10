@@ -1,0 +1,1977 @@
+//! Persistent machine metadata and purpose-bound account proofs.
+use crate::{
+    approval::{ActiveKeyReply, ApprovalError, KeyResult},
+    client::{AccountClient, ClientError},
+    device_scalar::RETRY_SECONDS,
+    devices::Terminal,
+    enrollment_state::Pending,
+    machine_identity::{Confirmation, Confirmer, Identity},
+    machine_listener::Loopback,
+    machine_signer::MachineSigner,
+    notice::EnrollmentView,
+    relay::Source,
+    secret_file::{default_jwt_path, write_secret_atomic},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rand_core::{OsRng, RngCore};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+pub const ACCOUNT_AUD: &str = "cortexkit-account";
+pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
+const MAX_STATE_BYTES: usize = 8192;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
+    NotEnrolled,
+    #[error("Another device cancelled this computer's request, and cancellation is final. Run `ck account login` to start a new request.")]
+    EnrollmentCancelled,
+    #[error("Invalid machine proof or server response.")]
+    Invalid,
+    #[error(
+        "Invalid or missing signed_in_as identity in the completion challenge; refusing to sign."
+    )]
+    InvalidIdentity,
+    #[error(
+        "The enrollment does not match the confirmed account or method; refusing to continue."
+    )]
+    EnrollmentIdentityMismatch,
+    #[error("No computer was joined. If you did not expect this account, someone else may have opened the link. Run `ck account login` again.")]
+    JoinDeclined,
+    #[error("Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")]
+    NeedsAccount,
+    #[error(
+        "Account mismatch: expected {}, but the sign-in used {}; refusing to sign.", crate::display::text(.expected, 254), crate::display::text(.actual, 254)
+    )]
+    AccountMismatch { expected: String, actual: String },
+    #[error("Saved enrollment cannot verify that --account names this account. Use the account ID with --account to resume or confirm the existing enrollment.")]
+    UnprovenAccount,
+    #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
+    EnrollmentBusy,
+    #[error(
+        "This computer has a pending pair enrollment. Run `ck account login --pair` to finish it."
+    )]
+    ResumePair,
+    #[error("The vault refused machine signing or returned an invalid reply.")]
+    Vault,
+    #[error(transparent)]
+    Helper(#[from] crate::helper::Error),
+    #[error("The vault helper could not complete machine signing.")]
+    VaultProcess(#[source] crate::helper_io::RunError),
+    #[error(
+        "Machine hand-back timed out. Start a new login; loopback is never downgraded to paste."
+    )]
+    Timeout,
+    #[error("The server does not report the installation binding generation; unbind refused.")]
+    MissingGeneration,
+    #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
+    InstallationChanged,
+    #[error("Connected Devices refused this computer's half of the join ({code}): {message}. The request stays pending here.")]
+    JoinRefused { code: String, message: String },
+    #[error("Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry.")]
+    JoinUnreadable,
+    #[error("Connected Devices says this computer's join ended ({code}): {message}")]
+    JoinEnded { code: String, message: String },
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    State(#[from] crate::secret_file::SecretFileError),
+    #[error(transparent)]
+    Flow(#[from] crate::flow::FlowError),
+}
+
+pub enum EnrollmentProgress<'a> {
+    Pending(&'a crate::notice::EnrollmentView),
+    Waiting,
+    Notice(&'a str),
+    Approved { pair: bool },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Machine {
+    pub account: String,
+    pub key_id: Option<String>,
+    pub public_key_hex: String,
+    pub label: String,
+    #[serde(default)]
+    pub vault_key_id: Option<String>,
+    /// Retain the enrollment attestation JTI with account, public key and label so
+    /// possession can recover a committed enrollment whose response was lost.
+    pub enrollment_jti: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signin_method: Option<String>,
+}
+
+impl Machine {
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        crate::secret_file::with_state_file(path, Self::load_opened).map_err(|e| match e {
+            Error::Io(ref io) | Error::State(crate::secret_file::SecretFileError::Io(ref io))
+                if io.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Error::NotEnrolled
+            }
+            other => other,
+        })
+    }
+
+    pub(crate) fn load_opened(file: std::fs::File) -> Result<Self, Error> {
+        let bytes = crate::secret_file::read_state(&file, MAX_STATE_BYTES).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                Error::Invalid
+            } else {
+                Error::Io(e)
+            }
+        })?;
+        let state: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+        ulid(&state.account)?;
+        if let Some(id) = &state.key_id {
+            ulid(id)?;
+        }
+        unhex(&state.public_key_hex, 32)?;
+        label_hash(&state.label)?;
+        if let Some(id) = &state.vault_key_id {
+            crate::machine_signer::machine_key_number(id)?;
+        }
+        if let Some(jti) = &state.enrollment_jti {
+            ulid(jti)?;
+        }
+        if state
+            .signin_method
+            .as_deref()
+            .is_some_and(|method| !matches!(method, "github" | "passkey" | "email" | "apple"))
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(state)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        write_secret_atomic(path, &serde_json::to_vec(self).map_err(|_| Error::Invalid)?)?;
+        Ok(())
+    }
+
+    fn signature(&self, signer: &impl MachineSigner, transcript: &str) -> Result<String, Error> {
+        let result = signer.sign(transcript.as_bytes())?;
+        if result.public_key_hex != self.public_key_hex {
+            return Err(Error::Vault);
+        }
+        Ok(result.signature_hex)
+    }
+
+    pub async fn exchange(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        aud: &str,
+    ) -> Result<Zeroizing<String>, Error> {
+        self.exchange_for_login(client, signer, aud, None).await
+    }
+
+    pub async fn exchange_for_login(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        aud: &str,
+        expected_account: Option<&str>,
+    ) -> Result<Zeroizing<String>, Error> {
+        let id = self.key_id.as_deref().ok_or(Error::NotEnrolled)?;
+        let body = json!({"key_id":id,"aud":aud});
+        let challenge: Challenge = post(client, "/v1/machine/token/challenge", &body, None).await?;
+        // An unsigned challenge request can still identify a retired key without
+        // making the account selector into permission to sign with a different key.
+        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
+        let transcript = worker_transcript(&self.account, id, &challenge.challenge, aud)?;
+        let sig = self.signature(signer, &transcript)?;
+        let reply: Token = post(
+            client,
+            "/v1/machine/token",
+            &json!({"key_id":id,"aud":aud,"challenge":challenge.challenge.as_str(),"sig_hex":sig}),
+            None,
+        )
+        .await?;
+        Ok(reply.jwt)
+    }
+
+    pub async fn permit(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        request_id: &str,
+    ) -> Result<Zeroizing<String>, Error> {
+        self.permit_for_source(client, signer, Source::Github, request_id)
+            .await
+    }
+
+    pub(crate) async fn permit_for_source(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        source: Source,
+        request_id: &str,
+    ) -> Result<Zeroizing<String>, Error> {
+        let jwt = self.exchange(client, signer, ACCOUNT_AUD).await?;
+        let id = self.key_id.as_deref().ok_or(Error::NotEnrolled)?;
+        let source = source.as_str();
+        let mut body = json!({"key_id":id,"source":source,"request_id":request_id});
+        let challenge: Challenge = post(
+            client,
+            "/v1/machine/relay-credential/challenge",
+            &body,
+            Some(&jwt),
+        )
+        .await?;
+        let transcript =
+            permit_transcript(&self.account, id, source, request_id, &challenge.challenge)?;
+        body["challenge"] = json!(challenge.challenge.as_str());
+        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
+        let reply: Permit = post(
+            client,
+            "/v1/machine/relay-credential/authorize",
+            &body,
+            Some(&jwt),
+        )
+        .await?;
+        Ok(reply.permit)
+    }
+
+    /// Waits for approval in the foreground: prints the locally computed code and the
+    /// time automatic activation happens, then polls the enrollment every minute with
+    /// jitter, backing off on transport errors and honouring the server's hint.
+    pub async fn wait_for_approval(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+        terminal: &impl Terminal,
+    ) -> Result<(), Error> {
+        if load_pending(enrollment_path)?.is_some_and(|pending| pending.pair.is_some()) {
+            return Err(Error::ResumePair);
+        }
+        self.wait_for_join(
+            client,
+            signer,
+            enrollment_path,
+            terminal,
+            &crate::connected_devices::NoJoinSteps,
+        )
+        .await
+    }
+
+    /// `wait_for_approval` for a request that may be a computer pair. A pair's
+    /// Connected Devices half is handed over first and retried on every poll until
+    /// Connected Devices confirms it saved it. After that each poll also asks Connected
+    /// Devices for its half once, which is what makes it collect and install its
+    /// credential after the approval. The computer is reported as added only when the
+    /// vault key is collected and Connected Devices reports its half active.
+    pub async fn wait_for_join(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+        terminal: &impl Terminal,
+        join: &impl crate::connected_devices::JoinSteps,
+    ) -> Result<(), Error> {
+        let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
+        pending.check_origin(client)?;
+        if !crate::enrollment_state::belongs_to(&pending, self) {
+            return Err(Error::EnrollmentIdentityMismatch);
+        }
+        if self
+            .vault_key_id
+            .as_deref()
+            .is_some_and(|id| id != signer.credential_id())
+        {
+            return Err(Error::Vault);
+        }
+        let mut enrollment =
+            crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
+                .for_machine(self);
+        let pair = enrollment.state.pair.is_some();
+        let mut transport_errors = 0_u32;
+        let mut told_unavailable = false;
+        loop {
+            let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
+            let connected = !pair
+                || (handed_over
+                    && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+            if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
+                pair.collected_key_id.clone().or_else(|| {
+                    if pair.vault_collected {
+                        self.key_id.clone()
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                if connected {
+                    self.key_id = Some(key_id);
+                    self.enrollment_jti = None;
+                    self.save(&enrollment_path.with_file_name("machine.json"))?;
+                    return self.finish_join(enrollment_path, &enrollment, terminal);
+                }
+                terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                continue;
+            }
+            if enrollment.state.token_nears_expiry(
+                crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS,
+                terminal.now_ms(),
+            ) {
+                enrollment
+                    .refresh(client, signer)
+                    .await
+                    .map_err(approval_error)?;
+            }
+            let status = match enrollment.status(client).await {
+                Ok(status) => {
+                    transport_errors = 0;
+                    status
+                }
+                Err(ApprovalError::Client(ClientError::Transport(_))) => {
+                    // A network failure proves nothing about the request, so it stays
+                    // pending and the wait gets longer instead of giving up.
+                    transport_errors = transport_errors.saturating_add(1);
+                    let delay = crate::devices::next_poll_seconds(
+                        crate::devices::LOGIN_POLL_SECONDS,
+                        0,
+                        transport_errors,
+                        terminal.now_ms(),
+                    );
+                    terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                    terminal.wait(delay).await;
+                    continue;
+                }
+                Err(error) => return Err(approval_error(error)),
+            };
+            let view = status.enrollment;
+            match view.state.as_str() {
+                // The vault key waits for the hand-over rather than finishing alone, so
+                // the computer never ends up on the account without Connected Devices.
+                "active" if !handed_over => {
+                    terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                }
+                "active" => {
+                    enrollment.remember_target(&view);
+                    let key_id = match enrollment.collect(client, signer).await {
+                        Ok(id) => id,
+                        Err(ApprovalError::ActivationPending(seconds)) => {
+                            terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                            terminal
+                                .wait(seconds.clamp(crate::devices::ERROR_POLL_SECONDS, 300))
+                                .await;
+                            continue;
+                        }
+                        Err(ApprovalError::Client(ClientError::Api {
+                            status: reqwest::StatusCode::CONFLICT,
+                            code,
+                        })) if code == "challenge_expired" || code == "challenge_spent" => {
+                            terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                            terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                            continue;
+                        }
+                        Err(ApprovalError::Client(ClientError::Api {
+                            status: reqwest::StatusCode::CONFLICT,
+                            code,
+                        })) if code == "enrollment_cancelled" => {
+                            return self.cancelled_enrollment(enrollment_path, &enrollment);
+                        }
+                        Err(error) => return Err(approval_error(error)),
+                    };
+                    if let Some(pair) = enrollment.state.pair.as_mut() {
+                        // Collect is idempotent for this enrollment. If the reply is lost
+                        // before this write, a fresh proof returns the same installed key.
+                        pair.collected_key_id = Some(key_id.clone());
+                        enrollment.state = crate::enrollment_state::save_loaded(
+                            &enrollment.state_path,
+                            &enrollment.state,
+                        )?;
+                        if !connected {
+                            continue;
+                        }
+                    }
+                    self.key_id = Some(key_id);
+                    self.enrollment_jti = None;
+                    self.save(&enrollment_path.with_file_name("machine.json"))?;
+                    return self.finish_join(enrollment_path, &enrollment, terminal);
+                }
+                "cancelled" => {
+                    return self.cancelled_enrollment(enrollment_path, &enrollment);
+                }
+                _ => {
+                    terminal.enrollment_progress(EnrollmentProgress::Pending(&view))?;
+                    let delay = crate::devices::next_poll_seconds(
+                        crate::devices::LOGIN_POLL_SECONDS,
+                        status.retry_after_s,
+                        0,
+                        terminal.now_ms(),
+                    );
+                    let floor = crate::devices::ERROR_POLL_SECONDS;
+                    terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                    terminal
+                        .wait(delay.min(floor.max(status.retry_after_s)))
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn finish_join(
+        &self,
+        enrollment_path: &Path,
+        enrollment: &crate::approval::Enrollment,
+        terminal: &impl Terminal,
+    ) -> Result<(), Error> {
+        crate::enrollment_state::clear(enrollment_path, &enrollment.state)?;
+        terminal.enrollment_progress(EnrollmentProgress::Approved {
+            pair: enrollment.state.pair.is_some(),
+        })
+    }
+
+    fn cancelled_enrollment(
+        &mut self,
+        path: &Path,
+        enrollment: &crate::approval::Enrollment,
+    ) -> Result<(), Error> {
+        self.enrollment_jti = None;
+        self.save(&path.with_file_name("machine.json"))?;
+        crate::enrollment_state::clear(path, &enrollment.state)?;
+        Err(Error::EnrollmentCancelled)
+    }
+
+    pub async fn recover(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        path: &Path,
+        enrollment_path: &Path,
+    ) -> Result<EnrollmentOutcome, Error> {
+        self.recover_for_login(client, signer, path, enrollment_path, None)
+            .await
+    }
+
+    pub async fn recover_for_login(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        path: &Path,
+        enrollment_path: &Path,
+        expected_account: Option<&str>,
+    ) -> Result<EnrollmentOutcome, Error> {
+        let loaded_pending = load_pending(enrollment_path)?;
+        if loaded_pending
+            .as_ref()
+            .is_some_and(|pending| pending.pair.is_some())
+        {
+            return Err(Error::ResumePair);
+        }
+        let jti = self.enrollment_jti.as_deref().ok_or(Error::NotEnrolled)?;
+        let mut body = json!({"account":self.account,"key_fingerprint":fingerprint(&self.public_key_hex)?,"jti":jti,"replaces":null,"label_hash":label_hash(&self.label)?});
+        let challenge: Challenge =
+            post(client, "/v1/machine/keys/recover/challenge", &body, None).await?;
+        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
+        let transcript = recover_transcript(&body, &challenge.challenge)?;
+        body["ed25519_pubkey_hex"] = json!(self.public_key_hex);
+        body["challenge"] = json!(challenge.challenge.as_str());
+        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
+        let result = client
+            .machine_request(
+                Method::POST,
+                "/v1/machine/keys/recover",
+                Some(&body),
+                None,
+                None,
+            )
+            .await?;
+        let outcome = finish_or_store(
+            client,
+            self.clone(),
+            result,
+            path,
+            enrollment_path,
+            loaded_pending.as_ref(),
+        )?;
+        if let EnrollmentOutcome::Active(machine) = &outcome {
+            *self = machine.clone();
+        }
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod state_reader_tests {
+    use super::*;
+
+    fn fixture() -> Machine {
+        Machine {
+            account: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            key_id: None,
+            public_key_hex: "00".repeat(32),
+            label: "test machine".into(),
+            vault_key_id: None,
+            enrollment_jti: None,
+            signin_method: None,
+        }
+    }
+
+    #[test]
+    fn machine_refuses_valid_json_padded_past_the_size_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("state/machine.json");
+        let machine = fixture();
+        let mut bytes = serde_json::to_vec(&machine).unwrap();
+        bytes.resize(MAX_STATE_BYTES - 1, b' ');
+        write_secret_atomic(&path, &bytes).unwrap();
+        assert_eq!(Machine::load(&path).unwrap(), machine);
+        bytes.push(b' ');
+        write_secret_atomic(&path, &bytes).unwrap();
+        assert!(matches!(Machine::load(&path), Err(Error::Invalid)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn machine_rejects_a_fifo_without_waiting_for_a_writer() {
+        use crate::secret_file::test_helpers::{fifo, promptly};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("machine.json");
+        fifo(&path);
+        assert!(matches!(
+            promptly(move || Machine::load(&path)),
+            Err(Error::Invalid)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn machine_rejects_a_symlinked_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("real/machine.json");
+        fixture().save(&path).unwrap();
+        std::os::unix::fs::symlink(path.parent().unwrap(), root.join("alias")).unwrap();
+        assert!(matches!(
+            Machine::load(&root.join("alias/machine.json")),
+            Err(Error::State(
+                crate::secret_file::SecretFileError::UnsafeParent
+            ))
+        ));
+    }
+}
+
+/// What `ck account login` ended with: an enrolled machine, or a request waiting for
+/// another device to approve it.
+pub enum EnrollmentOutcome {
+    Active(Machine),
+    Pending(Pending),
+}
+
+/// The platform this build runs on, which `POST /v1/machine/enroll/start` always sends.
+pub fn build_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// The computer's own name as its owner sees it in system settings: the macOS computer
+/// name, the Windows device name, or the Linux pretty hostname, falling back to the
+/// hostname. The account and Connected Devices both show this one name, so nothing
+/// asks the person to type another.
+pub fn system_name() -> Option<String> {
+    // Tests pin the name the recorded server replies expect; release builds have no
+    // such override.
+    #[cfg(feature = "test-seam")]
+    if let Some(name) = std::env::var_os("CK_ACCOUNT_TEST_SYSTEM_NAME") {
+        return name.into_string().ok();
+    }
+    let name = friendly_name()
+        .or_else(os_hostname)
+        .map(|name| name.trim().to_owned())?;
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(target_os = "macos")]
+fn friendly_name() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn friendly_name() -> Option<String> {
+    pretty_hostname(&std::fs::read_to_string("/etc/machine-info").ok()?)
+}
+
+#[cfg(windows)]
+fn friendly_name() -> Option<String> {
+    // The device name Settings shows is the physical DNS host name, case preserved.
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    let mut size = 0u32;
+    // SAFETY: a null buffer with size 0 only asks for the required length.
+    unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; size as usize];
+    // SAFETY: `buffer` holds `size` UTF-16 units, which is the length just reported.
+    let ok = unsafe {
+        GetComputerNameExW(
+            ComputerNamePhysicalDnsHostname,
+            buffer.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    (ok != 0)
+        .then(|| String::from_utf16(&buffer[..size as usize]).ok())
+        .flatten()
+}
+
+#[cfg(unix)]
+fn os_hostname() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is valid for its full length; the result is NUL-terminated
+    // within it on success, and we read only up to the first NUL.
+    let rc = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|&b| b == 0)?;
+    String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
+#[cfg(windows)]
+fn os_hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+/// `PRETTY_HOSTNAME` from `/etc/machine-info`, which systemd writes as a shell
+/// assignment: optionally quoted, with backslash escapes inside double quotes.
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn pretty_hostname(machine_info: &str) -> Option<String> {
+    let raw = machine_info
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("PRETTY_HOSTNAME="))?;
+    let value = if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                out.extend(chars.next());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    (!value.trim().is_empty()).then_some(value)
+}
+
+pub fn state_path() -> Result<PathBuf, Error> {
+    Ok(default_jwt_path()?.with_file_name("machine.json"))
+}
+
+fn approval_error(error: ApprovalError) -> Error {
+    match error {
+        ApprovalError::Machine(error) => error,
+        ApprovalError::Client(error) => Error::Client(error),
+        ApprovalError::Transcript(_)
+        | ApprovalError::Invalid
+        | ApprovalError::ActivationPending(_) => Error::Invalid,
+    }
+}
+
+/// Hands a pair's Connected Devices half over while it is still held here, and returns
+/// whether nothing is left to hand over. Connected Devices saves it before it answers
+/// and treats a repeat for the same enrollment as already done, so a lost answer is
+/// safely retried on the next poll.
+fn hand_over(
+    enrollment: &mut crate::approval::Enrollment,
+    join: &impl crate::connected_devices::JoinSteps,
+    terminal: &impl Terminal,
+    told_unavailable: &mut bool,
+) -> Result<bool, Error> {
+    use crate::connected_devices::StepError;
+    let Some(handoff) = enrollment
+        .state
+        .pair
+        .as_ref()
+        .and_then(|pair| pair.handoff.as_ref())
+    else {
+        return Ok(true);
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HandoffReply<'a> {
+        status: &'a str,
+        enrollment: EnrollmentView,
+        device_enrollment_token: &'a str,
+        challenge_id: &'a str,
+    }
+    let reply: HandoffReply = serde_json::from_str(handoff).map_err(|_| Error::JoinUnreadable)?;
+    if !matches!(reply.status, "pending" | "active")
+        || reply.status != reply.enrollment.state
+        || reply.device_enrollment_token.is_empty()
+        || ulid(reply.challenge_id).is_err()
+        || !enrollment.matches_view(&reply.enrollment)
+    {
+        return Err(Error::JoinUnreadable);
+    }
+    let bytes = Zeroizing::new(handoff.as_bytes().to_vec());
+    enrollment.remember_target(&reply.enrollment);
+    match join.adopt(&bytes) {
+        Ok(adopted) => {
+            if adopted.enrollment_id != enrollment.enrollment_id {
+                return Err(Error::JoinUnreadable);
+            }
+            if let Some(pair) = enrollment.state.pair.as_mut() {
+                pair.handoff = None;
+            }
+            enrollment.state =
+                crate::enrollment_state::save_loaded(&enrollment.state_path, &enrollment.state)?;
+            Ok(true)
+        }
+        Err(StepError::Unavailable { code, message }) => {
+            if !*told_unavailable {
+                terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half of the request is kept here and handed over as soon as it answers.")))?;
+                *told_unavailable = true;
+            }
+            Ok(false)
+        }
+        Err(StepError::Refused { code, message, .. }) => Err(Error::JoinRefused { code, message }),
+        Err(StepError::Terminal(terminal)) => Err(ClientError::Terminal(terminal).into()),
+        Err(StepError::Invalid | StepError::Failed { .. }) => Err(Error::JoinUnreadable),
+    }
+}
+
+/// Asks Connected Devices once where its half stands. Each call is one status round on
+/// its side, which collects and installs its credential once the pair is approved.
+/// Returns whether its half is active.
+fn join_active(
+    enrollment: &crate::approval::Enrollment,
+    join: &impl crate::connected_devices::JoinSteps,
+    terminal: &impl Terminal,
+    told_unavailable: &mut bool,
+) -> Result<bool, Error> {
+    use crate::connected_devices::StepError;
+    match join.status() {
+        Ok(status) => {
+            // A status for another join or account is not this pair's, whatever it says.
+            if status
+                .enrollment_id
+                .as_deref()
+                .is_some_and(|id| id != enrollment.enrollment_id)
+                || status
+                    .account
+                    .as_deref()
+                    .is_some_and(|account| account != enrollment.account)
+            {
+                return Err(Error::JoinUnreadable);
+            }
+            match status.state.as_str() {
+                // Finishing needs positive proof: an active status that doesn't name this
+                // enrollment and account can't be told apart from another join's.
+                "active"
+                    if status.enrollment_id.as_deref()
+                        == Some(enrollment.enrollment_id.as_str())
+                        && status.account.as_deref() == Some(enrollment.account.as_str()) =>
+                {
+                    Ok(true)
+                }
+                "active" => Err(Error::JoinUnreadable),
+                "pending" => Ok(false),
+                // It confirmed saving this half, so holding none means it lost it.
+                _ => Err(Error::JoinUnreadable),
+            }
+        }
+        Err(StepError::Unavailable { code, message }) => {
+            if !*told_unavailable {
+                terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half is checked again on the next poll.")))?;
+                *told_unavailable = true;
+            }
+            Ok(false)
+        }
+        Err(StepError::Refused { code, message, .. }) => Err(Error::JoinEnded { code, message }),
+        Err(StepError::Terminal(terminal)) => Err(ClientError::Terminal(terminal).into()),
+        Err(StepError::Invalid | StepError::Failed { .. }) => Err(Error::JoinUnreadable),
+    }
+}
+
+fn load_pending(path: &Path) -> Result<Option<crate::enrollment_state::Pending>, Error> {
+    crate::enrollment_state::load(path)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    pub flow_id: String,
+    #[serde(deserialize_with = "crate::client::secret")]
+    pub open_token: Zeroizing<String>,
+    #[serde(deserialize_with = "crate::client::secret")]
+    pub approval_url: Zeroizing<String>,
+    #[serde(deserialize_with = "crate::client::secret")]
+    pub comparison_phrase: Zeroizing<String>,
+    #[serde(default, deserialize_with = "crate::client::optional_secret")]
+    pub paste_user_code: Option<Zeroizing<String>>,
+    pub expires_at_ms: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Challenge {
+    #[serde(deserialize_with = "crate::client::secret")]
+    challenge: Zeroizing<String>,
+    #[serde(rename = "expires_at_ms")]
+    _expires_at_ms: u64,
+}
+/// Completion credentials for the browser ceremony. Enrollment authorization is
+/// scoped to `POST /v1/machine/keys`; step-up retains its separate human JWT reply.
+pub struct Completed {
+    pub authorization: Zeroizing<String>,
+    pub attestation: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Completed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Completed([redacted])")
+    }
+}
+
+/// The completion credentials are usable for enrollment only after their attestation
+/// agrees with the account in the exact challenge the person confirmed.
+pub struct ConfirmedEnrollment {
+    pub(crate) identity: crate::machine_identity::Identity,
+    pub(crate) credentials: Completed,
+}
+
+impl ConfirmedEnrollment {
+    fn bind(
+        identity: crate::machine_identity::Identity,
+        credentials: Completed,
+    ) -> Result<Self, Error> {
+        if enrollment_claims(&credentials.attestation)?.account != identity.account {
+            return Err(Error::EnrollmentIdentityMismatch);
+        }
+        Ok(Self {
+            identity,
+            credentials,
+        })
+    }
+
+    #[cfg(feature = "test-seam")]
+    pub fn from_recording(identity: &Value, credentials: Completed) -> Result<Self, Error> {
+        Self::bind(
+            crate::machine_identity::Identity::decode(identity)?,
+            credentials,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Completed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // An alias accepts either ceremony's token name without accepting both,
+        // unknown members, or duplicate members in the same reply.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reply {
+            #[serde(alias = "jwt", deserialize_with = "crate::client::secret")]
+            enrollment_authorization: Zeroizing<String>,
+            #[serde(deserialize_with = "crate::client::secret")]
+            attestation: Zeroizing<String>,
+        }
+        let reply = Reply::deserialize(deserializer)?;
+        Ok(Self {
+            authorization: reply.enrollment_authorization,
+            attestation: reply.attestation,
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Token {
+    #[serde(deserialize_with = "crate::client::secret")]
+    jwt: Zeroizing<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Permit {
+    #[serde(deserialize_with = "crate::client::secret")]
+    permit: Zeroizing<String>,
+}
+
+async fn post<T: serde::de::DeserializeOwned>(
+    client: &AccountClient,
+    path: &str,
+    body: &impl serde::Serialize,
+    bearer: Option<&str>,
+) -> Result<T, Error> {
+    Ok(client
+        .machine_json(Method::POST, path, Some(body), bearer, None)
+        .await?)
+}
+
+#[derive(serde::Serialize)]
+struct CompleteRequest<'a> {
+    flow_id: &'a str,
+    completion_code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    challenge: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sig_hex: Option<&'a str>,
+}
+
+fn completion_request<'a>(flow_id: &'a str, completion_code: &'a str) -> CompleteRequest<'a> {
+    CompleteRequest {
+        flow_id,
+        completion_code,
+        challenge: None,
+        sig_hex: None,
+    }
+}
+
+pub async fn complete(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    flow: &str,
+    code: &str,
+    expected_account: &str,
+) -> Result<Completed, Error> {
+    let body = completion_request(flow, code);
+    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None).await?;
+    let identity = completion_identity(&challenge.challenge)?;
+    ulid(expected_account)?;
+    if identity.account != expected_account {
+        return Err(Error::AccountMismatch {
+            expected: expected_account.into(),
+            actual: identity.account,
+        });
+    }
+    complete_challenged(client, signer, public, flow, code, &challenge.challenge).await
+}
+
+async fn complete_challenged(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    flow: &str,
+    code: &str,
+    challenge: &str,
+) -> Result<Completed, Error> {
+    let mut body = completion_request(flow, code);
+    let transcript = complete_transcript(flow, public, code, challenge)?;
+    let sig = signer.sign(transcript.as_bytes())?;
+    if sig.public_key_hex != public {
+        return Err(Error::Vault);
+    }
+    body.challenge = Some(challenge);
+    body.sig_hex = Some(&sig.signature_hex);
+    post(client, "/v1/machine/complete", &body, None).await
+}
+
+pub async fn complete_enrollment(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    flow: &str,
+    code: &str,
+    confirmation: &Confirmation<'_, impl Confirmer>,
+) -> Result<ConfirmedEnrollment, Error> {
+    let body = completion_request(flow, code);
+    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None).await?;
+    // Validate every binding before asking the person, then sign the exact challenge
+    // whose sealed identity they saw. Never fetch a replacement after confirmation.
+    complete_transcript(flow, public, code, &challenge.challenge)?;
+    let identity = completion_identity(&challenge.challenge)?;
+    confirmation.confirm(&identity)?;
+    let credentials =
+        complete_challenged(client, signer, public, flow, code, &challenge.challenge).await?;
+    ConfirmedEnrollment::bind(identity, credentials)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enroll(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    label: &str,
+    start: &Start,
+    code: &str,
+    paths: &Paths,
+    confirmation: &Confirmation<'_, impl Confirmer>,
+) -> Result<EnrollmentOutcome, Error> {
+    enroll_waiting(
+        client,
+        signer,
+        public,
+        label,
+        start,
+        code,
+        paths,
+        confirmation,
+        tokio::time::sleep,
+    )
+    .await
+}
+
+/// `enroll` with the wait before its one retry supplied by the caller, so a test can
+/// drive the real enrollment against a stand-in server without sleeping for a minute.
+#[cfg(feature = "test-seam")]
+#[allow(clippy::too_many_arguments)]
+pub async fn enroll_with_wait<W, F>(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    label: &str,
+    start: &Start,
+    code: &str,
+    paths: &Paths,
+    confirmation: &Confirmation<'_, impl Confirmer>,
+    wait: W,
+) -> Result<EnrollmentOutcome, Error>
+where
+    W: FnOnce(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    enroll_waiting(
+        client,
+        signer,
+        public,
+        label,
+        start,
+        code,
+        paths,
+        confirmation,
+        wait,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enroll_waiting<W, F>(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    label: &str,
+    start: &Start,
+    code: &str,
+    paths: &Paths,
+    confirmation: &Confirmation<'_, impl Confirmer>,
+    wait: W,
+) -> Result<EnrollmentOutcome, Error>
+where
+    W: FnOnce(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let loaded_pending = load_pending(&paths.enrollment)?;
+    let ConfirmedEnrollment {
+        identity,
+        credentials: completed,
+    } = complete_enrollment(client, signer, public, &start.flow_id, code, confirmation).await?;
+    let claims = enrollment_claims(&completed.attestation)?;
+    let signin_method = Some(identity.method().as_str().into());
+    let account = identity.account;
+    let jti = claims.jti;
+    let transcript = enroll_transcript(&account, public, &jti, None, label)?;
+    if claims.purpose != "machine_enroll"
+        || claims.flow != start.flow_id
+        || claims.key_fingerprint != fingerprint(public)?
+        || claims.label_hash != label_hash(label)?
+        || claims.replaces.is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    let mut state = Machine {
+        account,
+        key_id: None,
+        public_key_hex: public.into(),
+        label: label.into(),
+        vault_key_id: Some(signer.credential_id().into()),
+        enrollment_jti: Some(jti),
+        signin_method,
+    };
+    // Save only the non-secret recovery bindings before the request that may commit
+    // remotely, so a lost reply can still find the committed result.
+    state.save(&paths.machine)?;
+    let sig = state.signature(signer, &transcript)?;
+    #[derive(serde::Serialize)]
+    struct EnrollRequest<'a> {
+        attestation: &'a str,
+        ed25519_pubkey_hex: &'a str,
+        label: &'a str,
+        replaces: Option<&'a str>,
+        sig_hex: &'a str,
+    }
+    let body = EnrollRequest {
+        attestation: &completed.attestation,
+        ed25519_pubkey_hex: public,
+        label,
+        replaces: None,
+        sig_hex: &sig,
+    };
+    let result = match post_keys(client, &body, Some(&completed.authorization)).await {
+        Ok(result) => result,
+        // A preparing account refuses registration temporarily. Waiting once for the
+        // delay it reports and asking again with the same signed body is safe: the
+        // request either committed the key or did not, and the reply says which.
+        Err(Error::Client(ClientError::Api {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            code,
+        })) if code == "approval_unavailable" => {
+            println!(
+                "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
+            );
+            wait(Duration::from_secs(RETRY_SECONDS)).await;
+            post_keys(client, &body, Some(&completed.authorization)).await?
+        }
+        Err(Error::Client(ClientError::Transport(_))) => {
+            // The reply may have been lost after a commit; the stored tuple recovers
+            // it, and the recovered result carries the same pending/active union.
+            state.save(&paths.machine)?;
+            let _ = &paths.enrollment;
+            return state
+                .recover(client, signer, &paths.machine, &paths.enrollment)
+                .await;
+        }
+        Err(e) => return Err(e),
+    };
+    finish_or_store(
+        client,
+        state,
+        result,
+        &paths.machine,
+        &paths.enrollment,
+        loaded_pending.as_ref(),
+    )
+}
+
+/// Where this computer keeps its enrollment: the non-secret machine metadata and the
+/// owner-only pending enrollment token.
+pub struct Paths {
+    pub machine: PathBuf,
+    pub enrollment: PathBuf,
+}
+
+/// Decodes the `POST /v1/machine/keys` union: an active key finishes the enrollment, a
+/// pending result stores the enrollment token for later collection, and a cancelled
+/// replay says the request is final.
+fn finish_or_store(
+    client: &AccountClient,
+    state: Machine,
+    result: UniqueJson,
+    path: &Path,
+    enrollment_path: &Path,
+    loaded_pending: Option<&Pending>,
+) -> Result<EnrollmentOutcome, Error> {
+    match KeyResult::decode(result.0).map_err(|_| Error::Invalid)? {
+        KeyResult::Active(active) => {
+            let mut state = state;
+            if loaded_pending
+                .filter(|p| crate::enrollment_state::belongs_to(p, &state))
+                .is_some_and(|p| {
+                    active
+                        .enrollment_id
+                        .as_ref()
+                        .is_some_and(|id| id != &p.device_id)
+                        || p.target_machine_key_id
+                            .as_ref()
+                            .is_some_and(|id| id != &active.key_id)
+                })
+            {
+                return Err(Error::Invalid);
+            }
+            active_result(active, &mut state)?;
+            state.save(path)?;
+            if let Some(pending) =
+                loaded_pending.filter(|p| crate::enrollment_state::belongs_to(p, &state))
+            {
+                crate::enrollment_state::clear(enrollment_path, pending)?;
+            }
+            Ok(EnrollmentOutcome::Active(state))
+        }
+        KeyResult::Pending(pending) => {
+            if !matches_machine_view(&state, &pending.enrollment, "pending", loaded_pending) {
+                return Err(Error::EnrollmentIdentityMismatch);
+            }
+            let pending = store_pending(
+                client,
+                state,
+                pending.enrollment,
+                pending.token,
+                enrollment_path,
+            )?;
+            Ok(EnrollmentOutcome::Pending(pending))
+        }
+        KeyResult::Cancelled(cancelled) => {
+            if !matches_machine_view(&state, &cancelled.enrollment, "cancelled", loaded_pending) {
+                return Err(Error::EnrollmentIdentityMismatch);
+            }
+            if let Some(pending) =
+                loaded_pending.filter(|p| crate::enrollment_state::belongs_to(p, &state))
+            {
+                crate::enrollment_state::clear(enrollment_path, pending)?;
+            }
+            let mut state = state;
+            state.enrollment_jti = None;
+            state.save(path)?;
+            Err(Error::EnrollmentCancelled)
+        }
+    }
+}
+
+fn active_result(active: ActiveKeyReply, state: &mut Machine) -> Result<(), Error> {
+    // The enrollment id is only reported while device approval is enforced, and this
+    // client has no field that stores it, so a reply that omits it is simply complete.
+    state.key_id = Some(active.key_id);
+    state.enrollment_jti = None;
+    Ok(())
+}
+
+fn matches_machine_view(
+    state: &Machine,
+    view: &EnrollmentView,
+    status: &str,
+    previous: Option<&Pending>,
+) -> bool {
+    view.state == status
+        && view.account == state.account
+        && view.roster == "machine"
+        && view.vault_key_hex() == Some(state.public_key_hex.as_str())
+        && state
+            .signin_method
+            .as_deref()
+            .is_none_or(|method| method == view.signin_method)
+        && previous
+            .filter(|p| crate::enrollment_state::belongs_to(p, state))
+            .is_none_or(|p| p.matches_view(view))
+}
+
+fn store_pending(
+    client: &AccountClient,
+    state: Machine,
+    view: EnrollmentView,
+    token: Zeroizing<String>,
+    enrollment_path: &Path,
+) -> Result<Pending, Error> {
+    // The stored tuple names the exact request: a restarted command collects this one
+    // and never starts a second ceremony.
+    let pending = Pending {
+        service_origin: Some(client.url("/")?.origin().ascii_serialization()),
+        loaded: None,
+        write_id: None,
+        account: state.account.clone(),
+        device_id: view.enrollment_id.clone(),
+        target_machine_key_id: Some(view.device_id.clone()),
+        ed25519_pubkey_hex: state.public_key_hex.clone(),
+        approval_fingerprint: view
+            .target()
+            .map_err(|_| Error::Invalid)?
+            .approval_fingerprint,
+        enrollment_token: token,
+        token_expires_at_ms: Some(
+            now_ms().saturating_add(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS),
+        ),
+        pair: None,
+    };
+    crate::enrollment_state::save_loaded(enrollment_path, &pending)
+}
+
+async fn post_keys(
+    client: &AccountClient,
+    body: &impl serde::Serialize,
+    authorization: Option<&str>,
+) -> Result<UniqueJson, Error> {
+    Ok(client
+        .machine_json(
+            Method::POST,
+            "/v1/machine/keys",
+            Some(body),
+            authorization,
+            None,
+        )
+        .await?)
+}
+
+/// Preserve duplicate-member rejection before dispatching the success union. Parsing
+/// into Value first would erase duplicates, including escaped spellings and members
+/// inside an enrollment view.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON without duplicate members")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate member"));
+                    }
+                    object.insert(key, map.next_value::<UniqueJson>()?.0);
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut array = Vec::new();
+                while let Some(value) = seq.next_element::<UniqueJson>()? {
+                    array.push(value.0);
+                }
+                Ok(UniqueJson(Value::Array(array)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(value)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(value)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(value)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(value)))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(json!(value)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+pub struct Handoff {
+    pub listener: Option<Loopback>,
+}
+impl Handoff {
+    pub fn new(paste: bool) -> Result<Self, Error> {
+        if paste || headless() {
+            Ok(Self { listener: None })
+        } else {
+            Self::loopback()
+        }
+    }
+
+    pub fn loopback() -> Result<Self, Error> {
+        Ok(Self {
+            listener: Some(Loopback::bind()?),
+        })
+    }
+    pub fn fields(&self, body: &mut Value) {
+        body["handoff_mode"] = json!(if self.listener.is_some() {
+            "loopback"
+        } else {
+            "paste"
+        });
+        if let Some(l) = &self.listener {
+            body["loopback_port"] = json!(l.port);
+            body["handoff_secret"] = json!(l.secret);
+        }
+    }
+    pub async fn receive(
+        self,
+        client: &AccountClient,
+        start: &Start,
+        no_browser: bool,
+    ) -> Result<Zeroizing<String>, Error> {
+        let url = validate_start(client, start, self.listener.is_none())?;
+        // The approval page asks the person to confirm only if it shows the same code
+        // as this terminal, so the code must be on screen BEFORE the browser takes the
+        // focus. Opening the browser at once hid it behind the new window.
+        println!();
+        println!("  Your code: {}", start.comparison_phrase.as_str());
+        if let Some(code) = &start.paste_user_code {
+            println!("  Terminal user code: {}", code.as_str());
+        }
+        println!();
+        println!("Approve in the browser only if the page shows this same code.");
+        let opened = if no_browser {
+            false
+        } else {
+            if std::io::stdin().is_terminal() {
+                crate::flow::prompt("Press Enter to open your browser...")?;
+            }
+            crate::flow::try_open_browser(&url)
+        };
+        if !opened {
+            println!("Open this page in a browser: {url}");
+        }
+        if self.listener.is_some() {
+            println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
+        }
+        if let Some(listener) = self.listener {
+            Self::wait_for_redirect(listener, start).await
+        } else {
+            let code = crate::flow::prompt_secret(
+                "Paste the completion code from the confirmed browser page: ",
+            )?;
+            raw_secret(&code)?;
+            Ok(code)
+        }
+    }
+
+    /// Hands the validated browser URL and comparison phrase to a noninteractive
+    /// caller. This path can only take the loopback redirect, never pasted input.
+    pub async fn receive_loopback(
+        self,
+        client: &AccountClient,
+        start: &Start,
+        show_link: impl FnOnce(&reqwest::Url, &str) -> Result<(), Error>,
+    ) -> Result<Zeroizing<String>, Error> {
+        let listener = self.listener.ok_or(Error::Invalid)?;
+        let url = validate_start(client, start, false)?;
+        show_link(&url, &start.comparison_phrase)?;
+        Self::wait_for_redirect(listener, start).await
+    }
+
+    async fn wait_for_redirect(
+        listener: Loopback,
+        start: &Start,
+    ) -> Result<Zeroizing<String>, Error> {
+        listener
+            .wait(
+                &start.flow_id,
+                Duration::from_millis(start.expires_at_ms.saturating_sub(now_ms()))
+                    .min(Duration::from_secs(900)),
+            )
+            .await
+            .map(Zeroizing::new)
+    }
+}
+
+pub fn validate_start(
+    client: &AccountClient,
+    start: &Start,
+    paste: bool,
+) -> Result<reqwest::Url, Error> {
+    ulid(&start.flow_id)?;
+    raw_secret(&start.open_token)?;
+    let url = reqwest::Url::parse(&start.approval_url).map_err(|_| Error::Invalid)?;
+    let pairs = url.query_pairs().collect::<Vec<_>>();
+    if !client.shares_origin(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/v1/machine/enroll"
+        || pairs.len() != 2
+        || pairs
+            .iter()
+            .filter(|(k, v)| k == "flow_id" && v == &start.flow_id)
+            .count()
+            != 1
+        || pairs
+            .iter()
+            .filter(|(k, v)| k == "open_token" && v == start.open_token.as_str())
+            .count()
+            != 1
+    {
+        return Err(Error::Invalid);
+    }
+    if start.comparison_phrase.len() != 14
+        || !start.comparison_phrase.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 9 {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+            }
+        })
+    {
+        return Err(Error::Invalid);
+    }
+    if paste != start.paste_user_code.is_some() {
+        return Err(Error::Invalid);
+    }
+    if let Some(code) = &start.paste_user_code {
+        if code.len() != 9
+            || !code.bytes().enumerate().all(|(i, b)| {
+                if i == 4 {
+                    b == b'-'
+                } else {
+                    b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)
+                }
+            })
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(url)
+}
+
+pub fn headless() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY")
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && std::env::var_os("WAYLAND_DISPLAY")
+            .filter(|s| !s.is_empty())
+            .is_none()
+}
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// A signing challenge can be rejected locally even before the service checks its
+/// one-use proof. Allow only 30 seconds for clock disagreement around its deadline.
+pub(crate) fn challenge_still_live(expires: &str, now: u64) -> bool {
+    expires
+        .parse::<u64>()
+        .is_ok_and(|deadline| deadline.saturating_add(30_000) > now)
+}
+pub fn random_secret() -> String {
+    let mut b = [0; 32];
+    OsRng.fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+pub fn request_id() -> String {
+    let mut b = [0; 16];
+    OsRng.fill_bytes(&mut b);
+    b[..6].copy_from_slice(&now_ms().to_be_bytes()[2..]);
+    let mut n = u128::from_be_bytes(b);
+    let mut out = [b'0'; 26];
+    for c in out.iter_mut().rev() {
+        *c = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(n & 31) as usize];
+        n >>= 5;
+    }
+    String::from_utf8(out.to_vec()).expect("ASCII ULID")
+}
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+pub fn unhex(text: &str, len: usize) -> Result<Vec<u8>, Error> {
+    if text.len() != len * 2
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Invalid);
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| Error::Invalid))
+        .collect()
+}
+pub fn hash(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+pub fn fingerprint(public: &str) -> Result<String, Error> {
+    Ok(hash(&unhex(public, 32)?))
+}
+pub fn raw_secret(text: &str) -> Result<[u8; 32], Error> {
+    let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| Error::Invalid)?;
+    if URL_SAFE_NO_PAD.encode(&bytes) != text {
+        return Err(Error::Invalid);
+    }
+    bytes.try_into().map_err(|_| Error::Invalid)
+}
+pub fn ulid(text: &str) -> Result<(), Error> {
+    if text.len() != 26
+        || !(b'0'..=b'7').contains(&text.as_bytes()[0])
+        || !text
+            .bytes()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+pub fn label_hash(label: &str) -> Result<String, Error> {
+    if label.is_empty()
+        || label.len() > 64
+        || label
+            .chars()
+            .any(|c| crate::display::unsafe_character(c) || c == '|')
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(hash(label.as_bytes()))
+}
+pub(crate) fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, Error> {
+    v[key].as_str().ok_or(Error::Invalid)
+}
+pub fn jwt_claims(jwt: &str) -> Result<Value, Error> {
+    decode_jwt::<UniqueJson>(jwt).map(|claims| claims.0)
+}
+
+fn decode_jwt<T: serde::de::DeserializeOwned>(jwt: &str) -> Result<T, Error> {
+    let mut parts = jwt.split('.');
+    let (Some(header), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Error::Invalid);
+    };
+    if header.is_empty() || signature.is_empty() {
+        return Err(Error::Invalid);
+    }
+    decode_json(payload)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentClaims {
+    pub account: String,
+    pub jti: String,
+    pub purpose: String,
+    pub flow: String,
+    pub key_fingerprint: String,
+    pub label_hash: String,
+    pub replaces: Option<String>,
+    #[serde(rename = "iss")]
+    _issuer: Option<String>,
+    #[serde(rename = "aud")]
+    _audience: Option<String>,
+    #[serde(rename = "iat")]
+    _issued_at: Option<u64>,
+    #[serde(rename = "exp")]
+    _expires_at: Option<u64>,
+}
+
+pub(crate) fn enrollment_claims(jwt: &str) -> Result<EnrollmentClaims, Error> {
+    decode_jwt(jwt)
+}
+
+pub(crate) fn decode_json<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, Error> {
+    if s.len() > 16384 {
+        return Err(Error::Invalid);
+    }
+    let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(s).map_err(|_| Error::Invalid)?);
+    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
+}
+
+pub(crate) fn decode_unique_payload<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, Error> {
+    let unique: UniqueJson = decode_json(s)?;
+    serde_json::from_value(unique.0).map_err(|_| Error::Invalid)
+}
+fn challenge_payload<T: serde::de::DeserializeOwned>(challenge: &str) -> Result<T, Error> {
+    let (payload, mac) = challenge.split_once('.').ok_or(Error::Invalid)?;
+    raw_secret(mac)?;
+    decode_json(payload)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionPayload {
+    account: String,
+    purpose: String,
+    flow_id: String,
+    key_fingerprint: String,
+    completion_code_hash: String,
+    signed_in_as: crate::machine_identity::IdentityFields,
+    // The issuer checks its seal, nonce and times. The CLI only uses the fields
+    // reconstructed into the locally signed transcript and shown for confirmation.
+    #[serde(rename = "v")]
+    _version: Option<u64>,
+    #[serde(rename = "kid")]
+    _kid: Option<String>,
+    #[serde(rename = "nonce")]
+    _nonce: Option<String>,
+    #[serde(rename = "issued_at_ms")]
+    _issued_at_ms: Option<u64>,
+    #[serde(rename = "expires_at_ms")]
+    _expires_at_ms: Option<u64>,
+}
+fn transcript(domain: &str, fields: &[&str]) -> Result<String, Error> {
+    Ok(format!(
+        "{domain}|v1|account.cortexkit.io|{}",
+        fields.join("|")
+    ))
+}
+pub fn complete_transcript(
+    flow: &str,
+    public: &str,
+    code: &str,
+    challenge: &str,
+) -> Result<String, Error> {
+    ulid(flow)?;
+    let p: CompletionPayload = challenge_payload(challenge).map_err(|_| Error::InvalidIdentity)?;
+    let identity = Identity::from_fields(p.account, p.signed_in_as)?;
+    let fp = fingerprint(public)?;
+    let code_hash = hash(&raw_secret(code)?);
+    if p.purpose != "machine_complete"
+        || p.flow_id != flow
+        || p.key_fingerprint != fp
+        || p.completion_code_hash != code_hash
+    {
+        return Err(Error::Invalid);
+    }
+    transcript(
+        "cortexkit-machine-complete",
+        &[&identity.account, flow, &fp, &code_hash, challenge],
+    )
+}
+pub fn completion_identity(challenge: &str) -> Result<Identity, Error> {
+    let p: CompletionPayload = challenge_payload(challenge).map_err(|_| Error::InvalidIdentity)?;
+    Identity::from_fields(p.account, p.signed_in_as)
+}
+pub fn enroll_transcript(
+    account: &str,
+    public: &str,
+    jti: &str,
+    replaces: Option<&str>,
+    label: &str,
+) -> Result<String, Error> {
+    ulid(account)?;
+    ulid(jti)?;
+    unhex(public, 32)?;
+    if let Some(id) = replaces {
+        ulid(id)?;
+    }
+    transcript(
+        "cortexkit-machine-enroll",
+        &[
+            account,
+            public,
+            jti,
+            replaces.unwrap_or("-"),
+            &label_hash(label)?,
+        ],
+    )
+}
+pub fn recover_transcript(tuple: &Value, challenge: &str) -> Result<String, Error> {
+    let account = text(tuple, "account")?;
+    ulid(account)?;
+    let fp = text(tuple, "key_fingerprint")?;
+    unhex(fp, 32)?;
+    let jti = text(tuple, "jti")?;
+    ulid(jti)?;
+    let label = text(tuple, "label_hash")?;
+    unhex(label, 32)?;
+    let replaces = if tuple["replaces"].is_null() {
+        "-"
+    } else {
+        let r = text(tuple, "replaces")?;
+        ulid(r)?;
+        r
+    };
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecoveryPayload {
+        purpose: String,
+        account: String,
+        key_fingerprint: String,
+        jti: String,
+        replaces: Option<String>,
+        label_hash: String,
+        #[serde(rename = "v")]
+        _version: Option<u64>,
+        #[serde(rename = "kid")]
+        _kid: Option<String>,
+        #[serde(rename = "nonce")]
+        _nonce: Option<String>,
+        #[serde(rename = "issued_at_ms")]
+        _issued_at_ms: Option<u64>,
+        #[serde(rename = "expires_at_ms")]
+        _expires_at_ms: Option<u64>,
+    }
+    let p: RecoveryPayload = challenge_payload(challenge)?;
+    if p.purpose != "machine_recover"
+        || p.account != account
+        || p.key_fingerprint != fp
+        || p.jti != jti
+        || p.replaces.as_deref() != tuple["replaces"].as_str()
+        || p.label_hash != label
+    {
+        return Err(Error::Invalid);
+    }
+    transcript(
+        "cortexkit-machine-recover",
+        &[account, fp, jti, replaces, label, challenge],
+    )
+}
+
+#[derive(Deserialize)]
+// The service owns the sealed metadata besides the transcript bindings. Its
+// documented extensions may grow, but even ignored members must be unique.
+struct WorkerPayload {
+    purpose: String,
+    account: String,
+    key_id: String,
+    aud: Option<String>,
+    source: Option<String>,
+    request_id: Option<String>,
+}
+
+fn worker_payload(challenge: &str) -> Result<WorkerPayload, Error> {
+    let unique: UniqueJson = challenge_payload(challenge)?;
+    serde_json::from_value(unique.0).map_err(|_| Error::Invalid)
+}
+pub fn worker_transcript(
+    account: &str,
+    id: &str,
+    challenge: &str,
+    aud: &str,
+) -> Result<String, Error> {
+    ulid(account)?;
+    ulid(id)?;
+    if ![ACCOUNT_AUD, RELAY_AUD].contains(&aud) {
+        return Err(Error::Invalid);
+    }
+    // Only the challenge identifier and the fields this client itself signs over are
+    // read here; the sealed payload's other members are the issuer's business, so this
+    // check does not move when the server adds one beside them.
+    let p = worker_payload(challenge)?;
+    if p.purpose != "worker_token"
+        || p.account != account
+        || p.key_id != id
+        || p.aud.as_deref() != Some(aud)
+    {
+        return Err(Error::Invalid);
+    }
+    transcript("cortexkit-device-auth", &[account, id, challenge, aud])
+}
+pub fn permit_transcript(
+    account: &str,
+    id: &str,
+    source: &str,
+    request: &str,
+    challenge: &str,
+) -> Result<String, Error> {
+    ulid(account)?;
+    ulid(id)?;
+    ulid(request)?;
+    let source = Source::parse(source).ok_or(Error::Invalid)?.as_str();
+    let p = worker_payload(challenge)?;
+    if p.purpose != "relay_credential_mint"
+        || p.account != account
+        || p.key_id != id
+        || p.source.as_deref() != Some(source)
+        || p.request_id.as_deref() != Some(request)
+    {
+        return Err(Error::Invalid);
+    }
+    transcript(
+        "cortexkit-relay-credential-mint",
+        &[account, id, source, request, challenge],
+    )
+}
+
+pub async fn start_step_up(
+    client: &AccountClient,
+    human: &str,
+    public: &str,
+    target: &Value,
+    handoff: &Handoff,
+) -> Result<Start, Error> {
+    unhex(public, 32)?;
+    ulid(text(target, "account")?)?;
+    if target["source"] != Source::Github.as_str()
+        || target["installation_id"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
+            .is_none()
+        || target["binding_gen"]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
+            .is_none()
+    {
+        return Err(Error::Invalid);
+    }
+    let mut body = json!({"method":"github","ed25519_pubkey_hex":public,"operation":"relay_installation_unbind","target":target,"mutation_body":{}});
+    handoff.fields(&mut body);
+    post(client, "/v1/machine/step-up/start", &body, Some(human)).await
+}
+
+pub async fn redeem_unbind(
+    client: &AccountClient,
+    installation_id: u64,
+    human: &str,
+    completed: &Completed,
+) -> Result<(), Error> {
+    let result = client
+        .machine_request::<Value>(
+            Method::DELETE,
+            &format!("/v1/relay/github/installations/{installation_id}"),
+            None,
+            Some(human),
+            Some(&completed.attestation),
+        )
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(ClientError::Api {
+            status: reqwest::StatusCode::CONFLICT,
+            code,
+        }) if code == "revocation_fence" => Err(Error::InstallationChanged),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod system_name_tests {
+    use super::*;
+
+    #[test]
+    fn pretty_hostname_reads_systemd_quoting() {
+        assert_eq!(
+            pretty_hostname("PRETTY_HOSTNAME=\"Example's \\\"Work\\\" laptop\"\nCHASSIS=laptop\n")
+                .as_deref(),
+            Some("Example's \"Work\" laptop")
+        );
+        assert_eq!(
+            pretty_hostname("PRETTY_HOSTNAME='Studio'").as_deref(),
+            Some("Studio")
+        );
+        assert_eq!(
+            pretty_hostname("PRETTY_HOSTNAME=Bare\n").as_deref(),
+            Some("Bare")
+        );
+        assert_eq!(pretty_hostname("PRETTY_HOSTNAME=\"\"\n"), None);
+        assert_eq!(pretty_hostname("CHASSIS=laptop\n"), None);
+    }
+
+    #[test]
+    fn this_computer_reports_a_usable_name() {
+        let name = system_name().expect("every supported system names itself");
+        assert_eq!(name, name.trim());
+        assert!(!name.is_empty());
+    }
+}

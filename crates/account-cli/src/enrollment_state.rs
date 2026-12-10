@@ -1,0 +1,933 @@
+//! The pending enrollment this computer is waiting in.
+//!
+//! `ck account login` stores the enrollment token owner-only next to the machine
+//! metadata, together with the immutable enrollment id, account, key id and keys, so a
+//! later command collects the same request instead of starting a second ceremony or
+//! picking the newest one. The token is deleted once the request is collected or a
+//! cancellation is confirmed, and it never reaches a log or a command line.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::{
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::fs::MetadataExt,
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    device_scalar::{validate_hex32, validate_ulid},
+    device_transcript::{MachineApprovalFingerprint, PairApprovalFingerprint},
+    machine::{Error, Machine},
+};
+
+fn secret_text<S: serde::Serializer>(value: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value)
+}
+
+fn stored_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
+}
+
+// `Debug` is derived over a `Zeroizing` field, which prints as `Zeroizing([REDACTED])`
+// on current zeroize versions; the token itself never reaches a log line anyway.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pending {
+    /// Canonical origin that issued the bearer. Older records have no safe issuer
+    /// binding and must be recovered with a proof signed by the enrolling machine key
+    /// instead of sending their token.
+    #[serde(default)]
+    pub service_origin: Option<String>,
+    #[serde(skip)]
+    pub loaded: Option<Arc<LoadedFile>>,
+    /// Windows publication generation; every save assigns a fresh value. Unix
+    /// omits this field to preserve its existing serialized state format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(unix, serde(skip_serializing))]
+    pub write_id: Option<String>,
+    pub account: String,
+    /// The machine key the enrollment will install, which is the local signing key.
+    pub device_id: String,
+    /// Assigned vault key ID, distinct from the enrollment ID and any Connected Devices ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine_key_id: Option<String>,
+    pub ed25519_pubkey_hex: String,
+    pub approval_fingerprint: String,
+    /// The opaque credential; never printed, never passed on a command line.
+    #[serde(
+        rename = "token",
+        serialize_with = "secret_text",
+        deserialize_with = "stored_secret"
+    )]
+    pub enrollment_token: Zeroizing<String>,
+    /// Unix milliseconds, from the server when it reports one. A token older than the
+    /// documented seven-day lifetime is refreshed before use.
+    pub token_expires_at_ms: Option<u64>,
+    /// Present when this request also adds the computer's Connected Devices keys: the
+    /// approval fingerprint then covers all three keys. Absent for a machine-only
+    /// request, which keeps the file format earlier versions wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairPending>,
+}
+
+/// The Connected Devices half of a pending computer-pair request.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairPending {
+    pub x25519_pubkey_hex: String,
+    pub ed25519_pubkey_hex: String,
+    /// The exact JSON handed to Connected Devices (`{status, enrollment,
+    /// device_enrollment_token}`), kept only until it confirms it saved its half, so a
+    /// lost hand-off is retried on the next run. It holds a bearer token.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "optional_secret",
+        deserialize_with = "optional_stored_secret"
+    )]
+    pub handoff: Option<Zeroizing<String>>,
+    /// Older journals saved the key ID separately in machine.json.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_collected: bool,
+    /// Save the collect result and its recovery marker in the same generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collected_key_id: Option<String>,
+    /// If the registration journal survived publication of this record, it must not
+    /// be replayed and replace a handoff or collection that already progressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+}
+
+fn optional_secret<S: serde::Serializer>(
+    value: &Option<Zeroizing<String>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => s.serialize_some(value.as_str()),
+        None => s.serialize_none(),
+    }
+}
+
+fn optional_stored_secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(|value| value.map(Zeroizing::new))
+}
+
+#[cfg(unix)]
+pub struct LoadedFile {
+    parent: OwnedFd,
+    name: std::ffi::CString,
+    _file: fs::File,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(windows)]
+pub struct LoadedFile {
+    parent: crate::secret_file::Parent,
+    path: PathBuf,
+    write_id: String,
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("account", &self.account)
+            .field("device_id", &self.device_id)
+            .field("ed25519_pubkey_hex", &self.ed25519_pubkey_hex)
+            .field("approval_fingerprint", &self.approval_fingerprint)
+            .field("enrollment_token", &"[REDACTED]")
+            .field("token_expires_at_ms", &self.token_expires_at_ms)
+            .field(
+                "pair",
+                &self.pair.as_ref().map(|pair| {
+                    (
+                        pair.x25519_pubkey_hex.as_str(),
+                        pair.ed25519_pubkey_hex.as_str(),
+                        pair.handoff.as_ref().map(|_| "[REDACTED]"),
+                    )
+                }),
+            )
+            .finish()
+    }
+}
+
+impl Pending {
+    pub fn check_origin(&self, client: &crate::client::AccountClient) -> Result<(), Error> {
+        if self.service_origin.as_deref()
+            != Some(client.url("/")?.origin().ascii_serialization().as_str())
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_ulid("account", &self.account).map_err(|_| Error::Invalid)?;
+        validate_ulid("device_id", &self.device_id).map_err(|_| Error::Invalid)?;
+        validate_hex32("ed25519_pubkey_hex", &self.ed25519_pubkey_hex)
+            .map_err(|_| Error::Invalid)?;
+        let fingerprint = match &self.pair {
+            None => MachineApprovalFingerprint::from_ed25519_hex(&self.ed25519_pubkey_hex)
+                .map(|f| f.to_hex()),
+            Some(pair) => PairApprovalFingerprint::from_public_keys_hex(
+                &self.ed25519_pubkey_hex,
+                &pair.x25519_pubkey_hex,
+                &pair.ed25519_pubkey_hex,
+            )
+            .map(|f| f.to_hex()),
+        }
+        .map_err(|_| Error::Invalid)?;
+        let empty_handoff = self
+            .pair
+            .as_ref()
+            .and_then(|pair| pair.handoff.as_ref())
+            .is_some_and(|handoff| handoff.is_empty());
+        if fingerprint != self.approval_fingerprint
+            || self.enrollment_token.is_empty()
+            || empty_handoff
+        {
+            return Err(Error::Invalid);
+        }
+        if let Some(id) = &self.target_machine_key_id {
+            validate_ulid("key_id", id).map_err(|_| Error::Invalid)?;
+        }
+        if let Some(collected) = self
+            .pair
+            .as_ref()
+            .and_then(|pair| pair.collected_key_id.as_ref())
+        {
+            validate_ulid("key_id", collected).map_err(|_| Error::Invalid)?;
+            if self
+                .target_machine_key_id
+                .as_ref()
+                .is_some_and(|expected| collected != expected)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_view(&self, view: &crate::notice::EnrollmentView) -> bool {
+        view.validate().is_ok()
+            && view.account == self.account
+            && view.enrollment_id == self.device_id
+            && view.fingerprint == self.approval_fingerprint
+            && view.vault_key_hex() == Some(self.ed25519_pubkey_hex.as_str())
+            && self
+                .target_machine_key_id
+                .as_deref()
+                .is_none_or(|id| view_machine_key_id(view) == id)
+            && match &self.pair {
+                None => view.roster == "machine",
+                Some(pair) => {
+                    view.roster == "pair"
+                        && view.device_id == pair.x25519_pubkey_hex
+                        && view.ed25519_pubkey_hex == pair.ed25519_pubkey_hex
+                }
+            }
+    }
+
+    /// The stored token, replaced by a refreshed one in place.
+    pub fn token(&self) -> &str {
+        &self.enrollment_token
+    }
+
+    pub fn replace_token(&mut self, token: String, expires_at_ms: Option<u64>) {
+        self.enrollment_token = Zeroizing::new(token);
+        self.token_expires_at_ms = expires_at_ms;
+    }
+
+    /// True when the token is close enough to expiry that the next use refreshes it
+    /// first: ten percent of the seven-day lifetime, or any age past it.
+    pub fn token_nears_expiry(&self, token_lifetime_ms: u64, now_ms: u64) -> bool {
+        match self.token_expires_at_ms {
+            Some(expires) => now_ms.saturating_add(token_lifetime_ms / 10) >= expires,
+            None => false,
+        }
+    }
+}
+
+pub(crate) fn view_machine_key_id(view: &crate::notice::EnrollmentView) -> &str {
+    view.machine
+        .as_ref()
+        .map_or(&view.device_id, |machine| &machine.key_id)
+}
+
+pub fn path() -> Result<PathBuf, Error> {
+    Ok(crate::machine::state_path()?.with_file_name("enrollment.json"))
+}
+
+/// A separate lock lets one login own the state machine while still using the short
+/// publication locks for individual enrollment and machine writes.
+#[must_use]
+pub struct TransitionLock {
+    _file: fs::File,
+    #[cfg(windows)]
+    _parent: crate::secret_file::Parent,
+}
+
+impl TransitionLock {
+    #[cfg(unix)]
+    pub fn acquire(enrollment: &Path) -> Result<Self, Error> {
+        let (parent, name) = crate::secret_file::open_parent(
+            &enrollment.with_file_name(".enrollment-transition.lock"),
+        )?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        check_owner(&file)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                Error::EnrollmentBusy
+            } else {
+                error.into()
+            });
+        }
+        Ok(Self { _file: file })
+    }
+
+    #[cfg(windows)]
+    pub fn acquire(enrollment: &Path) -> Result<Self, Error> {
+        let path = enrollment.with_file_name(".enrollment-transition.lock");
+        let parent = crate::secret_file::Parent::open(&path, true)?;
+        let file = crate::secret_file::private_lock(&parent.leaf(&path)?).map_err(|error| {
+            if error.raw_os_error() == Some(32) {
+                Error::EnrollmentBusy
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(Self {
+            _file: file,
+            _parent: parent,
+        })
+    }
+}
+
+/// Reads the stored pending enrollment, or `None` when there is none. A file that is
+/// not owner-only, is a symlink, or does not decode is refused, never ignored.
+#[cfg(unix)]
+pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
+    let (parent, name) = match crate::secret_file::open_existing_parent(path) {
+        Ok(pair) => pair,
+        Err(crate::secret_file::SecretFileError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let file = match open_leaf(&parent, &name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(Error::Invalid);
+        }
+    }
+    let meta = file.metadata()?;
+    let mut pending: Pending =
+        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    pending.validate()?;
+    pending.loaded = Some(Arc::new(LoadedFile {
+        parent,
+        name,
+        _file: file,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }));
+    Ok(Some(pending))
+}
+
+#[cfg(unix)]
+pub(crate) use crate::secret_file::open_leaf;
+
+pub fn save(path: &Path, pending: &Pending) -> Result<(), Error> {
+    save_loaded(path, pending).map(|_| ())
+}
+
+/// Keep the identity of the file just written, rather than reopening a pathname
+/// that another session may already have replaced.
+#[cfg(unix)]
+pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
+    pending.validate()?;
+    let body = Zeroizing::new(serde_json::to_vec(pending).map_err(|_| Error::Invalid)?);
+    let (parent, name, file) = crate::secret_file::write_secret_atomic_tracked(path, &body)?;
+    let meta = file.metadata()?;
+    let mut saved = pending.clone();
+    saved.loaded = Some(Arc::new(LoadedFile {
+        parent,
+        name,
+        _file: file,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }));
+    Ok(saved)
+}
+
+/// Removes only the file loaded by this session. The retained directory prevents
+/// ancestor replacement from redirecting cleanup; the writer's directory lock keeps
+/// a successor from being installed between the identity check and unlink.
+#[cfg(unix)]
+pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
+    let loaded = expected.loaded.as_ref().ok_or(Error::Invalid)?;
+    let fd = unsafe {
+        libc::openat(
+            loaded.parent.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+    crate::secret_file::lock_parent(&parent)?;
+    let file = match open_leaf(&parent, &loaded.name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    if meta.dev() != loaded.dev || meta.ino() != loaded.ino {
+        return Ok(());
+    }
+    let current: Pending =
+        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    if current.account != expected.account
+        || current.device_id != expected.device_id
+        || current.ed25519_pubkey_hex != expected.ed25519_pubkey_hex
+        || current.approval_fingerprint != expected.approval_fingerprint
+        || current.service_origin != expected.service_origin
+        || current.token() != expected.token()
+    {
+        return Ok(());
+    }
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), loaded.name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
+    let result = (|| {
+        let parent = crate::secret_file::Parent::open(path, false)?;
+        let _lock = parent.lock()?;
+        let path = parent.leaf(path)?;
+        let file = crate::secret_file::open_checked(&path)?;
+        let mut pending: Pending = serde_json::from_reader(std::io::Read::take(&file, 8193))
+            .map_err(|_| Error::Invalid)?;
+        pending.validate()?;
+        let write_id = pending
+            .write_id
+            .as_ref()
+            .filter(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or(Error::Invalid)?
+            .clone();
+        drop(file);
+        pending.loaded = Some(Arc::new(LoadedFile {
+            parent,
+            path,
+            write_id,
+        }));
+        Ok(Some(pending))
+    })();
+    match result {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(Error::State(crate::secret_file::SecretFileError::Io(e)))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
+    use rand_core::{OsRng, RngCore};
+    pending.validate()?;
+    let mut random = [0_u8; 16];
+    OsRng.fill_bytes(&mut random);
+    let write_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut saved = pending.clone();
+    saved.write_id = Some(write_id.clone());
+    let body = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| Error::Invalid)?);
+    let (parent, path) = crate::secret_file::write_tracked(path, &body)?;
+    saved.loaded = Some(Arc::new(LoadedFile {
+        parent,
+        path,
+        write_id,
+    }));
+    Ok(saved)
+}
+
+/// The parent pins prevent ancestor redirection. Under the publication lock, removal
+/// requires the loaded write generation, account, device id, public key, fingerprint,
+/// service origin and token to match. A byte-for-byte
+/// external restore retains the generation and denotes the same pending enrollment;
+/// every CLI save, even of identical content, creates a new generation.
+#[cfg(windows)]
+pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
+    let loaded = expected.loaded.as_ref().ok_or(Error::Invalid)?;
+    let _lock = loaded.parent.lock()?;
+    let file = match crate::secret_file::open_checked(&loaded.path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let current: Pending =
+        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    drop(file);
+    if current.write_id.as_deref() == Some(loaded.write_id.as_str())
+        && current.account == expected.account
+        && current.device_id == expected.device_id
+        && current.ed25519_pubkey_hex == expected.ed25519_pubkey_hex
+        && current.approval_fingerprint == expected.approval_fingerprint
+        && current.service_origin == expected.service_origin
+        && current.token() == expected.token()
+    {
+        fs::remove_file(&loaded.path)?;
+    }
+    Ok(())
+}
+
+/// A computer-pair registration sent but not yet answered, kept owner-only so a lost
+/// reply is recovered by resending the same bytes: the server answers a byte-identical
+/// retry for 24 hours after it commits, and refuses any other body for that challenge.
+/// It is written before the request goes out and removed once the reply is stored.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairRegistration {
+    pub write_id: String,
+    pub saved_at_ms: u64,
+    /// Canonical origin of the rendezvous service the body goes to.
+    pub rendezvous_origin: String,
+    pub service_origin: String,
+    pub account: String,
+    pub challenge_id: String,
+    /// This computer's vault key and the two Connected Devices keys the body proves.
+    pub machine_ed25519_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+    pub ed25519_pubkey_hex: String,
+    /// The exact request body. It carries the single-use sign-in authorization and the
+    /// three proofs, so it is never printed.
+    #[serde(serialize_with = "secret_text", deserialize_with = "stored_secret")]
+    pub body: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for PairRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairRegistration")
+            .field("saved_at_ms", &self.saved_at_ms)
+            .field("rendezvous_origin", &self.rendezvous_origin)
+            .field("account", &self.account)
+            .field("challenge_id", &self.challenge_id)
+            .field("body", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// How long the server answers a byte-identical retry after it commits.
+pub const PAIR_RETRY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+
+pub fn registration_path() -> Result<PathBuf, Error> {
+    Ok(crate::machine::state_path()?.with_file_name("pair-registration.json"))
+}
+
+pub fn save_registration(
+    path: &Path,
+    mut registration: PairRegistration,
+) -> Result<PairRegistration, Error> {
+    registration.write_id = crate::machine::request_id();
+    let body = Zeroizing::new(serde_json::to_vec(&registration).map_err(|_| Error::Invalid)?);
+    crate::secret_file::write_secret_atomic(path, &body)?;
+    Ok(registration)
+}
+
+/// Reads the unanswered registration, or `None` when there is none. Like the pending
+/// enrollment, a file that is not owner-only or does not decode is refused.
+pub fn load_registration(path: &Path) -> Result<Option<PairRegistration>, Error> {
+    let Some(bytes) = read_owner_only(path)? else {
+        return Ok(None);
+    };
+    decode_registration(&bytes).map(Some)
+}
+
+fn decode_registration(bytes: &[u8]) -> Result<PairRegistration, Error> {
+    let registration: PairRegistration =
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    validate_ulid("write_id", &registration.write_id).map_err(|_| Error::Invalid)?;
+    validate_ulid("account", &registration.account).map_err(|_| Error::Invalid)?;
+    validate_ulid("challenge_id", &registration.challenge_id).map_err(|_| Error::Invalid)?;
+    if registration.body.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(registration)
+}
+
+#[cfg(unix)]
+pub fn clear_registration(path: &Path, expected: &PairRegistration) -> Result<(), Error> {
+    let (parent, name) = crate::secret_file::open_existing_parent(path)?;
+    crate::secret_file::lock_parent(&parent)?;
+    let file = match open_leaf(&parent, &name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    check_owner(&file)?;
+    if same_registration(&file, expected)?
+        && unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn clear_registration(path: &Path, expected: &PairRegistration) -> Result<(), Error> {
+    let parent = crate::secret_file::Parent::open(path, false)?;
+    let _lock = parent.lock()?;
+    let path = parent.leaf(path)?;
+    let file = match crate::secret_file::open_checked(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let matches = same_registration(&file, expected)?;
+    drop(file);
+    if matches {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn same_registration(file: &fs::File, expected: &PairRegistration) -> Result<bool, Error> {
+    let current = decode_registration(&read_bounded(file)?)?;
+    Ok(current.write_id == expected.write_id
+        && current.account == expected.account
+        && current.challenge_id == expected.challenge_id
+        && current.rendezvous_origin == expected.rendezvous_origin
+        && current.service_origin == expected.service_origin
+        && current.body == expected.body)
+}
+
+#[cfg(unix)]
+fn read_owner_only(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+    let (parent, name) = match crate::secret_file::open_existing_parent(path) {
+        Ok(pair) => pair,
+        Err(crate::secret_file::SecretFileError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let file = match open_leaf(&parent, &name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    check_owner(&file)?;
+    read_bounded(&file).map(Some)
+}
+
+#[cfg(unix)]
+fn check_owner(file: &fs::File) -> Result<(), Error> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn read_bounded(file: &fs::File) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 8193), &mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(Error::Invalid);
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn read_owner_only(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+    let result = (|| {
+        let parent = crate::secret_file::Parent::open(path, false)?;
+        let _lock = parent.lock()?;
+        let path = parent.leaf(path)?;
+        let file = crate::secret_file::open_checked(&path)?;
+        read_bounded(&file).map(Some)
+    })();
+    match result {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(Error::State(crate::secret_file::SecretFileError::Io(e)))
+            if e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+/// The stored enrollment belongs to the machine key this computer signs with. A token
+/// for another key is stale and must not be collected with this key.
+pub fn belongs_to(pending: &Pending, machine: &Machine) -> bool {
+    pending.account == machine.account
+        && pending.ed25519_pubkey_hex == machine.public_key_hex
+        && machine.key_id.as_deref().is_none_or(|id| {
+            id == pending
+                .target_machine_key_id
+                .as_deref()
+                .unwrap_or(&pending.device_id)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending() -> Pending {
+        let public = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+        Pending {
+            service_origin: Some("https://account.cortexkit.io".into()),
+            loaded: None,
+            write_id: None,
+            target_machine_key_id: None,
+            account: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            device_id: "01ARZ3NDEKTSV4RRFFQ69G5FAY".into(),
+            ed25519_pubkey_hex: public.into(),
+            approval_fingerprint: MachineApprovalFingerprint::from_ed25519_hex(public)
+                .unwrap()
+                .to_hex(),
+            enrollment_token: Zeroizing::new("opaque-enrollment-token".into()),
+            token_expires_at_ms: Some(2_000_000_000_000),
+            pair: None,
+        }
+    }
+
+    fn dir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_token_never_appears_in_debug_output() {
+        let text = format!("{:?}", pending());
+        assert!(!text.contains("opaque-enrollment-token"), "{text}");
+    }
+
+    #[test]
+    fn saved_state_is_owner_only_and_cleared_on_collect() {
+        let dir = dir();
+        let path = dir.path().join("state/cortexkit/account/enrollment.json");
+        save(&path, &pending()).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.token(), "opaque-enrollment-token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        subc_os::windows_acl::test_support::assert_owner_only(&path, false, true);
+        clear(&path, &loaded).unwrap();
+        assert!(load(&path).unwrap().is_none());
+        clear(&path, &loaded).unwrap();
+    }
+
+    #[test]
+    fn a_fingerprint_that_does_not_match_the_key_is_refused() {
+        let mut value = pending();
+        value.approval_fingerprint = "ab".repeat(32);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn a_pair_request_is_checked_against_its_three_key_fingerprint() {
+        let ed = |seed: u8| {
+            crate::machine::hex(
+                ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            )
+        };
+        let x25519 = crate::machine::hex(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .to_montgomery()
+                .as_bytes(),
+        );
+        let mut value = pending();
+        value.pair = Some(PairPending {
+            x25519_pubkey_hex: x25519.clone(),
+            ed25519_pubkey_hex: ed(8),
+            handoff: Some(Zeroizing::new("{\"device_enrollment_token\":\"t\"}".into())),
+            vault_collected: false,
+            collected_key_id: None,
+            registration_id: None,
+        });
+        // The machine-only fingerprint no longer describes the request.
+        assert!(value.validate().is_err());
+        value.approval_fingerprint = PairApprovalFingerprint::from_public_keys_hex(
+            &value.ed25519_pubkey_hex,
+            &x25519,
+            &ed(8),
+        )
+        .unwrap()
+        .to_hex();
+        value.validate().unwrap();
+        let text = format!("{value:?}");
+        assert!(!text.contains("device_enrollment_token"), "{text}");
+
+        let dir = dir();
+        let path = dir.path().join("enrollment.json");
+        save(&path, &value).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.pair.unwrap().handoff.unwrap().as_str(),
+            "{\"device_enrollment_token\":\"t\"}"
+        );
+    }
+
+    #[test]
+    fn a_machine_only_request_keeps_the_earlier_file_format() {
+        let serialized = serde_json::to_value(pending()).unwrap();
+        assert!(serialized.get("pair").is_none());
+    }
+
+    #[test]
+    fn an_expired_token_is_refreshed_before_use() {
+        let value = pending();
+        let lifetime = 7 * 24 * 60 * 60 * 1000;
+        assert!(!value.token_nears_expiry(lifetime, 1_900_000_000_000));
+        assert!(value.token_nears_expiry(lifetime, 2_000_000_000_000 - 1000));
+    }
+
+    #[test]
+    fn cleanup_preserves_a_successor_even_when_its_contents_match() {
+        let dir = dir();
+        let path = dir.path().join("enrollment.json");
+        let old = save_loaded(&path, &pending()).unwrap();
+        save(&path, &pending()).unwrap();
+        clear(&path, &old).unwrap();
+        assert!(load(&path).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_save_changes_the_write_generation_and_load_requires_valid_hex() {
+        let dir = dir();
+        let path = dir.path().join("enrollment.json");
+        let first = save_loaded(&path, &pending()).unwrap();
+        let second = save_loaded(&path, &first).unwrap();
+        assert_ne!(first.write_id, second.write_id);
+        assert_eq!(load(&path).unwrap().unwrap().write_id, second.write_id);
+        let mut invalid = pending();
+        invalid.write_id = Some("not-a-128-bit-lowercase-hex-id".into());
+        crate::secret_file::write_secret_atomic(&path, &serde_json::to_vec(&invalid).unwrap())
+            .unwrap();
+        assert!(load(&path).is_err());
+        invalid.write_id = None;
+        crate::secret_file::write_secret_atomic(&path, &serde_json::to_vec(&invalid).unwrap())
+            .unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_serialization_omits_the_windows_write_generation() {
+        let mut value = pending();
+        value.write_id = Some("a".repeat(32));
+        let serialized = serde_json::to_value(value).unwrap();
+        assert!(serialized.get("write_id").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_pins_the_loaded_ancestors_against_replacement() {
+        let dir = dir();
+        let slot = dir.path().join("slot");
+        let path = slot.join("nested/enrollment.json");
+        let loaded = save_loaded(&path, &pending()).unwrap();
+        assert!(fs::rename(&slot, dir.path().join("moved")).is_err());
+        clear(&path, &loaded).unwrap();
+        assert!(!path.exists());
+        drop(loaded);
+        fs::rename(slot, dir.path().join("moved")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_pending_token_with_broad_acl_before_reading_it() {
+        let dir = dir();
+        let path = dir.path().join("enrollment.json");
+        save(&path, &pending()).unwrap();
+        subc_os::windows_acl::test_support::apply_sddl(&path, "D:P(A;;FA;;;WD)", false).unwrap();
+        assert!(load(&path).is_err());
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("opaque-enrollment-token"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_uses_the_loaded_parent_after_ancestor_replacement() {
+        use std::os::unix::fs::symlink;
+        let dir = dir();
+        let slot = dir.path().join("slot");
+        let path = slot.join("cortexkit/account/enrollment.json");
+        save(&path, &pending()).unwrap();
+        let old = load(&path).unwrap().unwrap();
+        let private = dir.path().join("private");
+        let sentinel = private.join("cortexkit/account/enrollment.json");
+        save(&sentinel, &pending()).unwrap();
+        fs::rename(&slot, dir.path().join("slot.saved")).unwrap();
+        symlink(&private, &slot).unwrap();
+        clear(&path, &old).unwrap();
+        assert!(sentinel.exists());
+        assert!(!dir
+            .path()
+            .join("slot.saved/cortexkit/account/enrollment.json")
+            .exists());
+        assert!(
+            load(&path).is_err(),
+            "reads must refuse symlink ancestors too"
+        );
+    }
+}

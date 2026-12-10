@@ -1,0 +1,1138 @@
+//! `ck account devices` and `ck account link cancel`: what a person reads and confirms
+//! before this computer signs an approve, cancel, removal or merge veto.
+//!
+//! This layer holds the human-facing rules. An approve needs the exact enrollment id
+//! and a retyped 12-digit code that matches the locally computed one; every card is
+//! rebuilt from a freshly fetched challenge and refused if an immutable field changed.
+//! The protected removal of another device asks for a fresh human sign-in and its
+//! exact-target step-up, and never falls back to the machine credential.
+
+use std::{
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde_json::json;
+
+use crate::{
+    approval::{
+        refusal_next_step, Action, ApprovalError, DeleteReply, Enrollment, EnrollmentStatus,
+        OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
+    },
+    client::{AccountClient, ClientError, RawReply},
+    device_scalar::{validate_ulid, RETRY_SECONDS},
+    device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
+    enrollment_state, flow,
+    machine::{self, Error as MachineError, Machine},
+    machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
+    notice::{
+        hold_sentence, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        MachineNotice, MergeView, NoticeView, RemovalView,
+    },
+};
+
+/// The terminal side of one command: prompts, the clock and the waits between polls.
+/// Tests drive a deterministic implementation, a person gets the real one.
+pub trait Terminal {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError>;
+    /// The current time in Unix milliseconds.
+    fn now_ms(&self) -> u64;
+    /// Waits without holding a lock on the terminal.
+    fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
+    /// Whether a person is attending this terminal. A retyped code is only meaningful
+    /// when someone is there to type it.
+    fn interactive(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
+    fn sleep_before_poll(&self, seconds: u64) -> u64 {
+        seconds
+    }
+    fn sleep_after_error(&self, seconds: u64) -> u64 {
+        seconds
+    }
+    fn enrollment_progress(
+        &self,
+        progress: machine::EnrollmentProgress<'_>,
+    ) -> Result<(), machine::Error> {
+        use machine::EnrollmentProgress;
+        match progress {
+            EnrollmentProgress::Pending(view) => print_pending(view),
+            EnrollmentProgress::Waiting => {}
+            EnrollmentProgress::Notice(line) => println!("{line}"),
+            EnrollmentProgress::Approved { pair } => {
+                println!();
+                if pair {
+                    println!("This computer was approved: it is on your account and connected to your other devices.");
+                } else {
+                    println!("This computer was approved and is now enrolled.");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct LiveTerminal;
+
+impl Terminal for LiveTerminal {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError> {
+        flow::prompt(label).map_err(DevicesError::Flow)
+    }
+
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+
+    async fn wait(&self, seconds: u64) {
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DevicesError {
+    #[error(transparent)]
+    Approval(#[from] ApprovalError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error(transparent)]
+    Machine(#[from] MachineError),
+    #[error(transparent)]
+    Flow(#[from] flow::FlowError),
+    #[error(transparent)]
+    State(#[from] crate::secret_file::SecretFileError),
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    Pending(String),
+    #[error("this command needs an interactive terminal")]
+    NeedsTerminal,
+    #[error("refusing to approve: the retyped code does not match the code this computer computed for that request")]
+    CodeMismatch,
+    #[error("this computer is waiting for approval and has not been collected yet")]
+    NotCollected,
+}
+
+/// The refusal mapped to a plain next step, so an operator never has to read a code.
+/// The sentence a `device_pending` refusal gets. Any other refusal returns `None`.
+pub fn pending_notice(error: &DevicesError) -> Option<String> {
+    if let DevicesError::Pending(message) = error {
+        return Some(message.clone());
+    }
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { status, code })) = error
+    else {
+        return None;
+    };
+    if *status != reqwest::StatusCode::FORBIDDEN || code != "device_pending" {
+        return None;
+    }
+    let machine = machine::state_path()
+        .ok()
+        .and_then(|path| Machine::load(&path).ok());
+    Some(pending_message(None, machine.as_ref()))
+}
+
+pub fn describe(error: &DevicesError) -> Option<String> {
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status })) = error
+    else {
+        return None;
+    };
+    let step = refusal_next_step(code)?;
+    Some(format!("{step} ({code}, HTTP {})", status.as_u16()))
+}
+
+fn refuse(error: ClientError) -> DevicesError {
+    DevicesError::Approval(ApprovalError::Client(error))
+}
+
+/// The machine this command signs with, and the loaded enrollment token if any. A
+/// stored enrollment that is still pending is not a usable machine yet.
+pub struct Session {
+    pub machine: Machine,
+    pub signer: VaultSigner,
+    pub state_path: PathBuf,
+    pub enrollment_path: PathBuf,
+    pub pending: Option<enrollment_state::Pending>,
+}
+
+impl Session {
+    pub fn load() -> Result<Self, DevicesError> {
+        let state_path = machine::state_path()?;
+        let enrollment_path = enrollment_state::path()?;
+        let machine = Machine::load(&state_path)?;
+        let signer = VaultSigner::from_env()?.for_machine(machine.vault_key_id.as_deref())?;
+        // The vault key this command signs with must be the key this computer enrolled.
+        if !signer.is_key(&machine.public_key_hex)? {
+            return Err(MachineError::Vault.into());
+        }
+        let pending = enrollment_state::load(&enrollment_path)?;
+        Ok(Self {
+            machine,
+            signer,
+            state_path,
+            enrollment_path,
+            pending,
+        })
+    }
+
+    fn is_pending(&self) -> bool {
+        self.machine.key_id.is_none()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| enrollment_state::belongs_to(p, &self.machine))
+    }
+
+    /// Checks the stored enrollment once before this command's own work: collect it
+    /// when it is active, clear it when it was cancelled, refresh a token that is near
+    /// expiry, and otherwise say where the request stands.
+    pub async fn reconcile(
+        &mut self,
+        client: &AccountClient,
+        terminal: &impl Terminal,
+    ) -> Result<Collected, DevicesError> {
+        let _transition = enrollment_state::TransitionLock::acquire(&self.enrollment_path)?;
+        // Login may have published a new record since Session::load. Check under
+        // the ownership lock before any machine-only collect, refresh or cleanup.
+        self.pending = enrollment_state::load(&self.enrollment_path)?;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.pair.is_some())
+        {
+            return Err(MachineError::ResumePair.into());
+        }
+        // A computer that already holds its machine key has nothing left to collect.
+        if self.machine.key_id.is_some() {
+            if let Some(pending) = &self.pending {
+                if enrollment_state::belongs_to(pending, &self.machine) {
+                    enrollment_state::clear(&self.enrollment_path, pending)?;
+                }
+                self.pending = None;
+            }
+            return Ok(Collected::Nothing);
+        }
+        let Some(pending) = self.pending.clone() else {
+            return Ok(Collected::Nothing);
+        };
+        if !enrollment_state::belongs_to(&pending, &self.machine) {
+            // A token for a different key can never be collected with this one.
+            self.pending = None;
+            return Ok(Collected::Nothing);
+        }
+        let mut enrollment = Enrollment::from_stored(pending, self.enrollment_path.clone())
+            .for_machine(&self.machine);
+        if enrollment
+            .state
+            .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
+        {
+            enrollment
+                .refresh(client, &self.signer)
+                .await
+                .map_err(DevicesError::Approval)?;
+        }
+        let status = enrollment
+            .status(client)
+            .await
+            .map_err(DevicesError::Approval)?;
+        match status.enrollment.state.as_str() {
+            "active" => {
+                enrollment.remember_target(&status.enrollment);
+                let key_id = enrollment
+                    .collect(client, &self.signer)
+                    .await
+                    .map_err(DevicesError::Approval)?;
+                self.machine.key_id = Some(key_id.clone());
+                self.machine.enrollment_jti = None;
+                self.machine.save(&self.state_path)?;
+                enrollment_state::clear(&self.enrollment_path, &enrollment.state)?;
+                self.pending = None;
+                Ok(Collected::Now)
+            }
+            "cancelled" => {
+                enrollment_state::clear(&self.enrollment_path, &enrollment.state)?;
+                self.machine.enrollment_jti = None;
+                self.machine.save(&self.state_path)?;
+                self.pending = None;
+                println!("The device request for this computer was cancelled, and cancellation is final. Run `ck account login` to start a new request.");
+                Ok(Collected::Nothing)
+            }
+            _ => {
+                let wait_seconds = status.wait_seconds();
+                self.pending = Some(enrollment.state.clone());
+                Ok(Collected::StillPending {
+                    enrollment: Box::new(status.enrollment),
+                    wait_seconds,
+                })
+            }
+        }
+    }
+
+    /// The active machine principal, or a `device_pending` refusal that carries the
+    /// code the person compared during login.
+    async fn principal_calling(&self, client: &AccountClient) -> Result<Principal, DevicePending> {
+        if self.is_pending() {
+            return Err(DevicePending {
+                message: pending_message(self.pending.as_ref(), Some(&self.machine)),
+                error: None,
+            });
+        }
+        let machine = self.machine.clone();
+        match Principal::new(client, machine, &self.signer).await {
+            Ok(principal) => Ok(principal),
+            Err(
+                ApprovalError::Client(ClientError::Api { status, code })
+                | ApprovalError::Machine(MachineError::Client(ClientError::Api { status, code })),
+            ) if status == reqwest::StatusCode::FORBIDDEN && code == "device_pending" => {
+                Err(DevicePending {
+                    message: pending_message(self.pending.as_ref(), Some(&self.machine)),
+                    error: None,
+                })
+            }
+            Err(error) => Err(DevicePending {
+                message: String::new(),
+                error: Some(error.into()),
+            }),
+        }
+    }
+
+    /// Reads the roster and the inbox through an active machine principal.
+    async fn roster(
+        &self,
+        client: &AccountClient,
+    ) -> Result<
+        (
+            Principal,
+            Vec<EnrollmentView>,
+            Vec<RemovalView>,
+            Vec<InboxNotice>,
+        ),
+        DevicesError,
+    > {
+        let principal =
+            self.principal_calling(client)
+                .await
+                .map_err(|refusal| match refusal.error {
+                    Some(error) => error,
+                    None => DevicesError::Pending(refusal.message),
+                })?;
+        let (enrollments, removals) = principal
+            .roster(client)
+            .await
+            .map_err(DevicesError::Approval)?;
+        let notices = principal
+            .inbox(client)
+            .await
+            .map_err(DevicesError::Approval)?;
+        Ok((principal, enrollments, removals, notices))
+    }
+}
+
+/// A `device_pending` refusal carries the code the person compared during login, not a
+/// generic authentication failure.
+pub struct DevicePending {
+    pub message: String,
+    pub error: Option<DevicesError>,
+}
+
+fn pending_message(
+    pending: Option<&enrollment_state::Pending>,
+    machine: Option<&Machine>,
+) -> String {
+    let mut text = String::from("This computer is waiting for approval.");
+    let code = pending
+        .map(|pending| {
+            crate::device_transcript::ApprovalComparisonCode::from_fingerprint(
+                &pending.approval_fingerprint,
+            )
+        })
+        .or_else(|| {
+            crate::device_transcript::MachineApprovalFingerprint::from_ed25519_hex(
+                &machine?.public_key_hex,
+            )
+            .ok()
+            .map(|fingerprint| fingerprint.comparison_code())
+        });
+    if let Some(code) = code {
+        text.push_str(&format!(
+            " Its code is {code}. Another device must approve it, or the 48-hour wait must pass."
+        ));
+    } else {
+        text.push_str(" Run `ck account login` to see its code.");
+    }
+    text
+}
+
+pub enum Collected {
+    Nothing,
+    StillPending {
+        enrollment: Box<EnrollmentView>,
+        wait_seconds: u64,
+    },
+    Now,
+}
+
+pub const LOGIN_POLL_SECONDS: u64 = RETRY_SECONDS;
+/// The wait after repeated transport errors, and the floor for a server hint.
+pub const ERROR_POLL_SECONDS: u64 = 300;
+/// A server hint can slow polling without suspending a foreground command indefinitely.
+pub const MAX_POLL_SECONDS: u64 = 600;
+
+/// The seconds until the next status poll: the documented minute with up to twenty
+/// percent jitter, raised to the server's hint and to the five-minute error floor.
+pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, jitter: u64) -> u64 {
+    let base = if transport_errors > 0 {
+        ERROR_POLL_SECONDS
+    } else {
+        base
+    };
+    let spread = base / 5;
+    // The five-minute error backoff is the wait itself; only a healthy poll jitters.
+    let jittered = if transport_errors > 0 {
+        base
+    } else {
+        base.saturating_sub(spread)
+            .saturating_add(jitter % (2 * spread + 1))
+    };
+    jittered.max(retry_after_s).clamp(1, MAX_POLL_SECONDS)
+}
+
+/// Prints the facts a person needs while a request waits: the locally computed code,
+/// the time automatic activation happens, and any hold on it.
+pub fn print_pending(enrollment: &EnrollmentView) {
+    let target = enrollment.target().ok();
+    println!();
+    println!("This computer must be approved by another device before it can use your account.");
+    if let Some(target) = &target {
+        println!("  Code: {}", target.code);
+    }
+    println!(
+        "  Turns on by itself at {} unless cancelled.",
+        activate_text(enrollment)
+    );
+    if let Some(hold) = &enrollment.automatic_hold {
+        println!("  {}", hold_sentence(hold));
+    }
+    if let Some(pred) = &enrollment.predecessor {
+        println!(
+            "  Approving it also retires the device it replaces ({}, generation {}).",
+            pred.device_id, pred.approval_generation
+        );
+    }
+    println!("Press Ctrl-C to stop waiting. The request stays pending and nothing is lost.");
+    println!();
+}
+
+fn activate_text(enrollment: &EnrollmentView) -> String {
+    crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms)
+        .map(local_time)
+        .unwrap_or_else(|_| enrollment.activate_after_ms.clone())
+}
+
+/// Print one approval card. An approver never prints a join's code:
+/// the person must read it on the joining device's own screen,
+/// which is what ties the approval to the device in front of them.
+pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
+    println!("{heading}");
+    if view.roster == "pair" {
+        println!("  A computer wants to join your account.");
+        println!("  Approving lets it use your account and connect to your other devices.");
+    }
+    println!("  Request: {}", view.enrollment_id);
+    println!("  Roster: {}", view.roster);
+    println!(
+        "  Platform: {}",
+        platform_label(&view.platform).unwrap_or("not reported")
+    );
+    println!(
+        "  Sign-in method: {}",
+        signin_label(&view.signin_method).unwrap_or("not reported")
+    );
+    println!(
+        "  Created: {}",
+        crate::device_scalar::decimal_value("created_at_ms", &view.created_at_ms)
+            .map(local_time)
+            .unwrap_or_else(|_| view.created_at_ms.clone())
+    );
+    println!(
+        "  Name this device reports: {}",
+        bounded_name(&view.device_name)
+    );
+    println!(
+        "  Turns on by itself at {} unless cancelled.",
+        activate_text(view)
+    );
+    if let Some(hold) = &view.automatic_hold {
+        println!("  {}", hold_sentence(hold));
+    }
+    if let Some(failure) = &view.projection_failure {
+        println!("  The server could not install this device ({failure}).");
+    }
+    match &view.predecessor {
+        Some(pred) => println!(
+            "  Approving also retires the device it replaces: {} (generation {}, code {}).",
+            pred.device_id,
+            pred.approval_generation,
+            crate::device_transcript::ApprovalComparisonCode::from_fingerprint(
+                &pred.approval_fingerprint
+            )
+        ),
+        None => println!("  It does not replace another device."),
+    }
+}
+
+/// Bound untrusted display text and escape controls even when its wire validation
+/// failed, so a rejected notice cannot inject terminal commands or new lines.
+fn bounded_name(name: &str) -> String {
+    crate::display::text(name, 64)
+}
+
+pub struct Devices<'a> {
+    pub client: &'a AccountClient,
+    pub base_url: &'a str,
+    pub no_browser: bool,
+    pub paste: bool,
+}
+
+impl Devices<'_> {
+    pub async fn list(&self, terminal: &impl Terminal) -> Result<(), DevicesError> {
+        let mut session = Session::load()?;
+        match session.reconcile(self.client, terminal).await? {
+            Collected::Now => println!("This computer was approved and is now enrolled."),
+            Collected::StillPending { enrollment, .. } => {
+                print_pending(&enrollment);
+                println!("Run this command again once it is approved to see your devices.");
+                return Ok(());
+            }
+            Collected::Nothing => {}
+        }
+        let (principal, enrollments, removals, notices) = session.roster(self.client).await?;
+        let merges = principal
+            .merges(self.client)
+            .await
+            .map_err(DevicesError::Approval)?;
+        println!("Devices for account {}:", session.machine.account);
+        let mut shown = 0;
+        for view in enrollments.iter().filter(|v| v.state == "pending") {
+            show_card(view, "  Waiting for approval");
+            shown += 1;
+        }
+        for view in &removals {
+            show_removal(view);
+            shown += 1;
+        }
+        for view in &merges {
+            show_merge(view);
+            shown += 1;
+        }
+        if shown == 0 {
+            println!("  Nothing is waiting for approval, removal or linking.");
+        }
+
+        println!();
+        println!("This computer's notices:");
+        if notices.is_empty() {
+            println!("  No notices.");
+        }
+        for notice in &notices {
+            match notice {
+                InboxNotice::Deletion(notice) if notice.valid() => {
+                    println!(
+                        "  Notice {} (sequence {}):",
+                        notice.notice_id, notice.server_seq
+                    );
+                    for line in notice.deletion.lines() {
+                        println!("    {line}");
+                    }
+                    // This notice is delivered when it enters the inbox; no receipt is required.
+                }
+                InboxNotice::Deletion(notice) => {
+                    unreadable_notice(notice.kind(), &notice.notice_id)
+                }
+                InboxNotice::Unknown(notice) => unreadable_notice(&notice.kind, &notice.notice_id),
+                InboxNotice::Machine(notice) => match notice.check() {
+                    Ok(view) => {
+                        show_notice(&view, notice);
+                        principal
+                            .ack(self.client, notice)
+                            .await
+                            .map_err(DevicesError::Approval)?;
+                    }
+                    Err(_) => unreadable_notice(&notice.kind, &notice.notice_id),
+                },
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn approve(
+        &self,
+        enrollment_id: &str,
+        terminal: &impl Terminal,
+    ) -> Result<(), DevicesError> {
+        require_explicit_id(enrollment_id)?;
+        if !terminal.interactive() {
+            return Err(DevicesError::NeedsTerminal);
+        }
+        let mut session = Session::load()?;
+        if let Collected::StillPending { .. } = session.reconcile(self.client, terminal).await? {
+            return Err(DevicesError::NotCollected);
+        }
+        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let view = enrollments
+            .iter()
+            .find(|v| v.enrollment_id == enrollment_id)
+            .ok_or_else(|| approval_refusal("enrollment_not_found"))?;
+        if view.state != "pending" {
+            return Err(approval_refusal("enrollment_already_active"));
+        }
+        let target = view
+            .target()
+            .map_err(|_| DevicesError::Approval(ApprovalError::Invalid))?;
+        print_enrollment(view, "Approve this device?");
+        confirm_code(target.code.digits().to_owned(), terminal)?;
+
+        // Sign over a freshly fetched challenge, and refuse it if any field a person
+        // was shown has changed since.
+        let challenge = principal
+            .challenge_enrollment(self.client, Action::Approve, view)
+            .await
+            .map_err(DevicesError::Approval)?;
+        check_action_challenge(
+            &challenge,
+            view,
+            Action::Approve,
+            &target.approval_fingerprint,
+        )?;
+        let approved = principal
+            .sign_action(self.client, &session.signer, Action::Approve, &challenge)
+            .await
+            .map_err(operation_reply_error)?;
+        println!(
+            "Approved {} ({}). It is now active for this account.",
+            approved.enrollment_id, approved.device_name
+        );
+        Ok(())
+    }
+
+    pub async fn cancel(&self, enrollment_id: &str) -> Result<(), DevicesError> {
+        require_explicit_id(enrollment_id)?;
+        let session = Session::load()?;
+        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let view = enrollments
+            .iter()
+            .find(|v| v.enrollment_id == enrollment_id)
+            .ok_or_else(|| approval_refusal("enrollment_not_found"))?;
+        if view.installation_acknowledged {
+            return Err(approval_refusal("enrollment_already_active"));
+        }
+        print_enrollment(view, "Cancel this device request?");
+        let challenge = principal
+            .challenge_enrollment(self.client, Action::Cancel, view)
+            .await
+            .map_err(DevicesError::Approval)?;
+        let target = view
+            .target()
+            .map_err(|_| DevicesError::Approval(ApprovalError::Invalid))?;
+        check_action_challenge(
+            &challenge,
+            view,
+            Action::Cancel,
+            &target.approval_fingerprint,
+        )?;
+        let cancelled = principal
+            .sign_action(self.client, &session.signer, Action::Cancel, &challenge)
+            .await
+            .map_err(operation_reply_error)?;
+        println!(
+            "Cancelled the request for {} ({}). Cancellation is final.",
+            cancelled.enrollment_id, cancelled.device_name
+        );
+        // A cancelled request for this same computer also clears its stored token.
+        if cancelled.roster == "machine" && cancelled.device_id == session.machine.public_key_hex {
+            if let Some(pending) = &session.pending {
+                if pending.pair.is_none()
+                    && pending.device_id == cancelled.enrollment_id
+                    && enrollment_state::belongs_to(pending, &session.machine)
+                {
+                    enrollment_state::clear(&session.enrollment_path, pending)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes one device exactly. A self-removal is signed by this machine's own key. Removing
+    /// another device asks the account for a protected removal with a fresh human
+    /// sign-in and its exact-target step-up, and then shows the removal's state: it is
+    /// never called removed while it is still pending.
+    pub async fn remove(&self, target: &str, terminal: &impl Terminal) -> Result<(), DevicesError> {
+        let session = Session::load()?;
+        let is_self = target == session.machine.public_key_hex
+            || session.machine.key_id.as_deref() == Some(target);
+        if is_self {
+            return self.self_revoke(&session).await;
+        }
+        let key_id = target.to_owned();
+        validate_ulid("key_id", &key_id).map_err(|_| {
+            DevicesError::Usage(
+                "this route removes machine keys; give the key id from `ck account devices list`"
+                    .into(),
+            )
+        })?;
+        println!("Removing another device needs a protected removal, so it takes a fresh sign-in on this computer and the usual confirmation.");
+        let human = self.fresh_human_sign_in(terminal).await?;
+        let signer = StepUpSigner::generate();
+        let public = signer.public_key()?;
+        let handoff = machine::Handoff::new(self.paste)?;
+        let mut body = json!({
+            "method": "github",
+            "ed25519_pubkey_hex": public,
+            "operation": "machine_revoke_other",
+            "target": {"account": session.machine.account, "key_id": key_id},
+            "mutation_body": {},
+        });
+        handoff.fields(&mut body);
+        let start: machine::Start = self
+            .client
+            .machine_request(
+                reqwest::Method::POST,
+                "/v1/machine/step-up/start",
+                Some(&body),
+                Some(human.as_str()),
+                None,
+            )
+            .await
+            .map_err(refuse)?;
+        let code = handoff
+            .receive(self.client, &start, self.no_browser)
+            .await?;
+        let completed = machine::complete(
+            self.client,
+            &signer,
+            &public,
+            &start.flow_id,
+            &code,
+            &session.machine.account,
+        )
+        .await?;
+        // The human bearer and the step-up attestation are the only credentials this
+        // DELETE accepts from here: the machine credential is never tried instead, so a
+        // failed ceremony or DELETE ends the command rather than falling back.
+        let reply: RawReply = self
+            .client
+            .machine_raw(
+                reqwest::Method::DELETE,
+                &format!("/v1/machine/keys/{key_id}"),
+                None,
+                Some(human.as_str()),
+                Some(&completed.attestation),
+            )
+            .await
+            .map_err(refuse)?;
+        if let Some((status, code, _)) = reply.refusal() {
+            return Err(refuse(ClientError::Api { status, code }));
+        }
+        match DeleteReply::decode(&reply.body).map_err(DevicesError::Approval)? {
+            DeleteReply::Pending(removal) => {
+                show_removal(&removal);
+                println!("The removal is pending. It has not happened yet.");
+            }
+            DeleteReply::Retiring(removal) => {
+                show_removal(&removal);
+                println!("The removal is recorded. This computer is retired once the record shows it is removed.");
+            }
+            DeleteReply::Revoked => {
+                println!("The key is retired for this account, and relay cleanup is still being delivered. It is not called removed until that finishes.");
+            }
+        }
+        Ok(())
+    }
+
+    async fn self_revoke(&self, session: &Session) -> Result<(), DevicesError> {
+        let principal = session
+            .principal_calling(self.client)
+            .await
+            .map_err(|refusal| {
+                refusal
+                    .error
+                    .unwrap_or_else(|| DevicesError::Usage(refusal.message))
+            })?;
+        let challenge = principal
+            .self_removal_challenge(self.client)
+            .await
+            .map_err(DevicesError::Approval)?;
+        if challenge.action != "authorize" || challenge.kind != "revoke" {
+            return Err(DevicesError::Approval(ApprovalError::Invalid));
+        }
+        println!(
+            "Remove this computer ({}) from account {}?",
+            session.machine.account, session.machine.account
+        );
+        let removal = principal
+            .sign_removal(
+                self.client,
+                &session.signer,
+                RemovalAction::Authorize,
+                &challenge,
+                true,
+            )
+            .await
+            .map_err(operation_reply_error)?;
+        show_removal(&removal);
+        println!("This computer's key is retired once the removal shows it is removed.");
+        Ok(())
+    }
+
+    pub async fn removal_cancel(&self, removal_id: &str) -> Result<(), DevicesError> {
+        require_explicit_id(removal_id)?;
+        let session = Session::load()?;
+        let (principal, _, removals, _) = session.roster(self.client).await?;
+        let view = removals
+            .iter()
+            .find(|r| r.removal_id == removal_id)
+            .ok_or_else(|| approval_refusal("removal_not_found"))?;
+        if view.state != "pending" {
+            return Err(approval_refusal("removal_already_decided"));
+        }
+        show_removal(view);
+        let challenge = principal
+            .challenge_removal(self.client, RemovalAction::Cancel, view)
+            .await
+            .map_err(DevicesError::Approval)?;
+        check_removal_challenge(&challenge, view, RemovalAction::Cancel)?;
+        let cancelled = principal
+            .sign_removal(
+                self.client,
+                &session.signer,
+                RemovalAction::Cancel,
+                &challenge,
+                false,
+            )
+            .await
+            .map_err(operation_reply_error)?;
+        show_removal(&cancelled);
+        println!("The removal was cancelled, so the device keeps its access.");
+        Ok(())
+    }
+
+    /// Vetoes a held account merge by signing its merge transcript.
+    pub async fn merge_cancel(&self, merge_id: &str) -> Result<(), DevicesError> {
+        require_explicit_id(merge_id)?;
+        let mut session = Session::load()?;
+        if let Collected::StillPending { .. } =
+            session.reconcile(self.client, &LiveTerminal).await?
+        {
+            return Err(DevicesError::NotCollected);
+        }
+        let principal = session
+            .principal_calling(self.client)
+            .await
+            .map_err(|refusal| match refusal.error {
+                Some(error) => error,
+                None => DevicesError::Pending(refusal.message),
+            })?;
+        let view = principal
+            .merge(self.client, merge_id)
+            .await
+            .map_err(DevicesError::Approval)?;
+        show_merge(&view);
+        if view.state != "pending" {
+            return Err(approval_refusal("merge_already_committed"));
+        }
+        let challenge = principal
+            .challenge_merge(self.client, &view)
+            .await
+            .map_err(DevicesError::Approval)?;
+        check_merge_challenge(&challenge, &view)?;
+        let cancelled = principal
+            .sign_merge(self.client, &session.signer, &challenge)
+            .await
+            .map_err(operation_reply_error)?;
+        show_merge(&cancelled);
+        println!("The merge was vetoed, so the two accounts stay separate.");
+        Ok(())
+    }
+
+    async fn fresh_human_sign_in(
+        &self,
+        terminal: &impl Terminal,
+    ) -> Result<zeroize::Zeroizing<String>, DevicesError> {
+        let _ = terminal;
+        flow::authenticate(
+            self.client,
+            flow::LoginMethod::Github,
+            None,
+            false,
+            flow::Binding::Ordinary,
+            self.no_browser,
+        )
+        .await
+        .map(|signed_in| signed_in.token)
+        .map_err(DevicesError::Flow)
+    }
+}
+
+fn approval_refusal(code: &str) -> DevicesError {
+    DevicesError::Usage(
+        refusal_next_step(code)
+            .unwrap_or("the server refused this request")
+            .to_owned(),
+    )
+}
+
+fn operation_reply_error(error: ApprovalError) -> DevicesError {
+    // The operation may have completed even if its reply was lost or unreadable.
+    // Keep local recovery state and ask for a fresh view rather than claim success.
+    match error {
+        ApprovalError::Client(
+            ClientError::MalformedResponse(_) | ClientError::ResponseTooLarge | ClientError::Transport(_),
+        ) => DevicesError::Usage(
+            "the requested outcome is unconfirmed; local enrollment state was kept. Run the command again to check the operation's state.".into(),
+        ),
+        other => DevicesError::Approval(other),
+    }
+}
+
+fn require_explicit_id(id: &str) -> Result<(), DevicesError> {
+    validate_ulid("id", id).map_err(|_| {
+        DevicesError::Usage(
+            "give the exact 26-character id from `ck account devices list`; no default is used"
+                .into(),
+        )
+    })
+}
+
+/// Accepts the code only when it is exactly the 12 digits `expected`, which this
+/// computer derives from the request's public keys, in any of the three group forms.
+/// The prompt never shows `expected`: the person copies the code from the joining
+/// device. A mismatch, an empty answer and any override attempt all refuse.
+pub fn confirm_code(expected: String, terminal: &impl Terminal) -> Result<(), DevicesError> {
+    let typed = terminal
+        .prompt("Type the 12-digit code shown on the new device's own screen to approve: ")?;
+    let digits: String = typed.chars().filter(|c| !matches!(c, '-' | ' ')).collect();
+    if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_digit()) || digits != expected {
+        return Err(DevicesError::CodeMismatch);
+    }
+    Ok(())
+}
+
+fn check_action_challenge(
+    challenge: &ActionChallenge,
+    view: &EnrollmentView,
+    action: Action,
+    fingerprint: &str,
+) -> Result<(), DevicesError> {
+    let unchanged = OperationContext::action(challenge) == OperationContext::enrollment(view)
+        && challenge.action == action.word()
+        && challenge.enrollment_version == view.state_version
+        && challenge.target_approval_fingerprint == fingerprint;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage(
+            "the request changed since it was shown, so nothing was signed. Run the command again to see the current request.".into(),
+        ))
+    }
+}
+
+fn check_removal_challenge(
+    challenge: &RemovalChallenge,
+    view: &RemovalView,
+    action: RemovalAction,
+) -> Result<(), DevicesError> {
+    let target = view
+        .target()
+        .map_err(|_| DevicesError::Approval(ApprovalError::Invalid))?;
+    let unchanged = OperationContext::removal(challenge) == OperationContext::removal_view(view)
+        && challenge.action == action.word()
+        && challenge.removal_version == view.state_version
+        && challenge.target_approval_fingerprint == target.approval_fingerprint;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage(
+            "the removal changed since it was shown, so nothing was signed. Run the command again."
+                .into(),
+        ))
+    }
+}
+
+fn check_merge_challenge(challenge: &MergeChallenge, view: &MergeView) -> Result<(), DevicesError> {
+    let unchanged = OperationContext::merge(challenge) == OperationContext::merge_view(view)
+        && challenge.merge_version == view.state_version;
+    if unchanged {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage(
+            "the merge changed since it was shown, so nothing was signed. Run the command again."
+                .into(),
+        ))
+    }
+}
+
+fn show_card(view: &EnrollmentView, heading: &str) {
+    println!();
+    print_enrollment(view, heading);
+}
+
+fn show_removal(view: &RemovalView) {
+    println!();
+    match view.kind.as_str() {
+        "rotate-token" => println!("Token rotation for a device:"),
+        _ => println!("Device removal:"),
+    }
+    if let Ok(target) = view.target() {
+        println!("  Code: {}", target.code);
+    }
+    println!("  Removal: {}", view.removal_id);
+    println!(
+        "  Target: {} ({})",
+        view.target_device_id, view.target_roster
+    );
+    println!(
+        "  It removes access at {} unless cancelled.",
+        time_or_raw(&view.execute_after_ms)
+    );
+    if let Some(hold) = &view.automatic_hold {
+        println!("  {}", hold_sentence(hold));
+    }
+    println!(
+        "  State: {}{}{}",
+        view.state,
+        if view.owner_fenced {
+            ", this computer's authority is already retired"
+        } else {
+            ""
+        },
+        if view.external_cleanup_pending {
+            ", cleanup of other services is still pending"
+        } else {
+            ""
+        }
+    );
+    if view.state != "removed" && view.state != "rotated" {
+        println!("  This device is not removed yet.");
+    }
+}
+
+fn time_or_raw(ms: &str) -> String {
+    crate::device_scalar::decimal_value("time", ms)
+        .map(local_time)
+        .unwrap_or_else(|_| ms.to_owned())
+}
+
+fn show_merge(view: &MergeView) {
+    println!();
+    println!("Held account merge:");
+    println!("  Merge: {}", view.merge_id);
+    println!("  Primary account: {}", view.primary_account);
+    println!("  Secondary account: {}", view.secondary_account);
+    println!(
+        "  It finishes at {} unless cancelled.",
+        time_or_raw(&view.execute_after_ms)
+    );
+    if let Some(hold) = &view.automatic_hold {
+        println!("  {}", hold_sentence(hold));
+    }
+    println!("  State: {}", view.state);
+}
+
+fn show_notice(view: &NoticeView, notice: &MachineNotice) {
+    println!(
+        "  Notice {} (sequence {}):",
+        notice.notice_id, notice.server_seq
+    );
+    match view {
+        NoticeView::Enrollment(enrollment) => {
+            println!(
+                "    Device request {} for {} is {}.",
+                enrollment.enrollment_id,
+                bounded_name(&enrollment.device_name),
+                enrollment.state
+            );
+        }
+        NoticeView::Removal(removal) => {
+            println!(
+                "    Removal {} of {} is {}.",
+                removal.removal_id, removal.target_device_id, removal.state
+            );
+        }
+        NoticeView::Merge(merge) => {
+            println!("    Account merge {} is {}.", merge.merge_id, merge.state);
+        }
+    }
+}
+
+fn unreadable_notice(kind: &str, id: &str) {
+    println!(
+        "  A notice this version cannot read ({}, {}).",
+        bounded_name(kind),
+        bounded_name(id)
+    );
+}
+
+/// The state folder used by tests and by the CLI, exposed so an integration test can
+/// point at a temporary one without touching a real account.
+pub fn enrollment_path() -> Result<PathBuf, DevicesError> {
+    Ok(enrollment_state::path()?)
+}
+
+/// Kept so `ck account login` and this module agree on where the token lives.
+pub fn stored_enrollment(path: &Path) -> Result<Option<enrollment_state::Pending>, DevicesError> {
+    Ok(enrollment_state::load(path)?)
+}
+
+/// Renders an enrollment token file's path without reading it, for messages.
+pub fn state_folder() -> Result<PathBuf, DevicesError> {
+    Ok(machine::state_path()?
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default())
+}
+
+/// The base64url form of a random 32-byte value, used by tests that need a nonce.
+pub fn test_nonce() -> String {
+    let mut bytes = [0u8; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A status read for a request this computer started but has not yet stored (its
+/// token lives only in this process until the first save).
+pub async fn enroll_status(
+    client: &AccountClient,
+    enrollment: &Enrollment,
+) -> Result<EnrollmentStatus, DevicesError> {
+    enrollment
+        .status(client)
+        .await
+        .map_err(DevicesError::Approval)
+}
+
+impl From<crate::notice::ViewError> for DevicesError {
+    fn from(error: crate::notice::ViewError) -> Self {
+        match error {
+            crate::notice::ViewError::Transcript(error) => DevicesError::Approval(error.into()),
+            _ => DevicesError::Approval(ApprovalError::Invalid),
+        }
+    }
+}
+
+impl From<crate::device_transcript::TranscriptError> for DevicesError {
+    fn from(error: crate::device_transcript::TranscriptError) -> Self {
+        DevicesError::Approval(ApprovalError::Transcript(error))
+    }
+}
+
+impl From<crate::device_scalar::ScalarError> for DevicesError {
+    fn from(error: crate::device_scalar::ScalarError) -> Self {
+        DevicesError::Approval(ApprovalError::Transcript(error.into()))
+    }
+}
+
+impl From<io::Error> for DevicesError {
+    fn from(_: io::Error) -> Self {
+        DevicesError::NeedsTerminal
+    }
+}

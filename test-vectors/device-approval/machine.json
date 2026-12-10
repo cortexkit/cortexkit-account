@@ -1,0 +1,597 @@
+{
+  "PROVENANCE": {
+    "design_path": "Account service device-approval protocol",
+    "generator_command": "cargo run --locked -p cortexkit-account-cli --example generate_device_approval_vectors > test-vectors/device-approval/machine.json",
+    "json_scalar_types": "Revision 3.2 §14, Common grammar and binding rules, lines 1639-1645: new generations, versions, sequences and times are canonical decimal JSON strings; JSON numbers are refused.",
+    "rendezvous_target_key_source": "ed25519-dalek SigningKey from seed 09 repeated 32 times, VerifyingKey::to_montgomery; predecessor uses seed 0a repeated 32 times",
+    "revision_line": "Revision 3.2 (clarification only: §7 names the removal and merge control frames and acks",
+    "test_key_notice": "Public deterministic test seeds only. Never use these keys for an account.",
+    "x25519_blocklist_source": "https://github.com/jedisct1/libsodium/blob/1.0.22-RELEASE/src/libsodium/crypto_scalarmult/curve25519/ref10/x25519_ref10.c#L20-L69",
+    "x25519_key_checks": "Revision 3.2 §14, Key checks in transcripts, lines 1654-1662: refuse exactly the seven libsodium has_small_order encodings after clearing bit 255 (14 encoded keys); no wider point-order or DH test."
+  },
+  "fingerprints": [
+    {
+      "approval_fingerprint_hex": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+      "code_digits": "540963187797",
+      "comparison_code": "5409-6318-7797",
+      "preimage": "ck-device-fingerprint-v1|machine|ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    {
+      "approval_fingerprint_hex": "90301f87d17726ce812cedb872d5091ea0672546189a4b5afc35b6e8dc6211c2",
+      "code_digits": "008539027150",
+      "comparison_code": "0085-3902-7150",
+      "preimage": "ck-device-fingerprint-v1|machine|8b4c6b68005dc03d36fd896fcea54a4b8a047f408fefaf4c119ea918ea451d5f",
+      "public_key_hex": "8b4c6b68005dc03d36fd896fcea54a4b8a047f408fefaf4c119ea918ea451d5f",
+      "seed_hex": "0000004e00000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "negatives": [
+    {
+      "expected": "verification_failed",
+      "name": "one_bit_tamper",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "signature_hex": "ccab798c998f9407d640719c7156827b7a8bddb688fd9ffa4b7ab21a2a9731674c5bffefb4f11e97a8e50c24a3d092ea446ee8c2b61c97b9c0d735bfa963a200",
+      "transcript": "cortexkit-machine-approve|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|-|-|-|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000001"
+    },
+    {
+      "expected": "verification_failed",
+      "name": "wrong_domain",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "signature_hex": "ccab798c998f9407d640719c7156827b7a8bddb688fd9ffa4b7ab21a2a9731674c5bffefb4f11e97a8e50c24a3d092ea446ee8c2b61c97b9c0d735bfa963a200",
+      "transcript": "ck-device-approval-v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|-|-|-|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV|",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": null,
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": ""
+      },
+      "expected": "builder_refused",
+      "family": "A",
+      "name": "pipe_in_field"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "02",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": null,
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": ""
+      },
+      "expected": "builder_refused",
+      "family": "A",
+      "name": "noncanonical_decimal"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": 2,
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": null,
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": ""
+      },
+      "expected": "decoder_refused",
+      "family": "A",
+      "name": "json_number_for_decimal"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "low_order_x25519_f_00"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "0000000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "low_order_x25519_f_01"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "0100000000000000000000000000000000000000000000000000000000000000"
+      },
+      "name": "low_order_x25519_f_02"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "0100000000000000000000000000000000000000000000000000000000000080"
+      },
+      "name": "low_order_x25519_f_03"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+      },
+      "name": "low_order_x25519_f_04"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880"
+      },
+      "name": "low_order_x25519_f_05"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+      },
+      "name": "low_order_x25519_f_06"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7"
+      },
+      "name": "low_order_x25519_f_07"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low_order_x25519_f_08"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low_order_x25519_f_09"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low_order_x25519_f_10"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low_order_x25519_f_11"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "name": "low_order_x25519_f_12"
+    },
+    {
+      "expected": "low_order_x25519",
+      "family": "F",
+      "input": {
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "target_roster": "rendezvous",
+        "x25519_pubkey_hex": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "name": "low_order_x25519_f_13"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": null,
+        "target_approval_fingerprint": "af91dd41f79ffc5a33ab4ef1598b8b419b7db09e0098c6f06ee01730d1562ed7",
+        "target_device_id": "0000000000000000000000000000000000000000000000000000000000000000",
+        "target_roster": "rendezvous",
+        "transcript": "",
+        "x25519_pubkey_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expected": "low_order_x25519",
+      "family": "A",
+      "name": "low_order_x25519_a"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "authorize",
+        "actor_approval_generation": "3",
+        "actor_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "actor_key_id": "-",
+        "actor_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "expires_at_ms": "2000000000000",
+        "kind": "revoke",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "removal_version": "7",
+        "target_approval_fingerprint": "51a5ced7ac1c29208017db49e10e2dda8cf404c164037734b0078dfdb13bf2a1",
+        "target_approval_generation": "5",
+        "target_device_id": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "target_roster": "rendezvous",
+        "transcript": "",
+        "x25519_pubkey_hex": "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      },
+      "expected": "low_order_x25519",
+      "family": "D",
+      "name": "low_order_x25519_d"
+    }
+  ],
+  "vectors": [
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": null,
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-approve|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|-|-|-|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "A",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "ccab798c998f9407d640719c7156827b7a8bddb688fd9ffa4b7ab21a2a9731674c5bffefb4f11e97a8e50c24a3d092ea446ee8c2b61c97b9c0d735bfa963a200",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-approve|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|-|-|-|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "cancel",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": {
+          "approval_fingerprint": "abababababababababababababababababababababababababababababababab",
+          "approval_generation": "10",
+          "device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        },
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAV|10|abababababababababababababababababababababababababababababababab|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "A",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "7986f85d84f33899295eae2c503ad4df9d60cba28db8bd5afb31b59bb8a746a5965d955da686f6ac8a1f907159cfcaa811dff08c6cac72e05d789ca4705b4102",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|machine|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|01ARZ3NDEKTSV4RRFFQ69G5FAX|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAV|10|abababababababababababababababababababababababababababababababab|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "approve",
+        "actor_key_id": "-",
+        "approver_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "approver_generation": "3",
+        "approver_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "0",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "predecessor": {
+          "approval_fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "approval_generation": "11",
+          "device_id": "fa8fe3a88447bc05a6404c71b12d48c35b9684c8561fb935576ca588e48cb817"
+        },
+        "target_approval_fingerprint": "d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1",
+        "target_device_id": "ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267",
+        "target_roster": "rendezvous",
+        "transcript": "cortexkit-machine-approve|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267|d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1|fa8fe3a88447bc05a6404c71b12d48c35b9684c8561fb935576ca588e48cb817|11|cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000",
+        "x25519_pubkey_hex": "ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267"
+      },
+      "family": "A",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "df854259a097339a55f4332a404506bc17959de1f27ea2a257036d60f9f62cc5318b628cd8d03735c1032f774eebf416a5296986030bbc0db121ef3ea884b601",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-approve|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|0|rendezvous|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267|d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1|fa8fe3a88447bc05a6404c71b12d48c35b9684c8561fb935576ca588e48cb817|11|cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "owner_generation": "6",
+        "purpose": "collect",
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_approval_generation": "5",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-collect|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "P",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "d8d3b6476672f45278ffa5f0a2f2429e6ee9bd48d4ff7baf5e4b408e9e76078b5c92bf0e4e2be43878d1fa57d87bcd0ed73daa7f7a4c35e6e92a8799b7474901",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-collect|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "owner_generation": "6",
+        "purpose": "refresh",
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_approval_generation": "5",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-refresh|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "P",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "2e93a0d4ab01d764b1066f536203f9914350fae5fa033a3e82ab486c5b096969a5f6ea34edd259101df8f8873566477cfb2f2ad4715c3464c0d1c48bd0b6c909",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-refresh|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "enrollment_version": "2",
+        "expires_at_ms": "2000000000000",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "owner_generation": "6",
+        "purpose": "withdraw",
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_approval_generation": "5",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-withdraw|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "P",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "b6d989cce8233642719e7ee84fc21383593d5a18ebaa7f0f4e82029cfec203c7c06718cc87c458329e66e77368b01863b0baa08ec86e95273cebbf58140bf70b",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-withdraw|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|2|5|6|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "authorize",
+        "actor_approval_generation": "3",
+        "actor_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "actor_key_id": "-",
+        "actor_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "expires_at_ms": "2000000000000",
+        "kind": "revoke",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "removal_version": "7",
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_approval_generation": "5",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|revoke|machine|01ARZ3NDEKTSV4RRFFQ69G5FAX|5|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "D",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "01771346066d97cb14148154038e2a61e06d63375ad8cac17d148f0e6d4e346eeb6f154e3f0e1f43d1257babdcc2bb7661031778bf5dd9467a7c15039ad78c00",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|revoke|machine|01ARZ3NDEKTSV4RRFFQ69G5FAX|5|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "cancel",
+        "actor_approval_generation": "3",
+        "actor_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "actor_key_id": "-",
+        "actor_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "expires_at_ms": "2000000000000",
+        "kind": "revoke",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "removal_version": "7",
+        "target_approval_fingerprint": "7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451",
+        "target_approval_generation": "5",
+        "target_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "target_roster": "machine",
+        "transcript": "cortexkit-machine-removal-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|revoke|machine|01ARZ3NDEKTSV4RRFFQ69G5FAX|5|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "D",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "9b1a0f3796e189d96716bbc2796fb4ad7dad6474a2aaf7968ca555dc8d579f8707bcfce7724c2bbff2fd73f3aee78936c6db0c2d0bc865de1097ed494caa6f00",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-removal-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|revoke|machine|01ARZ3NDEKTSV4RRFFQ69G5FAX|5|7c43b7c50502cc55db6ade70bc2941ddd3fde35b64083739d906b3e90f4e0451|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "action": "authorize",
+        "actor_approval_generation": "3",
+        "actor_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "actor_key_id": "-",
+        "actor_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "ed25519_pubkey_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        "expires_at_ms": "2000000000000",
+        "kind": "rotate-token",
+        "lifecycle_generation": "4",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "removal_version": "7",
+        "target_approval_fingerprint": "d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1",
+        "target_approval_generation": "5",
+        "target_device_id": "ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267",
+        "target_roster": "rendezvous",
+        "transcript": "cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|rotate-token|rendezvous|ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267|5|d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000",
+        "x25519_pubkey_hex": "ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267"
+      },
+      "family": "D",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "837714854e8b8254bf5dd277e5761d95a9f75d4273f6773ba9e3135ec6723222c371e27ab5e91971dee44336f10c29ed8088766b942fee5d9f60872e71091608",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAY|7|rotate-token|rendezvous|ede2393fe2defd0ff703799841c699b03fd634a9b9c411ed760df7bce5d5c267|5|d5c625c983005409d11c76010d4f4d36ce1099bc9fd3cb8a740658235b3246f1|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    },
+    {
+      "challenge": {
+        "actor_account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "actor_approval_generation": "3",
+        "actor_device_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "actor_key_id": "-",
+        "actor_roster": "machine",
+        "challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAZ",
+        "expires_at_ms": "2000000000000",
+        "merge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+        "merge_version": "8",
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "primary_account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "primary_lifecycle_generation": "4",
+        "secondary_account": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "secondary_lifecycle_generation": "9",
+        "transcript": "cortexkit-machine-merge-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAY|8|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAX|9|01ARZ3NDEKTSV4RRFFQ69G5FAV|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+      },
+      "family": "M",
+      "public_key_hex": "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+      "seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+      "signature_hex": "d35f3e2c66d4cb4b7ce9c814c97c056905f1faf64227e2542479a23ac87fd50089dd03c10764ff13762c2a9b6c3b4cc01392245a54822b0adf81d15e4225e809",
+      "signer_key_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "transcript": "cortexkit-machine-merge-cancel|v1|account.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAY|8|01ARZ3NDEKTSV4RRFFQ69G5FAV|4|01ARZ3NDEKTSV4RRFFQ69G5FAX|9|01ARZ3NDEKTSV4RRFFQ69G5FAV|machine|01ARZ3NDEKTSV4RRFFQ69G5FAW|3|-|01ARZ3NDEKTSV4RRFFQ69G5FAZ|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2000000000000"
+    }
+  ]
+}

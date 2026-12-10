@@ -1,0 +1,649 @@
+name: Release
+
+# Build assets on the platforms they run on. In the vault release lane, crypto
+# assembly compiled through a Zig shim on macOS but failed to link for Linux.
+# Linux still builds on the target architecture; Zig sets the glibc baseline,
+# not the architecture. Native tests run on the same hosts as the release builds.
+on:
+  push:
+    tags:
+      # Version tags only (v0.4.0). A bare "v*" also matched sample tags such as
+      # vault-access-approval-vectors-v1 and started a release for them.
+      - "v[0-9]*"
+  # Manual, so a release can be re-cut when a tag already exists (a dropped webhook, or
+  # assets re-uploaded after a workflow fix) without inventing a throwaway tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and upload assets for"
+        required: false
+      # Rehearsal uses the dispatch commit. It does not check a release tag, only
+      # warns about development-only code, and never creates, replaces or publishes
+      # a GitHub release. A green rehearsal does not make a tag releasable.
+      rehearse:
+        description: "Verify all release assets without touching a GitHub release"
+        type: boolean
+        default: false
+      replace_published:
+        description: "Explicitly replace assets on an already-published release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Keep draft creation, replacement uploads and publication for one tag in one run.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # THE RELEASE MUST EXIST BEFORE ANY ASSET UPLOADS INTO IT, and `gh release upload`
+  # does NOT create one -- it resolves the tag to an existing release and fails if there
+  # is none. Without this job the whole workflow depends on a human having run
+  # `gh release create` first, in the right order, every time; get it backwards and the
+  # runners can all build perfectly and then fail at the last step.
+  #
+  # It is a SEPARATE JOB rather than a step in the matrix because runners starting
+  # together would race to create the same release. One job creates it before the
+  # matrix fans out behind `needs`.
+  #
+  # Draft, so a release cannot be seen with a partial asset set: the last job publishes it
+  # only after every platform has uploaded. A watcher polling for the release either does
+  # not see it or sees it complete.
+  prepare:
+    permissions:
+      contents: write
+    name: Prepare release or rehearsal
+    runs-on: ubuntu-latest
+    outputs:
+      checked_sha: ${{ steps.checked.outputs.sha }}
+      asset_matrix: ${{ steps.platforms.outputs.matrix }}
+      requires_core: ${{ steps.core.outputs.requires_core }}
+      crate_version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require a tag for a manual release
+        if: github.event_name == 'workflow_dispatch' && !inputs.rehearse
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "REFUSING: specify an existing tag for a manual release, or set rehearse=true." >&2
+            exit 1
+          fi
+
+      - name: Require a version tag before resolving it
+        if: ${{ !inputs.rehearse }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "REFUSING: specify a v-prefixed crate version tag." >&2
+            exit 1
+          fi
+
+      # A tag can point off master even when its commit is fetchable and builds.
+      # The ancestry guard is distinct from the local staging script's branch and
+      # clean-tree checks. No override: public binaries must come from reviewed
+      # history. fetch-depth 0 gives merge-base the history it needs; a shallow
+      # checkout cannot reliably answer whether the tag is on master.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.rehearse && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          fetch-depth: 0
+
+      - name: Refuse a commit that is not on master
+        id: checked
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin master
+          checked_sha=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$checked_sha" origin/master; then
+            echo "REFUSING: $(git rev-parse --short HEAD) is not an ancestor of origin/master." >&2
+            echo "  Public binaries must come from the history covered by master's CI." >&2
+            echo "  Land the commit first, then retry the dispatch or move the tag." >&2
+            exit 1
+          fi
+          echo "commit $(git rev-parse --short HEAD) is on master"
+          echo "sha=$checked_sha" >> "$GITHUB_OUTPUT"
+
+      # Verify assets for the same platforms the matrix builds in either mode.
+      - name: Define release platforms
+        id: platforms
+        run: |
+          matrix=$(jq -c . <<'JSON'
+          {"include":[
+            {"platform":"darwin-arm64","runner":"macos-latest","arch":"ARM64","host":"aarch64-apple-darwin"},
+            {"platform":"linux-x64","runner":"ubuntu-latest","arch":"X64","host":"x86_64-unknown-linux-gnu",
+             "rust_target":"x86_64-unknown-linux-gnu",
+             "zig_sha256":"02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239",
+             "zigbuild_sha256":"c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373"},
+            {"platform":"linux-arm64","runner":"ubuntu-24.04-arm","arch":"ARM64","host":"aarch64-unknown-linux-gnu",
+             "rust_target":"aarch64-unknown-linux-gnu",
+             "zig_sha256":"958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f",
+             "zigbuild_sha256":"5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429"},
+            {"platform":"windows-x64","runner":"windows-latest","arch":"X64","host":"x86_64-pc-windows-msvc"},
+            {"platform":"windows-arm64","runner":"windows-11-arm","arch":"ARM64","host":"aarch64-pc-windows-msvc"}
+          ]}
+          JSON
+          )
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+      # Development-only code that must not ship carries the phrase below in its
+      # source. No test would otherwise notice a marker still in the release tree.
+      - name: Refuse development-only code
+        env:
+          REHEARSE: ${{ inputs.rehearse || false }}
+        run: |
+          set -euo pipefail
+          # A failed scan is not evidence that the source tree is clean.
+          scan_status=0
+          grep -rniI 'remove before the next public release' crates/ docs/ || scan_status=$?
+          if [ "$scan_status" -gt 1 ]; then
+            echo "REFUSING: could not scan for development-only code." >&2
+            exit 1
+          fi
+          if [ "$scan_status" -eq 0 ]; then
+            if [ "$REHEARSE" = true ]; then
+              echo "::warning::Rehearsal only: the development-only code listed above blocks a public release."
+            else
+              echo "REFUSING: the files above hold development-only code marked for removal" >&2
+              echo "  before a public release. Remove it on master, then move the tag." >&2
+              exit 1
+            fi
+          fi
+
+      # The installer derives the expected version from the tag and checks it
+      # against --version. A vault release once shipped the previous crate version
+      # and placement rolled back on every platform. Refuse before creating a draft.
+      - name: Resolve the crate version
+        id: version
+        run: |
+          set -euo pipefail
+          have=$(cargo metadata --locked --no-deps --format-version 1 \
+                 | python3 -c 'import json,sys; m=json.load(sys.stdin); \
+                   print(next(p["version"] for p in m["packages"] \
+                   if p["name"]=="cortexkit-account-cli"))')
+          printf 'version=%s\n' "$have" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a tag that disagrees with the crate version
+        if: ${{ !inputs.rehearse }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          CRATE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$TAG" != "v$CRATE_VERSION" ]]; then
+            echo "REFUSING: tag $TAG disagrees with crate version $CRATE_VERSION." >&2
+            echo "ck setup checks the packaged --version against the tag." >&2
+            exit 1
+          fi
+
+      - name: Resolve minimum core version
+        id: core
+        run: |
+          set -euo pipefail
+          requires_core=$(python3 scripts/release-manifest.py)
+          printf 'requires_core=%s\n' "$requires_core" >> "$GITHUB_OUTPUT"
+
+      - name: Create the release if it does not exist
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPLACE_PUBLISHED: ${{ inputs.replace_published || false }}
+          REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}
+        run: |
+          set -euo pipefail
+          notes_source=".cortexkit/release-notes/$TAG.md"
+          if [ ! -s "$notes_source" ]; then
+            echo "REFUSING: missing or empty tracked release notes: $notes_source" >&2
+            exit 1
+          fi
+          cat > release-notes.txt <<'NOTES'
+          Assets are built on the platform they run on. Each zip has a SHA-256
+          sidecar holding the digest of the zip bytes.
+
+          The macOS binaries are ad-hoc signed, not notarized: a browser-downloaded
+          zip carries a quarantine attribute and Gatekeeper will refuse it.
+          Installing via curl does not apply that attribute.
+
+          REQUIRES subc-core __REQUIRES_CORE__ OR NEWER. Upgrade the supervisor
+          before installing this release.
+          NOTES
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          notes = Path("release-notes.txt")
+          body = notes.read_text()
+          marker = "__REQUIRES_CORE__"
+          if body.count(marker) != 1:
+              raise SystemExit("REFUSING: release notes must contain one core-version marker")
+          notes.write_text(body.replace(marker, os.environ["REQUIRES_CORE"]))
+          PY
+          printf '\n' >> release-notes.txt
+          cat "$notes_source" >> release-notes.txt
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+            if [ "$draft" != "true" ] && [ "$REPLACE_PUBLISHED" != "true" ]; then
+              echo "REFUSING: $TAG is published; set replace_published explicitly to replace its assets." >&2
+              exit 1
+            fi
+            # Hide the release while its replacement asset set is incomplete.
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=true --notes-file release-notes.txt
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --draft --verify-tag \
+              --notes-file release-notes.txt
+          fi
+
+      - name: Generate release manifest
+        env:
+          REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}
+        run: |
+          printf '{"requires_core":"%s"}\n' "$REQUIRES_CORE" > release-manifest.json
+
+      - name: Upload release manifest
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$TAG" release-manifest.json \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Upload rehearsal manifest
+        if: inputs.rehearse
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-manifest
+          path: release-manifest.json
+          if-no-files-found: error
+          overwrite: true
+
+  assets:
+    permissions:
+      contents: write
+    name: ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # Let the other platforms finish so their failures are visible in the same run.
+      # The publish job still requires every platform to succeed.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.asset_matrix) }}
+    env:
+      LINUX_RUST_TARGET: ${{ matrix.rust_target }}
+      RELEASE_DIR: ${{ matrix.rust_target && format('target/{0}/release', matrix.rust_target) || 'target/release' }}
+    defaults:
+      run:
+        working-directory: cortexkit-account
+    steps:
+      - name: Checkout account CLI
+        uses: actions/checkout@v5
+        with:
+          path: cortexkit-account
+          ref: ${{ needs.prepare.outputs.checked_sha }}
+          persist-credentials: false
+
+      # A tag can move after prepare checks its ancestry. Always build and stamp
+      # the commit prepare checked, whether it came from a tag or the dispatch ref.
+      - name: Resolve the built revision
+        id: rev
+        shell: bash
+        env:
+          CHECKED_SHA: ${{ needs.prepare.outputs.checked_sha }}
+        run: |
+          set -euo pipefail
+          built_sha=$(git rev-parse HEAD)
+          if [[ "$built_sha" != "$CHECKED_SHA" ]]; then
+            echo "REFUSING: asset checkout differs from the ancestry-checked commit." >&2
+            exit 1
+          fi
+          echo "sha=$built_sha" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.host }}
+
+      # Windows on Arm can run x64 tools under emulation. Check the runner and Rust
+      # host on every leg so emulation cannot satisfy the native test gate.
+      - name: Verify native Rust test toolchain
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          rust_info=$(rustc -vV)
+          printf '%s\n' "$rust_info"
+          if [[ "$RUNNER_ARCH" != "$EXPECTED_ARCH" ]] || ! grep -Fx "host: $EXPECTED_HOST" <<< "$rust_info"; then
+            echo "REFUSING: runner architecture $RUNNER_ARCH and Rust host must match $EXPECTED_HOST." >&2
+            exit 1
+          fi
+
+      - name: Test workspace
+        shell: bash
+        run: |
+          cargo test --locked --workspace --features test-seam
+
+      - name: Install Zig and cargo-zigbuild
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ZIG_VERSION: '0.15.2'
+          CARGO_ZIGBUILD_VERSION: '0.23.0'
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          zig="zig-${LINUX_RUST_TARGET%%-*}-linux-$ZIG_VERSION"
+          zigbuild="cargo-zigbuild-$LINUX_RUST_TARGET"
+          curl --fail --silent --show-error --location --retry 3 -o "$zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 -o "$zigbuild.tar.xz" \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/$zigbuild.tar.xz"
+          sha256sum --check <<EOF
+          $ZIG_SHA256  $zig.tar.xz
+          $CARGO_ZIGBUILD_SHA256  $zigbuild.tar.xz
+          EOF
+          tar -xJf "$zig.tar.xz"
+          tar -xJf "$zigbuild.tar.xz"
+          printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
+
+      # The staged version must name its source revision. The vault's first hand-built
+      # assets omitted CK_BUILD_REV and reported "0.1.0 (unknown)" instead.
+      # --locked so the published artifact resolves the committed lockfile, never a drifted one.
+      - name: Build release binaries
+        shell: bash
+        env:
+          CK_BUILD_REV: ${{ steps.rev.outputs.sha }}
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # aws-lc's C code would otherwise use the runner's newer glibc headers.
+            cargo zigbuild --locked --release --target "$LINUX_RUST_TARGET.2.28" --bin ck-account
+          else
+            cargo build --locked --release --bin ck-account
+          fi
+
+      - name: Check Linux glibc requirements
+        if: runner.os == 'Linux'
+        run: python3 scripts/check-release-glibc.py "$RELEASE_DIR/ck-account"
+
+      # Ad-hoc signature with the PINNED identifier. Default ad-hoc signing derives an
+      # identifier containing the Mach-O LC_UUID, which changes on every link, and on this
+      # fleet that silently revokes macOS privacy grants keyed to the old identifier.
+      # Pinning it keeps one stable identity across builds.
+      #
+      # NOT NOTARIZED. Gatekeeper only assesses files carrying a quarantine xattr, which
+      # the `curl | sh` install path never applies (curl does not opt into quarantine, and
+      # CLI unzip propagates none) -- measured, with a positive control proving the checker
+      # can see the attribute when it is present. A BROWSER-downloaded zip is quarantined
+      # and will be refused until a Developer ID cert exists.
+      #
+      # HARDENED RUNTIME, as in scripts/release-build.sh: prevent debugger attachment
+      # to the CLI while it holds account data. The CLI uses no JIT and needs no
+      # entitlements.
+      - name: Sign with pinned identifiers (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for b in ck-account; do
+            codesign --force --sign - --options runtime --identifier "$b" "target/release/$b"
+            # Capture, then match: the runner's bash uses pipefail, so `codesign | grep -q`
+            # can fail on a good binary when grep exits before codesign finishes writing.
+            signature="$(codesign -dv "target/release/$b" 2>&1)"
+            case "$signature" in
+              *"Identifier=$b"*) ;;
+              *) echo "REFUSING: $b did not take the pinned identifier"; exit 1 ;;
+            esac
+            case "$signature" in
+              *flags=*runtime*) ;;
+              *) echo "REFUSING: $b was signed without the hardened runtime"; exit 1 ;;
+            esac
+          done
+
+      # The vault's first Windows release failed because Git Bash lacked `zip`.
+      # Detect the installed archiver: try zip, 7z, then PowerShell's Compress-Archive,
+      # and fail rather than silently skip an asset when none is available.
+      #
+      # The sidecar is the hex sha256 OF THE ZIP BYTES, written beside the zip under the
+      # same stem. Computed after the zip exists and verified against it here rather than
+      # trusted: a digest that does not describe its own artifact is worse than none,
+      # because the installer's integrity check would pass on the wrong file.
+      - name: Package assets
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          # $1 = zip name, $2 = file, run from inside the directory holding both.
+          make_zip() {
+            if command -v zip >/dev/null 2>&1; then
+              zip -q "$1" "$2"
+            elif command -v 7z >/dev/null 2>&1; then
+              7z a -tzip -bso0 -bsp0 "$1" "$2" >/dev/null
+            elif command -v powershell >/dev/null 2>&1; then
+              powershell -NoProfile -NonInteractive -Command \
+                "Compress-Archive -Path '$2' -DestinationPath '$1' -Force"
+            else
+              echo "REFUSING: no archiver on this runner (tried zip, 7z, powershell)" >&2
+              exit 1
+            fi
+          }
+          out="dist"; mkdir -p "$out"
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          for b in ck-account; do
+            name="$b-$PLATFORM"
+            cp "$RELEASE_DIR/$b$ext" "$out/$b$ext"
+            (cd "$out" && make_zip "$name.zip" "$b$ext" && rm -f "$b$ext")
+            # TWO-FIELD `shasum` FORMAT (hex, two spaces, filename), NOT bare hex.
+            # The installer accepts bare hex, but `shasum -c` rejects it as malformed
+            # even if the digest matches. Use the format both consumers accept.
+            if command -v shasum >/dev/null 2>&1; then
+              (cd "$out" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+            else
+              (cd "$out" && sha256sum "$name.zip" > "$name.zip.sha256")
+            fi
+            # Verify by REPLAYING the consumer's own command rather than re-deriving a
+            # digest and string-comparing: `shasum -c` exercises the file's format as
+            # well as its contents.
+            if ! (cd "$out" || exit 1
+                  if command -v shasum >/dev/null 2>&1; then
+                    shasum -c "$name.zip.sha256"
+                  else
+                    sha256sum -c "$name.zip.sha256"
+                  fi); then
+              echo "REFUSING: $name.zip.sha256 does not verify $name.zip"
+              exit 1
+            fi
+            echo "$name.zip  $(awk '{print $1}' "$out/$name.zip.sha256")"
+          done
+
+      # The binary from the zip must answer for itself. Running a binary from the
+      # build directory cannot catch packaging the wrong file. Each runner can
+      # execute the packaged binary natively before upload.
+      - name: Verify packaged versions and revisions
+        shell: bash
+        env:
+          CRATE_VERSION: ${{ needs.prepare.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+          # Same detection shape as packaging: the archiver, not the platform, is the fact.
+          source scripts/lib/ckdev-binary.sh
+          extract() {
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -qo "$1"
+            elif command -v 7z >/dev/null 2>&1; then
+              7z x -y -bso0 -bsp0 "$1" >/dev/null
+            elif command -v powershell >/dev/null 2>&1; then
+              powershell -NoProfile -NonInteractive -Command \
+                "Expand-Archive -Path '$1' -DestinationPath . -Force"
+            else
+              echo "REFUSING: no extractor on this runner (tried unzip, 7z, powershell)" >&2
+              exit 1
+            fi
+          }
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          # Bash 3.2 can report success on a nounset abort; require explicit completion.
+          finished=0
+          t=$(mktemp -d)
+          cleanup() {
+            status=$?
+            if [ "$status" -eq 0 ] && [ "${finished:-0}" -ne 1 ]; then
+              echo "release.yml: exited before successful completion" >&2
+              status=1
+            fi
+            rm -rf "$t"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          cp dist/*.zip "$t/"
+          (cd "$t" && for z in *.zip; do extract "$z"; done)
+          # Compare against the revision resolved from the checkout, not the value
+          # handed to the build. A wrong stamp can agree with its own input.
+          built_rev=$(git rev-parse HEAD)
+          for b in ck-account; do
+            smoke_binary="$(ckdev_binary "$t/$b$ext" "$t")"
+            v=$("$smoke_binary" --version)
+            echo "$b -> $v"
+            case "$v" in
+              *"unknown"*) echo "REFUSING: $b cannot name its own revision"; exit 1 ;;
+            esac
+            if [[ "$v" != "$b $CRATE_VERSION "* ]]; then
+              echo "REFUSING: $b does not report crate version $CRATE_VERSION"
+              exit 1
+            fi
+            if [[ "$v" != "$b $CRATE_VERSION ($built_rev)" ]]; then
+              echo "REFUSING: $b reports a revision that is not the checked-out source"
+              echo "  reported: $v"
+              echo "  built at: $built_rev"
+              exit 1
+            fi
+          done
+          finished=1
+
+      - name: Upload to the release
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          gh release upload "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+        working-directory: cortexkit-account
+
+      - name: Upload rehearsal archives
+        if: inputs.rehearse
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-${{ matrix.platform }}
+          path: cortexkit-account/dist/
+          if-no-files-found: error
+          overwrite: true
+
+  # Verify the stored bytes, not the original build files.
+  verify:
+    permissions:
+      # This job only reads. GitHub requires write access to view draft releases,
+      # and job permissions cannot depend on the workflow input.
+      contents: write
+    name: Verify all uploaded assets
+    needs: [prepare, assets]
+    runs-on: ubuntu-latest
+    env:
+      ASSET_DIR: verified-assets
+    steps:
+      - name: Download draft release assets
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$ASSET_DIR" \
+            --pattern '*.zip' --pattern '*.zip.sha256' --pattern release-manifest.json
+
+      - name: Download rehearsal artifacts
+        if: inputs.rehearse
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rehearsal-*
+          path: ${{ env.ASSET_DIR }}
+          merge-multiple: true
+
+      - name: Verify uploaded asset names and checksums
+        env:
+          ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}
+          REQUIRES_CORE: ${{ needs.prepare.outputs.requires_core }}
+        run: |
+          set -euo pipefail
+          platforms=$(jq -er '.include[].platform' <<< "$ASSET_MATRIX")
+          cd "$ASSET_DIR"
+          checksum_prefix='^[[:xdigit:]]{64} [ *]'
+          require_file() {
+            if [ ! -f "$1" ]; then
+              echo "REFUSING: missing $1" >&2
+              exit 1
+            fi
+          }
+          checksummed_assets=()
+          while IFS= read -r platform; do
+            checksummed_assets+=("ck-account-$platform.zip")
+          done <<< "$platforms"
+          for file in "${checksummed_assets[@]}"; do
+            require_file "$file"
+            require_file "$file.sha256"
+            # A valid sidecar for a different file must not satisfy this check.
+            checksum=$(< "$file.sha256")
+            checksum=${checksum%$'\r'}
+            if [[ ! "$checksum" =~ $checksum_prefix"$file"$ ]]; then
+              echo "REFUSING: $file.sha256 must describe $file." >&2
+              exit 1
+            fi
+            # Check the line just validated, without the CR a Windows leg may write.
+            # Not every sha256sum strips it, so the file itself is never passed to -c.
+            printf '%s\n' "$checksum" | sha256sum -c -
+          done
+          require_file release-manifest.json
+          if ! jq -es --arg core "$REQUIRES_CORE" 'length == 1 and .[0].requires_core == $core' release-manifest.json >/dev/null; then
+            echo "REFUSING: release-manifest.json does not match the minimum core version $REQUIRES_CORE." >&2
+            exit 1
+          fi
+
+  # No partial or unverified release can be published, even with fail-fast disabled.
+  publish:
+    if: ${{ !inputs.rehearse }}
+    permissions:
+      contents: write
+    name: Publish verified release
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          persist-credentials: false
+
+      # The build is pinned to the checked SHA, but a moved tag could still put
+      # the verified assets under the wrong source. Recheck before undrafting.
+      - name: Refuse publication if the tag moved
+        env:
+          CHECKED_SHA: ${{ needs.prepare.outputs.checked_sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" != "$CHECKED_SHA" ]]; then
+            echo "REFUSING: the release tag no longer points to the built revision." >&2
+            exit 1
+          fi
+
+      - name: Undraft the release
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > release-notes.txt
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.txt --draft=false

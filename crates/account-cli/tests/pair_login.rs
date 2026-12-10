@@ -1,0 +1,823 @@
+//! The computer-pair login replayed against the server's recorded routes
+//! (`fixtures/device-approval-pair/pair-flow.json`, from the real rendezvous and
+//! account handlers). Every request this computer sends is compared with the recorded
+//! request, so the vault key's pair proof and its collect proof must equal the server's
+//! bytes, and every reply it reads is the recorded reply.
+
+#![cfg(feature = "test-seam")]
+
+#[path = "pair_login/json.rs"]
+mod json_cli;
+mod support;
+
+use std::{
+    cell::Cell,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+};
+
+use cortexkit_account_cli::{
+    client::AccountClient,
+    connected_devices::{
+        Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
+    },
+    devices::{DevicesError, Terminal},
+    enrollment_state,
+    machine::{self, hex, Completed, Error, Machine, Paths},
+    machine_signer::{MachineSigner, Signature},
+    pair_login::{self, SignedIn, Staged},
+};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+use support::{read_http, reply};
+use zeroize::Zeroizing;
+
+fn flow() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/device-approval-pair/pair-flow.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn case<'a>(flow: &'a Value, name: &str) -> &'a Value {
+    flow["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("recorded case {name}"))
+}
+
+fn body(case: &Value, side: &str) -> Value {
+    serde_json::from_str(case[side]["body"].as_str().unwrap()).unwrap()
+}
+
+fn seed(hex_seed: &str) -> SigningKey {
+    SigningKey::from_bytes(&machine::unhex(hex_seed, 32).unwrap().try_into().unwrap())
+}
+
+/// The recorded computer's vault key, so this computer's signatures can be compared
+/// with the recorded ones byte for byte.
+struct VectorSigner(SigningKey);
+
+impl MachineSigner for VectorSigner {
+    fn public_key(&self) -> Result<String, Error> {
+        Ok(hex(self.0.verifying_key().as_bytes()))
+    }
+    fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
+        Ok(Signature {
+            key_id: "0000000000000000".into(),
+            public_key_hex: self.public_key()?,
+            signature_hex: hex(&self.0.sign(payload).to_bytes()),
+        })
+    }
+}
+
+/// Connected Devices answering with the recorded computer's material and proofs,
+/// keeping every hand-over it is given, and reporting its half's state from a script
+/// (the last entry repeats).
+struct RecordedJoin {
+    proofs: Proofs,
+    adopted: Mutex<Vec<Value>>,
+    unavailable_first: Cell<bool>,
+    states: Mutex<Vec<&'static str>>,
+    status_calls: Cell<usize>,
+    cancels: Cell<usize>,
+}
+
+const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
+
+impl JoinSteps for RecordedJoin {
+    fn material(&self, _: &str) -> Result<Material, StepError> {
+        unreachable!("the test stages material itself")
+    }
+    fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError> {
+        assert_eq!(request.machine_key_id, MACHINE_KEY_ID);
+        Ok(self.proofs.clone())
+    }
+    fn cancel(&self) -> Result<(), StepError> {
+        self.cancels.set(self.cancels.get() + 1);
+        Ok(())
+    }
+    fn adopt(&self, handoff: &Zeroizing<Vec<u8>>) -> Result<Adopted, StepError> {
+        if self.unavailable_first.replace(false) {
+            return Err(StepError::Unavailable {
+                code: "not_running".into(),
+                message: "Connected Devices is not running".into(),
+            });
+        }
+        let handoff: Value = serde_json::from_slice(handoff).unwrap();
+        let enrollment_id = handoff["enrollment"]["enrollment_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self.adopted.lock().unwrap().push(handoff);
+        Ok(Adopted {
+            enrollment_id,
+            already_saved: false,
+        })
+    }
+    fn status(&self) -> Result<JoinStatus, StepError> {
+        assert!(
+            !self.adopted.lock().unwrap().is_empty(),
+            "status is asked only after the hand-over"
+        );
+        self.status_calls.set(self.status_calls.get() + 1);
+        let mut states = self.states.lock().unwrap();
+        let state = if states.len() > 1 {
+            states.remove(0)
+        } else {
+            states[0]
+        };
+        if state == "ended" {
+            return Err(StepError::Refused {
+                code: "join_cancelled".into(),
+                message: "the join was cancelled".into(),
+                detail: None,
+            });
+        }
+        // An active join names its enrollment and account, as Connected Devices does;
+        // the test can also script a status for another account.
+        let adopted = self.adopted.lock().unwrap();
+        let view = &adopted.last().unwrap()["enrollment"];
+        if state == "active-unnamed" {
+            return Ok(JoinStatus {
+                state: "active".into(),
+                enrollment_id: None,
+                account: None,
+            });
+        }
+        let (state, account) = match state {
+            "active-elsewhere" => ("active", Some("01K00000000000000000000F99".to_owned())),
+            "active" => ("active", view["account"].as_str().map(str::to_owned)),
+            other => (other, None),
+        };
+        Ok(JoinStatus {
+            state: state.into(),
+            enrollment_id: (state == "active")
+                .then(|| view["enrollment_id"].as_str().map(str::to_owned))
+                .flatten(),
+            account,
+        })
+    }
+}
+
+/// Uses the real clock, because the stored enrollment token's expiry is stamped from it.
+struct Patient(Mutex<Vec<u64>>);
+
+impl Terminal for Patient {
+    fn prompt(&self, _: &str) -> Result<String, DevicesError> {
+        Err(DevicesError::NeedsTerminal)
+    }
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+    async fn wait(&self, seconds: u64) {
+        self.0.lock().unwrap().push(seconds);
+    }
+    fn interactive(&self) -> bool {
+        false
+    }
+}
+
+/// A stand-in serving recorded replies in order and checking each request against its
+/// recording: method and path, the bearer when one was recorded, and the JSON body.
+struct Recorded {
+    base: String,
+    task: thread::JoinHandle<()>,
+}
+
+impl Recorded {
+    fn new(steps: Vec<(Value, Option<(u16, String)>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = thread::spawn(move || {
+            for (step, replacement) in steps {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http(&mut stream);
+                let request_line = request.lines().next().unwrap();
+                assert_eq!(
+                    request_line,
+                    format!(
+                        "{} {} HTTP/1.1",
+                        step["request"]["method"].as_str().unwrap(),
+                        step["request"]["path"].as_str().unwrap()
+                    ),
+                    "{}",
+                    step["name"]
+                );
+                if let Some(bearer) = step["request"]["authorization"].as_str() {
+                    assert!(
+                        request
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .any(|(key, value)| key.eq_ignore_ascii_case("authorization")
+                                && value.trim() == bearer),
+                        "{}: bearer",
+                        step["name"]
+                    );
+                }
+                if let Some(expected) = step["request"]["body"].as_str() {
+                    let actual = request.split_once("\r\n\r\n").unwrap().1;
+                    if step["exact_body"] == true {
+                        assert_eq!(actual.as_bytes(), expected.as_bytes(), "{}", step["name"]);
+                    } else {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(actual).unwrap(),
+                            serde_json::from_str::<Value>(expected).unwrap(),
+                            "{}",
+                            step["name"]
+                        );
+                    }
+                }
+                let (status, text) = replacement.unwrap_or_else(|| {
+                    (
+                        step["reply"]["status"].as_u64().unwrap() as u16,
+                        step["reply"]["body"].as_str().unwrap().to_owned(),
+                    )
+                });
+                // Status 0 stands for a reply lost on the way: the connection closes
+                // after the request is read.
+                if status != 0 {
+                    reply(&mut stream, status, &text);
+                }
+            }
+        });
+        Self { base, task }
+    }
+
+    fn finish(self) {
+        self.task.join().unwrap();
+    }
+}
+
+/// A status read on the account service, answered with a view the server recorded.
+fn status_step(enrollment_id: &str, token: &str, view: &Value) -> (Value, Option<(u16, String)>) {
+    (
+        json!({
+            "name": "vault status poll",
+            "request": {
+                "method": "GET",
+                "path": format!("/v1/machine/enrollments/{enrollment_id}"),
+                "authorization": format!("Bearer {token}"),
+                "body": null
+            }
+        }),
+        Some((
+            200,
+            json!({"enrollment": view, "retry_after_s": 60}).to_string(),
+        )),
+    )
+}
+
+struct Run {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    registration: PathBuf,
+}
+
+fn run_dir() -> Run {
+    let dir = support::platform::tempdir();
+    let base = dir.path().join("cortexkit/account");
+    Run {
+        paths: Paths {
+            machine: base.join("machine.json"),
+            enrollment: base.join("enrollment.json"),
+        },
+        registration: base.join("pair-registration.json"),
+        _dir: dir,
+    }
+}
+
+struct Replay {
+    flow: Value,
+    mode: &'static str,
+}
+
+impl Replay {
+    fn computer(&self) -> &Value {
+        &self.flow["computers"][self.mode]
+    }
+
+    fn case(&self, step: &str) -> &Value {
+        case(&self.flow, &format!("{}: {step}", self.mode))
+    }
+
+    fn staged(&self) -> Staged {
+        let challenge = body(self.case("pair challenge"), "request");
+        Staged {
+            material: Material {
+                x25519_pubkey_hex: challenge["x25519_pubkey_hex"].as_str().unwrap().into(),
+                ed25519_pubkey_hex: challenge["ed25519_pubkey_hex"].as_str().unwrap().into(),
+                platform: challenge["platform"].as_str().unwrap().into(),
+                push_seal_pubkey_hex: None,
+                capabilities: Some(vec!["device-approval-v1".into()]),
+                rendezvous_url: "http://127.0.0.1:9".into(),
+            },
+            machine_key_id: MACHINE_KEY_ID.into(),
+        }
+    }
+
+    fn join(&self, unavailable_first: bool, states: Vec<&'static str>) -> RecordedJoin {
+        let registration = body(self.case("pair"), "request");
+        RecordedJoin {
+            proofs: Proofs {
+                device_ed25519_sig_hex: registration["device_ed25519_sig_hex"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                device_x25519_proof_hex: registration["device_x25519_proof_hex"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            },
+            adopted: Mutex::new(Vec::new()),
+            unavailable_first: Cell::new(unavailable_first),
+            states: Mutex::new(states),
+            status_calls: Cell::new(0),
+            cancels: Cell::new(0),
+        }
+    }
+
+    fn completed(&self) -> Completed {
+        let challenge = body(self.case("pair challenge"), "request");
+        Completed {
+            authorization: Zeroizing::new(
+                challenge["enrollment_authorization"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            ),
+            attestation: Zeroizing::new(challenge["attestation"].as_str().unwrap().into()),
+        }
+    }
+
+    fn flow_id(&self) -> String {
+        body(self.case("pair challenge"), "reply")["flow_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    fn registered(&self) -> Value {
+        body(self.case("pair"), "reply")
+    }
+}
+
+async fn register(
+    replay: &Replay,
+    server: &str,
+    join: &RecordedJoin,
+    run: &Run,
+) -> Result<enrollment_state::Pending, pair_login::PairError> {
+    let client = AccountClient::new(server).unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let public = signer.public_key().unwrap();
+    let flow_id = replay.flow_id();
+    pair_login::register(
+        &client,
+        &pair_login::Rendezvous::new(server).unwrap(),
+        join,
+        &signer,
+        &public,
+        replay.computer()["name"].as_str().unwrap(),
+        &replay.staged(),
+        SignedIn {
+            flow_id: &flow_id,
+            completed: machine::ConfirmedEnrollment::from_recording(&json!({
+                "account": replay.registered()["enrollment"]["account"],
+                "signed_in_as": {"method": "github", "email": null, "github_login": "pair-vector"}
+            }), replay.completed()).unwrap(),
+        },
+        &run.paths,
+        &run.registration,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_enforced_account_registers_waits_hands_over_and_collects() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "enforced",
+    };
+    let registered = replay.registered();
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
+    let active_view =
+        body(replay.case("status after both halves collected"), "reply")["enrollment"].clone();
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
+        status_step(enrollment_id, machine_token, &active_view),
+        (
+            replay
+                .case("after approval: machine collect challenge")
+                .clone(),
+            None,
+        ),
+        (replay.case("after approval: machine collect").clone(), None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(true, vec!["pending", "active"]);
+    let pending = register(&replay, &server.base, &join, &run).await.unwrap();
+    assert_eq!(pending.device_id, enrollment_id);
+    assert!(pending.pair.as_ref().unwrap().handoff.is_some());
+    assert!(
+        enrollment_state::load_registration(&run.registration)
+            .unwrap()
+            .is_none(),
+        "the saved body goes once its reply is stored"
+    );
+
+    let client = AccountClient::new(&server.base).unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let terminal = Patient(Mutex::new(Vec::new()));
+    Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(&client, &signer, &run.paths.enrollment, &terminal, &join)
+        .await
+        .unwrap();
+    server.finish();
+
+    // Connected Devices got its half once, after being unavailable at first: the
+    // recorded view without the vault's token, plus the challenge it signed for.
+    let adopted = join.adopted.lock().unwrap().clone();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(
+        adopted[0],
+        json!({
+            "status": "pending",
+            "enrollment": registered["enrollment"],
+            "device_enrollment_token": registered["device_enrollment_token"],
+            "challenge_id": body(replay.case("pair challenge"), "reply")["challenge_id"],
+        })
+    );
+    assert!(!adopted[0].to_string().contains(machine_token));
+    assert_eq!(
+        join.status_calls.get(),
+        2,
+        "asked after hand-over, until active"
+    );
+    let collected = body(replay.case("after approval: machine collect"), "reply");
+    assert_eq!(
+        Machine::load(&run.paths.machine).unwrap().key_id.as_deref(),
+        collected["key_id"].as_str()
+    );
+    assert!(enrollment_state::load(&run.paths.enrollment)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_active_pair_waits_for_connected_devices_before_the_vault_key_collects() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let registered = replay.registered();
+    assert_eq!(registered["status"], "active");
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
+    // Mode off activates at once, but Connected Devices is unavailable on the first
+    // poll: the vault key must not collect until its half has been handed over.
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
+        (replay.case("machine collect challenge").clone(), None),
+        (replay.case("machine collect").clone(), None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(true, vec!["active"]);
+    register(&replay, &server.base, &join, &run).await.unwrap();
+    let client = AccountClient::new(&server.base).unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &client,
+            &signer,
+            &run.paths.enrollment,
+            &Patient(Mutex::new(Vec::new())),
+            &join,
+        )
+        .await
+        .unwrap();
+    server.finish();
+    assert_eq!(join.adopted.lock().unwrap()[0]["status"], "active");
+    assert!(Machine::load(&run.paths.machine).unwrap().key_id.is_some());
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    // Both sends of the registration lose their reply, so the run cannot tell whether
+    // it committed. The saved body is then resent by itself, as a later `ck account
+    // login` does, and must equal the recorded byte-for-byte retry the server answers.
+    let mut retried = replay.case("pair retried byte for byte").clone();
+    let recorded_bytes = retried["request"]["body"].as_str().unwrap().to_owned();
+    retried["exact_body"] = json!(true);
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+        (retried, None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    let error = register(&replay, &server.base, &join, &run)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.may_be_committed(), "{error}");
+    let mut saved = enrollment_state::load_registration(&run.registration)
+        .unwrap()
+        .expect("the body is saved before it is sent");
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved.body).unwrap(),
+        body(replay.case("pair retried byte for byte"), "request")
+    );
+    // The byte ordering in the server recording differs from a Value serialization.
+    // Use those recorded bytes as a journal from a prior CLI run to exercise replay
+    // independently of how the current CLI serializes a fresh registration.
+    saved.body = zeroize::Zeroizing::new(recorded_bytes);
+    let replaced = saved.clone();
+    let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
+    enrollment_state::clear_registration(&run.registration, &replaced).unwrap();
+    assert_eq!(
+        enrollment_state::load_registration(&run.registration)
+            .unwrap()
+            .unwrap()
+            .write_id,
+        saved.write_id
+    );
+    let client = AccountClient::new(&server.base).unwrap();
+    let rendezvous = pair_login::Rendezvous::new(&server.base).unwrap();
+    let mut future = saved.clone();
+    future.saved_at_ms = machine::now_ms() + 60_000;
+    assert!(matches!(
+        pair_login::send_registration(&client, &rendezvous, &future, &run.paths, &run.registration)
+            .await,
+        Err(pair_login::PairError::RegistrationTime)
+    ));
+    let pending =
+        pair_login::send_registration(&client, &rendezvous, &saved, &run.paths, &run.registration)
+            .await
+            .unwrap();
+    server.finish();
+    assert_eq!(
+        pending.device_id,
+        replay.registered()["enrollment"]["enrollment_id"]
+    );
+    assert!(enrollment_state::load_registration(&run.registration)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_challenge_for_other_keys_is_refused_before_the_vault_key_signs() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let mut challenge = replay.case("pair challenge").clone();
+    let mut reply = body(&challenge, "reply");
+    reply["metadata_sha256"] = json!("00".repeat(32));
+    challenge["reply"]["body"] = json!(reply.to_string());
+    let server = Recorded::new(vec![(challenge, None)]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    let error = register(&replay, &server.base, &join, &run)
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    assert!(matches!(error, pair_login::PairError::Mismatch), "{error}");
+    assert!(enrollment_state::load_registration(&run.registration)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let registered = replay.registered();
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
+    // First run: the vault key is collected but Connected Devices then stops
+    // answering, so the run ends with the join still open.
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
+        (replay.case("machine collect challenge").clone(), None),
+        (replay.case("machine collect").clone(), None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending", "ended"]);
+    register(&replay, &server.base, &join, &run).await.unwrap();
+    let client = AccountClient::new(&server.base).unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let error = Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &client,
+            &signer,
+            &run.paths.enrollment,
+            &Patient(Mutex::new(Vec::new())),
+            &join,
+        )
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    assert!(matches!(error, Error::JoinEnded { .. }), "{error}");
+    let stored = enrollment_state::load(&run.paths.enrollment)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.pair.as_ref().unwrap().collected_key_id,
+        stored.target_machine_key_id
+    );
+    assert!(Machine::load(&run.paths.machine).unwrap().key_id.is_none());
+
+    // A later run does not re-collect once the result is durable. It still checks
+    // the issuer before asking Connected Devices to finish.
+    let later = replay.join(false, vec!["active"]);
+    // Connected Devices kept the join it adopted in the first run, so its status
+    // names that enrollment and account.
+    let kept = join.adopted.lock().unwrap().last().cloned().unwrap();
+    later.adopted.lock().unwrap().push(kept);
+    Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &client,
+            &signer,
+            &run.paths.enrollment,
+            &Patient(Mutex::new(Vec::new())),
+            &later,
+        )
+        .await
+        .unwrap();
+    assert_eq!(later.status_calls.get(), 1);
+    assert!(enrollment_state::load(&run.paths.enrollment)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_answered_refusal_keeps_nothing_to_resend() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (
+            replay.case("pair").clone(),
+            Some((401, json!({"error": "auth_failed"}).to_string())),
+        ),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    let error = register(&replay, &server.base, &join, &run)
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    // Nothing reached the account, so the caller drops Connected Devices' staged keys
+    // and no saved body would be resent into the same refusal.
+    assert!(!error.may_be_committed(), "{error}");
+    assert!(enrollment_state::load_registration(&run.registration)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn deleted_or_pending_account_is_terminal_at_push_pair_registration() {
+    use cortexkit_account_cli::deletion::TerminalRefusal;
+    for (http, code, terminal) in [
+        (403, "account_deleted", TerminalRefusal::Deleted),
+        (409, "account_deletion_pending", TerminalRefusal::Pending),
+    ] {
+        let replay = Replay {
+            flow: flow(),
+            mode: "off",
+        };
+        let server = Recorded::new(vec![
+            (replay.case("pair challenge").clone(), None),
+            (
+                replay.case("pair").clone(),
+                Some((http, json!({"error":code}).to_string())),
+            ),
+        ]);
+        let run = run_dir();
+        let join = replay.join(false, vec!["pending"]);
+        let error = register(&replay, &server.base, &join, &run)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(TerminalRefusal::from_error(&error), Some(terminal));
+        assert!(!error.may_be_committed());
+        assert!(enrollment_state::load_registration(&run.registration)
+            .unwrap()
+            .is_none());
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn a_status_for_another_account_is_not_taken_as_this_pair_finishing() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["active-elsewhere"]);
+    register(&replay, &server.base, &join, &run).await.unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let error = Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &AccountClient::new(&server.base).unwrap(),
+            &signer,
+            &run.paths.enrollment,
+            &Patient(Mutex::new(Vec::new())),
+            &join,
+        )
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    assert!(matches!(error, Error::JoinUnreadable), "{error}");
+}
+
+/// An active status that names no enrollment and no account could be any join's, so it
+/// can't finish this pair either.
+#[tokio::test]
+async fn an_active_status_naming_no_enrollment_is_not_taken_as_this_pair_finishing() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["active-unnamed"]);
+    register(&replay, &server.base, &join, &run).await.unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let error = Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &AccountClient::new(&server.base).unwrap(),
+            &signer,
+            &run.paths.enrollment,
+            &Patient(Mutex::new(Vec::new())),
+            &join,
+        )
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    assert!(matches!(error, Error::JoinUnreadable), "{error}");
+}

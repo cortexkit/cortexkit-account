@@ -1,0 +1,514 @@
+//! The signed-in account and this computer, from local metadata and live service reads.
+//!
+//! A missing machine file is a signed-out state, not an error. Once local metadata
+//! exists, service failures still produce a report so callers can distinguish a removed
+//! computer from a temporary failure without ever displaying credentials.
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    client::{AccountClient, ClientError},
+    devices::{DevicesError, Session},
+    machine::{self, Machine},
+    notice::local_time,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MethodKind {
+    Github,
+    Google,
+    Apple,
+    Email,
+    Passkey,
+}
+
+impl MethodKind {
+    fn plain_name(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Google => "Google",
+            Self::Apple => "Apple",
+            Self::Email => "Email",
+            Self::Passkey => "Passkey",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInMethod {
+    pub kind: MethodKind,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSelf {
+    pub account_id: String,
+    pub created_at_ms: u64,
+    pub methods: Vec<SignInMethod>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyList {
+    pub keys: Vec<MachineKey>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineKey {
+    pub key_id: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub label: String,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Computer {
+    pub label: String,
+    pub key_id: Option<String>,
+    pub created_at_ms: Option<u64>,
+    pub last_used_at_ms: Option<u64>,
+    pub revoked: bool,
+}
+
+impl Computer {
+    fn local(machine: &Machine) -> Self {
+        Self {
+            label: crate::display::label(&machine.label, 64, &[]),
+            key_id: machine
+                .key_id
+                .as_ref()
+                .filter(|id| machine::ulid(id).is_ok())
+                .cloned(),
+            created_at_ms: None,
+            last_used_at_ms: None,
+            revoked: false,
+        }
+    }
+
+    fn live(key: &MachineKey, jwt: &str) -> Self {
+        Self {
+            label: crate::display::label(&key.label, 64, &[jwt]),
+            key_id: Some(key.key_id.clone()),
+            created_at_ms: Some(key.created_at_ms),
+            last_used_at_ms: key.last_used_at_ms,
+            revoked: key.revoked_at_ms.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReportError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Report {
+    pub signed_in: bool,
+    pub account_id: Option<String>,
+    pub methods: Option<Vec<SignInMethod>>,
+    pub computer: Option<Computer>,
+    pub deletion: Option<crate::deletion::DeletionView>,
+    pub reachable: bool,
+    pub error: Option<ReportError>,
+}
+
+impl Report {
+    fn signed_out() -> Self {
+        Self {
+            signed_in: false,
+            account_id: None,
+            methods: None,
+            computer: None,
+            deletion: None,
+            reachable: false,
+            error: None,
+        }
+    }
+
+    fn local(machine: &Machine) -> Self {
+        Self {
+            signed_in: true,
+            account_id: (machine::ulid(&machine.account).is_ok()).then(|| machine.account.clone()),
+            methods: None,
+            computer: Some(Computer::local(machine)),
+            deletion: None,
+            reachable: false,
+            error: None,
+        }
+    }
+
+    fn exit_code(&self) -> i32 {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == crate::deletion::ACCOUNT_DELETED)
+        {
+            return crate::deletion::EXIT_ACCOUNT_DELETED;
+        }
+        i32::from(self.error.is_some() && !self.deletion_status_unavailable())
+    }
+
+    fn deletion_status_unavailable(&self) -> bool {
+        self.methods.is_some()
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == DELETION_STATUS_UNAVAILABLE)
+    }
+
+    fn account_deleted() -> Self {
+        Self::signed_out().failure(
+            crate::deletion::ACCOUNT_DELETED,
+            crate::deletion::DELETED_MESSAGE.into(),
+            true,
+        )
+    }
+
+    fn failure(mut self, code: &str, message: String, reachable: bool) -> Self {
+        self.methods = None;
+        self.reachable = reachable;
+        self.error = Some(ReportError {
+            code: code.to_owned(),
+            message,
+        });
+        self
+    }
+
+    fn removed(mut self, code: &str) -> Self {
+        let message = format!(
+            "This computer was removed from account {}. Run `ck account login` to add it again.",
+            self.account_id.as_deref().unwrap_or("unknown")
+        );
+        if let Some(computer) = &mut self.computer {
+            computer.revoked = code == "machine_revoked";
+        }
+        self.failure(code, message, true)
+    }
+}
+
+const DELETION_STATUS_UNAVAILABLE: &str = "deletion_status_unavailable";
+const DELETION_STATUS_MESSAGE: &str = "Deletion status: unavailable";
+
+/// Reads local state and, when possible, refreshes it from the account service.
+/// Local metadata and vault failures remain ordinary command errors; HTTP refusals and
+/// transport failures become a report because they have a defined human/JSON rendering.
+pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
+    let session = match Session::load() {
+        Ok(session) => session,
+        Err(DevicesError::Machine(machine::Error::NotEnrolled)) => {
+            return Ok(Report::signed_out());
+        }
+        Err(error) => return Err(error),
+    };
+    let machine = session.machine.clone();
+    let mut local = Report::local(&machine);
+    let Some(key_id) = machine.key_id.as_deref() else {
+        return Err(machine::Error::NotEnrolled.into());
+    };
+
+    let jwt = match machine
+        .exchange(client, &session.signer, machine::ACCOUNT_AUD)
+        .await
+    {
+        Ok(jwt) => jwt,
+        Err(machine::Error::Client(error)) => return Ok(service_failure(local, error)),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(computer) = &mut local.computer {
+        computer.label = crate::display::label(&machine.label, 64, &[&jwt]);
+    }
+    let account: AccountSelf = match client
+        .machine_request(Method::GET, "/v1/machine/account", None, Some(&jwt), None)
+        .await
+    {
+        Ok(account) => account,
+        Err(error) => return Ok(service_failure(local, error)),
+    };
+    if account.account_id != machine.account
+        || machine::ulid(&account.account_id).is_err()
+        || crate::display::contains_secret(&account.account_id, &[&jwt])
+    {
+        return Ok(local.failure(
+            "invalid_response",
+            "the service returned a different account".into(),
+            true,
+        ));
+    }
+    let keys: KeyList = match client
+        .machine_request(Method::GET, "/v1/machine/keys", None, Some(&jwt), None)
+        .await
+    {
+        Ok(keys) => keys,
+        Err(error) => return Ok(service_failure(local, error)),
+    };
+    let Some(key) = keys.keys.iter().find(|key| {
+        key.key_id == key_id
+            && machine::ulid(&key.key_id).is_ok()
+            && !crate::display::contains_secret(&key.key_id, &[&jwt])
+    }) else {
+        return Ok(local.removed("machine_not_found"));
+    };
+
+    let mut live = local;
+    live.computer = Some(Computer::live(key, &jwt));
+    if key.revoked_at_ms.is_some() {
+        return Ok(live.removed("machine_revoked"));
+    }
+    live.account_id = Some(account.account_id);
+    live.methods = Some(
+        account
+            .methods
+            .into_iter()
+            .map(|mut method| {
+                method.label = crate::display::label(&method.label, 254, &[&jwt]);
+                method
+            })
+            .collect(),
+    );
+    live.reachable = true;
+    use crate::deletion::{self, DeletionError};
+    live.deletion = match deletion::computer(client, &jwt, false).await {
+        Ok(view) => view,
+        Err(DeletionError::AccountDeleted) => return Ok(Report::account_deleted()),
+        Err(_) => {
+            // The account and its key were both read successfully. A failed optional
+            // deletion read must not hide that information or make the account unreachable.
+            live.error = Some(ReportError {
+                code: DELETION_STATUS_UNAVAILABLE.into(),
+                message: DELETION_STATUS_MESSAGE.into(),
+            });
+            None
+        }
+    };
+    Ok(live)
+}
+
+fn service_failure(local: Report, error: ClientError) -> Report {
+    match error {
+        ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
+            Report::account_deleted()
+        }
+        ClientError::Api { status, code } => {
+            if matches!(code.as_str(), "machine_revoked" | "machine_not_found") {
+                local.removed(&code)
+            } else {
+                let reason = crate::client::refusal_text(&code)
+                    .unwrap_or("The account service refused the request.");
+                let message = format!("{reason} (HTTP {})", status.as_u16());
+                local.failure(&code, message, true)
+            }
+        }
+        ClientError::Transport(error) => {
+            let reason = if error.is_timeout() {
+                "request timed out"
+            } else {
+                "connection failed"
+            };
+            local.failure("unreachable", reason.into(), false)
+        }
+        ClientError::MalformedResponse(_) => {
+            local.failure("invalid_response", "malformed JSON response".into(), true)
+        }
+        ClientError::ResponseTooLarge => {
+            local.failure("invalid_response", "response exceeded 1 MiB".into(), true)
+        }
+        _ => local.failure(
+            "invalid_response",
+            "the client could not decode the service response".into(),
+            false,
+        ),
+    }
+}
+
+/// Prints one report and returns the process exit code. Bare `ck account` uses the
+/// same renderer and adds only the documented help hint.
+pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, DevicesError> {
+    debug_assert!(!(json && bare));
+    let report = report(client).await?;
+    let exit_code = report.exit_code();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("status report serialization cannot fail")
+        );
+    } else {
+        print_human(&report);
+    }
+    if bare {
+        println!("Run `ck account --help` for other commands.");
+    }
+    Ok(exit_code)
+}
+
+fn print_human(report: &Report) {
+    if !report.signed_in {
+        if let Some(error) = &report.error {
+            println!("{}", error.message);
+        } else {
+            println!("Not signed in. Run `ck account login`.");
+        }
+        return;
+    }
+    if let Some(error) = &report.error {
+        if matches!(error.code.as_str(), "machine_revoked" | "machine_not_found") {
+            println!("{}", error.message);
+            return;
+        }
+    }
+
+    let account = report.account_id.as_deref().unwrap_or("unknown");
+    let computer = report.computer.as_ref();
+    if let Some(error) = report
+        .error
+        .as_ref()
+        .filter(|_| !report.deletion_status_unavailable())
+    {
+        println!(
+            "Signed in to CortexKit account {account} as \"{}\" (couldn't reach the account service: {})",
+            computer.map_or("unknown", |computer| computer.label.as_str()),
+            error.message
+        );
+        return;
+    }
+
+    println!("Signed in to CortexKit account {account}");
+    let methods = report.methods.as_deref().unwrap_or_default();
+    if methods.is_empty() {
+        println!("  Sign-in methods: none");
+    } else {
+        // One method per line: an account can carry several addresses, and a single
+        // comma-separated line wraps unreadably in a terminal.
+        println!("  Sign-in methods:");
+        let width = methods
+            .iter()
+            .filter(|method| !is_generic_label(&method.label))
+            .map(|method| method.kind.plain_name().len())
+            .max()
+            .unwrap_or(0);
+        for method in methods {
+            println!("    {}", format_method(method, width));
+        }
+    }
+    if let Some(computer) = computer {
+        let now_ms = machine::now_ms();
+        let mut line = format!("  This computer: \"{}\"", computer.label);
+        if let Some(created_at_ms) = computer.created_at_ms {
+            line.push_str(&format!(", added {}", format_date(created_at_ms, now_ms)));
+        }
+        if let Some(last_used_at_ms) = computer.last_used_at_ms {
+            line.push_str(&format!(
+                ", last used {}",
+                format_date(last_used_at_ms, now_ms)
+            ));
+        }
+        println!("{line}");
+    }
+    if let Some(deletion) = &report.deletion {
+        for line in deletion.lines() {
+            println!("  {line}");
+        }
+    } else if report.deletion_status_unavailable() {
+        println!("{DELETION_STATUS_MESSAGE}");
+    }
+}
+
+fn format_method(method: &SignInMethod, width: usize) -> String {
+    if is_generic_label(&method.label) {
+        method.label.clone()
+    } else {
+        format!("{:<width$}  {}", method.kind.plain_name(), method.label)
+    }
+}
+
+fn is_generic_label(label: &str) -> bool {
+    label == "GitHub account"
+        || label == "Passkey"
+        || label.strip_suffix(" passkeys").is_some_and(|count| {
+            !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn format_date(ms: u64, now_ms: u64) -> String {
+    let Some(date) = local_day(ms) else {
+        return format!("{ms} (Unix milliseconds)");
+    };
+    if let (Some(day), Some(today)) = (
+        day_number(&date),
+        local_day(now_ms).and_then(|day| day_number(&day)),
+    ) {
+        match today - day {
+            0 => return "today".into(),
+            1 => return "yesterday".into(),
+            _ => {}
+        }
+    }
+    let month = match &date[5..7] {
+        "01" => "Jan",
+        "02" => "Feb",
+        "03" => "Mar",
+        "04" => "Apr",
+        "05" => "May",
+        "06" => "Jun",
+        "07" => "Jul",
+        "08" => "Aug",
+        "09" => "Sep",
+        "10" => "Oct",
+        "11" => "Nov",
+        "12" => "Dec",
+        _ => return date,
+    };
+    format!(
+        "{} {} {}",
+        date[8..10].trim_start_matches('0'),
+        month,
+        &date[..4]
+    )
+}
+
+/// Reuses the notice formatter's platform local-time rules and returns its ISO date
+/// portion only when it produced a complete calendar timestamp.
+fn local_day(ms: u64) -> Option<String> {
+    let text = local_time(ms);
+    let bytes = text.as_bytes();
+    if bytes.len() == 16
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7 | 10 | 13) || byte.is_ascii_digit())
+    {
+        Some(text[..10].to_owned())
+    } else {
+        None
+    }
+}
+
+/// Howard Hinnant's days-from-civil conversion. Comparing local calendar ordinals,
+/// rather than subtracting 24 hours, keeps "yesterday" correct across DST changes.
+fn day_number(date: &str) -> Option<i64> {
+    let year = date[..4].parse::<i64>().ok()?;
+    let month = date[5..7].parse::<i64>().ok()?;
+    let day = date[8..10].parse::<i64>().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}

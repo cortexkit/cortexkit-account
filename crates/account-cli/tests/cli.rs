@@ -1,0 +1,894 @@
+#[path = "support/platform.rs"]
+mod platform;
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    process::{Command, Stdio},
+    thread,
+};
+
+#[cfg(feature = "test-seam")]
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+#[cfg(feature = "test-seam")]
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(feature = "test-seam")]
+use serde_json::{json, Value};
+
+/// `ck account` exists only while `ck-account --ck-domain` exits 0 with exactly one
+/// non-empty line; anything else and the dispatcher refuses to route to this binary.
+/// The probe must need nothing, so it runs with HOME pointed at an empty directory.
+#[test]
+fn the_ck_domain_probe_answers_with_one_line_and_needs_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .arg("--ck-domain")
+        .env("HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "exactly one headline line: {lines:?}");
+
+    // Only the exact one-argument form is the probe, so the flag can't shadow real work.
+    let longer = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--ck-domain", "login"])
+        .output()
+        .unwrap();
+    assert!(
+        !longer.status.success(),
+        "--ck-domain inside a longer command line must not answer as the probe"
+    );
+}
+
+/// Users reach this binary as `ck account`, so `--help` must name that command and
+/// list the status operation alongside the existing subcommands. Bare invocation is
+/// covered by the isolated-state account-status tests because it now reads live status.
+#[test]
+fn help_names_ck_account_and_lists_status() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let help = run(&["--help"]);
+    assert!(help.contains("Usage: ck account"), "{help}");
+    assert!(!help.contains("ck-account"), "{help}");
+    for name in [
+        "status",
+        "delete",
+        "forget",
+        "login",
+        "link",
+        "devices",
+        "relay",
+        "human-token",
+    ] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(&format!("{name} "))),
+            "no {name} line in --help:\n{help}"
+        );
+    }
+    let login_help = run(&["login", "--help"]);
+    assert!(help.contains("GitHub, passkey or Apple"), "{help}");
+    assert!(
+        login_help.contains("GitHub, passkey or Apple"),
+        "{login_help}"
+    );
+    assert!(
+        login_help.contains("github (default), passkey or apple"),
+        "{login_help}"
+    );
+    assert!(login_help.contains("Apple sign-in email"), "{login_help}");
+    assert!(
+        login_help.contains("Usage: ck account login"),
+        "{login_help}"
+    );
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        let n = stream.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(headers_end) = text.find("\r\n\r\n") {
+            let content_length = text[..headers_end]
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(str::to_string)
+                })
+                .and_then(|raw| raw.parse::<usize>().ok())
+                .unwrap_or(0);
+            if bytes.len() >= headers_end + 4 + content_length {
+                break;
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn respond(stream: &mut std::net::TcpStream, body: &str) {
+    respond_status(stream, "200 OK", body);
+}
+
+fn respond_status(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+#[test]
+fn login_rejects_unsupported_machine_methods_without_network_or_jwt_output() {
+    for method in ["email", "google"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args([
+                "--base-url",
+                "http://127.0.0.1:9",
+                "login",
+                "--method",
+                method,
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr)
+            .contains("supports only GitHub, passkey or Apple sign-in"));
+    }
+    let help = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["login", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--paste"));
+    // `ck setup` runs `login --pair` on a new computer, so the flag is part of
+    // the documented command now that the account service serves pairing.
+    assert!(text.contains("--pair"));
+    assert!(!text.contains("--output"));
+}
+
+/// Rendezvous device enrollment accepts only a token from a person who just signed in,
+/// so `human-token` must run an ordinary sign-in (no `intent`, no machine key, no vault)
+/// and leave the token only in the owner-only file it was asked for.
+#[test]
+fn human_token_runs_an_ordinary_sign_in_and_writes_only_the_owner_only_file() {
+    const TOKEN: &str = "human.account.jwt";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut start_stream, _) = listener.accept().unwrap();
+        let start = read_request(&mut start_stream);
+        assert!(start.starts_with("POST /v1/login/email/start "), "{start}");
+        let start_body: serde_json::Value =
+            serde_json::from_str(start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(start_body["email"], "person@example.com");
+        assert!(
+            start_body.get("intent").is_none(),
+            "an ordinary sign-in sends no intent: {start_body}"
+        );
+        respond(
+            &mut start_stream,
+            r#"{"login_handle":"ordinary-flow","status":"sent","expires_in":600}"#,
+        );
+        let (mut verify_stream, _) = listener.accept().unwrap();
+        let verify = read_request(&mut verify_stream);
+        assert!(verify.starts_with("POST /v1/login/verify "), "{verify}");
+        let verify_body: serde_json::Value =
+            serde_json::from_str(verify.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(verify_body["code"], "11111111");
+        respond(
+            &mut verify_stream,
+            &format!(r#"{{"status":"complete","account_jwt":"{TOKEN}"}}"#),
+        );
+    });
+
+    // The writer refuses any symlink in the path, and macOS's temp dir sits under /var,
+    // a symlink to /private/var, so root the test at the resolved path.
+    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let output = home.path().join("nested/enroll.jwt");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &format!("http://{address}"), "human-token"])
+        .args(["--method", "email", "--email", "person@example.com"])
+        .arg("--output")
+        .arg(&output)
+        .env("HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"11111111\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains(TOKEN));
+    assert!(!String::from_utf8_lossy(&result.stderr).contains(TOKEN));
+
+    // The writer ends the file with a newline, as the login-state file always has.
+    assert_eq!(fs::read_to_string(&output).unwrap(), format!("{TOKEN}\n"));
+    platform::assert_private_file(&output);
+    platform::assert_private_dir(output.parent().unwrap());
+    // No other copy: the default login-state file is never written.
+    assert!(!home
+        .path()
+        .join(".local/state/cortexkit/account/account.jwt")
+        .exists());
+    assert!(!home.path().join("cortexkit/account/account.jwt").exists());
+}
+
+#[test]
+fn human_token_refuses_stdout_and_requires_an_output_file() {
+    for args in [
+        vec!["human-token", "--output", "-"],
+        vec!["human-token"],
+        vec![
+            "human-token",
+            "--output",
+            "token.jwt",
+            "--signin-context-output",
+            "-",
+        ],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", "http://127.0.0.1:9"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{args:?} must be refused");
+    }
+}
+
+const HUMAN_JWT: &str = "human.account.jwt";
+const SIGNIN_CONTEXT: &str = "eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// A private directory to sign in with as HOME. The writer refuses any symlink in the
+/// path and macOS's temp dir sits under /var, a symlink to /private/var, so it is rooted
+/// at the resolved temp path, or at `CK_ACCOUNT_TEST_HOME_ROOT` when a checkout whose
+/// own temp dir the machine keeps off limits wants to point somewhere else.
+fn human_token_temp() -> tempfile::TempDir {
+    let base = std::env::var_os("CK_ACCOUNT_TEST_HOME_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap())
+        .canonicalize()
+        .unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
+/// Runs one ordinary email sign-in against a stand-in that answers the verify call with
+/// `verify_body`; `extra_args` before the shared context path stand in for the flag name.
+fn sign_in_with_verify_reply(
+    verify_body: String,
+    extra_args: &[&str],
+    temp: &tempfile::TempDir,
+) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut start_stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut start_stream).starts_with("POST /v1/login/email/start "));
+        respond(
+            &mut start_stream,
+            r#"{"login_handle":"human-flow","status":"sent","expires_in":600}"#,
+        );
+        let (mut verify_stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut verify_stream).starts_with("POST /v1/login/verify "));
+        respond(&mut verify_stream, &verify_body);
+    });
+
+    let home = temp.path();
+    let jwt_path = home.join("secrets/account.jwt");
+    let context_path = home.join("secrets/enroll.context");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+    command
+        .args(["--base-url", &format!("http://{address}"), "human-token"])
+        .args(["--method", "email", "--email", "person@example.com"])
+        .arg("--output")
+        .arg(&jwt_path)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home)
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The context path is passed only with the flag, because the flag's value is the
+    // path: without it there is no argument to pass.
+    if !extra_args.is_empty() {
+        command.args(extra_args).arg(&context_path);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"11111111\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    // A client that exits before both requests leaves the stand-in waiting on accept
+    // forever. Join it only once it has finished, so such a failure reaches the caller's
+    // assertions with the child's stderr instead of hanging the suite.
+    if server.is_finished() {
+        server.join().unwrap();
+    } else {
+        assert!(
+            !result.status.success(),
+            "the stand-in still waits for a request the client never sent: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    (result, jwt_path, context_path)
+}
+
+fn assert_neither_secret_reached_output(result: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    for secret in [HUMAN_JWT, SIGNIN_CONTEXT] {
+        assert!(
+            !stdout.contains(secret),
+            "stdout carried a secret: {stdout}"
+        );
+        assert!(
+            !stderr.contains(secret),
+            "stderr carried a secret: {stderr}"
+        );
+    }
+}
+
+/// An enforced account refuses enrollment without the sign-in context the login reply
+/// carries, so the flag must put it in an owner-only file the enroll command can read.
+#[test]
+fn human_token_writes_the_signin_context_it_was_asked_for() {
+    let verify = format!(
+        r#"{{"status":"complete","account_jwt":"{HUMAN_JWT}","signin_context":"{SIGNIN_CONTEXT}"}}"#
+    );
+    let temp = human_token_temp();
+    let (result, jwt_path, context_path) =
+        sign_in_with_verify_reply(verify, &["--signin-context-output"], &temp);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_neither_secret_reached_output(&result);
+
+    // Both files hold exactly what the server sent, followed by the writer's newline.
+    assert_eq!(
+        fs::read_to_string(&jwt_path).unwrap(),
+        format!("{HUMAN_JWT}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(&context_path).unwrap(),
+        format!("{SIGNIN_CONTEXT}\n")
+    );
+    for path in [&jwt_path, &context_path] {
+        platform::assert_private_file(path);
+    }
+    platform::assert_private_dir(context_path.parent().unwrap());
+    // The person is told the pair expires and how to use it.
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "Sign-in context written securely to {}",
+            context_path.display()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("five minutes"), "{stdout}");
+    assert!(stdout.contains("--signin-context-file"), "{stdout}");
+}
+
+/// Without the flag nothing new is written and only the token is reported, so scripts
+/// that ask only for a token behave exactly as they did.
+#[test]
+fn human_token_without_the_flag_writes_only_the_token() {
+    let verify = format!(
+        r#"{{"status":"complete","account_jwt":"{HUMAN_JWT}","signin_context":"{SIGNIN_CONTEXT}"}}"#
+    );
+    let temp = human_token_temp();
+    let (result, jwt_path, context_path) = sign_in_with_verify_reply(verify, &[], &temp);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_neither_secret_reached_output(&result);
+    assert_eq!(
+        fs::read_to_string(&jwt_path).unwrap(),
+        format!("{HUMAN_JWT}\n")
+    );
+    assert!(!context_path.exists(), "no context file may be written");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(!stdout.contains("Sign-in context"), "{stdout}");
+}
+
+/// A reply missing the requested context cannot replace either half of an older pair.
+#[test]
+fn human_token_leaves_both_outputs_untouched_if_context_is_missing() {
+    let verify = format!(r#"{{"status":"complete","account_jwt":"{HUMAN_JWT}"}}"#);
+    let temp = human_token_temp();
+    use cortexkit_account_cli::secret_file::write_secret_atomic;
+    write_secret_atomic(&temp.path().join("secrets/account.jwt"), b"previous JWT").unwrap();
+    write_secret_atomic(
+        &temp.path().join("secrets/enroll.context"),
+        b"previous context",
+    )
+    .unwrap();
+    let (result, jwt_path, context_path) =
+        sign_in_with_verify_reply(verify, &["--signin-context-output"], &temp);
+    assert!(!result.status.success(), "a missing context must fail");
+    assert_neither_secret_reached_output(&result);
+    assert_eq!(fs::read_to_string(&jwt_path).unwrap(), "previous JWT\n");
+    assert_eq!(
+        fs::read_to_string(&context_path).unwrap(),
+        "previous context\n"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains(
+            "the account service sent no sign-in context; enforced enrollment will be refused"
+        ),
+        "{stderr}"
+    );
+}
+
+/// Only the sealed `payload.signature` pair the service mints is accepted, so a value
+/// that cannot be one is a protocol error and is never written anywhere.
+#[test]
+fn human_token_refuses_a_malformed_signin_context() {
+    // One over the service's 4096-byte cap, built so each segment still decodes: only
+    // the length is wrong.
+    let over_cap = format!("{}.{}", "A".repeat(4000), "A".repeat(96));
+    assert_eq!(over_cap.len(), 4097);
+    let malformed = [
+        "",
+        "not-a-sealed-context",
+        "only-one-segment",
+        "three.segments.here",
+        "eyJ2IjoxfQ.",
+        ".AAAAAAAA",
+        "eyJ2IjoxfQ.AAAA.AAAA",
+        "eyJ2IjoxfQ==.AAAAAAAA",
+        "eyJ2Ijox fQ.AAAAAAAA",
+        over_cap.as_str(),
+    ];
+    for value in malformed {
+        let verify = format!(
+            r#"{{"status":"complete","account_jwt":"{HUMAN_JWT}","signin_context":"{value}"}}"#
+        );
+        let temp = human_token_temp();
+        let (result, jwt_path, context_path) =
+            sign_in_with_verify_reply(verify, &["--signin-context-output"], &temp);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{value:?} must be refused");
+        assert!(
+            stderr.contains("returned malformed JSON"),
+            "{value:?}: {stderr}"
+        );
+        assert_neither_secret_reached_output(&result);
+        assert!(!context_path.exists(), "{value:?} wrote a context file");
+        // The ill-formed reply is refused before anything is saved, so no token leaks
+        // into a file either.
+        assert!(!jwt_path.exists(), "{value:?} wrote a token file");
+    }
+}
+
+#[test]
+fn link_refuses_redirected_stdin_before_network_access() {
+    let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "link",
+            "--primary",
+            "github",
+            "--secondary",
+            "google",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("requires an interactive terminal"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("connection"), "{stderr}");
+}
+
+#[tokio::test]
+async fn remote_error_messages_never_reach_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_request(&mut stream);
+        assert!(request.starts_with("POST /v1/machine/enroll/start "));
+        respond_status(
+            &mut stream,
+            "502 Bad Gateway",
+            r#"{"error":"provider_error","message":"secret.account.jwt"}"#,
+        );
+    });
+    let client =
+        cortexkit_account_cli::client::AccountClient::new(&format!("http://{address}")).unwrap();
+    let error = client
+        .post::<serde_json::Value, _>("/v1/machine/enroll/start", &serde_json::json!({}))
+        .await
+        .unwrap_err();
+    server.join().unwrap();
+    assert!(error.to_string().contains("provider_error"));
+    assert!(!error.to_string().contains("secret.account.jwt"));
+}
+
+#[cfg(feature = "test-seam")]
+fn request_body(request: &str) -> Value {
+    serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+#[cfg(feature = "test-seam")]
+fn unsigned_jwt(payload: Value) -> String {
+    format!(
+        "{}.{}.AA",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap()),
+    )
+}
+
+#[cfg(feature = "test-seam")]
+fn verify_client_proof(
+    public_key: &str,
+    body: &Value,
+    action: u8,
+    jti: &str,
+    handle: &str,
+    method: &str,
+) {
+    let key_bytes: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(public_key)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let nonce: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(body["client_nonce"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let signature = Signature::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(body["client_signature"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let mut transcript = b"cortexkit-account/link-client-proof/v1\0".to_vec();
+    transcript.push(action);
+    for field in [jti, handle, method] {
+        transcript.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        transcript.extend_from_slice(field.as_bytes());
+    }
+    transcript.extend_from_slice(&nonce);
+    VerifyingKey::from_bytes(&key_bytes)
+        .unwrap()
+        .verify(&transcript, &signature)
+        .unwrap();
+}
+
+/// The whole `ck account link` ceremony against a stand-in that answers the commit
+/// request with `commit_reply`. Returns the finished process output, the path the
+/// ceremony asked the program to write its session to, and the temporary directory that
+/// holds it. The directory is deleted when that value is dropped, so a caller that reads
+/// the session file keeps it alive until then.
+#[cfg(feature = "test-seam")]
+fn run_link(commit_reply: String) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
+    run_link_with_status("200 OK", commit_reply)
+}
+
+#[cfg(feature = "test-seam")]
+fn run_link_with_status(
+    status: &'static str,
+    commit_reply: String,
+) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
+    const HANDLE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const AUTH_JTI: &str = "auth-operation-jti";
+    const LINK_JTI: &str = "link-operation-jti";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut prepare_stream, _) = listener.accept().unwrap();
+        let prepare_request = read_request(&mut prepare_stream);
+        assert!(prepare_request.starts_with("POST /v1/account/link/prepare "));
+        let prepare_body = request_body(&prepare_request);
+        let public_key = prepare_body["client_pubkey"].as_str().unwrap().to_string();
+        assert_eq!(prepare_body["secondary_method"], "google");
+        respond(
+            &mut prepare_stream,
+            &json!({"link_handle": HANDLE, "expires_in": 300}).to_string(),
+        );
+
+        let (mut primary_start_stream, _) = listener.accept().unwrap();
+        let primary_start = read_request(&mut primary_start_stream);
+        let primary_start_body = request_body(&primary_start);
+        assert_eq!(primary_start_body["intent"], "link_primary");
+        assert_eq!(primary_start_body["link_handle"], HANDLE);
+        respond(
+            &mut primary_start_stream,
+            r#"{"login_handle":"primary-flow","status":"sent","expires_in":600}"#,
+        );
+
+        let (mut primary_verify_stream, _) = listener.accept().unwrap();
+        let primary_verify = request_body(&read_request(&mut primary_verify_stream));
+        assert_eq!(primary_verify["code"], "11111111");
+        let authorization = unsigned_jwt(json!({
+            "jti": AUTH_JTI,
+            "link_handle": HANDLE,
+            "secondary_method": "google",
+            "primary_method": "email",
+            "primary_email": "primary@example.com",
+            "client_pubkey": public_key.clone(),
+        }));
+        respond(
+            &mut primary_verify_stream,
+            &json!({"status": "complete", "link_authorization": authorization}).to_string(),
+        );
+
+        let (mut secondary_start_stream, _) = listener.accept().unwrap();
+        let secondary_start = request_body(&read_request(&mut secondary_start_stream));
+        verify_client_proof(&public_key, &secondary_start, 1, AUTH_JTI, HANDLE, "google");
+        respond(
+            &mut secondary_start_stream,
+            r#"{"login_handle":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","user_code":"GOOG-CODE","verification_uri":"https://www.google.com/device","interval":1,"expires_in":30}"#,
+        );
+
+        let (mut poll_stream, _) = listener.accept().unwrap();
+        let poll = request_body(&read_request(&mut poll_stream));
+        assert_eq!(poll["login_handle"], HANDLE);
+        respond(
+            &mut poll_stream,
+            r#"{"status":"confirmation_required","confirmation":"email","email_hint":"s***@example.com"}"#,
+        );
+
+        let (mut secondary_verify_stream, _) = listener.accept().unwrap();
+        let secondary_verify = request_body(&read_request(&mut secondary_verify_stream));
+        assert_eq!(secondary_verify["code"], "22222222");
+        verify_client_proof(
+            &public_key,
+            &secondary_verify,
+            2,
+            AUTH_JTI,
+            HANDLE,
+            "google",
+        );
+        let link_token = unsigned_jwt(json!({
+            "jti": LINK_JTI,
+            "link_handle": HANDLE,
+            "secondary_method": "google",
+            "secondary_email": "secondary@example.com",
+            "primary_method": "email",
+            "primary_email": "primary@example.com",
+        }));
+        respond(
+            &mut secondary_verify_stream,
+            &json!({"status": "complete", "link_token": link_token}).to_string(),
+        );
+
+        let (mut commit_stream, _) = listener.accept().unwrap();
+        let commit = request_body(&read_request(&mut commit_stream));
+        assert_eq!(commit["link_token"], link_token);
+        verify_client_proof(&public_key, &commit, 3, LINK_JTI, HANDLE, "google");
+        respond_status(&mut commit_stream, status, &commit_reply);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let output_path = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("state/account.jwt");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &format!("http://{address}"),
+            "--no-browser",
+            "link",
+            "--primary",
+            "email",
+            "--secondary",
+            "google",
+            "--primary-email",
+            "primary@example.com",
+            "--output",
+            output_path.to_str().unwrap(),
+        ])
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"LINK\n11111111\n22222222\nLINK\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    server.join().unwrap();
+    (result, output_path, temp)
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_surfaces_deletion_refusals_without_persisting_a_session() {
+    for (status, error, code, next) in [
+        ("403 Forbidden", "account_deleted", 5, "ck account forget"),
+        (
+            "409 Conflict",
+            "account_deletion_pending",
+            6,
+            "ck account delete --cancel",
+        ),
+    ] {
+        let (output, path, _temp) =
+            run_link_with_status(status, json!({"error":error}).to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stderr}");
+        assert!(stderr.contains(next), "{stderr}");
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn full_link_cli_uses_all_three_sender_proofs_and_persists_only_final_jwt() {
+    let reply = String::from(
+        r#"{"status":"committed","operation_id":"link-operation-jti","account_id":"01PRIMARY","absorbed_account_id":"01SECONDARY","primary_method":"email","secondary_method":"google","account_jwt":"final.account.jwt"}"#,
+    );
+    let (result, output_path, _temp) = run_link(reply);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // The program reports that it saved the session, and the success line names both
+    // sides of the merge.
+    assert!(
+        output.contains("Account JWT written securely to "),
+        "{output}"
+    );
+    assert!(
+        output.contains("Merged google account 01SECONDARY into email account 01PRIMARY"),
+        "{output}"
+    );
+    // The session file holds the final token followed by a newline, and nothing else, at
+    // the path the program reports.
+    assert!(
+        output.contains(&format!(
+            "Account JWT written securely to {}",
+            output_path.display()
+        )),
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(&output_path).unwrap(),
+        "final.account.jwt\n"
+    );
+    // The token itself, the link authorization and the link token never reach output.
+    assert!(!output.contains("final.account.jwt"));
+    assert!(!output.contains("link_authorization"));
+    assert!(!output.contains("link_token"));
+}
+
+/// A recorded service reply for one `/v1/account/link` case, exactly as the server sent it.
+#[cfg(feature = "test-seam")]
+fn recorded_link_reply(case: &str) -> String {
+    let bytes = fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/device-approval-server/machine-replies.json"),
+    )
+    .unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    cases
+        .iter()
+        .find(|reply| reply["route"] == "POST /v1/account/link" && reply["case"] == case)
+        .unwrap_or_else(|| panic!("no recorded /v1/account/link reply for {case}"))["reply_bytes"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A merge committed while the primary account is no longer active comes back with
+/// `error_code: "primary_not_active"` and no `account_jwt`. The merge happened, but there
+/// is no session to save, so the person gets one plain sentence and a failed exit, and
+/// never the success line.
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_committed_link_with_an_inactive_primary_reports_no_session_and_never_success() {
+    let (result, output_path, _temp) = run_link(recorded_link_reply(
+        "committed replay, primary no longer active",
+    ));
+    let stdout = String::from_utf8_lossy(&result.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&result.stderr).to_string();
+    assert!(!result.status.success(), "no session means a failed exit");
+    assert!(
+        !stdout.contains("Merged google account"),
+        "the success line must never print: {stdout}"
+    );
+    assert!(
+        stderr.contains(
+            "The link was recorded, but the primary account is not active, so no session was saved."
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("committed result omitted"),
+        "the reply is explained, not reported as a bare omission: {stderr}"
+    );
+    assert!(
+        stderr.contains("Sign in to the primary account again once it is active."),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Account JWT written securely"),
+        "no session may be written: {stdout}"
+    );
+    assert!(!output_path.exists(), "no session file may exist");
+}
+
+/// The ordinary committed reply still prints the success line and saves the session, so
+/// the sentence above is about that one reply and not about links in general.
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_committed_link_with_a_live_primary_still_prints_success_and_saves_the_session() {
+    let (result, output_path, _temp) = run_link(recorded_link_reply("committed"));
+    let stdout = String::from_utf8_lossy(&result.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&result.stderr).to_string();
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(
+            "Merged email account 01K000000000000000000MR006 into email account 01K000000000000000000MR005 (operation 01MH164GG0A4V2QSW1TSFDV1ZT)."
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Account JWT written securely"), "{stdout}");
+    let recorded: Value = serde_json::from_str(&recorded_link_reply("committed")).unwrap();
+    assert_eq!(
+        fs::read_to_string(&output_path).unwrap(),
+        format!("{}\n", recorded["account_jwt"].as_str().unwrap())
+    );
+}

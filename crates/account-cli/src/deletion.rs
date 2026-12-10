@@ -1,0 +1,545 @@
+//! Account deletion wire types and routes. The inbox and all deletion commands share this decoder.
+
+use std::{io, path::Path};
+
+use reqwest::{Method, StatusCode};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use serde_json::json;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::{
+    client::{AccountClient, ClientError, RawReply},
+    device_scalar::{decimal_string, small_integer, validate_decimal, validate_ulid},
+    notice::local_time,
+};
+
+pub const NOTICE_KIND: &str = "account-deletion-v1";
+pub const ACCOUNT_DELETED: &str = "account_deleted";
+pub const DELETION_PENDING: &str = "account_deletion_pending";
+pub const DELETED_MESSAGE: &str =
+    "This account no longer exists. Run `ck account forget` to clear its account files and keys from this computer.";
+pub const PENDING_MESSAGE: &str =
+    "This account is being deleted. To cancel the deletion, run `ck account delete --cancel` on a connected computer.";
+
+const PERSON_ROUTE: &str = "/v1/account/deletion";
+const COMPUTER_ROUTE: &str = "/v1/machine/deletion";
+const COMPUTER_CANCEL_ROUTE: &str = "/v1/machine/deletion/cancel";
+pub const SIGN_IN_INTENT: &str = "account_delete";
+
+pub const EXIT_ACCOUNT_DELETED: i32 = 5;
+pub const EXIT_DELETION_PENDING: i32 = 6;
+pub const EXIT_FORGET_REFUSED: i32 = 7;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompletedSignIn {
+    status: CompletedStatus,
+    #[serde(deserialize_with = "secret")]
+    pub account_jwt: Zeroizing<String>,
+    #[serde(deserialize_with = "secret")]
+    pub attestation: Zeroizing<String>,
+}
+
+#[derive(Deserialize)]
+enum CompletedStatus {
+    #[serde(rename = "complete")]
+    Complete,
+}
+
+fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+    let value = Zeroizing::new(String::deserialize(d)?);
+    if value.is_empty() {
+        return Err(serde::de::Error::custom("empty sign-in credential"));
+    }
+    Ok(value)
+}
+
+impl CompletedSignIn {
+    pub(crate) fn credentials(self) -> (Zeroizing<String>, Zeroizing<String>) {
+        match self.status {
+            CompletedStatus::Complete => (self.account_jwt, self.attestation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Pending,
+    Cancelled,
+    Erasing,
+    Erased,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    CoverageIncomplete,
+    SecurityEmailUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInMethod {
+    Github,
+    Google,
+    Apple,
+    Email,
+    Passkey,
+}
+
+impl SignInMethod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Google => "Google",
+            Self::Apple => "Apple",
+            Self::Email => "email code",
+            Self::Passkey => "passkey",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    Requested,
+    OrgAdminRequired,
+}
+
+fn ulid<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    validate_ulid("id", &text).map_err(serde::de::Error::custom)?;
+    Ok(text)
+}
+
+fn positive_decimal<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    validate_decimal("state_version", &text, true).map_err(serde::de::Error::custom)?;
+    Ok(text)
+}
+
+// With deserialize_with, Serde still rejects an absent member even when its value may be null.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionView {
+    #[serde(deserialize_with = "ulid")]
+    pub deletion_id: String,
+    #[serde(deserialize_with = "ulid")]
+    pub account: String,
+    pub state: State,
+    #[serde(deserialize_with = "positive_decimal")]
+    pub state_version: String,
+    #[serde(deserialize_with = "decimal_string")]
+    pub created_at_ms: String,
+    #[serde(deserialize_with = "decimal_string")]
+    pub execute_after_ms: String,
+    #[serde(deserialize_with = "nullable")]
+    pub automatic_hold: Option<Hold>,
+    pub requested_method: SignInMethod,
+    #[serde(deserialize_with = "nullable")]
+    pub cancel_reason: Option<CancelReason>,
+}
+
+impl DeletionView {
+    fn valid(&self) -> bool {
+        (self.state == State::Cancelled) == self.cancel_reason.is_some()
+    }
+
+    fn computer_visible(&self) -> bool {
+        self.valid() && matches!(self.state, State::Pending | State::Cancelled)
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = match self.state {
+            State::Pending => {
+                let time = self
+                    .execute_after_ms
+                    .parse()
+                    .map(local_time)
+                    .unwrap_or_else(|_| self.execute_after_ms.clone());
+                vec![format!("Account deletion is pending (not before {time}).")]
+            }
+            State::Cancelled => vec![match self.cancel_reason {
+                Some(CancelReason::OrgAdminRequired) => "Account deletion was cancelled because you are the only admin of an organization with other members.".into(),
+                _ => "Account deletion was cancelled on request.".into(),
+            }],
+            State::Erasing => return vec!["The account was deleted at once. Erasure is underway.".into()],
+            State::Erased => return vec!["The account has been erased.".into()],
+        };
+        lines.push(format!(
+            "Requested using {} sign-in.",
+            self.requested_method.label()
+        ));
+        if self.state == State::Pending {
+            if let Some(hold) = self.automatic_hold {
+                let reason = match hold {
+                    Hold::CoverageIncomplete => "Some notices have not been accepted yet.",
+                    Hold::SecurityEmailUnavailable => {
+                        "A security email notice could not be sent yet."
+                    }
+                };
+                lines.push(format!(
+                    "{reason} The deletion time moves once the last hold clears."
+                ));
+            }
+            lines.push("To cancel, run `ck account delete --cancel`.".into());
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppleRevocation {
+    None,
+    Offered,
+    Ready,
+}
+
+impl AppleRevocation {
+    fn valid(self, deletion: Option<&DeletionView>) -> bool {
+        self == Self::None || deletion.is_some_and(|view| view.state == State::Pending)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateReply {
+    pub status: State,
+    pub deletion: DeletionView,
+    pub apple_revocation: AppleRevocation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonReply {
+    #[serde(deserialize_with = "nullable")]
+    pub deletion: Option<DeletionView>,
+    pub apple_revocation: AppleRevocation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputerReply {
+    #[serde(deserialize_with = "nullable")]
+    deletion: Option<DeletionView>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionNotice {
+    #[serde(deserialize_with = "ulid")]
+    pub notice_id: String,
+    #[serde(deserialize_with = "decimal_string")]
+    pub server_seq: String,
+    kind: DeletionNoticeKind,
+    #[serde(deserialize_with = "ulid")]
+    pub operation_id: String,
+    #[serde(deserialize_with = "positive_decimal")]
+    pub state_version: String,
+    pub deletion: DeletionView,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+enum DeletionNoticeKind {
+    #[serde(rename = "account-deletion-v1")]
+    AccountDeletion,
+}
+
+impl DeletionNotice {
+    pub fn valid(&self) -> bool {
+        self.deletion.computer_visible()
+            && self.operation_id == self.deletion.deletion_id
+            && self.state_version == self.deletion.state_version
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.kind {
+            DeletionNoticeKind::AccountDeletion => NOTICE_KIND,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "error", rename_all = "snake_case", deny_unknown_fields)]
+enum Refusal {
+    StepUpRequired {},
+    OrgAdminRequired {
+        orgs: Vec<String>,
+    },
+    DeletionNotFound {},
+    NotFound {},
+    AccountDeleted {},
+    AccountDeletionPending {},
+    DevicePending {},
+    ApprovalUnavailable {
+        #[serde(deserialize_with = "small_integer")]
+        retry_after_s: u64,
+    },
+    RateLimited {},
+}
+
+pub(crate) fn terminal_reply(status: StatusCode, body: &[u8]) -> Option<TerminalRefusal> {
+    if !matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {
+        return None;
+    }
+    match (status, serde_json::from_slice::<Refusal>(body).ok()?) {
+        (StatusCode::FORBIDDEN, Refusal::AccountDeleted {}) => Some(TerminalRefusal::Deleted),
+        (StatusCode::CONFLICT, Refusal::AccountDeletionPending {}) => {
+            Some(TerminalRefusal::Pending)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum TerminalRefusal {
+    #[error("{DELETED_MESSAGE}")]
+    Deleted,
+    #[error("{PENDING_MESSAGE}")]
+    Pending,
+}
+
+impl TerminalRefusal {
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::Deleted => EXIT_ACCOUNT_DELETED,
+            Self::Pending => EXIT_DELETION_PENDING,
+        }
+    }
+
+    pub fn from_error(mut error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        loop {
+            if let Some(terminal) = error.downcast_ref::<Self>() {
+                return Some(*terminal);
+            }
+            error = error.source()?;
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DeletionError {
+    #[error("A fresh sign-in is required. Run `ck account delete` again.")]
+    StepUpRequired,
+    #[error("You are the only admin of these organizations with other members: {0}. To delete the account, dissolve the organizations or remove their other members first.")]
+    OrgAdminRequired(String),
+    #[error("There is no pending deletion to cancel.")]
+    NotFound,
+    #[error("Account deletion isn't available on the account service yet. Nothing was changed.")]
+    NotSupported,
+    #[error("{DELETED_MESSAGE}")]
+    AccountDeleted,
+    #[error("This computer is still waiting for approval. Try again once it is approved.")]
+    DevicePending,
+    #[error(
+        "The account service cannot decide on the deletion right now. Try again in {0} seconds."
+    )]
+    Unavailable(u64),
+    #[error("Too many deletion requests today. Try again in {0} seconds.")]
+    RateLimited(u64),
+    #[error("The account service returned an invalid deletion response.")]
+    Invalid,
+    #[error(transparent)]
+    Client(ClientError),
+}
+
+impl From<ClientError> for DeletionError {
+    fn from(error: ClientError) -> Self {
+        if matches!(error, ClientError::Terminal(TerminalRefusal::Deleted)) {
+            Self::AccountDeleted
+        } else {
+            Self::Client(error)
+        }
+    }
+}
+
+impl DeletionError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::StepUpRequired => 8,
+            Self::OrgAdminRequired(_) => 9,
+            Self::NotFound => 10,
+            Self::AccountDeleted => EXIT_ACCOUNT_DELETED,
+            Self::Unavailable(_) => 11,
+            Self::RateLimited(_) => 12,
+            Self::NotSupported => 13,
+            Self::DevicePending | Self::Invalid | Self::Client(_) => 1,
+        }
+    }
+
+    pub fn lost_reply(&self) -> bool {
+        matches!(self, Self::Client(ClientError::Transport(error)) if !error.is_builder())
+    }
+}
+
+fn decode<T: DeserializeOwned>(reply: RawReply) -> Result<T, DeletionError> {
+    if reply.status == StatusCode::OK {
+        return serde_json::from_slice(&reply.body).map_err(|_| DeletionError::Invalid);
+    }
+    use DeletionError as E;
+    use StatusCode as S;
+    let refusal = serde_json::from_slice::<Refusal>(&reply.body).map_err(|_| E::Invalid)?;
+    Err(match (reply.status, refusal) {
+        (S::FORBIDDEN, Refusal::StepUpRequired {}) => E::StepUpRequired,
+        (S::CONFLICT, Refusal::OrgAdminRequired { orgs }) => {
+            E::OrgAdminRequired(orgs.join(", ").replace(char::is_control, "�"))
+        }
+        (S::NOT_FOUND, Refusal::DeletionNotFound {}) => E::NotFound,
+        (S::NOT_FOUND, Refusal::NotFound {}) => E::NotSupported,
+        (S::FORBIDDEN, Refusal::AccountDeleted {}) => E::AccountDeleted,
+        (S::FORBIDDEN, Refusal::DevicePending {}) => E::DevicePending,
+        (S::SERVICE_UNAVAILABLE, Refusal::ApprovalUnavailable { retry_after_s }) => {
+            E::Unavailable(retry_after_s)
+        }
+        (S::TOO_MANY_REQUESTS, Refusal::RateLimited {}) => {
+            E::RateLimited(reply.retry_after.ok_or(E::Invalid)?)
+        }
+        _ => E::Invalid,
+    })
+}
+
+/// An unauthenticated read lets older servers say the route is absent before a person signs in.
+/// A server with the route can refuse the probe for lack of a computer credential.
+pub async fn check_route(client: &AccountClient) -> Result<(), DeletionError> {
+    let reply = client
+        .public_raw::<()>(Method::GET, COMPUTER_ROUTE, None)
+        .await?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Err(DeletionError::NotSupported);
+    }
+    Ok(())
+}
+
+pub async fn post(
+    client: &AccountClient,
+    bearer: &str,
+    attestation: &str,
+) -> Result<CreateReply, DeletionError> {
+    let reply: CreateReply = decode(
+        client
+            .machine_raw(
+                Method::POST,
+                PERSON_ROUTE,
+                Some(&json!({})),
+                Some(bearer),
+                Some(attestation),
+            )
+            .await?,
+    )?;
+    if !matches!(reply.status, State::Pending | State::Erasing)
+        || reply.status != reply.deletion.state
+        || !reply.deletion.valid()
+        || !reply.apple_revocation.valid(Some(&reply.deletion))
+    {
+        return Err(DeletionError::Invalid);
+    }
+    Ok(reply)
+}
+
+pub async fn read_person(
+    client: &AccountClient,
+    bearer: &str,
+) -> Result<PersonReply, DeletionError> {
+    let reply: PersonReply = decode(
+        client
+            .machine_raw(Method::GET, PERSON_ROUTE, None, Some(bearer), None)
+            .await?,
+    )?;
+    if reply
+        .deletion
+        .as_ref()
+        .is_some_and(|view| !view.computer_visible())
+        || !reply.apple_revocation.valid(reply.deletion.as_ref())
+    {
+        return Err(DeletionError::Invalid);
+    }
+    Ok(reply)
+}
+
+pub async fn computer(
+    client: &AccountClient,
+    bearer: &str,
+    cancel: bool,
+) -> Result<Option<DeletionView>, DeletionError> {
+    let (method, path, body) = if cancel {
+        (Method::POST, COMPUTER_CANCEL_ROUTE, Some(json!({})))
+    } else {
+        (Method::GET, COMPUTER_ROUTE, None)
+    };
+    let reply: ComputerReply = decode(
+        client
+            .machine_raw(method, path, body.as_ref(), Some(bearer), None)
+            .await?,
+    )?;
+    if reply
+        .deletion
+        .as_ref()
+        .is_some_and(|view| !view.computer_visible() || (cancel && view.state != State::Cancelled))
+    {
+        return Err(DeletionError::Invalid);
+    }
+    Ok(reply.deletion)
+}
+
+/// Remove only the fixed files owned by this CLI, never files from --output or other tools.
+pub fn remove_account_files(
+    machine_path: &Path,
+    expected: &crate::machine::Machine,
+) -> Result<bool, crate::machine::Error> {
+    use crate::machine::Machine;
+
+    #[cfg(unix)]
+    let (parent, machine_leaf) = crate::secret_file::open_existing_parent(machine_path)?;
+    #[cfg(unix)]
+    crate::secret_file::lock_parent(&parent)?;
+    #[cfg(unix)]
+    let file = crate::enrollment_state::open_leaf(&parent, &machine_leaf)?;
+    #[cfg(windows)]
+    let parent = crate::secret_file::Parent::open(machine_path, false)?;
+    #[cfg(windows)]
+    let _lock = parent.lock()?;
+    #[cfg(windows)]
+    let file = crate::secret_file::open_checked(&parent.leaf(machine_path)?)?;
+
+    // Login may have replaced the saved account while the confirmation was on screen.
+    if Machine::load_opened(file)? != *expected {
+        return Ok(false);
+    }
+
+    for name in [
+        "account.jwt",
+        "enrollment.json",
+        "pair-registration.json",
+        "relay.json",
+        "machine.json",
+    ] {
+        #[cfg(unix)]
+        let result = {
+            use std::{ffi::CString, os::fd::AsRawFd};
+            let name = CString::new(name).expect("fixed file name contains no nul");
+            // SAFETY: the directory fd and C string are valid and no leaf symlink is followed.
+            let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        #[cfg(windows)]
+        let result = std::fs::remove_file(parent.leaf(Path::new(name))?);
+        match result {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
