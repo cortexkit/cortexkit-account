@@ -10,8 +10,39 @@ pub const STATE_ENV: &str = "XDG_STATE_HOME";
 #[cfg(windows)]
 pub const STATE_ENV: &str = "LOCALAPPDATA";
 
+/// A temp folder the secret-file checks accept even beneath a sticky shared
+/// folder such as `/tmp`: owned and exactly `0700` on Unix. On Windows the
+/// default temp folder is kept and the private-folder rule is applied after
+/// creation.
 pub fn tempdir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .unwrap()
+    };
+    #[cfg(not(unix))]
     let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(windows)]
+    subc_os::windows_acl::create_private_dir(dir.path()).unwrap();
+    dir
+}
+
+/// Same private folder as [`tempdir`], rooted at `path` instead of the default
+/// temp folder, for tests that must keep the folder under a chosen volume.
+pub fn tempdir_in(path: &Path) -> tempfile::TempDir {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(path)
+            .unwrap()
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir_in(path).unwrap();
     #[cfg(windows)]
     subc_os::windows_acl::create_private_dir(dir.path()).unwrap();
     dir

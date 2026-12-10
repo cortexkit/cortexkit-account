@@ -740,7 +740,7 @@ mod tests {
     }
 
     fn dir() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+        crate::test_support::private_tempdir_in(&std::env::temp_dir().canonicalize().unwrap())
     }
 
     #[test]

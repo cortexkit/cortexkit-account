@@ -1,5 +1,8 @@
 #![cfg(not(feature = "test-seam"))]
 
+#[path = "support/platform.rs"]
+mod platform;
+
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ck-account");
@@ -85,7 +88,7 @@ fn release_help_and_parser_exclude_test_endpoint_and_age_overrides() {
 
 #[test]
 fn release_helpers_ignore_environment_overrides_and_require_install_layout() {
-    let state = tempfile::tempdir().unwrap();
+    let state = platform::tempdir();
     let command = || {
         let mut command = Command::new(BIN);
         command

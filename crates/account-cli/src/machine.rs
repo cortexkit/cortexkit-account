@@ -529,7 +529,7 @@ mod state_reader_tests {
 
     #[test]
     fn machine_refuses_valid_json_padded_past_the_size_cap() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let path = root
             .path()
             .canonicalize()
@@ -549,7 +549,7 @@ mod state_reader_tests {
     #[test]
     fn machine_rejects_a_fifo_without_waiting_for_a_writer() {
         use crate::secret_file::test_helpers::{fifo, promptly};
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let path = root.path().canonicalize().unwrap().join("machine.json");
         fifo(&path);
         assert!(matches!(
@@ -561,7 +561,7 @@ mod state_reader_tests {
     #[cfg(unix)]
     #[test]
     fn machine_rejects_a_symlinked_parent() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let path = root.join("real/machine.json");
         fixture().save(&path).unwrap();

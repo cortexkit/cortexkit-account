@@ -1,0 +1,5 @@
+# Recorded service replies and test vectors must stay byte-identical on every
+# platform. Without this, a Windows checkout converts their LF line endings to
+# CRLF and the SHA-256 pins in the tests no longer match.
+crates/account-cli/tests/fixtures/** -text
+test-vectors/** -text

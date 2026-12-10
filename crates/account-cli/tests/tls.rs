@@ -1,3 +1,6 @@
+#[path = "support/platform.rs"]
+mod platform;
+
 #[cfg(feature = "test-seam")]
 use std::{
     process::{Command, Stdio},
@@ -40,7 +43,7 @@ fn account_client_installs_aws_lc_even_without_main() {
 async fn cli_client_hello_prefers_hybrid_and_offers_classical_x25519() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("https://{}", listener.local_addr().unwrap());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::tempdir();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
             "--base-url",
@@ -110,7 +113,7 @@ async fn loopback_http_bypasses_ambient_proxies() {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let account_url = format!("http://{}", account.local_addr().unwrap());
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = platform::tempdir();
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
             "--base-url",

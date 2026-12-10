@@ -209,10 +209,7 @@ impl Harness {
         // The state writer walks the parent path with O_NOFOLLOW and refuses any
         // symlink in it. On macOS the default temp dir sits under /var, which is a
         // symlink to /private/var, so root the harness at the resolved path.
-        let base = std::env::temp_dir().canonicalize().unwrap();
-        let dir = tempfile::tempdir_in(base).unwrap();
-        #[cfg(windows)]
-        subc_os::windows_acl::create_private_dir(dir.path()).unwrap();
+        let dir = platform::tempdir();
         support::machine()
             .save(&dir.path().join("machine.json"))
             .unwrap();

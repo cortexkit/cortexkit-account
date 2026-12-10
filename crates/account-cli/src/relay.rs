@@ -1667,7 +1667,7 @@ mod state_reader_tests {
 
     #[test]
     fn relay_refuses_valid_json_padded_past_the_size_cap() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let path = root.path().canonicalize().unwrap().join("state/relay.json");
         let relay = relay_at(path.clone());
         let mut bytes = serde_json::to_vec(&State::default()).unwrap();
@@ -1683,7 +1683,7 @@ mod state_reader_tests {
     #[test]
     fn relay_rejects_state_and_lock_fifos_without_waiting_for_a_peer() {
         use crate::secret_file::test_helpers::{fifo, promptly};
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let path = root.path().canonicalize().unwrap().join("relay.json");
         fifo(&path);
         fifo(&path.with_extension("lock"));
@@ -1698,7 +1698,7 @@ mod state_reader_tests {
     #[cfg(unix)]
     #[test]
     fn relay_rejects_a_symlinked_parent_for_both_state_and_lock() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let root = root.path().canonicalize().unwrap();
         let real = root.join("real/relay.json");
         relay_at(real.clone()).save(&State::default()).unwrap();
@@ -1712,7 +1712,7 @@ mod state_reader_tests {
     #[cfg(windows)]
     #[test]
     fn journal_and_lock_are_private_and_a_second_operation_is_refused() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir();
         let path = root.path().join("state/relay.json");
         let relay = relay_at(path.clone());
         let lock = relay.lock().unwrap();

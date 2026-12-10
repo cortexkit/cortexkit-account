@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 /// The probe must need nothing, so it runs with HOME pointed at an empty directory.
 #[test]
 fn the_ck_domain_probe_answers_with_one_line_and_needs_nothing() {
-    let home = tempfile::tempdir().unwrap();
+    let home = platform::tempdir();
     let out = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .arg("--ck-domain")
         .env("HOME", home.path())
@@ -210,7 +210,7 @@ fn human_token_runs_an_ordinary_sign_in_and_writes_only_the_owner_only_file() {
 
     // The writer refuses any symlink in the path, and macOS's temp dir sits under /var,
     // a symlink to /private/var, so root the test at the resolved path.
-    let home = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let home = platform::tempdir();
     let output = home.path().join("nested/enroll.jwt");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args(["--base-url", &format!("http://{address}"), "human-token"])
@@ -288,7 +288,7 @@ fn human_token_temp() -> tempfile::TempDir {
         .unwrap_or_else(|| std::env::temp_dir().canonicalize().unwrap())
         .canonicalize()
         .unwrap();
-    tempfile::tempdir_in(base).unwrap()
+    platform::tempdir_in(&base)
 }
 
 /// Runs one ordinary email sign-in against a stand-in that answers the verify call with
@@ -709,7 +709,7 @@ fn run_link_with_status(
         respond_status(&mut commit_stream, status, &commit_reply);
     });
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = platform::tempdir();
     let output_path = temp
         .path()
         .canonicalize()

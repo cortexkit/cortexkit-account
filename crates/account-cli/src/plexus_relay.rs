@@ -433,7 +433,7 @@ mod tests {
         use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION};
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let dir = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
+        let dir = crate::test_support::private_tempdir_in(&scratch.canonicalize().unwrap());
         // The fixture carries an authentication key, even when the scratch volume
         // gives new directories a broadly inherited Windows ACL.
         #[cfg(windows)]

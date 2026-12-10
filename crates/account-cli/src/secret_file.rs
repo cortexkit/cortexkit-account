@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn atomically_replaces_with_private_modes_without_chmodding_existing_parent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let parent = dir.path().canonicalize().unwrap().join("private");
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o750)).unwrap();
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn creates_missing_directories_privately() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let path = dir
             .path()
             .canonicalize()
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn refuses_group_writable_output_folder_and_ancestor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let shared = dir.path().canonicalize().unwrap().join("shared");
         fs::create_dir(&shared).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
@@ -652,7 +652,7 @@ mod tests {
             eprintln!("skipped: chown to another UID requires root");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let foreign = dir.path().canonicalize().unwrap().join("foreign");
         fs::create_dir(&foreign).unwrap();
         let name = component_cstring(foreign.as_os_str()).unwrap();
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn sticky_shared_folder_requires_an_owned_0700_child() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let shared = dir.path().canonicalize().unwrap().join("shared");
         let child = shared.join("child");
         fs::create_dir_all(&child).unwrap();
@@ -683,7 +683,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn refuses_a_mac_acl_granting_write_access_despite_private_mode() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let parent = dir.path().canonicalize().unwrap();
         let result = std::process::Command::new("/bin/chmod")
             .args(["+a", "everyone allow add_file"])
@@ -703,7 +703,7 @@ mod tests {
     fn new_secret_has_no_inherited_read_acl() {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let parent = dir.path().canonicalize().unwrap();
         let result = std::process::Command::new("/bin/chmod")
             .args(["+a", "everyone allow read,file_inherit,only_inherit"])
@@ -744,7 +744,7 @@ mod tests {
 
     #[test]
     fn refuses_symlink_destination_without_touching_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let target = root.join("target");
         fs::write(&target, "safe").unwrap();
@@ -759,7 +759,7 @@ mod tests {
 
     #[test]
     fn refuses_symlink_in_any_ancestor() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let real = root.join("real");
         fs::create_dir(&real).unwrap();
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn publishes_the_pair_only_in_the_directory_pinned_at_prepare() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let original = root.join("output");
         let moved = root.join("moved");
@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn failed_jwt_rename_rolls_back_the_already_published_context() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::private_tempdir();
         let root = dir.path().canonicalize().unwrap();
         let jwt = root.join("account.jwt");
         let context = root.join("signin.context");
