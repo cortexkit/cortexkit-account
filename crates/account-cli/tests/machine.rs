@@ -1855,7 +1855,16 @@ fn check_recorded_method_enrollment(recording: &str) {
     );
     let output = String::from_utf8_lossy(&result.stdout);
     let reply = body(&start, "reply");
-    assert!(output.lines().any(|line| line == identity.display_line()));
+    // Piped stdin does not echo the pasted code or add a newline after the prompt.
+    // The confirmation prints the identity on the same stdout line as that prompt.
+    let expected_line = format!(
+        "Paste the completion code from the confirmed browser page: {}",
+        identity.display_line()
+    );
+    assert!(
+        output.lines().any(|line| line == expected_line),
+        "{recording}: expected {expected_line:?} in stdout"
+    );
     assert!(output.contains(s(&reply, "comparison_phrase")));
     assert!(output.contains(s(&reply, "paste_user_code")));
     assert!(output.contains("Machine enrolled for account"));
