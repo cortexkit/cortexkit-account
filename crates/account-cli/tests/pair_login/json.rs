@@ -587,8 +587,8 @@ fn streams_full_pair_success() {
 
 #[test]
 fn google_pair_login_without_verified_email_completes_and_saves_the_method() {
-    // Keep using the pair recording for registration and collection, substituting
-    // Google in the identity and enrollment views until there is a Google pair recording.
+    // The Google recordings use plain paste enrollment, not loopback pairing.
+    // Substitute Google for the identity and method in the recorded pair's flow.
     check_full_pair_success("google", ACCOUNT);
 }
 

@@ -428,7 +428,7 @@ fn login_without_a_terminal_refuses_completion_and_enrollment_signing() {
 
 #[test]
 fn completion_challenge_vectors_display_the_exact_signed_in_identity() {
-    let mut counts = [0; 6];
+    let mut counts = [0; 8];
     for corpus in [vectors(), r6_vectors()] {
         for vector in corpus["completion_challenges"].as_array().unwrap() {
             let identity = completion_identity(s(vector, "sealed")).unwrap();
@@ -454,6 +454,14 @@ fn completion_challenge_vectors_display_the_exact_signed_in_identity() {
                     ),
                     Some(other) => panic!("unexpected Apple fixture address: {other}"),
                 },
+                "google" => match signed_in_as["email"].as_str() {
+                    Some("r6@example.test") => (6, "This sign-in used Google as r6@example.test."),
+                    None => (
+                        7,
+                        "This sign-in used Google (account 01K00000000000000000000090).",
+                    ),
+                    Some(other) => panic!("unexpected Google fixture address: {other}"),
+                },
                 other => panic!("unexpected fixture method: {other}"),
             };
             counts[index] += 1;
@@ -461,7 +469,7 @@ fn completion_challenge_vectors_display_the_exact_signed_in_identity() {
             assert_eq!(identity.account, vector["payload"]["account"]);
         }
     }
-    assert_eq!(counts, [4, 4, 4, 4, 1, 1]);
+    assert_eq!(counts, [4, 4, 4, 4, 1, 1, 4, 1]);
 }
 
 #[test]
@@ -564,38 +572,35 @@ fn apple_completion_identity_requires_null_login_and_valid_optional_email() {
 }
 
 #[test]
-fn google_completion_identity_decodes_and_displays_only_the_verified_address() {
-    let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
-    payload["account"] = json!(ACCOUNT);
-    for (email, line) in [
-        (
-            Some("Owner@Workspace.test"),
-            "This sign-in used Google as Owner@Workspace.test.".to_owned(),
-        ),
-        (
-            Some("owner\n\u{1b}[2J\u{202e}@example.test"),
-            "This sign-in used Google as owner[2J@example.test.".to_owned(),
-        ),
-        (
-            None,
-            format!("This sign-in used Google (account {ACCOUNT})."),
-        ),
-    ] {
-        payload["signed_in_as"] = json!({"method":"google", "email":email, "github_login":null});
-        let identity = completion_identity(&sealed_payload(&payload)).unwrap();
-        assert_eq!(identity.account, ACCOUNT);
-        assert_eq!(identity.display_line(), line);
-    }
-    for (email, login) in [
-        ("Owner@Workspace.test", Some("owner")),
-        ("owner@@example.test", None),
-    ] {
-        payload["signed_in_as"] = json!({"method":"google", "email":email, "github_login":login});
+fn google_completion_identity_rejects_bad_fields_and_sanitizes_the_display() {
+    let name = "r6:google:machine_enroll:challenge";
+    let corpus = r6_vectors();
+    let recorded = corpus["completion_challenges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vector| vector["name"] == name)
+        .unwrap();
+    assert!(completion_identity(s(recorded, "sealed")).is_ok());
+
+    // The issuer's recordings contain only valid identities, so edit the payload
+    // to check the decoder's bad fields and terminal control handling.
+    let mut payload = recorded["payload"].clone();
+    for (field, invalid) in [("github_login", "owner"), ("email", "owner@@example.test")] {
+        payload["signed_in_as"][field] = json!(invalid);
         assert!(matches!(
             completion_identity(&sealed_payload(&payload)),
             Err(Error::InvalidIdentity)
         ));
+        payload["signed_in_as"][field] = recorded["payload"]["signed_in_as"][field].clone();
     }
+    payload["signed_in_as"]["email"] = json!("Owner\n\u{1b}[2J\u{202e}@Workspace.test");
+    assert_eq!(
+        completion_identity(&sealed_payload(&payload))
+            .unwrap()
+            .display_line(),
+        "This sign-in used Google as Owner[2J@Workspace.test."
+    );
 }
 
 type Events = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
@@ -677,20 +682,22 @@ fn completion_steps(mut payload: Value) -> Vec<Value> {
 
 #[tokio::test]
 async fn google_completion_matches_only_the_account_id_or_verified_email() {
-    let email = "Owner@Workspace.test";
-    for (verified, expected, mismatch_actual) in [
-        (Some(email), "owner@workspace.TEST", None),
-        (Some(email), ACCOUNT, None),
-        (Some(email), "other@workspace.test", Some(email)),
-        (None, ACCOUNT, None),
-        (None, "owner@workspace.test", Some(ACCOUNT)),
+    let email = recorded_account("google");
+    let account = recorded_account("google:unverified-email");
+    for (recording, expected, mismatch_actual) in [
+        ("google", "R6@EXAMPLE.TEST", None),
+        ("google", account, None),
+        ("google", "other@example.test", Some(email)),
+        ("google:unverified-email", account, None),
+        ("google:unverified-email", email, Some(account)),
     ] {
-        let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
-        payload["signed_in_as"] = json!({"method":"google", "email":verified, "github_login":null});
-        let mut steps = completion_steps(payload);
-        steps.truncate(if mismatch_actual.is_some() { 1 } else { 2 });
+        let challenge = method_enrollment(recording, "challenge");
+        let request = body(&challenge, "request");
+        let mut steps = vec![challenge];
+        if mismatch_actual.is_none() {
+            steps.push(method_enrollment(recording, "complete"));
+        }
         let server = Server::new_guarded(steps);
-        let request = body(&observation("enrollment:complete"), "request");
         let result = complete_enrollment(
             &server.client(),
             &TestSigner,
@@ -713,6 +720,38 @@ async fn google_completion_matches_only_the_account_id_or_verified_email() {
             result.unwrap();
         }
         server.finish();
+    }
+}
+
+#[tokio::test]
+async fn google_step_up_completions_match_the_recorded_requests_and_attestations() {
+    for operation in [
+        "machine_revoke_other",
+        "relay_credential_revoke_other",
+        "relay_installation_unbind",
+    ] {
+        let name = format!("r6:google:{operation}");
+        let challenge = r6_observation(&format!("{name}:challenge"));
+        let completion = r6_observation(&format!("{name}:complete"));
+        let request = body(&challenge, "request");
+        let reply = body(&completion, "reply");
+        let server = Server::new(vec![challenge, completion]);
+        let completed = complete(
+            &server.client(),
+            &TestSigner,
+            PUBLIC,
+            s(&request, "flow_id"),
+            s(&request, "completion_code"),
+            recorded_account("google:unverified-email"),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{operation}: {error}"));
+        server.finish();
+        assert_eq!(completed.authorization.as_str(), s(&reply, "jwt"));
+        assert_eq!(completed.attestation.as_str(), s(&reply, "attestation"));
+        let claims = jwt_claims(&completed.attestation).unwrap();
+        assert_eq!(claims["purpose"], "step_up");
+        assert_eq!(claims["operation"], operation);
     }
 }
 
@@ -943,7 +982,7 @@ fn vendored_machine_files_match_independent_sha256_pins() {
         ),
         (
             "README.md",
-            "a3ea45ba5f58dd5e1785a6e4424919111e20b4d96135931819e36684a85e4502",
+            "c64ff0b22dd4174e2681d8b7dd75cf9a7e710a7ec552ef1ec661a7eaa9ef0d9d",
         ),
         (
             "vectors.json",
@@ -951,7 +990,7 @@ fn vendored_machine_files_match_independent_sha256_pins() {
         ),
         (
             "r6-methods.json",
-            "fd438bf1f7c7633129e28b62c12fc5c7fcd52210a45877599a4e5b631ea05989",
+            "a1b653f9a02767eeca79f02398010adbf18f87a030bcedec2953bf5c3efa5749",
         ),
         (
             "machine-key-contract.md",
@@ -963,7 +1002,7 @@ fn vendored_machine_files_match_independent_sha256_pins() {
     }
     assert!(source
         .starts_with("Recorded account service replies, vectors and contract documentation.\n"));
-    assert_eq!(r6_vectors()["observations"].as_array().unwrap().len(), 185);
+    assert_eq!(r6_vectors()["observations"].as_array().unwrap().len(), 196);
 }
 
 #[test]
@@ -1674,17 +1713,17 @@ fn r6_observation(name: &str) -> Value {
         .clone()
 }
 
-// Passkey and Apple are recorded in r6-methods.json; GitHub is in vectors.json, not the
-// r6 corpus. Apple has three recordings, one per kind of address Apple can vouch for, named
-// "apple", "apple:relay-email" and "apple:unverified-email" here. Read the original
-// observations so the completion replies are decoded without adapters.
+// GitHub is in vectors.json. The r6 corpus has passkey, Apple and Google enrollment
+// recordings, including variants for private relay or no verified email. Read the
+// original observations so the completion replies are decoded without adapters.
 fn method_enrollment(method: &str, phase: &str) -> Value {
     match method {
-        "passkey" => r6_observation(&format!("r6:passkey:machine_enroll:{phase}")),
-        "apple" => r6_observation(&format!("r6:apple:machine_enroll:{phase}")),
-        "apple:relay-email" | "apple:unverified-email" => {
-            let variant = method.trim_start_matches("apple:");
-            r6_observation(&format!("r6:apple:machine_enroll:{variant}:{phase}"))
+        "passkey" | "apple" | "google" => {
+            r6_observation(&format!("r6:{method}:machine_enroll:{phase}"))
+        }
+        "apple:relay-email" | "apple:unverified-email" | "google:unverified-email" => {
+            let (method, variant) = method.split_once(':').unwrap();
+            r6_observation(&format!("r6:{method}:machine_enroll:{variant}:{phase}"))
         }
         "github" => vectors()["observations"]
             .as_array()
@@ -1768,10 +1807,12 @@ fn run_method_login(
 fn recorded_account(recording: &str) -> &'static str {
     match recording {
         "github" => "Vector-Owner",
-        "apple" => "r6@example.test",
+        "apple" | "google" => "r6@example.test",
         "apple:relay-email" => "r6@privaterelay.appleid.com",
-        // Passkey and an Apple sign-in without a verified address name only the account.
-        "passkey" | "apple:unverified-email" => "01K00000000000000000000090",
+        // Passkey and sign-ins without a verified address name only the account.
+        "passkey" | "apple:unverified-email" | "google:unverified-email" => {
+            "01K00000000000000000000090"
+        }
         _ => panic!("no recorded account for {recording}"),
     }
 }
@@ -1789,9 +1830,11 @@ fn check_recorded_method_enrollment(recording: &str) {
         s(&handback["reply"], "body").contains(&code),
         "the pasted code comes from explicit browser confirmation"
     );
+    let challenge = method_enrollment(recording, "challenge");
+    let identity = completion_identity(s(&body(&challenge, "reply"), "challenge")).unwrap();
     let server = Server::new(vec![
         start.clone(),
-        method_enrollment(recording, "challenge"),
+        challenge,
         completion.clone(),
         registration_step(&completion),
     ]);
@@ -1812,6 +1855,7 @@ fn check_recorded_method_enrollment(recording: &str) {
     );
     let output = String::from_utf8_lossy(&result.stdout);
     let reply = body(&start, "reply");
+    assert!(output.lines().any(|line| line == identity.display_line()));
     assert!(output.contains(s(&reply, "comparison_phrase")));
     assert!(output.contains(s(&reply, "paste_user_code")));
     assert!(output.contains("Machine enrolled for account"));
@@ -1824,6 +1868,7 @@ fn check_recorded_method_enrollment(recording: &str) {
         jwt_claims(s(&completed, "attestation")).unwrap()["account"]
     );
     assert!(saved.key_id.is_some());
+    assert_eq!(saved.signin_method.as_deref(), Some(method));
     assert!(!dir
         .path()
         .join("state/cortexkit/account/account.jwt")
@@ -1841,44 +1886,13 @@ fn github_login_start_body_and_handback_match_recorded_ceremony() {
 }
 
 #[test]
-fn google_login_completes_and_saves_the_verified_sign_in_method() {
-    // Replay the enrollment route sequence with a synthetic Google challenge until
-    // the account service supplies Google observations for method_enrollment.
-    let mut start = start_with_platform(method_enrollment("github", "start"));
-    let mut start_body = body(&start, "request");
-    start_body["method"] = json!("google");
-    start["request"]["body"] = json!(start_body.to_string());
-    let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
-    payload["signed_in_as"] =
-        json!({"method":"google", "email":"Owner@Workspace.test", "github_login":null});
-    let mut steps = vec![start];
-    steps.extend(completion_steps(payload));
-    let code = body(&steps[2], "request")["completion_code"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let server = Server::new(steps);
-    let dir = dir();
-    let result = run_method_login(
-        &server,
-        &dir,
-        "google",
-        "owner@workspace.test",
-        "Vector workstation",
-        &code,
-    );
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    server.finish();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("This sign-in used Google as Owner@Workspace.test."));
-    let saved = Machine::load(&dir.path().join("state/cortexkit/account/machine.json")).unwrap();
-    assert_eq!(saved.account, ACCOUNT);
-    assert_eq!(saved.signin_method.as_deref(), Some("google"));
-    assert!(saved.key_id.is_some());
+fn google_login_with_verified_email_matches_recorded_ceremony() {
+    check_recorded_method_enrollment("google");
+}
+
+#[test]
+fn google_login_without_verified_email_matches_recorded_ceremony() {
+    check_recorded_method_enrollment("google:unverified-email");
 }
 
 #[test]

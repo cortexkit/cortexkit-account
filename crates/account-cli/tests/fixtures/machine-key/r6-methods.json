@@ -2186,7 +2186,7 @@
         "body": "{\"flow_id\":\"01MCC5RM00MH4A63MXZM0DJEDM\",\"completion_code\":\"JrALCg5aSVQpBsbZqWEadP1Tg_NMNrrF7KhHb-Qp8SM\"}"
       },
       "reply": {
-        "status": 401,
+        "status": 200,
         "headers": {
           "content-type": "application/json",
           "cache-control": "no-store",
@@ -2194,7 +2194,29 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
           "x-frame-options": "DENY"
         },
-        "body": "{\"error\":\"auth_failed\"}"
+        "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjFmYTZlNzk5YjAwYmM4MGQyYTg3NTljYTc1YzA3MDczYjgzNzgzM2I5NWZjNDEyYTVlODlhMzdlMGM3OTliZDYiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidUFjeUZnRTUxbGlaTVNaV1hjdEJRY2ZPakFydHVsbTBsOWNtRVlpc0tFayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.Wv0I15EGdMrCKfYP7rsckcs8xK-dqq86_rzIAKYJSZc\",\"expires_at_ms\":1800000300000}"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00MH4A63MXZM0DJEDM\",\"completion_code\":\"JrALCg5aSVQpBsbZqWEadP1Tg_NMNrrF7KhHb-Qp8SM\",\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjFmYTZlNzk5YjAwYmM4MGQyYTg3NTljYTc1YzA3MDczYjgzNzgzM2I5NWZjNDEyYTVlODlhMzdlMGM3OTliZDYiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidUFjeUZnRTUxbGlaTVNaV1hjdEJRY2ZPakFydHVsbTBsOWNtRVlpc0tFayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.Wv0I15EGdMrCKfYP7rsckcs8xK-dqq86_rzIAKYJSZc\",\"sig_hex\":\"510f6c1c230f7f41660bbcc12ad6d7740588cf2749a417ef055186296a1283c990fd7ce2428a0f8f3d8f4e16efe48e301ee01dcfa22fbf4cb5386b52ebc1830f\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImFlNjhkNGM2LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.BqZybmlAbEoLjF5REal5KMZmyKAMmp68Om-VO_1En9O7sahnNGmgdlc5BDCe8a5InLkP1ZpWgb-klG4Oo9UdBA\",\"attestation\":\"eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJrZXlfZmluZ2VycHJpbnQiOiIyMWZlMzFkZmExNTRhMjYxNjI2YmY4NTQwNDZmZDIyNzFiN2JlZDRiNmFiZTQ1YWE1ODg3N2VmNDdmOTcyMWI5IiwibGFiZWxfaGFzaCI6IjA5NmQ3MmU4MGIxOGI1NDQwMWZmN2U2OGNlZDZiZTNiNDBmM2I1NjQ3ZjE1NzkwOWQxMTAxNmE0NWRhNDBmZmEiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBaS0dFVFpOS1Y5UTNQWEM1In0.i6YTf-QXehC_AF0ThGUIpOaVBfw0zXp5iNxEFzWIxY2hGBPu_QSJN9ZMSeDoFo_Q3zZKi5aoF0cfcxjcnPmYDw\"}"
       }
     },
     {
@@ -2241,7 +2263,7 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
           "x-frame-options": "DENY"
         },
-        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Allow this computer to use your CortexKit account? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Allow this computer to use your CortexKit account?</h1><p class=\"lede\">It will stay signed in until you remove it, so everyday commands won't ask you to sign in again.</p><div class=\"phrase\">4556-f794-b2ae</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Computer</dt><dd>Vector workstation</dd><dt>Account</dt><dd>Signed in with Google</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00MH4A63MXZM0DJEDM\"><input type=\"hidden\" name=\"csrf\" value=\"zFUjIUAzmjghMBo3u5Md88GGMT9NqATts6m-9UATYC0\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Allow this computer to use your CortexKit account? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Allow this computer to use your CortexKit account?</h1><p class=\"lede\">It will stay signed in until you remove it, so everyday commands won't ask you to sign in again.</p><div class=\"phrase\">4556-f794-b2ae</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Computer</dt><dd>Vector workstation</dd><dt>Account</dt><dd>Google: r6@example.test</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00MH4A63MXZM0DJEDM\"><input type=\"hidden\" name=\"csrf\" value=\"zFUjIUAzmjghMBo3u5Md88GGMT9NqATts6m-9UATYC0\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
       }
     },
     {
@@ -2288,6 +2310,162 @@
       }
     },
     {
+      "name": "r6:google:machine_enroll:unverified-email:auth",
+      "request": {
+        "method": "GET",
+        "path": "/v1/login/google/callback?state=ck-machine-auth.v1.machine_enroll.google.01MCC5RM00JBQXTMXGAJPFFGGB.kUH1LILmlMJWxVWQ9xzMlEMSfkqOwTTELnylg9xA-T4&code=public-vector-code",
+        "headers": {
+          "Cookie": "__Host-ck-machine-01MCC5RM00JBQXTMXGAJPFFGGB=LwXZ9Vwj14y-evfbNGmuIodzxN349DlmJhlU_RskYDU",
+          "Origin": "https://account.cortexkit.io"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 303,
+        "headers": {
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "location": "/v1/machine/auth/confirm?flow_id=01MCC5RM00JBQXTMXGAJPFFGGB",
+          "set-cookie": "__Host-ck-machine-01MCC5RM00JBQXTMXGAJPFFGGB=P0wMYzi0S_zztQP3h2jGt-Dd5AnCARJeOzK8mhs9PW8; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=900"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:challenge",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete/challenge",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00JBQXTMXGAJPFFGGB\",\"completion_code\":\"sLRhuTmvxGjhuyPhNSk8dmcLDSHKxp6FEp3A28Xk35w\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImI5OGUzZDNiN2Y0N2EwNjBiODFhZWFkYTNhMmEyMmZkMGRlYjdjZjRlNGQ2ZjZiYWE5M2ZiNzdlOWU2ZmQ2YjEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidk5GVTlhRWgyR1c1LXZjSmY4NnZmYzhwbTFXbm9FeU54bFM2ZzZEQjUwQSIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjpudWxsLCJnaXRodWJfbG9naW4iOm51bGwsIm1ldGhvZCI6Imdvb2dsZSJ9LCJ2IjoxfQ.vQomTH06skRYbFKaatczSu8P5eTVPfJSbk12JB1UECU\",\"expires_at_ms\":1800000300000}"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00JBQXTMXGAJPFFGGB\",\"completion_code\":\"sLRhuTmvxGjhuyPhNSk8dmcLDSHKxp6FEp3A28Xk35w\",\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImI5OGUzZDNiN2Y0N2EwNjBiODFhZWFkYTNhMmEyMmZkMGRlYjdjZjRlNGQ2ZjZiYWE5M2ZiNzdlOWU2ZmQ2YjEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidk5GVTlhRWgyR1c1LXZjSmY4NnZmYzhwbTFXbm9FeU54bFM2ZzZEQjUwQSIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjpudWxsLCJnaXRodWJfbG9naW4iOm51bGwsIm1ldGhvZCI6Imdvb2dsZSJ9LCJ2IjoxfQ.vQomTH06skRYbFKaatczSu8P5eTVPfJSbk12JB1UECU\",\"sig_hex\":\"045b9f54509c78d96adf375c91fdf84015f2484242749eb1364aad16c523eb5bac60f0249c8a47598d509b5a93a56dd38e75d9edcbab54fdf24c8890ac92db07\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImVmNzNlOTVlLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.HyYX-4bMKamvE-QlukCafpzk4CItGAB8_GDCSA7zn7t_snU73auEOTENtYsDuX2mOVeI4K6oqPfW_c73rqj9Dw\",\"attestation\":\"eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJrZXlfZmluZ2VycHJpbnQiOiIyMWZlMzFkZmExNTRhMjYxNjI2YmY4NTQwNDZmZDIyNzFiN2JlZDRiNmFiZTQ1YWE1ODg3N2VmNDdmOTcyMWI5IiwibGFiZWxfaGFzaCI6IjA5NmQ3MmU4MGIxOGI1NDQwMWZmN2U2OGNlZDZiZTNiNDBmM2I1NjQ3ZjE1NzkwOWQxMTAxNmE0NWRhNDBmZmEiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBEMThRTldXUFpLNFQ4NFJHIn0.KSHxcI7rR0_nq3ST5X_B9nbX8XD8r-MjC8uGzaN0CQOq9o09y3t12DL4ZzFZJe0vtGaOLhrUkGbuCN-TvBIECg\"}"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:confirm",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/confirm",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Cookie": "__Host-ck-machine-01MCC5RM00JBQXTMXGAJPFFGGB=P0wMYzi0S_zztQP3h2jGt-Dd5AnCARJeOzK8mhs9PW8",
+          "Origin": "https://account.cortexkit.io"
+        },
+        "body": "flow_id=01MCC5RM00JBQXTMXGAJPFFGGB&csrf=JL1IPQ4HNteKIBfD2GWwwLDqu7B8sSIwNDsHflQkyHU&action=confirm&paste_user_code=GJFQ-F6KN"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
+          "x-frame-options": "DENY"
+        },
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Paste this code into your terminal · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Paste this code into your terminal</h1><p class=\"lede\">Your terminal is waiting for it to finish.</p><code>sLRhuTmvxGjhuyPhNSk8dmcLDSHKxp6FEp3A28Xk35w</code><p class=\"warn\">Paste it only into the terminal where you started. Never send it to anyone.</p><p class=\"muted\">Use it by 08:05 UTC (expires in 5 minutes). You can close this tab afterwards.</p></main></body></html>"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:confirm-page",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/auth/confirm?flow_id=01MCC5RM00JBQXTMXGAJPFFGGB",
+        "headers": {
+          "Cookie": "__Host-ck-machine-01MCC5RM00JBQXTMXGAJPFFGGB=P0wMYzi0S_zztQP3h2jGt-Dd5AnCARJeOzK8mhs9PW8",
+          "Origin": "https://account.cortexkit.io"
+        },
+        "body": ""
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
+          "x-frame-options": "DENY"
+        },
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Allow this computer to use your CortexKit account? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Allow this computer to use your CortexKit account?</h1><p class=\"lede\">It will stay signed in until you remove it, so everyday commands won't ask you to sign in again.</p><div class=\"phrase\">bfe4-4ce3-5b9c</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Computer</dt><dd>Vector workstation</dd><dt>Account</dt><dd>Google (account 01K00000000000000000000090)</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00JBQXTMXGAJPFFGGB\"><input type=\"hidden\" name=\"csrf\" value=\"JL1IPQ4HNteKIBfD2GWwwLDqu7B8sSIwNDsHflQkyHU\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:open",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/enroll?flow_id=01MCC5RM00JBQXTMXGAJPFFGGB&open_token=fjb67NTaAO41dAOtZL9qxyNdI74tG85crLT1a1qLN00",
+        "headers": {},
+        "body": ""
+      },
+      "reply": {
+        "status": 303,
+        "headers": {
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY",
+          "location": "https://accounts.google.com/o/oauth2/v2/auth?client_id=browser-client&redirect_uri=https%3A%2F%2Faccount.cortexkit.io%2Fv1%2Flogin%2Fgoogle%2Fcallback&response_type=code&scope=openid+email+profile&state=ck-machine-auth.v1.machine_enroll.google.01MCC5RM00JBQXTMXGAJPFFGGB.kUH1LILmlMJWxVWQ9xzMlEMSfkqOwTTELnylg9xA-T4&nonce=6oS205DpAv_dYl-3BulCKiDdKct8iBfvOHua2sa-ukU&code_challenge_method=S256&code_challenge=5qp_5pJs21ObIXVi6GsaWL3fPGOSrpm-zH3GqY2eMPo",
+          "set-cookie": "__Host-ck-machine-01MCC5RM00JBQXTMXGAJPFFGGB=LwXZ9Vwj14y-evfbNGmuIodzxN349DlmJhlU_RskYDU; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=900"
+        },
+        "body": ""
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:start",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/start",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"method\":\"google\",\"ed25519_pubkey_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"handoff_mode\":\"paste\",\"label\":\"Vector workstation\",\"replaces\":null}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00JBQXTMXGAJPFFGGB\",\"open_token\":\"fjb67NTaAO41dAOtZL9qxyNdI74tG85crLT1a1qLN00\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01MCC5RM00JBQXTMXGAJPFFGGB&open_token=fjb67NTaAO41dAOtZL9qxyNdI74tG85crLT1a1qLN00\",\"comparison_phrase\":\"bfe4-4ce3-5b9c\",\"paste_user_code\":\"GJFQ-F6KN\",\"expires_at_ms\":1800000900000}"
+      }
+    },
+    {
       "name": "r6:google:machine_revoke_other:auth",
       "request": {
         "method": "GET",
@@ -2320,7 +2498,7 @@
         "body": "{\"flow_id\":\"01MCC5RM00S5QXR16EQKGY83Q6\",\"completion_code\":\"CSZZZumWoBx2N0k3oD9eSpUv9eaX-I-1gXKZRsluOJE\"}"
       },
       "reply": {
-        "status": 401,
+        "status": 200,
         "headers": {
           "content-type": "application/json",
           "cache-control": "no-store",
@@ -2328,7 +2506,29 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
           "x-frame-options": "DENY"
         },
-        "body": "{\"error\":\"auth_failed\"}"
+        "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImIzNmExZmZmZTUwNDFiMjkzZDYzMzA1N2QzZWM5MmU3ZTFlNjQwMjIzZTU5YjBiOTgyNzNhMTdhOTdjYTEwN2IiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFM1UVhSMTZFUUtHWTgzUTYiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiU0N5YmVqNzFnOE16RjdsV3dKcVp3V1JWQmt2YlJrWUx2RmU4NEREcWJ5MCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.zJn0EDHt1U02cykYQk9deEJjKAlavqXx9Qa4I8RkPrQ\",\"expires_at_ms\":1800000300000}"
+      }
+    },
+    {
+      "name": "r6:google:machine_revoke_other:complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00S5QXR16EQKGY83Q6\",\"completion_code\":\"CSZZZumWoBx2N0k3oD9eSpUv9eaX-I-1gXKZRsluOJE\",\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImIzNmExZmZmZTUwNDFiMjkzZDYzMzA1N2QzZWM5MmU3ZTFlNjQwMjIzZTU5YjBiOTgyNzNhMTdhOTdjYTEwN2IiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFM1UVhSMTZFUUtHWTgzUTYiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiU0N5YmVqNzFnOE16RjdsV3dKcVp3V1JWQmt2YlJrWUx2RmU4NEREcWJ5MCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.zJn0EDHt1U02cykYQk9deEJjKAlavqXx9Qa4I8RkPrQ\",\"sig_hex\":\"09b5463926a7f33cfae15d72078f464f4f95b5ea65060a1d00609284d5cb28d41b9a94b304a0d5a56c9410f33d57a4a58d3ff4f298b5c0f74417e3366c17ee0c\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6IjRkMDZhN2Q5LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.HVLf3NpVOGJNnktYQd3MltLzw5EhXJD6hovntfDk8OLXiGs7se4d2UCQtVON5Pz7-rDujmv4Zrv50DZ7cDn1Cw\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6c3RlcC11cDptYWNoaW5lX3Jldm9rZV9vdGhlciIsImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsInB1cnBvc2UiOiJzdGVwX3VwIiwib3BlcmF0aW9uIjoibWFjaGluZV9yZXZva2Vfb3RoZXIiLCJ0YXJnZXQiOnsiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwia2V5X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTEifSwicmVxdWVzdF9oYXNoIjoiNDQxMzZmYTM1NWIzNjc4YTExNDZhZDE2ZjdlODY0OWU5NGZiNGZjMjFmZTc3ZTgzMTBjMDYwZjYxY2FhZmY4YSIsImF1dGhfdGltZSI6MTgwMDAwMDAwMCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBFU01KQ0dWWEFCUjJSVFQzIn0.ISw1QGDqHh3h_5umh2V9dkAhna7kkmjvltS8yOn5kqFkR4wBp2Cl1chbuv5QGQxhEYpWNlGIZehbru_5zDfBDQ\"}"
       }
     },
     {
@@ -2375,7 +2575,7 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
           "x-frame-options": "DENY"
         },
-        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Remove another computer from your account? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Remove another computer from your account?</h1><p class=\"lede\">“Target workstation” will lose access to your account. Its relay credentials stop working too.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">fdbf-e2c6-3690</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Computer to remove</dt><dd>Target workstation</dd><dt>Account</dt><dd>Signed in with Google</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Key to remove</dt><dd>01K00000000000000000000091</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00S5QXR16EQKGY83Q6\"><input type=\"hidden\" name=\"csrf\" value=\"WHn1zvLMduXDUfAAVYZeOgy_In6QG9mnLaSzKSH5clI\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Remove another computer from your account? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Remove another computer from your account?</h1><p class=\"lede\">“Target workstation” will lose access to your account. Its relay credentials stop working too.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">fdbf-e2c6-3690</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Computer to remove</dt><dd>Target workstation</dd><dt>Account</dt><dd>Google: r6@example.test</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Key to remove</dt><dd>01K00000000000000000000091</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00S5QXR16EQKGY83Q6\"><input type=\"hidden\" name=\"csrf\" value=\"WHn1zvLMduXDUfAAVYZeOgy_In6QG9mnLaSzKSH5clI\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
       }
     },
     {
@@ -2406,7 +2606,7 @@
         "path": "/v1/machine/step-up/start",
         "headers": {
           "Content-Type": "application/json",
-          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImQ5MGEwZTJkLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.d8XPDI5Pl6UCaungdv9EgAJltTXr3ddpfriWH14DcBuVz5mGCu-l481R0Nxxm_FTD9MT3s0RJ2cPeowaUgM0Ag"
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImFlNjhkNGM2LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.BqZybmlAbEoLjF5REal5KMZmyKAMmp68Om-VO_1En9O7sahnNGmgdlc5BDCe8a5InLkP1ZpWgb-klG4Oo9UdBA"
         },
         "body": "{\"method\":\"google\",\"ed25519_pubkey_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"handoff_mode\":\"paste\",\"operation\":\"machine_revoke_other\",\"target\":{\"account\":\"01K00000000000000000000090\",\"key_id\":\"01K00000000000000000000091\"},\"mutation_body\":{}}"
       },
@@ -2455,7 +2655,7 @@
         "body": "{\"flow_id\":\"01MCC5RM00YD182X0F0VGE5JN7\",\"completion_code\":\"WEanHVngyVT4YUHoD7ybAE3cxLJ0_TSLnXmPKc1YQMQ\"}"
       },
       "reply": {
-        "status": 401,
+        "status": 200,
         "headers": {
           "content-type": "application/json",
           "cache-control": "no-store",
@@ -2463,7 +2663,29 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
           "x-frame-options": "DENY"
         },
-        "body": "{\"error\":\"auth_failed\"}"
+        "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImM1YjJiYjBlNzA1MTFjMmMxYzAwNzZjNDc5N2RmNTBhN2ZlZjNiMTYwYWZkZGRhM2E3OWUxODE5NzlkYjFjNTUiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFlEMTgyWDBGMFZHRTVKTjciLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiY0JLOTE1SmZaajNtQWpwMjd1dkw3T0FZTVY4TkdlYmg5QnZGX2p2WW9mNCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.BVb5i0VneZiAJDRCf3_ksp9eLARNBWFIdzlReNNGcTA\",\"expires_at_ms\":1800000300000}"
+      }
+    },
+    {
+      "name": "r6:google:relay_credential_revoke_other:complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00YD182X0F0VGE5JN7\",\"completion_code\":\"WEanHVngyVT4YUHoD7ybAE3cxLJ0_TSLnXmPKc1YQMQ\",\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImM1YjJiYjBlNzA1MTFjMmMxYzAwNzZjNDc5N2RmNTBhN2ZlZjNiMTYwYWZkZGRhM2E3OWUxODE5NzlkYjFjNTUiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFlEMTgyWDBGMFZHRTVKTjciLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiY0JLOTE1SmZaajNtQWpwMjd1dkw3T0FZTVY4TkdlYmg5QnZGX2p2WW9mNCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.BVb5i0VneZiAJDRCf3_ksp9eLARNBWFIdzlReNNGcTA\",\"sig_hex\":\"bb4a42f2b0ec264290788908aecdda4ca2c915bfb0b70c28900b27ce652416cfaef8239a0aa895ac91bac0fbc383096dd76face7356120ab9743204e60c7f509\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImZlNzczOTE3LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.SHGO03RqrhHc68ys6eF9hpZ0IYyxJw0emd5GvicHozBhowugg94UJ9IFTs_r8Dyc97UHveV_v34iCkabhwhyAg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LXdlYmhvb2stcmVsYXk6c3RlcC11cDpyZWxheV9jcmVkZW50aWFsX3Jldm9rZV9vdGhlciIsImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsInB1cnBvc2UiOiJzdGVwX3VwIiwib3BlcmF0aW9uIjoicmVsYXlfY3JlZGVudGlhbF9yZXZva2Vfb3RoZXIiLCJ0YXJnZXQiOnsiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiY3JlZGVudGlhbF9pZCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkyIiwicGFyZW50X2tleV9pZCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkxIiwic291cmNlIjoiZ2l0aHViIn0sInJlcXVlc3RfaGFzaCI6IjQ0MTM2ZmEzNTViMzY3OGExMTQ2YWQxNmY3ZTg2NDllOTRmYjRmYzIxZmU3N2U4MzEwYzA2MGY2MWNhYWZmOGEiLCJhdXRoX3RpbWUiOjE4MDAwMDAwMDAsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMzAwLCJqdGkiOiIwMU1DQzVSTTAwRFcyWVBRWFRUUzBUQjNXNyJ9.uQdrcRsl3nz7io0-PCZ3i54YaRTGsGKwrdrKvkKJBXx9zcrL3UPTSZW3fjNpL4cNfWEWsrzCaGZ0ZQJfq5GeAg\"}"
       }
     },
     {
@@ -2510,7 +2732,7 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
           "x-frame-options": "DENY"
         },
-        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Revoke another computer&#39;s relay access? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Revoke another computer&#39;s relay access?</h1><p class=\"lede\">That relay credential will lose connection access and stop receiving events.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">6294-4766-82a9</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Account</dt><dd>Signed in with Google</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Relay credential ID</dt><dd>01K00000000000000000000092</dd><dt>Parent key ID</dt><dd>01K00000000000000000000091</dd><dt>Source</dt><dd>github</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00YD182X0F0VGE5JN7\"><input type=\"hidden\" name=\"csrf\" value=\"-6l5KairJHSW2-pBDUEprxpU1XOkLODv5BSDN5Ox3_A\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Revoke another computer&#39;s relay access? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Revoke another computer&#39;s relay access?</h1><p class=\"lede\">That relay credential will lose connection access and stop receiving events.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">6294-4766-82a9</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>Account</dt><dd>Google: r6@example.test</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Relay credential ID</dt><dd>01K00000000000000000000092</dd><dt>Parent key ID</dt><dd>01K00000000000000000000091</dd><dt>Source</dt><dd>github</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00YD182X0F0VGE5JN7\"><input type=\"hidden\" name=\"csrf\" value=\"-6l5KairJHSW2-pBDUEprxpU1XOkLODv5BSDN5Ox3_A\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
       }
     },
     {
@@ -2541,7 +2763,7 @@
         "path": "/v1/machine/step-up/start",
         "headers": {
           "Content-Type": "application/json",
-          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImQ5MGEwZTJkLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.d8XPDI5Pl6UCaungdv9EgAJltTXr3ddpfriWH14DcBuVz5mGCu-l481R0Nxxm_FTD9MT3s0RJ2cPeowaUgM0Ag"
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImFlNjhkNGM2LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.BqZybmlAbEoLjF5REal5KMZmyKAMmp68Om-VO_1En9O7sahnNGmgdlc5BDCe8a5InLkP1ZpWgb-klG4Oo9UdBA"
         },
         "body": "{\"method\":\"google\",\"ed25519_pubkey_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"handoff_mode\":\"paste\",\"operation\":\"relay_credential_revoke_other\",\"target\":{\"account\":\"01K00000000000000000000090\",\"source\":\"github\",\"credential_id\":\"01K00000000000000000000092\",\"parent_key_id\":\"01K00000000000000000000091\"},\"mutation_body\":{}}"
       },
@@ -2590,7 +2812,7 @@
         "body": "{\"flow_id\":\"01MCC5RM00089YYN6WZYEWV9CV\",\"completion_code\":\"d6rr8A1kyxCV6F2COkQ5mbyhyT3zmF_LdHh978uqwG0\"}"
       },
       "reply": {
-        "status": 401,
+        "status": 200,
         "headers": {
           "content-type": "application/json",
           "cache-control": "no-store",
@@ -2598,7 +2820,29 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
           "x-frame-options": "DENY"
         },
-        "body": "{\"error\":\"auth_failed\"}"
+        "body": "{\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjVkZGY3NTkxMTg0OTUwYTZlNDQwYjRlZWRjMWE5MWY1Zjk2YWNhMTExYjk4MGM2M2ZjNjMzYWU1YjhkZDU1NTMiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMDA4OVlZTjZXWllFV1Y5Q1YiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidWNZcTdHd2x0Q3F5MTJKTGVHVk5EenpFWEM0eVVZc2hPOVFWR3dESTJmayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.k5qsWohzEWK44zW3lYSMGjSqN0qSntJlMEt-90PN9Nc\",\"expires_at_ms\":1800000300000}"
+      }
+    },
+    {
+      "name": "r6:google:relay_installation_unbind:complete",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/complete",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": "{\"flow_id\":\"01MCC5RM00089YYN6WZYEWV9CV\",\"completion_code\":\"d6rr8A1kyxCV6F2COkQ5mbyhyT3zmF_LdHh978uqwG0\",\"challenge\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjVkZGY3NTkxMTg0OTUwYTZlNDQwYjRlZWRjMWE5MWY1Zjk2YWNhMTExYjk4MGM2M2ZjNjMzYWU1YjhkZDU1NTMiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMDA4OVlZTjZXWllFV1Y5Q1YiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidWNZcTdHd2x0Q3F5MTJKTGVHVk5EenpFWEM0eVVZc2hPOVFWR3dESTJmayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.k5qsWohzEWK44zW3lYSMGjSqN0qSntJlMEt-90PN9Nc\",\"sig_hex\":\"9897f8ab177d93e6e336e919cc0b35891bf03dd24a0822eb25edf7b4f1e9666f3822444b0367de9468ac8b4d147fb2604eeec3ae1d66856dd5aaff3d11cd5709\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+          "referrer-policy": "same-origin",
+          "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+          "x-frame-options": "DENY"
+        },
+        "body": "{\"jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImVjYjM5YTA3LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.GeVVILoCa7Q-vmn7-0erYINaNrwJi56DueHXBy--G1we4bmwBkEs68YAzNX6JZQfThr70TBYBYAOkC-UN3qMDw\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LXdlYmhvb2stcmVsYXk6c3RlcC11cDpyZWxheV9pbnN0YWxsYXRpb25fdW5iaW5kIiwiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwicHVycG9zZSI6InN0ZXBfdXAiLCJvcGVyYXRpb24iOiJyZWxheV9pbnN0YWxsYXRpb25fdW5iaW5kIiwidGFyZ2V0Ijp7ImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsImJpbmRpbmdfZ2VuIjozLCJpbnN0YWxsYXRpb25faWQiOjQyLCJzb3VyY2UiOiJnaXRodWIifSwicmVxdWVzdF9oYXNoIjoiNDQxMzZmYTM1NWIzNjc4YTExNDZhZDE2ZjdlODY0OWU5NGZiNGZjMjFmZTc3ZTgzMTBjMDYwZjYxY2FhZmY4YSIsImF1dGhfdGltZSI6MTgwMDAwMDAwMCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBGUjRTS0JRMUVXS1FDUUVSIn0.Vo8auFBc34EiwqfxXJNYBFVO4jKabUyIOCpDN58LH_md4KdrmqTXqs2HDZbecyGQ2H4ecEyCd-oDrhyO8bIvCw\"}"
       }
     },
     {
@@ -2645,7 +2889,7 @@
           "content-security-policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'sha256-SiND9KOFRUIO0g9lpqF4dnDlhYJ2zkhHZzZlA8WEyBg='",
           "x-frame-options": "DENY"
         },
-        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Disconnect a GitHub installation from the relay? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Disconnect a GitHub installation from the relay?</h1><p class=\"lede\">Incoming events for it will be dropped, not paused. The seven-day buffer cannot restore them.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">7921-8ea3-2470</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>GitHub installation</dt><dd>42</dd><dt>Account</dt><dd>Signed in with Google</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Binding generation</dt><dd>3</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00089YYN6WZYEWV9CV\"><input type=\"hidden\" name=\"csrf\" value=\"RUDgLfeQRWjB9Ox73M6LR_Lb_u7x5SjGa0BdIN9S2d8\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
+        "body": "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Disconnect a GitHub installation from the relay? · CortexKit</title><style>:root{color-scheme:light dark;--page:#f4f5f7;--card:#fff;--line:#dfe2e6;--rule:#eceef1;--text:#1d2125;--brand:#2b3036;--lede:#4b535c;--muted:#626a73;--surface:#f6f7f9;--field:#fff;--field-line:#c9ced4;--hover:#f4f5f7;--accent:#1f5fd6;--accent-hover:#1a52ba;--focus:#2f6fdb;--warn-text:#5c4813;--warn-bg:#fdf8ec;--warn-line:#f0d9a7;--shadow:rgba(16,24,40,.05)}\n@media (prefers-color-scheme:dark){:root{--page:#0f1115;--card:#171a20;--line:#2a2f37;--rule:#242830;--text:#e6e8eb;--brand:#d5d9de;--lede:#b4bac2;--muted:#959ca6;--surface:#1e2229;--field:#12151a;--field-line:#3a404a;--hover:#22262d;--accent:#336fd6;--accent-hover:#3f7be0;--focus:#6b9cf0;--warn-text:#f0d58c;--warn-bg:#2a2414;--warn-line:#5a4a1f;--shadow:rgba(0,0,0,.3)}}\n*{box-sizing:border-box}\nhtml{background:var(--page)}\nbody{margin:0;padding:56px 16px 48px;color:var(--text);font:16px/1.55 -apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;-webkit-font-smoothing:antialiased}\n.wordmark{max-width:32rem;margin:0 auto 16px;font-weight:650;font-size:15px;letter-spacing:-.01em;color:var(--brand)}\nmain{max-width:32rem;margin:0 auto;padding:36px 32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px var(--shadow),0 4px 12px var(--shadow)}\nh1{margin:0 0 12px;font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.01em}\np{margin:0 0 16px}\n.lede{color:var(--lede)}\n.muted{color:var(--muted);font-size:14px}\n.phrase{margin:24px 0 8px;padding:18px 12px;text-align:center;font:600 26px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;letter-spacing:.08em;background:var(--surface);border:1px solid var(--line);border-radius:8px}\n.phrase+p{text-align:center}\ndl{display:grid;grid-template-columns:max-content 1fr;gap:10px 20px;margin:24px 0;font-size:14px}\ndt{color:var(--muted)}\ndd{margin:0;overflow-wrap:anywhere}\ndetails{margin:20px 0}\nsummary{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;color:var(--muted);font-size:14px;cursor:pointer;list-style:none;text-decoration:underline;text-underline-offset:3px}\nsummary::-webkit-details-marker{display:none}\nsummary::before{content:\"\";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg)}\ndetails[open]>summary::before{transform:rotate(45deg)}\nsummary:hover{color:var(--text)}\ndetails dl{grid-template-columns:max-content minmax(0,1fr);margin:16px 0 0}\ndetails dd{min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace}\n.warn{padding:12px 14px;font-size:14px;color:var(--warn-text);background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:8px}\nlabel{display:block;margin:20px 0 6px;font-size:14px;font-weight:600}\ninput[type=text],input[type=email]{width:100%;padding:10px 12px;font:inherit;color:inherit;background:var(--field);border:1px solid var(--field-line);border-radius:8px}\ninput:focus,button:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\n.check{display:flex;gap:10px;align-items:flex-start;font-weight:400}\n.check input{margin-top:4px}\n.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}\nbutton{padding:10px 20px;font:inherit;font-weight:600;color:var(--text);background:var(--card);border:1px solid var(--field-line);border-radius:8px;cursor:pointer}\nbutton:hover{background:var(--hover)}\nbutton.primary{color:#fff;background:var(--accent);border-color:var(--accent)}\nbutton.primary:hover{background:var(--accent-hover)}\ncode{display:block;margin:20px 0;padding:16px;font:600 17px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;user-select:all}\nkbd{padding:1px 6px;font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,\"Liberation Mono\",monospace;background:var(--surface);border:1px solid var(--line);border-radius:4px}\nform+form{margin-top:24px;padding-top:4px;border-top:1px solid var(--rule)}\n</style></head><body><div class=\"wordmark\">CortexKit</div><main><h1>Disconnect a GitHub installation from the relay?</h1><p class=\"lede\">Incoming events for it will be dropped, not paused. The seven-day buffer cannot restore them.</p><p class=\"lede\">This approves this one action only. No computer is added to your account.</p><div class=\"phrase\">7921-8ea3-2470</div><p class=\"muted\">Continue only if this matches the phrase in your terminal.</p><dl><dt>GitHub installation</dt><dd>42</dd><dt>Account</dt><dd>Google: r6@example.test</dd><dt>Started</dt><dd>08:00 UTC</dd><dt>Approve by</dt><dd>08:05 UTC (expires in 5 minutes)</dd><dt>Then</dt><dd>You'll paste a code into your terminal.</dd></dl><details><summary>Details</summary><dl><dt>Account ID</dt><dd>01K00000000000000000000090</dd><dt>Key fingerprint</dt><dd>21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9</dd><dt>Binding generation</dt><dd>3</dd></dl></details><form method=\"post\" action=\"/v1/machine/enroll/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"01MCC5RM00089YYN6WZYEWV9CV\"><input type=\"hidden\" name=\"csrf\" value=\"RUDgLfeQRWjB9Ox73M6LR_Lb_u7x5SjGa0BdIN9S2d8\"><label for=\"paste_user_code\">Code shown in your terminal</label><input type=\"text\" id=\"paste_user_code\" name=\"paste_user_code\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" placeholder=\"XXXX-XXXX\"><div class=\"actions\"><button class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button><button name=\"action\" value=\"cancel\" formnovalidate>Cancel</button></div></form></main></body></html>"
       }
     },
     {
@@ -2676,7 +2920,7 @@
         "path": "/v1/machine/step-up/start",
         "headers": {
           "Content-Type": "application/json",
-          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImQ5MGEwZTJkLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.d8XPDI5Pl6UCaungdv9EgAJltTXr3ddpfriWH14DcBuVz5mGCu-l481R0Nxxm_FTD9MT3s0RJ2cPeowaUgM0Ag"
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImFlNjhkNGM2LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.BqZybmlAbEoLjF5REal5KMZmyKAMmp68Om-VO_1En9O7sahnNGmgdlc5BDCe8a5InLkP1ZpWgb-klG4Oo9UdBA"
         },
         "body": "{\"method\":\"google\",\"ed25519_pubkey_hex\":\"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\",\"handoff_mode\":\"paste\",\"operation\":\"relay_installation_unbind\",\"target\":{\"account\":\"01K00000000000000000000090\",\"source\":\"github\",\"installation_id\":42,\"binding_gen\":3},\"mutation_body\":{}}"
       },
@@ -4309,6 +4553,30 @@
       "sig_hex": "e4d4ff2b53fd417e2ac24b94c80e3b2ddbff05cff3592983cc4ecac034aff46edf000687e8e060a592ac6a321551fb6bd62f94d538d8e314151e118aa247f30f"
     },
     {
+      "name": "r6:google:machine_enroll:complete",
+      "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00MH4A63MXZM0DJEDM|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|1fa6e799b00bc80d2a8759ca75c07073b837833b95fc412a5e89a37e0c799bd6|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjFmYTZlNzk5YjAwYmM4MGQyYTg3NTljYTc1YzA3MDczYjgzNzgzM2I5NWZjNDEyYTVlODlhMzdlMGM3OTliZDYiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidUFjeUZnRTUxbGlaTVNaV1hjdEJRY2ZPakFydHVsbTBsOWNtRVlpc0tFayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.Wv0I15EGdMrCKfYP7rsckcs8xK-dqq86_rzIAKYJSZc",
+      "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d30304d48344136334d585a4d30444a45444d7c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c316661366537393962303062633830643261383735396361373563303730373362383337383333623935666334313261356538396133376530633739396264367c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496a466d59545a6c4e7a6b35596a4177596d4d344d475179595467334e546c6a59546331597a41334d44637a596a677a4e7a677a4d3249354e575a6a4e4445795954566c4f446c684d7a646c4d474d334f546c695a4459694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d4531494e4545324d303159576b307752457046524530694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f696455466a65555a6e5254557862476c6154564e615631686a64454a5259325a50616b467964485673625442734f574e7452566c706330744661794973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a6f69636a5a415a586868625842735a5335305a584e30496977695a326c3061485669583278765a326c75496a7075645778734c434a745a58526f623251694f694a6e6232396e6247556966537769646949364d58302e5776304931354547644d72434b665950377273636b637338784b2d64717138365f727a49414b594a535a63",
+      "sig_hex": "510f6c1c230f7f41660bbcc12ad6d7740588cf2749a417ef055186296a1283c990fd7ce2428a0f8f3d8f4e16efe48e301ee01dcfa22fbf4cb5386b52ebc1830f"
+    },
+    {
+      "name": "r6:google:machine_revoke_other:complete",
+      "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00S5QXR16EQKGY83Q6|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|b36a1fffe5041b293d633057d3ec92e7e1e640223e59b0b98273a17a97ca107b|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImIzNmExZmZmZTUwNDFiMjkzZDYzMzA1N2QzZWM5MmU3ZTFlNjQwMjIzZTU5YjBiOTgyNzNhMTdhOTdjYTEwN2IiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFM1UVhSMTZFUUtHWTgzUTYiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiU0N5YmVqNzFnOE16RjdsV3dKcVp3V1JWQmt2YlJrWUx2RmU4NEREcWJ5MCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.zJn0EDHt1U02cykYQk9deEJjKAlavqXx9Qa4I8RkPrQ",
+      "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d30305335515852313645514b4759383351367c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c623336613166666665353034316232393364363333303537643365633932653765316536343032323365353962306239383237336131376139376361313037627c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496d497a4e6d45785a6d5a6d5a5455774e4446694d6a6b7a5a44597a4d7a41314e32517a5a574d354d6d55335a54466c4e6a51774d6a497a5a545535596a42694f5467794e7a4e684d5464684f54646a595445774e3249694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d464d31555668534d545a46555574485754677a555459694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f6955304e35596d56714e7a466e4f453136526a64735633644b6356703356314a57516d7432596c4a7257557832526d55344e45524563574a354d434973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a6f69636a5a415a586868625842735a5335305a584e30496977695a326c3061485669583278765a326c75496a7075645778734c434a745a58526f623251694f694a6e6232396e6247556966537769646949364d58302e7a4a6e30454448743155303263796b59516b396465454a6a4b416c6176715878395161344938526b507251",
+      "sig_hex": "09b5463926a7f33cfae15d72078f464f4f95b5ea65060a1d00609284d5cb28d41b9a94b304a0d5a56c9410f33d57a4a58d3ff4f298b5c0f74417e3366c17ee0c"
+    },
+    {
+      "name": "r6:google:relay_credential_revoke_other:complete",
+      "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00YD182X0F0VGE5JN7|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|c5b2bb0e70511c2c1c0076c4797df50a7fef3b160afddda3a79e181979db1c55|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImM1YjJiYjBlNzA1MTFjMmMxYzAwNzZjNDc5N2RmNTBhN2ZlZjNiMTYwYWZkZGRhM2E3OWUxODE5NzlkYjFjNTUiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFlEMTgyWDBGMFZHRTVKTjciLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiY0JLOTE1SmZaajNtQWpwMjd1dkw3T0FZTVY4TkdlYmg5QnZGX2p2WW9mNCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.BVb5i0VneZiAJDRCf3_ksp9eLARNBWFIdzlReNNGcTA",
+      "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d3030594431383258304630564745354a4e377c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c633562326262306537303531316332633163303037366334373937646635306137666566336231363061666464646133613739653138313937396462316335357c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496d4d31596a4a69596a426c4e7a41314d54466a4d6d4d78597a41774e7a5a6a4e4463354e32526d4e5442684e325a6c5a6a4e694d54597759575a6b5a4752684d3245334f5755784f4445354e7a6c6b596a466a4e5455694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d466c454d546779574442474d465a485254564b546a63694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f6959304a4c4f544531536d5a61616a4e74515770774d6a6431646b77335430465a54565934546b646c596d6735516e5a47583270325757396d4e434973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a6f69636a5a415a586868625842735a5335305a584e30496977695a326c3061485669583278765a326c75496a7075645778734c434a745a58526f623251694f694a6e6232396e6247556966537769646949364d58302e425662356930566e655a69414a44524366335f6b737039654c41524e42574649647a6c52654e4e47635441",
+      "sig_hex": "bb4a42f2b0ec264290788908aecdda4ca2c915bfb0b70c28900b27ce652416cfaef8239a0aa895ac91bac0fbc383096dd76face7356120ab9743204e60c7f509"
+    },
+    {
+      "name": "r6:google:relay_installation_unbind:complete",
+      "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00089YYN6WZYEWV9CV|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|5ddf7591184950a6e440b4eedc1a91f5f96aca111b980c63fc633ae5b8dd5553|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjVkZGY3NTkxMTg0OTUwYTZlNDQwYjRlZWRjMWE5MWY1Zjk2YWNhMTExYjk4MGM2M2ZjNjMzYWU1YjhkZDU1NTMiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMDA4OVlZTjZXWllFV1Y5Q1YiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidWNZcTdHd2x0Q3F5MTJKTGVHVk5EenpFWEM0eVVZc2hPOVFWR3dESTJmayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.k5qsWohzEWK44zW3lYSMGjSqN0qSntJlMEt-90PN9Nc",
+      "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d303030383959594e36575a594557563943567c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c356464663735393131383439353061366534343062346565646331613931663566393661636131313162393830633633666336333361653562386464353535337c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496a566b5a4759334e546b784d5467304f54557759545a6c4e445177596a526c5a57526a4d5745354d5759315a6a6b3259574e684d544578596a6b344d474d324d325a6a4e6a4d7a59575531596a686b5a4455314e544d694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d4441344f566c5a546a5a58576c6c4656315935513159694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f6964574e5a6354644864327830513346354d544a4b54475648566b3545656e704657454d306556565a633268504f5646575233644553544a6d61794973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a6f69636a5a415a586868625842735a5335305a584e30496977695a326c3061485669583278765a326c75496a7075645778734c434a745a58526f623251694f694a6e6232396e6247556966537769646949364d58302e6b357173576f687a45574b34347a57336c59534d476a53714e3071536e744a6c4d45742d3930504e394e63",
+      "sig_hex": "9897f8ab177d93e6e336e919cc0b35891bf03dd24a0822eb25edf7b4f1e9666f3822444b0367de9468ac8b4d147fb2604eeec3ae1d66856dd5aaff3d11cd5709"
+    },
+    {
       "name": "r6:apple:machine_enroll:relay-email:complete",
       "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00T59Z2ECSR34K1733|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|82beaaf12116f5faaf10158fcb46724dc3f7a0478cfa5f1d8145add29b2615e4|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjgyYmVhYWYxMjExNmY1ZmFhZjEwMTU4ZmNiNDY3MjRkYzNmN2EwNDc4Y2ZhNWYxZDgxNDVhZGQyOWIyNjE1ZTQiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFQ1OVoyRUNTUjM0SzE3MzMiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiS1V0WXlUT0d0VW15X1pVYVFkNG5lb042czQyTzlMNWtlWk9XQXNlUEpOcyIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAcHJpdmF0ZXJlbGF5LmFwcGxlaWQuY29tIiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJhcHBsZSJ9LCJ2IjoxfQ.UJz8S4p7HbHq_mvv3eZ6shlMqXvYqZMMF0RpwuWpXCE",
       "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d30305435395a324543535233344b313733337c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c383262656161663132313136663566616166313031353866636234363732346463336637613034373863666135663164383134356164643239623236313565347c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496a6779596d5668595759784d6a45784e6d59315a6d46685a6a45774d5455345a6d4e694e4459334d6a526b597a4e6d4e3245774e44633459325a684e5759785a4467784e4456685a4751794f5749794e6a45315a5451694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d4651314f566f7952554e54556a4d30537a45334d7a4d694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f695331563057586c555430643056573135583170565956466b4e47356c62303432637a5179547a6c4d4e57746c576b395851584e6c5545704f63794973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a6f69636a5a4163484a70646d46305a584a6c624746354c6d46776347786c6157517559323974496977695a326c3061485669583278765a326c75496a7075645778734c434a745a58526f623251694f694a68634842735a534a394c434a32496a6f7866512e554a7a3853347037486248715f6d767633655a3673686c4d71587659715a4d4d4630527077755770584345",
@@ -4319,6 +4587,12 @@
       "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00M1ER3TPZHC9CX53R|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|b5ebb3bb62a93e4995fe6b0f27a146d9e98fd4d8a02a884742e68d39607cbd78|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImI1ZWJiM2JiNjJhOTNlNDk5NWZlNmIwZjI3YTE0NmQ5ZTk4ZmQ0ZDhhMDJhODg0NzQyZTY4ZDM5NjA3Y2JkNzgiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wME0xRVIzVFBaSEM5Q1g1M1IiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoicS11dHZsMGhPQ2NLVVpYWVFXZUJkSXF3NWNaaTFoT2FVNFplbVB1TF9JbyIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjpudWxsLCJnaXRodWJfbG9naW4iOm51bGwsIm1ldGhvZCI6ImFwcGxlIn0sInYiOjF9.akDbT4LBXnA3x-xH5nqagzjgP5lrmL_AJSrKPIiwH4U",
       "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d30304d3145523354505a48433943583533527c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c623565626233626236326139336534393935666536623066323761313436643965393866643464386130326138383437343265363864333936303763626437387c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496d49315a574a694d324a694e6a4a684f544e6c4e446b354e575a6c4e6d49775a6a4933595445304e6d51355a546b345a6d51305a4468684d444a684f4467304e7a51795a5459345a444d354e6a413359324a6b4e7a67694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d4530785256497a5646426153454d35513167314d3149694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f696353313164485a734d47685051324e4c56567059575646585a554a6b535846334e574e616154466f543246564e46706c625642315446394a62794973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a7075645778734c434a6e6158526f64574a666247396e615734694f6d353162477773496d316c644768765a434936496d46776347786c496e3073496e59694f6a46392e616b446254344c42586e4133782d7848356e7161677a6a6750356c726d4c5f414a53724b50496977483455",
       "sig_hex": "92578cfcb4cb4e4b55851d183f5d0ddb196288ec4d8f65821f5665dc028549a4aa1d38565090a6c9d6e11e9c7f1bb109c9a7f261101ff149f68815e13896fd0a"
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:complete",
+      "transcript": "cortexkit-machine-complete|v1|account.cortexkit.io|01K00000000000000000000090|01MCC5RM00JBQXTMXGAJPFFGGB|21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9|b98e3d3b7f47a060b81aeada3a2a22fd0deb7cf4e4d6f6baa93fb77e9e6fd6b1|eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImI5OGUzZDNiN2Y0N2EwNjBiODFhZWFkYTNhMmEyMmZkMGRlYjdjZjRlNGQ2ZjZiYWE5M2ZiNzdlOWU2ZmQ2YjEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidk5GVTlhRWgyR1c1LXZjSmY4NnZmYzhwbTFXbm9FeU54bFM2ZzZEQjUwQSIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjpudWxsLCJnaXRodWJfbG9naW4iOm51bGwsIm1ldGhvZCI6Imdvb2dsZSJ9LCJ2IjoxfQ.vQomTH06skRYbFKaatczSu8P5eTVPfJSbk12JB1UECU",
+      "transcript_utf8_hex": "636f727465786b69742d6d616368696e652d636f6d706c6574657c76317c6163636f756e742e636f727465786b69742e696f7c30314b30303030303030303030303030303030303030303039307c30314d434335524d30304a425158544d5847414a5046464747427c323166653331646661313534613236313632366266383534303436666432323731623762656434623661626534356161353838373765663437663937323162397c623938653364336237663437613036306238316165616461336132613232666430646562376366346534643666366261613933666237376539653666643662317c65794a6859324e7664573530496a6f694d44464c4d4441774d4441774d4441774d4441774d4441774d4441774d4441774f5441694c434a6a62323177624756306157397558324e765a4756666147467a61434936496d49354f47557a5a444e694e3259304e3245774e6a42694f4446685a57466b59544e684d6d45794d6d5a6b4d47526c596a646a5a6a526c4e4751325a6a5a69595745354d325a694e7a646c4f5755325a6d5132596a45694c434a6c65484270636d567a583246305832317a496a6f784f4441774d4441774d7a41774d4441774c434a6d6247393358326c6b496a6f694d44464e51304d31556b30774d457043555668555456684851557051526b5a48523049694c434a7063334e315a5752665958526662584d694f6a45344d4441774d4441774d4441774d444173496d746c6556396d6157356e5a584a77636d6c7564434936496a49785a6d557a4d57526d595445314e4745794e6a45324d6a5a695a6a67314e4441304e6d5a6b4d6a49334d574933596d566b4e47493259574a6c4e445668595455344f4463335a5759304e3259354e7a4978596a6b694c434a72615751694f694a325a574e30623349744d534973496d3576626d4e6c496a6f69646b354756546c6852576779523163314c585a6a536d59344e6e5a6d597a687762544658626d39466555353462464d325a7a5a45516a557751534973496e4231636e4276633255694f694a7459574e6f6157356c58324e76625842735a58526c4969776963326c6e626d566b58326c755832467a496a7037496d567459576c73496a7075645778734c434a6e6158526f64574a666247396e615734694f6d353162477773496d316c644768765a434936496d6476623264735a534a394c434a32496a6f7866512e76516f6d54483036736b525962464b616174637a537538503565545650664a53626b31324a423155454355",
+      "sig_hex": "045b9f54509c78d96adf375c91fdf84015f2484242749eb1364aad16c523eb5bac60f0249c8a47598d509b5a93a56dd38e75d9edcbab54fdf24c8890ac92db07"
     }
   ],
   "artifacts": [
@@ -4626,6 +4900,107 @@
       }
     },
     {
+      "name": "r6:google:machine_enroll:attestation",
+      "compact": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJrZXlfZmluZ2VycHJpbnQiOiIyMWZlMzFkZmExNTRhMjYxNjI2YmY4NTQwNDZmZDIyNzFiN2JlZDRiNmFiZTQ1YWE1ODg3N2VmNDdmOTcyMWI5IiwibGFiZWxfaGFzaCI6IjA5NmQ3MmU4MGIxOGI1NDQwMWZmN2U2OGNlZDZiZTNiNDBmM2I1NjQ3ZjE1NzkwOWQxMTAxNmE0NWRhNDBmZmEiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBaS0dFVFpOS1Y5UTNQWEM1In0.i6YTf-QXehC_AF0ThGUIpOaVBfw0zXp5iNxEFzWIxY2hGBPu_QSJN9ZMSeDoFo_Q3zZKi5aoF0cfcxjcnPmYDw",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "ck-machine-enroll+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit-account:machine-enroll",
+        "account": "01K00000000000000000000090",
+        "purpose": "machine_enroll",
+        "flow": "01MCC5RM00MH4A63MXZM0DJEDM",
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "label_hash": "096d72e80b18b54401ff7e68ced6be3b40f3b5647f157909d11016a45da40ffa",
+        "replaces": null,
+        "iat": 1800000000,
+        "exp": 1800000300,
+        "jti": "01MCC5RM00ZKGETZNKV9Q3PXC5"
+      }
+    },
+    {
+      "name": "r6:google:machine_revoke_other:attestation",
+      "compact": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6c3RlcC11cDptYWNoaW5lX3Jldm9rZV9vdGhlciIsImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsInB1cnBvc2UiOiJzdGVwX3VwIiwib3BlcmF0aW9uIjoibWFjaGluZV9yZXZva2Vfb3RoZXIiLCJ0YXJnZXQiOnsiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwia2V5X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTEifSwicmVxdWVzdF9oYXNoIjoiNDQxMzZmYTM1NWIzNjc4YTExNDZhZDE2ZjdlODY0OWU5NGZiNGZjMjFmZTc3ZTgzMTBjMDYwZjYxY2FhZmY4YSIsImF1dGhfdGltZSI6MTgwMDAwMDAwMCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBFU01KQ0dWWEFCUjJSVFQzIn0.ISw1QGDqHh3h_5umh2V9dkAhna7kkmjvltS8yOn5kqFkR4wBp2Cl1chbuv5QGQxhEYpWNlGIZehbru_5zDfBDQ",
+      "header": {
+        "alg": "EdDSA",
+        "kid": "test-key-1",
+        "typ": "ck-step-up+jwt"
+      },
+      "claims": {
+        "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit-account:step-up:machine_revoke_other",
+        "account": "01K00000000000000000000090",
+        "purpose": "step_up",
+        "operation": "machine_revoke_other",
+        "target": {
+          "account": "01K00000000000000000000090",
+          "key_id": "01K00000000000000000000091"
+        },
+        "request_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "auth_time": 1800000000,
+        "iat": 1800000000,
+        "exp": 1800000300,
+        "jti": "01MCC5RM00ESMJCGVXABR2RTT3"
+      }
+    },
+    {
+      "name": "r6:google:relay_credential_revoke_other:attestation",
+      "compact": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LXdlYmhvb2stcmVsYXk6c3RlcC11cDpyZWxheV9jcmVkZW50aWFsX3Jldm9rZV9vdGhlciIsImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsInB1cnBvc2UiOiJzdGVwX3VwIiwib3BlcmF0aW9uIjoicmVsYXlfY3JlZGVudGlhbF9yZXZva2Vfb3RoZXIiLCJ0YXJnZXQiOnsiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwiY3JlZGVudGlhbF9pZCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkyIiwicGFyZW50X2tleV9pZCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkxIiwic291cmNlIjoiZ2l0aHViIn0sInJlcXVlc3RfaGFzaCI6IjQ0MTM2ZmEzNTViMzY3OGExMTQ2YWQxNmY3ZTg2NDllOTRmYjRmYzIxZmU3N2U4MzEwYzA2MGY2MWNhYWZmOGEiLCJhdXRoX3RpbWUiOjE4MDAwMDAwMDAsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMzAwLCJqdGkiOiIwMU1DQzVSTTAwRFcyWVBRWFRUUzBUQjNXNyJ9.uQdrcRsl3nz7io0-PCZ3i54YaRTGsGKwrdrKvkKJBXx9zcrL3UPTSZW3fjNpL4cNfWEWsrzCaGZ0ZQJfq5GeAg",
+      "header": {
+        "alg": "EdDSA",
+        "kid": "test-key-1",
+        "typ": "ck-step-up+jwt"
+      },
+      "claims": {
+        "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit-webhook-relay:step-up:relay_credential_revoke_other",
+        "account": "01K00000000000000000000090",
+        "purpose": "step_up",
+        "operation": "relay_credential_revoke_other",
+        "target": {
+          "account": "01K00000000000000000000090",
+          "credential_id": "01K00000000000000000000092",
+          "parent_key_id": "01K00000000000000000000091",
+          "source": "github"
+        },
+        "request_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "auth_time": 1800000000,
+        "iat": 1800000000,
+        "exp": 1800000300,
+        "jti": "01MCC5RM00DW2YPQXTTS0TB3W7"
+      }
+    },
+    {
+      "name": "r6:google:relay_installation_unbind:attestation",
+      "compact": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1zdGVwLXVwK2p3dCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LXdlYmhvb2stcmVsYXk6c3RlcC11cDpyZWxheV9pbnN0YWxsYXRpb25fdW5iaW5kIiwiYWNjb3VudCI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDkwIiwicHVycG9zZSI6InN0ZXBfdXAiLCJvcGVyYXRpb24iOiJyZWxheV9pbnN0YWxsYXRpb25fdW5iaW5kIiwidGFyZ2V0Ijp7ImFjY291bnQiOiIwMUswMDAwMDAwMDAwMDAwMDAwMDAwMDA5MCIsImJpbmRpbmdfZ2VuIjozLCJpbnN0YWxsYXRpb25faWQiOjQyLCJzb3VyY2UiOiJnaXRodWIifSwicmVxdWVzdF9oYXNoIjoiNDQxMzZmYTM1NWIzNjc4YTExNDZhZDE2ZjdlODY0OWU5NGZiNGZjMjFmZTc3ZTgzMTBjMDYwZjYxY2FhZmY4YSIsImF1dGhfdGltZSI6MTgwMDAwMDAwMCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBGUjRTS0JRMUVXS1FDUUVSIn0.Vo8auFBc34EiwqfxXJNYBFVO4jKabUyIOCpDN58LH_md4KdrmqTXqs2HDZbecyGQ2H4ecEyCd-oDrhyO8bIvCw",
+      "header": {
+        "alg": "EdDSA",
+        "kid": "test-key-1",
+        "typ": "ck-step-up+jwt"
+      },
+      "claims": {
+        "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit-webhook-relay:step-up:relay_installation_unbind",
+        "account": "01K00000000000000000000090",
+        "purpose": "step_up",
+        "operation": "relay_installation_unbind",
+        "target": {
+          "account": "01K00000000000000000000090",
+          "binding_gen": 3,
+          "installation_id": 42,
+          "source": "github"
+        },
+        "request_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "auth_time": 1800000000,
+        "iat": 1800000000,
+        "exp": 1800000300,
+        "jti": "01MCC5RM00FR4SKBQ1EWKQCQER"
+      }
+    },
+    {
       "name": "r6:apple:machine_enroll:relay-email:attestation",
       "compact": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFNQ0M1Uk0wMFQ1OVoyRUNTUjM0SzE3MzMiLCJrZXlfZmluZ2VycHJpbnQiOiIyMWZlMzFkZmExNTRhMjYxNjI2YmY4NTQwNDZmZDIyNzFiN2JlZDRiNmFiZTQ1YWE1ODg3N2VmNDdmOTcyMWI5IiwibGFiZWxfaGFzaCI6IjA5NmQ3MmU4MGIxOGI1NDQwMWZmN2U2OGNlZDZiZTNiNDBmM2I1NjQ3ZjE1NzkwOWQxMTAxNmE0NWRhNDBmZmEiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBIM1lEUUtSWUJaQ1NCODlWIn0.EWYzL6bVBe_XA7-ItbWaKshk9K_8HRwsG_Z6hkeD2IltQ5x1kZA3SU08mf3guMH2QKcfcSHW5HLFo1q3ZKnLAQ",
       "header": {
@@ -4667,6 +5042,28 @@
         "iat": 1800000000,
         "exp": 1800000300,
         "jti": "01MCC5RM00TYTJ3ZH94TCJPDB1"
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:attestation",
+      "compact": "eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJrZXlfZmluZ2VycHJpbnQiOiIyMWZlMzFkZmExNTRhMjYxNjI2YmY4NTQwNDZmZDIyNzFiN2JlZDRiNmFiZTQ1YWE1ODg3N2VmNDdmOTcyMWI5IiwibGFiZWxfaGFzaCI6IjA5NmQ3MmU4MGIxOGI1NDQwMWZmN2U2OGNlZDZiZTNiNDBmM2I1NjQ3ZjE1NzkwOWQxMTAxNmE0NWRhNDBmZmEiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAzMDAsImp0aSI6IjAxTUNDNVJNMDBEMThRTldXUFpLNFQ4NFJHIn0.KSHxcI7rR0_nq3ST5X_B9nbX8XD8r-MjC8uGzaN0CQOq9o09y3t12DL4ZzFZJe0vtGaOLhrUkGbuCN-TvBIECg",
+      "header": {
+        "alg": "EdDSA",
+        "typ": "ck-machine-enroll+jwt",
+        "kid": "test-key-1"
+      },
+      "claims": {
+        "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit-account:machine-enroll",
+        "account": "01K00000000000000000000090",
+        "purpose": "machine_enroll",
+        "flow": "01MCC5RM00JBQXTMXGAJPFFGGB",
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "label_hash": "096d72e80b18b54401ff7e68ced6be3b40f3b5647f157909d11016a45da40ffa",
+        "replaces": null,
+        "iat": 1800000000,
+        "exp": 1800000300,
+        "jti": "01MCC5RM00D18QNWWPZK4T84RG"
       }
     }
   ],
@@ -4924,6 +5321,90 @@
       }
     },
     {
+      "name": "r6:google:machine_enroll:challenge",
+      "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjFmYTZlNzk5YjAwYmM4MGQyYTg3NTljYTc1YzA3MDczYjgzNzgzM2I5NWZjNDEyYTVlODlhMzdlMGM3OTliZDYiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wME1INEE2M01YWk0wREpFRE0iLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidUFjeUZnRTUxbGlaTVNaV1hjdEJRY2ZPakFydHVsbTBsOWNtRVlpc0tFayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.Wv0I15EGdMrCKfYP7rsckcs8xK-dqq86_rzIAKYJSZc",
+      "payload": {
+        "account": "01K00000000000000000000090",
+        "completion_code_hash": "1fa6e799b00bc80d2a8759ca75c07073b837833b95fc412a5e89a37e0c799bd6",
+        "expires_at_ms": 1800000300000,
+        "flow_id": "01MCC5RM00MH4A63MXZM0DJEDM",
+        "issued_at_ms": 1800000000000,
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "kid": "vector-1",
+        "nonce": "uAcyFgE51liZMSZWXctBQcfOjArtulm0l9cmEYisKEk",
+        "purpose": "machine_complete",
+        "signed_in_as": {
+          "email": "r6@example.test",
+          "github_login": null,
+          "method": "google"
+        },
+        "v": 1
+      }
+    },
+    {
+      "name": "r6:google:machine_revoke_other:challenge",
+      "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImIzNmExZmZmZTUwNDFiMjkzZDYzMzA1N2QzZWM5MmU3ZTFlNjQwMjIzZTU5YjBiOTgyNzNhMTdhOTdjYTEwN2IiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFM1UVhSMTZFUUtHWTgzUTYiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiU0N5YmVqNzFnOE16RjdsV3dKcVp3V1JWQmt2YlJrWUx2RmU4NEREcWJ5MCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.zJn0EDHt1U02cykYQk9deEJjKAlavqXx9Qa4I8RkPrQ",
+      "payload": {
+        "account": "01K00000000000000000000090",
+        "completion_code_hash": "b36a1fffe5041b293d633057d3ec92e7e1e640223e59b0b98273a17a97ca107b",
+        "expires_at_ms": 1800000300000,
+        "flow_id": "01MCC5RM00S5QXR16EQKGY83Q6",
+        "issued_at_ms": 1800000000000,
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "kid": "vector-1",
+        "nonce": "SCybej71g8MzF7lWwJqZwWRVBkvbRkYLvFe84DDqby0",
+        "purpose": "machine_complete",
+        "signed_in_as": {
+          "email": "r6@example.test",
+          "github_login": null,
+          "method": "google"
+        },
+        "v": 1
+      }
+    },
+    {
+      "name": "r6:google:relay_credential_revoke_other:challenge",
+      "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImM1YjJiYjBlNzA1MTFjMmMxYzAwNzZjNDc5N2RmNTBhN2ZlZjNiMTYwYWZkZGRhM2E3OWUxODE5NzlkYjFjNTUiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFlEMTgyWDBGMFZHRTVKTjciLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiY0JLOTE1SmZaajNtQWpwMjd1dkw3T0FZTVY4TkdlYmg5QnZGX2p2WW9mNCIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.BVb5i0VneZiAJDRCf3_ksp9eLARNBWFIdzlReNNGcTA",
+      "payload": {
+        "account": "01K00000000000000000000090",
+        "completion_code_hash": "c5b2bb0e70511c2c1c0076c4797df50a7fef3b160afddda3a79e181979db1c55",
+        "expires_at_ms": 1800000300000,
+        "flow_id": "01MCC5RM00YD182X0F0VGE5JN7",
+        "issued_at_ms": 1800000000000,
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "kid": "vector-1",
+        "nonce": "cBK915JfZj3mAjp27uvL7OAYMV8NGebh9BvF_jvYof4",
+        "purpose": "machine_complete",
+        "signed_in_as": {
+          "email": "r6@example.test",
+          "github_login": null,
+          "method": "google"
+        },
+        "v": 1
+      }
+    },
+    {
+      "name": "r6:google:relay_installation_unbind:challenge",
+      "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjVkZGY3NTkxMTg0OTUwYTZlNDQwYjRlZWRjMWE5MWY1Zjk2YWNhMTExYjk4MGM2M2ZjNjMzYWU1YjhkZDU1NTMiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMDA4OVlZTjZXWllFV1Y5Q1YiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidWNZcTdHd2x0Q3F5MTJKTGVHVk5EenpFWEM0eVVZc2hPOVFWR3dESTJmayIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAZXhhbXBsZS50ZXN0IiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJnb29nbGUifSwidiI6MX0.k5qsWohzEWK44zW3lYSMGjSqN0qSntJlMEt-90PN9Nc",
+      "payload": {
+        "account": "01K00000000000000000000090",
+        "completion_code_hash": "5ddf7591184950a6e440b4eedc1a91f5f96aca111b980c63fc633ae5b8dd5553",
+        "expires_at_ms": 1800000300000,
+        "flow_id": "01MCC5RM00089YYN6WZYEWV9CV",
+        "issued_at_ms": 1800000000000,
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "kid": "vector-1",
+        "nonce": "ucYq7GwltCqy12JLeGVNDzzEXC4yUYshO9QVGwDI2fk",
+        "purpose": "machine_complete",
+        "signed_in_as": {
+          "email": "r6@example.test",
+          "github_login": null,
+          "method": "google"
+        },
+        "v": 1
+      }
+    },
+    {
       "name": "r6:apple:machine_enroll:relay-email:challenge",
       "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6IjgyYmVhYWYxMjExNmY1ZmFhZjEwMTU4ZmNiNDY3MjRkYzNmN2EwNDc4Y2ZhNWYxZDgxNDVhZGQyOWIyNjE1ZTQiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMFQ1OVoyRUNTUjM0SzE3MzMiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoiS1V0WXlUT0d0VW15X1pVYVFkNG5lb042czQyTzlMNWtlWk9XQXNlUEpOcyIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjoicjZAcHJpdmF0ZXJlbGF5LmFwcGxlaWQuY29tIiwiZ2l0aHViX2xvZ2luIjpudWxsLCJtZXRob2QiOiJhcHBsZSJ9LCJ2IjoxfQ.UJz8S4p7HbHq_mvv3eZ6shlMqXvYqZMMF0RpwuWpXCE",
       "payload": {
@@ -4961,6 +5442,27 @@
           "email": null,
           "github_login": null,
           "method": "apple"
+        },
+        "v": 1
+      }
+    },
+    {
+      "name": "r6:google:machine_enroll:unverified-email:challenge",
+      "sealed": "eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwOTAiLCJjb21wbGV0aW9uX2NvZGVfaGFzaCI6ImI5OGUzZDNiN2Y0N2EwNjBiODFhZWFkYTNhMmEyMmZkMGRlYjdjZjRlNGQ2ZjZiYWE5M2ZiNzdlOWU2ZmQ2YjEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFNQ0M1Uk0wMEpCUVhUTVhHQUpQRkZHR0IiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImtleV9maW5nZXJwcmludCI6IjIxZmUzMWRmYTE1NGEyNjE2MjZiZjg1NDA0NmZkMjI3MWI3YmVkNGI2YWJlNDVhYTU4ODc3ZWY0N2Y5NzIxYjkiLCJraWQiOiJ2ZWN0b3ItMSIsIm5vbmNlIjoidk5GVTlhRWgyR1c1LXZjSmY4NnZmYzhwbTFXbm9FeU54bFM2ZzZEQjUwQSIsInB1cnBvc2UiOiJtYWNoaW5lX2NvbXBsZXRlIiwic2lnbmVkX2luX2FzIjp7ImVtYWlsIjpudWxsLCJnaXRodWJfbG9naW4iOm51bGwsIm1ldGhvZCI6Imdvb2dsZSJ9LCJ2IjoxfQ.vQomTH06skRYbFKaatczSu8P5eTVPfJSbk12JB1UECU",
+      "payload": {
+        "account": "01K00000000000000000000090",
+        "completion_code_hash": "b98e3d3b7f47a060b81aeada3a2a22fd0deb7cf4e4d6f6baa93fb77e9e6fd6b1",
+        "expires_at_ms": 1800000300000,
+        "flow_id": "01MCC5RM00JBQXTMXGAJPFFGGB",
+        "issued_at_ms": 1800000000000,
+        "key_fingerprint": "21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9",
+        "kid": "vector-1",
+        "nonce": "vNFU9aEh2GW5-vcJf86vfc8pm1WnoEyNxlS6g6DB50A",
+        "purpose": "machine_complete",
+        "signed_in_as": {
+          "email": null,
+          "github_login": null,
+          "method": "google"
         },
         "v": 1
       }

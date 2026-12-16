@@ -2,8 +2,7 @@
 
 Recorded account service replies and test vectors for the machine-key exchange.
 The GitHub corpus and the separate revision-6 corpus exercise enrollment and step-up behind
-method enables. Completion challenges support GitHub, email, passkey and Apple sign-in;
-Google authenticates and confirms but refuses completion with `auth_failed`.
+method enables. Completion challenges support GitHub, email, passkey, Apple and Google sign-in.
 These fixtures do not authorize cutover or certify client, real-browser or operator support.
 
 ## Files
@@ -12,9 +11,9 @@ These fixtures do not authorize cutover or certify client, real-browser or opera
 | --- | --- | --- |
 | `vectors.json` | Real account-route requests/replies, raw proof transcripts and UTF-8 hex, Ed25519 signatures, JWT headers/claims and refusals. | `5b48f75cba4414da969895ddcb9fdc92993faa4b84391ce3d25ff3dbd12c1272` |
 | `refusals.json` | Error/status catalogue copied from the design's B.8 wire contract, independent of route implementation; checked against live enrollment, exchange, relay mint and step-up replies (including exact body fields and retry headers). | `98041300fda819e6ffd526460ada9731140541b5c33780538a9e42dd4543c4ce` |
-| `r6-methods.json` | New-method enrollment and all three operation ceremonies: route requests/replies, supported completion proofs and unchanged attestation claims, plus unsupported-completion refusals. | `fd438bf1f7c7633129e28b62c12fc5c7fcd52210a45877599a4e5b631ea05989` |
+| `r6-methods.json` | New-method enrollment and all three operation ceremonies: route requests/replies, completion proofs and attestations. | `a1b653f9a02767eeca79f02398010adbf18f87a030bcedec2953bf5c3efa5749` |
 
-See `SOURCE` for the digests of the checked-in documentation and vectors.
+See `SOURCE` for file digests and the `cortexkit/cortexkit-cloud` tag and commit for `r6-methods.json`.
 
 ## How the replies were recorded
 
@@ -36,12 +35,13 @@ The `observations` array contains exact request and response bodies plus relevan
 `proofs` contains the independently assembled no-newline transcript, its UTF-8 bytes as hex and
 signature. `artifacts` decodes signed route output, retaining its compact representation.
 `completion_challenges` decodes the sealed challenge payloads, including `signed_in_as`, for
-GitHub in `vectors.json` and email, passkey and Apple in `r6-methods.json`. Apple enrollment
-includes verified ordinary-email, verified private-relay-email and null-email cases. The identity appears only in
+GitHub in `vectors.json` and email, passkey, Apple and Google in `r6-methods.json`. Apple enrollment
+includes verified ordinary-email, verified private-relay-email and null-email cases. Google enrollment
+includes both a verified address and a null-email case. The identity appears only in
 the sealed challenge, not as a new reply member. Canonical identity member order is
 `email,github_login,method`. GitHub enrollment and all three step-up challenges change, as do
 email and passkey enrollment and their three step-ups; their completion signatures change too.
-Apple includes completion proofs and attestations; Google stops at the challenge refusal.
+Apple and Google include completion proofs and attestations for enrollment and all three step-ups.
 Replay ledger counts are independently asserted, but race schedules and outcomes are never pinned
 as bytes. Concurrency tests in `machine-enrollment.test.ts` and `machine-exchange.test.ts` run
 alongside this file: enrollment exact retries share one registration/spend; worker replay has
@@ -73,8 +73,9 @@ The new-method corpus covers `passkey`, `apple`, `email` and `google`, each with
 and `machine_revoke_other`, `relay_credential_revoke_other` and `relay_installation_unbind`.
 `auth`, `confirm` and `complete` name route observations;
 `attestation` names a decoded artifact retaining its compact JWT. These fixtures use paste
-hand-back; the adapter suites separately cover loopback. No `ck account` client changes or
-client-support claims are implied.
+hand-back and do not record a Google `--pair` loopback ceremony. The CLI pair replay uses a
+synthetic Google challenge bound to the recorded pair's flow and keys. These fixtures do not
+certify live browser or operator support.
 
 ## B.10 rule-to-proof index
 
