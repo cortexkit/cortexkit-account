@@ -118,10 +118,15 @@ struct PairReplay {
     replay: Replay,
     run: Run,
     ck: PathBuf,
+    method: &'static str,
 }
 
 impl PairReplay {
     fn new() -> Self {
+        Self::with_method("github")
+    }
+
+    fn with_method(method: &'static str) -> Self {
         let replay = Replay {
             flow: flow(),
             mode: "enforced",
@@ -139,7 +144,12 @@ impl PairReplay {
             json!([MACHINE_KEY_ID]).to_string(),
         )
         .unwrap();
-        Self { replay, run, ck }
+        Self {
+            replay,
+            run,
+            ck,
+            method,
+        }
     }
 
     fn script_path(&self) -> PathBuf {
@@ -159,6 +169,9 @@ impl PairReplay {
             .env("CK_BIN", &self.ck);
         if let Some(expected) = expected_account {
             command.args(["--account", expected]);
+        }
+        if self.method != "github" {
+            command.args(["--method", self.method]);
         }
         command
     }
@@ -221,8 +234,15 @@ impl PairReplay {
 
     fn registered(&self) -> Value {
         let mut registered = self.replay.registered();
-        registered["enrollment"]["platform"] = json!(test_platform());
+        self.adapt_enrollment(&mut registered["enrollment"]);
         registered
+    }
+
+    fn adapt_enrollment(&self, view: &mut Value) {
+        view["platform"] = json!(test_platform());
+        if self.method != "github" {
+            view["signin_method"] = json!(self.method);
+        }
     }
 
     fn handoff(&self) -> Value {
@@ -319,7 +339,7 @@ impl PairReplay {
             "reply",
         )["enrollment"]
             .clone();
-        active["platform"] = json!(test_platform());
+        self.adapt_enrollment(&mut active);
         [
             self.poll(active),
             self.recorded_post("after approval: machine collect challenge"),
@@ -432,10 +452,11 @@ impl Fresh {
         ))
         .unwrap();
         let code_hash = machine::hash(&code_bytes);
+        let github_login = (replay.method == "github").then_some(GITHUB_LOGIN);
         let challenge_payload = json!({
             "purpose": "machine_complete", "account": account, "flow_id": flow_id,
             "key_fingerprint": fingerprint, "completion_code_hash": code_hash,
-            "signed_in_as": {"method": "github", "email": null, "github_login": GITHUB_LOGIN}
+            "signed_in_as": {"method": replay.method, "email": null, "github_login": github_login}
         });
         let challenge = format!(
             "{}.{}",
@@ -445,7 +466,7 @@ impl Fresh {
         let redirect = Arc::new(Mutex::new(None));
         let redirect_for_start = Arc::clone(&redirect);
         let start_body = json!({
-            "method": "github", "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
+            "method": replay.method, "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
             "label": replay.replay.computer()["name"], "replaces": null, "platform": test_platform(),
             "pair": true, "handoff_mode": "loopback"
         });
@@ -561,7 +582,18 @@ fn callback_get(port: u16, path: &str) -> String {
 
 #[test]
 fn streams_full_pair_success() {
-    let replay = PairReplay::new();
+    check_full_pair_success("github", GITHUB_LOGIN);
+}
+
+#[test]
+fn google_pair_login_without_verified_email_completes_and_saves_the_method() {
+    // Keep using the pair recording for registration and collection, substituting
+    // Google in the identity and enrollment views until there is a Google pair recording.
+    check_full_pair_success("google", ACCOUNT);
+}
+
+fn check_full_pair_success(method: &'static str, expected_account: &str) {
+    let replay = PairReplay::with_method(method);
     let mut steps = vec![
         replay.challenge_step(replay.challenge()),
         replay.pair_step(),
@@ -576,14 +608,14 @@ fn streams_full_pair_success() {
             replay.status("pending"),
             replay.status("active"),
         ],
-        Some(GITHUB_LOGIN),
+        Some(expected_account),
         vec![code_event(), approval_wait(), done()],
         0,
     );
-    assert!(Machine::load(&replay.run.paths.machine)
-        .unwrap()
-        .key_id
-        .is_some());
+    let saved = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(saved.account, ACCOUNT);
+    assert_eq!(saved.signin_method.as_deref(), Some(method));
+    assert!(saved.key_id.is_some());
     assert!(enrollment_state::load(&replay.run.paths.enrollment)
         .unwrap()
         .is_none());

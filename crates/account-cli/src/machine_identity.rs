@@ -11,6 +11,7 @@ enum SignedInAs {
     Github(String),
     Email(String),
     Apple(Option<String>),
+    Google(Option<String>),
     Passkey,
 }
 
@@ -40,6 +41,7 @@ impl Identity {
             SignedInAs::Github(_) => LoginMethod::Github,
             SignedInAs::Email(_) => LoginMethod::Email,
             SignedInAs::Apple(_) => LoginMethod::Apple,
+            SignedInAs::Google(_) => LoginMethod::Google,
             SignedInAs::Passkey => LoginMethod::Passkey,
         }
     }
@@ -82,6 +84,9 @@ impl Identity {
             "apple" if login.is_none() => {
                 SignedInAs::Apple(email.map(validated_email).transpose()?)
             }
+            "google" if login.is_none() => {
+                SignedInAs::Google(email.map(validated_email).transpose()?)
+            }
             "passkey" if email.is_none() && login.is_none() => SignedInAs::Passkey,
             _ => return Err(Error::InvalidIdentity),
         };
@@ -112,6 +117,12 @@ impl Identity {
             SignedInAs::Apple(None) => {
                 format!("This sign-in used Apple (account {}).", self.account)
             }
+            SignedInAs::Google(Some(email)) => {
+                format!("This sign-in used Google as {}.", escaped(email))
+            }
+            SignedInAs::Google(None) => {
+                format!("This sign-in used Google (account {}).", self.account)
+            }
             SignedInAs::Passkey => {
                 format!("This sign-in used a passkey (account {}).", self.account)
             }
@@ -121,8 +132,12 @@ impl Identity {
     fn account_value(&self) -> &str {
         match &self.signed_in_as {
             SignedInAs::Github(login) => login,
-            SignedInAs::Email(email) | SignedInAs::Apple(Some(email)) => email,
-            SignedInAs::Passkey | SignedInAs::Apple(None) => &self.account,
+            SignedInAs::Email(email)
+            | SignedInAs::Apple(Some(email))
+            | SignedInAs::Google(Some(email)) => email,
+            SignedInAs::Passkey | SignedInAs::Apple(None) | SignedInAs::Google(None) => {
+                &self.account
+            }
         }
     }
 
@@ -134,10 +149,10 @@ impl Identity {
             SignedInAs::Github(login) => {
                 login.eq_ignore_ascii_case(expected.strip_prefix('@').unwrap_or(expected))
             }
-            SignedInAs::Email(email) | SignedInAs::Apple(Some(email)) => {
-                email.eq_ignore_ascii_case(expected)
-            }
-            SignedInAs::Passkey | SignedInAs::Apple(None) => false,
+            SignedInAs::Email(email)
+            | SignedInAs::Apple(Some(email))
+            | SignedInAs::Google(Some(email)) => email.eq_ignore_ascii_case(expected),
+            SignedInAs::Passkey | SignedInAs::Apple(None) | SignedInAs::Google(None) => false,
         }
     }
 }

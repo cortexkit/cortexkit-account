@@ -86,16 +86,19 @@ fn help_names_ck_account_and_lists_status() {
         );
     }
     let login_help = run(&["login", "--help"]);
-    assert!(help.contains("GitHub, passkey or Apple"), "{help}");
+    assert!(help.contains("GitHub, passkey, Apple or Google"), "{help}");
     assert!(
-        login_help.contains("GitHub, passkey or Apple"),
+        login_help.contains("GitHub, passkey, Apple or Google"),
         "{login_help}"
     );
     assert!(
-        login_help.contains("github (default), passkey or apple"),
+        login_help.contains("github (default), passkey, apple or google"),
         "{login_help}"
     );
-    assert!(login_help.contains("Apple sign-in email"), "{login_help}");
+    assert!(
+        login_help.contains("Apple or Google sign-in email"),
+        "{login_help}"
+    );
     assert!(
         login_help.contains("Usage: ck account login"),
         "{login_help}"
@@ -145,22 +148,20 @@ fn respond_status(stream: &mut std::net::TcpStream, status: &str, body: &str) {
 }
 
 #[test]
-fn login_rejects_unsupported_machine_methods_without_network_or_jwt_output() {
-    for method in ["email", "google"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
-            .args([
-                "--base-url",
-                "http://127.0.0.1:9",
-                "login",
-                "--method",
-                method,
-            ])
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr)
-            .contains("supports only GitHub, passkey or Apple sign-in"));
-    }
+fn login_rejects_email_machine_enrollment_without_network_or_jwt_output() {
+    let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            "http://127.0.0.1:9",
+            "login",
+            "--method",
+            "email",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("supports only GitHub, passkey, Apple or Google sign-in"));
     let help = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args(["login", "--help"])
         .output()

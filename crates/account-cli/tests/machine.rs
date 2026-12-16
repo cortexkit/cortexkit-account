@@ -563,6 +563,41 @@ fn apple_completion_identity_requires_null_login_and_valid_optional_email() {
     }
 }
 
+#[test]
+fn google_completion_identity_decodes_and_displays_only_the_verified_address() {
+    let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
+    payload["account"] = json!(ACCOUNT);
+    for (email, line) in [
+        (
+            Some("Owner@Workspace.test"),
+            "This sign-in used Google as Owner@Workspace.test.".to_owned(),
+        ),
+        (
+            Some("owner\n\u{1b}[2J\u{202e}@example.test"),
+            "This sign-in used Google as owner[2J@example.test.".to_owned(),
+        ),
+        (
+            None,
+            format!("This sign-in used Google (account {ACCOUNT})."),
+        ),
+    ] {
+        payload["signed_in_as"] = json!({"method":"google", "email":email, "github_login":null});
+        let identity = completion_identity(&sealed_payload(&payload)).unwrap();
+        assert_eq!(identity.account, ACCOUNT);
+        assert_eq!(identity.display_line(), line);
+    }
+    for (email, login) in [
+        ("Owner@Workspace.test", Some("owner")),
+        ("owner@@example.test", None),
+    ] {
+        payload["signed_in_as"] = json!({"method":"google", "email":email, "github_login":login});
+        assert!(matches!(
+            completion_identity(&sealed_payload(&payload)),
+            Err(Error::InvalidIdentity)
+        ));
+    }
+}
+
 type Events = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 struct RecordingConfirmer {
@@ -638,6 +673,47 @@ fn completion_steps(mut payload: Value) -> Vec<Value> {
     request["sig_hex"] = json!(hex(&key().sign(transcript.as_bytes()).to_bytes()));
     complete["request"]["body"] = json!(request.to_string());
     vec![challenge, complete, observation("enroll:accepted")]
+}
+
+#[tokio::test]
+async fn google_completion_matches_only_the_account_id_or_verified_email() {
+    let email = "Owner@Workspace.test";
+    for (verified, expected, mismatch_actual) in [
+        (Some(email), "owner@workspace.TEST", None),
+        (Some(email), ACCOUNT, None),
+        (Some(email), "other@workspace.test", Some(email)),
+        (None, ACCOUNT, None),
+        (None, "owner@workspace.test", Some(ACCOUNT)),
+    ] {
+        let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
+        payload["signed_in_as"] = json!({"method":"google", "email":verified, "github_login":null});
+        let mut steps = completion_steps(payload);
+        steps.truncate(if mismatch_actual.is_some() { 1 } else { 2 });
+        let server = Server::new_guarded(steps);
+        let request = body(&observation("enrollment:complete"), "request");
+        let result = complete_enrollment(
+            &server.client(),
+            &TestSigner,
+            PUBLIC,
+            s(&request, "flow_id"),
+            s(&request, "completion_code"),
+            &Confirmation {
+                expected_account: Some(expected),
+                expected_method: Some(cortexkit_account_cli::flow::LoginMethod::Google),
+                ..accepting()
+            },
+        )
+        .await;
+        if let Some(actual) = mismatch_actual {
+            assert!(
+                matches!(result, Err(Error::AccountMismatch { expected: got, actual: seen }) if got == expected && seen == actual)
+            );
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+        } else {
+            result.unwrap();
+        }
+        server.finish();
+    }
 }
 
 #[tokio::test]
@@ -1762,6 +1838,47 @@ fn passkey_login_start_body_and_handback_match_recorded_ceremony() {
 #[test]
 fn github_login_start_body_and_handback_match_recorded_ceremony() {
     check_recorded_method_enrollment("github");
+}
+
+#[test]
+fn google_login_completes_and_saves_the_verified_sign_in_method() {
+    // Replay the enrollment route sequence with a synthetic Google challenge until
+    // the account service supplies Google observations for method_enrollment.
+    let mut start = start_with_platform(method_enrollment("github", "start"));
+    let mut start_body = body(&start, "request");
+    start_body["method"] = json!("google");
+    start["request"]["body"] = json!(start_body.to_string());
+    let mut payload = vectors()["completion_challenges"][0]["payload"].clone();
+    payload["signed_in_as"] =
+        json!({"method":"google", "email":"Owner@Workspace.test", "github_login":null});
+    let mut steps = vec![start];
+    steps.extend(completion_steps(payload));
+    let code = body(&steps[2], "request")["completion_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let server = Server::new(steps);
+    let dir = dir();
+    let result = run_method_login(
+        &server,
+        &dir,
+        "google",
+        "owner@workspace.test",
+        "Vector workstation",
+        &code,
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    server.finish();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(stdout.contains("This sign-in used Google as Owner@Workspace.test."));
+    let saved = Machine::load(&dir.path().join("state/cortexkit/account/machine.json")).unwrap();
+    assert_eq!(saved.account, ACCOUNT);
+    assert_eq!(saved.signin_method.as_deref(), Some("google"));
+    assert!(saved.key_id.is_some());
 }
 
 #[test]

@@ -50,7 +50,7 @@ it can start and how to cancel, or why it was cancelled. A deleted account\n\
 prints signed_in=false and exits 5. Run `ck account forget` to clear it before\n\
 running `ck account login` again.";
 const LOGIN_SUMMARY: &str =
-    "Enroll this machine once with GitHub, passkey or Apple for persistent account access";
+    "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access";
 const RENAME_SUMMARY: &str = "Rename this computer on your account and in Connected Devices";
 const RENAME_LONG: &str = "Rename this computer on your account and in Connected Devices. \
 No approval is needed.\n\n\
@@ -115,14 +115,14 @@ enum Command {
     Forget,
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
-        /// Sign-in method for enrollment: github (default), passkey or apple.
+        /// Sign-in method for enrollment: github (default), passkey, apple or google.
         #[arg(long, value_enum)]
         method: Option<LoginMethod>,
         /// Paste the browser's completion code instead of receiving its local redirect.
         #[arg(long)]
         paste: bool,
-        /// Expected sign-in: GitHub login (optional @), email address (including an Apple sign-in email),
-        /// or account identifier (ULID) for passkey or Apple without an email.
+        /// Expected sign-in: GitHub login (optional @), verified Apple or Google sign-in email,
+        /// or account identifier (ULID). Only the ULID matches for passkey or Apple or Google without a verified email.
         /// A match skips confirmation; required when stdin or stdout is not a terminal.
         #[arg(long)]
         account: Option<String>,
@@ -541,7 +541,7 @@ async fn login(
     let method = method.unwrap_or(LoginMethod::Github);
     if !matches!(
         method,
-        LoginMethod::Github | LoginMethod::Passkey | LoginMethod::Apple
+        LoginMethod::Github | LoginMethod::Passkey | LoginMethod::Apple | LoginMethod::Google
     ) {
         return Err(Refusal::UnsupportedMethod.into());
     }

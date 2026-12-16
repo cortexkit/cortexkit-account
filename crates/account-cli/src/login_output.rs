@@ -41,7 +41,7 @@ use thiserror::Error;
 
 use crate::{exit_code, AppError};
 
-pub const HELP: &str = "Enroll this machine once with GitHub, passkey or Apple for persistent account access. If the previous account was deleted, run `ck account forget` first, then `ck account login` to sign in again.
+pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the previous account was deleted, run `ck account forget` first, then `ck account login` to sign in again.
 
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
@@ -215,7 +215,7 @@ impl Terminal for Output {
 pub enum Refusal {
     #[error("JSON pair login cannot read a pasted completion code; run without --paste.")]
     PasteRequiresInput,
-    #[error("Machine enrollment supports only GitHub, passkey or Apple sign-in.")]
+    #[error("Machine enrollment supports only GitHub, passkey, Apple or Google sign-in.")]
     UnsupportedMethod,
     #[error("This computer reports no name. Set its name in the system settings, then run ck account login again.")]
     MissingMachineName,

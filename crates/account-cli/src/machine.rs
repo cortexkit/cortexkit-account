@@ -148,11 +148,9 @@ impl Machine {
         if let Some(jti) = &state.enrollment_jti {
             ulid(jti)?;
         }
-        if state
-            .signin_method
-            .as_deref()
-            .is_some_and(|method| !matches!(method, "github" | "passkey" | "email" | "apple"))
-        {
+        if state.signin_method.as_deref().is_some_and(|method| {
+            !matches!(method, "github" | "passkey" | "email" | "apple" | "google")
+        }) {
             return Err(Error::Invalid);
         }
         Ok(state)
