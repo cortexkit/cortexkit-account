@@ -1,0 +1,325 @@
+//! The two questions `ck account login` asks in a terminal before a new sign-in
+//! starts: first where the sign-in page opens, then which sign-in method to use.
+//! Both are answered before any vault key, Connected Devices step, account request
+//! or browser launch, so cancelling either one leaves nothing behind. Flags that
+//! already answer a question skip it, and nothing is asked without a terminal.
+
+use cortexkit_account_cli::flow::{prompt, FlowError, LoginMethod};
+
+use crate::AppError;
+
+/// The sign-in methods that can enroll a computer, in the order they are offered.
+/// Email sign-in cannot enroll a computer, so it is never offered here.
+pub const METHODS: [(LoginMethod, &str); 4] = [
+    (LoginMethod::Github, "GitHub"),
+    (LoginMethod::Google, "Google"),
+    (LoginMethod::Apple, "Apple"),
+    (LoginMethod::Passkey, "Passkey"),
+];
+
+pub fn enrolls_computers(method: LoginMethod) -> bool {
+    METHODS.iter().any(|(offered, _)| *offered == method)
+}
+
+/// What the command line already decided before any question is asked.
+pub struct Requested {
+    pub method: Option<LoginMethod>,
+    pub paste: bool,
+    pub no_browser: bool,
+}
+
+/// How the new sign-in runs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SignIn {
+    pub method: LoginMethod,
+    pub paste: bool,
+    pub no_browser: bool,
+    /// False when the person just chose to open the browser on this computer, so the
+    /// handoff opens it without asking them to press Enter for the same decision.
+    pub ask_before_opening: bool,
+}
+
+/// The terminal the questions are asked on; tests supply scripted answers.
+pub trait Terminal {
+    fn show(&mut self, line: &str);
+    fn ask(&mut self, label: &str) -> Result<String, FlowError>;
+}
+
+pub struct LiveTerminal;
+
+impl Terminal for LiveTerminal {
+    fn show(&mut self, line: &str) {
+        println!("{line}");
+    }
+
+    fn ask(&mut self, label: &str) -> Result<String, FlowError> {
+        prompt(label)
+    }
+}
+
+/// Whether login may ask questions: both input and output are a terminal. Scripts
+/// and `--json` callers keep the unprompted behaviour, where GitHub is the default.
+pub fn interactive(json: bool) -> bool {
+    use std::io::IsTerminal;
+    !json
+        && ((std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+            || cortexkit_account_cli::flow::terminal_assumed())
+}
+
+const OPEN_HERE: &str = "Open browser here";
+const SHOW_LINK: &str = "Show link to copy (sign in on another device)";
+
+/// Explains the copied-link handoff before it starts. The words match what the
+/// handoff prints: "Your code" is the comparison phrase, and "Terminal user code" is
+/// the short code the sign-in page asks for before it shows the completion code.
+const LINK_STEPS: [&str; 5] = [
+    "To sign in on another device:",
+    "  1. Open the link this terminal shows next on that device, and sign in.",
+    "  2. Approve only if the page shows the same comparison phrase as \"Your code\" here.",
+    "  3. When the page asks, type the \"Terminal user code\" shown here.",
+    "  4. The page then shows a completion code. Paste it back into this terminal.",
+];
+
+pub fn choose(
+    requested: Requested,
+    interactive: bool,
+    terminal: &mut impl Terminal,
+) -> Result<SignIn, AppError> {
+    let mut sign_in = SignIn {
+        method: requested.method.unwrap_or(LoginMethod::Github),
+        paste: requested.paste,
+        no_browser: requested.no_browser,
+        ask_before_opening: true,
+    };
+    if !interactive {
+        return Ok(sign_in);
+    }
+    // --paste and --no-browser each already say how the page is reached, with their
+    // existing meanings, so only a bare login asks.
+    if !requested.paste && !requested.no_browser {
+        terminal.show("Where should the sign-in page open?");
+        if pick(terminal, &[OPEN_HERE, SHOW_LINK])? == 0 {
+            sign_in.ask_before_opening = false;
+        } else {
+            // The other device can't reach this computer's local redirect, so the
+            // completion code comes back by pasting.
+            sign_in.paste = true;
+            sign_in.no_browser = true;
+            for line in LINK_STEPS {
+                terminal.show(line);
+            }
+        }
+    }
+    if requested.method.is_none() {
+        terminal.show("Sign in with:");
+        let names = METHODS.map(|(_, name)| name);
+        sign_in.method = METHODS[pick(terminal, &names)?].0;
+    }
+    Ok(sign_in)
+}
+
+/// Lists numbered options and returns the index chosen. An empty answer, end of
+/// input or anything other than a listed number cancels; nothing is chosen for the
+/// person.
+fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, AppError> {
+    for (index, option) in options.iter().enumerate() {
+        terminal.show(&format!("  {}. {option}", index + 1));
+    }
+    let answer = terminal.ask(&format!(
+        "Select 1-{}, or press Enter to cancel: ",
+        options.len()
+    ))?;
+    answer
+        .parse::<usize>()
+        .ok()
+        .filter(|number| (1..=options.len()).contains(number))
+        .map(|number| number - 1)
+        .ok_or(AppError::LoginNotChosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers each question in turn and records everything shown, so a test can
+    /// check which questions were asked.
+    struct Scripted {
+        answers: Vec<String>,
+        shown: Vec<String>,
+        asked: usize,
+    }
+
+    impl Scripted {
+        fn new(answers: &[&str]) -> Self {
+            Self {
+                answers: answers.iter().map(|answer| answer.to_string()).collect(),
+                shown: Vec::new(),
+                asked: 0,
+            }
+        }
+    }
+
+    impl Terminal for Scripted {
+        fn show(&mut self, line: &str) {
+            self.shown.push(line.to_owned());
+        }
+
+        fn ask(&mut self, label: &str) -> Result<String, FlowError> {
+            self.shown.push(label.to_owned());
+            self.asked += 1;
+            // Running out of answers behaves like end of input: an empty line.
+            Ok(if self.answers.is_empty() {
+                String::new()
+            } else {
+                self.answers.remove(0)
+            })
+        }
+    }
+
+    fn requested(method: Option<LoginMethod>, paste: bool, no_browser: bool) -> Requested {
+        Requested {
+            method,
+            paste,
+            no_browser,
+        }
+    }
+
+    fn sign_in(method: LoginMethod, paste: bool, no_browser: bool, ask: bool) -> SignIn {
+        SignIn {
+            method,
+            paste,
+            no_browser,
+            ask_before_opening: ask,
+        }
+    }
+
+    #[test]
+    fn without_a_terminal_nothing_is_asked_and_flags_keep_their_meaning() {
+        for (method, paste, no_browser) in [
+            (None, false, false),
+            (None, true, false),
+            (None, false, true),
+            (Some(LoginMethod::Apple), true, true),
+        ] {
+            let mut terminal = Scripted::new(&["2", "3"]);
+            let chosen =
+                choose(requested(method, paste, no_browser), false, &mut terminal).unwrap();
+            assert_eq!(
+                chosen,
+                sign_in(
+                    method.unwrap_or(LoginMethod::Github),
+                    paste,
+                    no_browser,
+                    true
+                )
+            );
+            assert_eq!(terminal.asked, 0);
+            assert!(terminal.shown.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_bare_login_asks_where_then_which_method() {
+        for (index, (method, name)) in METHODS.iter().enumerate() {
+            let number = (index + 1).to_string();
+            let mut terminal = Scripted::new(&["1", &number]);
+            let chosen = choose(requested(None, false, false), true, &mut terminal).unwrap();
+            assert_eq!(chosen, sign_in(*method, false, false, false));
+            assert_eq!(terminal.asked, 2);
+            assert_eq!(terminal.shown[0], "Where should the sign-in page open?");
+            assert!(terminal.shown.contains(&format!("  {number}. {name}")));
+            assert!(!terminal
+                .shown
+                .iter()
+                .any(|line| line.contains("another device:")));
+
+            let mut terminal = Scripted::new(&["2", &number]);
+            let chosen = choose(requested(None, false, false), true, &mut terminal).unwrap();
+            assert_eq!(chosen, sign_in(*method, true, true, true));
+            let steps = terminal
+                .shown
+                .iter()
+                .position(|line| line == LINK_STEPS[0])
+                .unwrap();
+            let methods = terminal
+                .shown
+                .iter()
+                .position(|line| line == "Sign in with:")
+                .unwrap();
+            assert!(steps < methods, "the link steps come before the method");
+        }
+    }
+
+    #[test]
+    fn email_is_never_offered_or_accepted() {
+        let mut terminal = Scripted::new(&["1"]);
+        choose(
+            requested(Some(LoginMethod::Github), false, false),
+            true,
+            &mut terminal,
+        )
+        .unwrap();
+        let mut terminal = Scripted::new(&["1", "1"]);
+        choose(requested(None, false, false), true, &mut terminal).unwrap();
+        assert!(!terminal
+            .shown
+            .iter()
+            .any(|line| line.to_lowercase().contains("email")));
+        assert!(!enrolls_computers(LoginMethod::Email));
+        for answer in ["5", "email", "0", "-1", "1.0", " "] {
+            let mut terminal = Scripted::new(&["1", answer]);
+            assert!(matches!(
+                choose(requested(None, false, false), true, &mut terminal),
+                Err(AppError::LoginNotChosen)
+            ));
+        }
+    }
+
+    #[test]
+    fn flags_skip_only_the_question_they_answer() {
+        // --method skips the method question.
+        let mut terminal = Scripted::new(&["2"]);
+        let chosen = choose(
+            requested(Some(LoginMethod::Passkey), false, false),
+            true,
+            &mut terminal,
+        )
+        .unwrap();
+        assert_eq!(chosen, sign_in(LoginMethod::Passkey, true, true, true));
+        assert_eq!(terminal.asked, 1);
+        assert!(!terminal.shown.contains(&"Sign in with:".to_owned()));
+
+        // --paste, --no-browser or both skip the handoff question and are unchanged.
+        for (paste, no_browser) in [(true, false), (false, true), (true, true)] {
+            let mut terminal = Scripted::new(&["3"]);
+            let chosen = choose(requested(None, paste, no_browser), true, &mut terminal).unwrap();
+            assert_eq!(chosen, sign_in(LoginMethod::Apple, paste, no_browser, true));
+            assert_eq!(terminal.asked, 1);
+            assert!(!terminal
+                .shown
+                .contains(&"Where should the sign-in page open?".to_owned()));
+        }
+
+        // Every question answered by flags: nothing is asked.
+        let mut terminal = Scripted::new(&[]);
+        let chosen = choose(
+            requested(Some(LoginMethod::Google), true, false),
+            true,
+            &mut terminal,
+        )
+        .unwrap();
+        assert_eq!(chosen, sign_in(LoginMethod::Google, true, false, true));
+        assert_eq!(terminal.asked, 0);
+    }
+
+    #[test]
+    fn cancelling_either_question_chooses_nothing() {
+        for answers in [&[][..], &["2"][..], &["1", ""][..], &["x"][..]] {
+            let mut terminal = Scripted::new(answers);
+            assert!(matches!(
+                choose(requested(None, false, false), true, &mut terminal),
+                Err(AppError::LoginNotChosen)
+            ));
+        }
+    }
+}

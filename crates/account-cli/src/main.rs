@@ -3,6 +3,7 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 
 mod deletion_cli;
 mod devices_cli;
+mod login_choice;
 mod login_output;
 mod publisher_cli;
 mod relay_cli;
@@ -116,9 +117,11 @@ enum Command {
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
         /// Sign-in method for enrollment: github (default), passkey, apple or google.
+        /// When omitted in a terminal, a new sign-in asks which one to use.
         #[arg(long, value_enum)]
         method: Option<LoginMethod>,
         /// Paste the browser's completion code instead of receiving its local redirect.
+        /// Like --no-browser, it skips the question about where the sign-in page opens.
         #[arg(long)]
         paste: bool,
         /// Expected sign-in: GitHub login (optional @), verified Apple or Google sign-in email,
@@ -538,11 +541,7 @@ async fn login(
     if paste && output.is_json() {
         return Err(Refusal::PasteRequiresInput.into());
     }
-    let method = method.unwrap_or(LoginMethod::Github);
-    if !matches!(
-        method,
-        LoginMethod::Github | LoginMethod::Passkey | LoginMethod::Apple | LoginMethod::Google
-    ) {
+    if method.is_some_and(|method| !login_choice::enrolls_computers(method)) {
         return Err(Refusal::UnsupportedMethod.into());
     }
     // The account and the approving devices show this computer by its own name, so the
@@ -667,6 +666,23 @@ async fn login(
             Err(e) => return Err(e.into()),
         }
     }
+    // Only a new sign-in gets here: resuming a request and an enrolled computer have
+    // already returned without asking. The questions come before any key, Connected
+    // Devices step, account request or browser, so cancelling leaves nothing behind.
+    let login_choice::SignIn {
+        method,
+        paste,
+        no_browser,
+        ask_before_opening,
+    } = login_choice::choose(
+        login_choice::Requested {
+            method,
+            paste,
+            no_browser,
+        },
+        login_choice::interactive(output.is_json()),
+        &mut login_choice::LiveTerminal,
+    )?;
     if pair {
         let public = signer.ensure_key()?;
         signer.grant_connected_devices_read(output.is_json())?;
@@ -692,7 +708,9 @@ async fn login(
             });
             handoff.fields(&mut body);
             let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-            let code = output.receive(handoff, client, &start, no_browser).await?;
+            let code = output
+                .receive(handoff, client, &start, no_browser, ask_before_opening)
+                .await?;
             let completed = machine::complete_enrollment(
                 client,
                 &signer,
@@ -749,7 +767,9 @@ async fn login(
         });
         handoff.fields(&mut body);
         let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-        let code = handoff.receive(client, &start, no_browser).await?;
+        let code = handoff
+            .receive_after(client, &start, no_browser, ask_before_opening)
+            .await?;
         let outcome = machine::enroll(
             client,
             &signer,
@@ -1022,6 +1042,8 @@ enum AppError {
     Devices(#[from] cortexkit_account_cli::devices::DevicesError),
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
+    #[error("No sign-in option was chosen, so nothing was started. Run `ck account login` again to choose one.")]
+    LoginNotChosen,
     #[error("account linking requires an interactive terminal")]
     LinkRequiresTty,
     #[error("account linking was not confirmed")]

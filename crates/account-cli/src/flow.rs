@@ -649,7 +649,29 @@ pub fn open_browser(url: &Url, no_browser: bool) -> Result<(), FlowError> {
 
 /// Launch the platform browser without writing to the caller's output streams.
 pub fn try_open_browser(url: &Url) -> bool {
+    // Test builds can record the URL in a file instead of launching a real browser,
+    // so a test can check exactly when and what this command would have opened.
+    #[cfg(feature = "test-seam")]
+    if let Some(log) = std::env::var_os("CK_ACCOUNT_TEST_BROWSER_LOG") {
+        use std::io::Write as _;
+        return std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .and_then(|mut file| writeln!(file, "{url}"))
+            .is_ok();
+    }
     crate::browser::open(url)
+}
+
+/// Whether a test build was told to treat piped input and output as a terminal.
+/// Release builds never are.
+pub fn terminal_assumed() -> bool {
+    #[cfg(feature = "test-seam")]
+    let assumed = std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some();
+    #[cfg(not(feature = "test-seam"))]
+    let assumed = false;
+    assumed
 }
 
 #[derive(Debug, Error)]

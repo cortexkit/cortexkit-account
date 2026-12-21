@@ -1419,6 +1419,19 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
     ) -> Result<Zeroizing<String>, Error> {
+        self.receive_after(client, start, no_browser, true).await
+    }
+
+    /// Like `receive`. `ask_before_opening` is false when the person has just chosen
+    /// to open the browser on this computer, so they are not asked to press Enter for
+    /// the same decision a second time; the codes are still printed first.
+    pub async fn receive_after(
+        self,
+        client: &AccountClient,
+        start: &Start,
+        no_browser: bool,
+        ask_before_opening: bool,
+    ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
@@ -1433,7 +1446,9 @@ impl Handoff {
         let opened = if no_browser {
             false
         } else {
-            if std::io::stdin().is_terminal() {
+            if ask_before_opening
+                && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
+            {
                 crate::flow::prompt("Press Enter to open your browser...")?;
             }
             crate::flow::try_open_browser(&url)

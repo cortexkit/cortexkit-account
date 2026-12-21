@@ -2,6 +2,9 @@
 //! pipe with stdin still open. In particular, the browser redirect is sent only
 //! after the parent has seen both the link and the sign-in wait event.
 
+#[path = "interactive.rs"]
+mod interactive;
+
 use super::{body, flow, run_dir, seed, Replay, Run, MACHINE_KEY_ID};
 use crate::support::{
     platform, read_http,

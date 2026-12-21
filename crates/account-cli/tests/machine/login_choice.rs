@@ -1,0 +1,462 @@
+//! `ck account login` in a terminal asks where the sign-in page opens, then which
+//! sign-in method to use, before a new sign-in starts. These runs drive the real
+//! binary: the test build's `CK_ACCOUNT_TEST_ASSUME_TTY` makes piped input count as
+//! a terminal, the answers arrive on stdin, and `CK_ACCOUNT_TEST_BROWSER_LOG` records
+//! each browser launch in a file instead of opening a browser.
+
+use super::*;
+use std::path::{Path, PathBuf};
+
+const WHERE: &str = "Where should the sign-in page open?";
+const OPEN_HERE: &str = "  1. Open browser here";
+const SHOW_LINK: &str = "  2. Show link to copy (sign in on another device)";
+const WHICH: &str = "Sign in with:";
+const LINK_STEPS: &str = "To sign in on another device:";
+const PRESS_ENTER: &str = "Press Enter to open your browser...";
+const PRINTED_URL: &str = "Open this page in a browser: ";
+const NOT_CHOSEN: &str = "No sign-in option was chosen, so nothing was started.";
+
+/// A state folder and vault for one computer, plus the runs made on it.
+struct Home {
+    dir: tempfile::TempDir,
+    auth: PathBuf,
+}
+
+struct Run {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn has(&self, text: &str) -> bool {
+        self.stdout.contains(text)
+    }
+
+    /// Where `text` first appears in stdout, for checking the order of output.
+    fn at(&self, text: &str) -> usize {
+        self.stdout
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} missing from stdout:\n{}", self.stdout))
+    }
+
+    fn succeeded(&self) {
+        assert_eq!(
+            self.status,
+            Some(0),
+            "stdout:\n{}\nstderr:\n{}",
+            self.stdout,
+            self.stderr
+        );
+    }
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = dir();
+        let auth = fake_vault(dir.path(), false);
+        Self { dir, auth }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn login(&self, base: &str, args: &[&str], terminal: bool, input: &str) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .args(["--base-url", base])
+            .args(args)
+            .env("CK_ACCOUNT_TEST_SYSTEM_NAME", "Vector workstation")
+            .env("CK_AUTH_BIN", &self.auth)
+            // Connected Devices runs through the same logging vault, so any staging
+            // attempt is recorded with the vault calls.
+            .env("CK_BIN", &self.auth)
+            .env(platform::STATE_ENV, self.path().join("state"))
+            .env(
+                "CK_ACCOUNT_TEST_BROWSER_LOG",
+                self.path().join("browser.log"),
+            )
+            .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
+            // Without a desktop session Linux returns the completion code by pasting,
+            // which the recorded ceremonies replay. Other platforms ignore these.
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        if terminal {
+            command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        Run {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    fn browser_log(&self) -> Option<String> {
+        fs::read_to_string(self.path().join("browser.log")).ok()
+    }
+
+    /// Every vault and Connected Devices command this computer ran, as argv lists.
+    fn vault_calls(&self) -> Vec<Value> {
+        fs::read_to_string(self.path().join("argv.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn account_file(&self, name: &str) -> PathBuf {
+        self.path().join("state/cortexkit/account").join(name)
+    }
+}
+
+/// One recorded machine enrollment, replayed in order.
+struct Ceremony {
+    method: &'static str,
+    account: &'static str,
+    steps: Vec<Value>,
+    code: String,
+    approval_url: String,
+}
+
+fn ceremony(recording: &'static str) -> Ceremony {
+    let start = start_with_platform(method_enrollment(recording, "start"));
+    let completion = method_enrollment(recording, "complete");
+    let code = body(&completion, "request")["completion_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let approval_url = s(&body(&start, "reply"), "approval_url").to_owned();
+    // The new sign-in must start in paste mode, as each recording did.
+    assert_eq!(body(&start, "request")["handoff_mode"], "paste");
+    Ceremony {
+        method: recording.split(':').next().unwrap(),
+        account: recorded_account(recording),
+        steps: vec![
+            start,
+            method_enrollment(recording, "challenge"),
+            completion.clone(),
+            registration_step(&completion),
+        ],
+        code,
+        approval_url,
+    }
+}
+
+impl Ceremony {
+    /// The approval link as this run sees it: the stand-in serves it on its own origin.
+    fn url_on(&self, base: &str) -> String {
+        self.approval_url
+            .replace("https://account.cortexkit.io", base)
+    }
+
+    fn check_enrolled(&self, home: &Home) {
+        let saved = Machine::load(&home.account_file("machine.json")).unwrap();
+        assert!(saved.key_id.is_some());
+        assert_eq!(saved.signin_method.as_deref(), Some(self.method));
+    }
+}
+
+/// The number each method has in the menu.
+fn menu_number(method: &str) -> &'static str {
+    match method {
+        "github" => "1",
+        "google" => "2",
+        "apple" => "3",
+        "passkey" => "4",
+        other => panic!("{other} is not offered"),
+    }
+}
+
+#[test]
+fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
+    for recording in ["github", "google", "apple", "passkey"] {
+        let ceremony = ceremony(recording);
+        let server = Server::new(ceremony.steps.clone());
+        let url = ceremony.url_on(&server.base);
+        let home = Home::new();
+        let run = home.login(
+            &server.base,
+            &["login", "--account", ceremony.account],
+            true,
+            &format!("2\n{}\n{}\n", menu_number(ceremony.method), ceremony.code),
+        );
+        server.finish();
+        run.succeeded();
+        // Where first, then the copied-link steps, then which method, then the
+        // handoff's own codes; nothing launched a browser or asked to.
+        assert!(run.at(WHERE) < run.at(SHOW_LINK));
+        assert!(run.at(SHOW_LINK) < run.at(LINK_STEPS));
+        assert!(run.at(LINK_STEPS) < run.at(WHICH));
+        assert!(run.at(WHICH) < run.at("  Your code: "));
+        for line in [
+            OPEN_HERE,
+            "  1. GitHub",
+            "  2. Google",
+            "  3. Apple",
+            "  4. Passkey",
+        ] {
+            assert!(run.has(line), "{recording}: {line:?}");
+        }
+        assert!(
+            !run.has("  5. "),
+            "{recording}: only four methods are offered"
+        );
+        assert!(!run.has(PRESS_ENTER));
+        assert!(run.has(&format!("{PRINTED_URL}{url}")));
+        assert!(run.has("Machine enrolled for account"));
+        assert!(!run.has(&ceremony.code));
+        assert_eq!(home.browser_log(), None);
+        ceremony.check_enrolled(&home);
+    }
+}
+
+#[test]
+fn an_enrolled_computer_is_not_asked_again() {
+    let server = Server::new(
+        [
+            "enrollment:start",
+            "enrollment:challenge",
+            "enrollment:complete",
+            "enroll:accepted",
+            "worker:cortexkit-account:challenge",
+            "worker:cortexkit-account:accepted",
+        ]
+        .map(observation)
+        .to_vec(),
+    );
+    let code = body(&observation("enrollment:complete"), "request")["completion_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let home = Home::new();
+    let first = home.login(
+        &server.base,
+        &["login", "--account", "Vector-Owner"],
+        true,
+        &format!("2\n1\n{code}\n"),
+    );
+    first.succeeded();
+    assert!(first.has(WHERE) && first.has(WHICH));
+    let second = home.login(
+        &server.base,
+        &["login", "--account", &pending_machine().account],
+        true,
+        "2\n1\n",
+    );
+    second.succeeded();
+    assert!(second.has("already enrolled"));
+    assert!(!second.has(WHERE) && !second.has(WHICH));
+    server.finish();
+}
+
+#[test]
+fn an_explicit_method_skips_only_the_method_question() {
+    let ceremony = ceremony("passkey");
+    let server = Server::new(ceremony.steps.clone());
+    let home = Home::new();
+    let run = home.login(
+        &server.base,
+        &[
+            "login",
+            "--method",
+            "passkey",
+            "--account",
+            ceremony.account,
+        ],
+        true,
+        &format!("2\n{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(run.has(WHERE) && run.has(LINK_STEPS));
+    assert!(!run.has(WHICH));
+    ceremony.check_enrolled(&home);
+}
+
+#[test]
+fn explicit_paste_skips_the_open_question_and_keeps_its_browser_prompt() {
+    let ceremony = ceremony("apple");
+    let server = Server::new(ceremony.steps.clone());
+    let url = ceremony.url_on(&server.base);
+    let home = Home::new();
+    // The answers: Apple, Enter to open the browser, then the completion code.
+    let run = home.login(
+        &server.base,
+        &["login", "--paste", "--account", ceremony.account],
+        true,
+        &format!("3\n\n{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(!run.has(WHERE) && !run.has(LINK_STEPS));
+    assert!(run.at(WHICH) < run.at(PRESS_ENTER));
+    // The recorded launch stands in for the browser, so the link is not printed.
+    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
+    assert!(!run.has(PRINTED_URL));
+    ceremony.check_enrolled(&home);
+}
+
+#[test]
+fn explicit_no_browser_with_paste_skips_the_open_question_and_never_launches() {
+    let ceremony = ceremony("google");
+    let server = Server::new(ceremony.steps.clone());
+    let url = ceremony.url_on(&server.base);
+    let home = Home::new();
+    let run = home.login(
+        &server.base,
+        &[
+            "--no-browser",
+            "login",
+            "--paste",
+            "--account",
+            ceremony.account,
+        ],
+        true,
+        &format!("2\n{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(!run.has(WHERE) && !run.has(LINK_STEPS) && !run.has(PRESS_ENTER));
+    assert!(run.has(WHICH));
+    assert!(run.has(&format!("{PRINTED_URL}{url}")));
+    assert_eq!(home.browser_log(), None);
+    ceremony.check_enrolled(&home);
+}
+
+// The next two need the local redirect replaced by pasting, which only a Linux
+// computer without a desktop session does on its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_no_browser_alone_skips_the_open_question() {
+    let ceremony = ceremony("github");
+    let server = Server::new(ceremony.steps.clone());
+    let home = Home::new();
+    let run = home.login(
+        &server.base,
+        &["--no-browser", "login", "--account", ceremony.account],
+        true,
+        &format!("1\n{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(!run.has(WHERE) && !run.has(PRESS_ENTER));
+    assert!(run.has(WHICH));
+    assert_eq!(home.browser_log(), None);
+    ceremony.check_enrolled(&home);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
+    let ceremony = ceremony("github");
+    let server = Server::new(ceremony.steps.clone());
+    let url = ceremony.url_on(&server.base);
+    let home = Home::new();
+    let run = home.login(
+        &server.base,
+        &["login", "--account", ceremony.account],
+        true,
+        &format!("1\n1\n{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(run.at(WHERE) < run.at(WHICH));
+    assert!(run.at(WHICH) < run.at("  Your code: "));
+    assert!(!run.has(LINK_STEPS) && !run.has(PRESS_ENTER) && !run.has(PRINTED_URL));
+    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
+    ceremony.check_enrolled(&home);
+}
+
+#[test]
+fn without_a_terminal_nothing_is_asked_and_github_is_the_default() {
+    let ceremony = ceremony("github");
+    let server = Server::new(ceremony.steps.clone());
+    let home = Home::new();
+    let run = home.login(
+        &server.base,
+        &[
+            "--no-browser",
+            "login",
+            "--paste",
+            "--account",
+            ceremony.account,
+        ],
+        false,
+        &format!("{}\n", ceremony.code),
+    );
+    server.finish();
+    run.succeeded();
+    assert!(!run.has(WHERE) && !run.has(WHICH) && !run.has(PRESS_ENTER));
+    ceremony.check_enrolled(&home);
+}
+
+#[test]
+fn cancelling_or_ending_input_at_either_question_starts_nothing() {
+    for (args, input, refusal) in [
+        // The open question: end of input, an empty answer, an unlisted number.
+        (&["login"][..], "", NOT_CHOSEN),
+        (&["login"][..], "\n", NOT_CHOSEN),
+        (&["login"][..], "3\n", NOT_CHOSEN),
+        // The method question, after either open answer. Email has no number.
+        (&["login"][..], "1\n", NOT_CHOSEN),
+        (&["login"][..], "2\n\n", NOT_CHOSEN),
+        (&["login"][..], "1\n5\n", NOT_CHOSEN),
+        (&["login"][..], "1\nemail\n", NOT_CHOSEN),
+        // Flags answer one question; the other can still be cancelled.
+        (&["login", "--method", "github"][..], "", NOT_CHOSEN),
+        (&["login", "--paste"][..], "", NOT_CHOSEN),
+        (&["--no-browser", "login"][..], "\n", NOT_CHOSEN),
+        // With --pair, before Connected Devices stages anything.
+        (&["login", "--pair"][..], "", NOT_CHOSEN),
+        (&["login", "--pair"][..], "2\n", NOT_CHOSEN),
+        (
+            &["login", "--pair", "--method", "apple"][..],
+            "\n",
+            NOT_CHOSEN,
+        ),
+        // Email is refused outright, as it always was.
+        (
+            &["login", "--method", "email"][..],
+            "1\n",
+            "supports only GitHub, passkey, Apple or Google sign-in",
+        ),
+    ] {
+        let server = Server::new_guarded(vec![]);
+        let home = Home::new();
+        let run = home.login(&server.base, args, true, input);
+        assert_eq!(run.status, Some(1), "{args:?} {input:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains(refusal),
+            "{args:?} {input:?}: {}",
+            run.stderr
+        );
+        assert!(
+            server.requests.lock().unwrap().is_empty(),
+            "{args:?} {input:?}: the account service was contacted"
+        );
+        server.finish();
+        // Reading which machine keys exist is all that may happen: no key is minted
+        // or granted, and Connected Devices is never asked to stage.
+        for call in home.vault_calls() {
+            assert_eq!(call, json!(["list", "--json"]), "{args:?} {input:?}");
+        }
+        assert!(!home.path().join("minted").exists());
+        assert_eq!(home.browser_log(), None);
+        assert!(!home.account_file("machine.json").exists());
+        assert!(!home.account_file("enrollment.json").exists());
+    }
+}

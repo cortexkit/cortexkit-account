@@ -1,6 +1,10 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(any(unix, all(windows, feature = "test-seam")))]
 mod support;
+// Login's terminal questions need the test build's terminal and browser stand-ins.
+#[cfg(feature = "test-seam")]
+#[path = "machine/login_choice.rs"]
+mod login_choice;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_account_cli::{
     approval::KeyResult,
