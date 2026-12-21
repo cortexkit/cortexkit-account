@@ -14,7 +14,7 @@ const WHICH: &str = "Sign in with:";
 const LINK_STEPS: &str = "To sign in on another device:";
 const PRESS_ENTER: &str = "Press Enter to open your browser...";
 const PRINTED_URL: &str = "Open this page in a browser: ";
-const NOT_CHOSEN: &str = "No sign-in option was chosen, so nothing was started.";
+const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {

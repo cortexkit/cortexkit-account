@@ -116,9 +116,10 @@ enum Command {
     Forget,
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
-        /// Sign-in method for enrollment: github (default), passkey, apple or google.
-        /// When omitted in a terminal, a new sign-in asks which one to use.
-        #[arg(long, value_enum)]
+        /// Sign-in method for enrollment: github, google, apple or passkey. In a terminal,
+        /// leaving it out asks which one to use. Without a terminal it is
+        /// github (default), passkey, apple or google.
+        #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
         /// Paste the browser's completion code instead of receiving its local redirect.
         /// Like --no-browser, it skips the question about where the sign-in page opens.
@@ -667,8 +668,9 @@ async fn login(
         }
     }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
-    // already returned without asking. The questions come before any key, Connected
-    // Devices step, account request or browser, so cancelling leaves nothing behind.
+    // already returned without asking. The checks of saved state above may already
+    // have run, but the questions come before any new key, Connected Devices step,
+    // enrollment request or browser launch, so cancelling starts no new enrollment.
     let login_choice::SignIn {
         method,
         paste,
@@ -1042,7 +1044,7 @@ enum AppError {
     Devices(#[from] cortexkit_account_cli::devices::DevicesError),
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
-    #[error("No sign-in option was chosen, so nothing was started. Run `ck account login` again to choose one.")]
+    #[error("No sign-in option was chosen, so no new sign-in was started. Run `ck account login` again to choose one.")]
     LoginNotChosen,
     #[error("account linking requires an interactive terminal")]
     LinkRequiresTty,

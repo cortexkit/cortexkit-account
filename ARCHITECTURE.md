@@ -38,7 +38,8 @@ webhook relay (`hooks.cortexkit.io`).
 - **`login`:** machine enrollment by GitHub (default without a terminal), Google, Apple or
   passkey. In a terminal, a new sign-in first asks whether to open the browser here or show
   a link to copy to another device, then which method to use; `--paste`/`--no-browser` skip
-  the first question and `--method` the second, and nothing starts until both are answered.
+  the first question and `--method` the second, and no new enrollment starts until both are
+  answered (checks of the computer's saved state run first).
   The browser hands a
   single-use completion code back to a listener on numeric IPv4 loopback, or the person
   pastes it (`--paste`, or the copied link, which also explains the comparison phrase and

@@ -36,15 +36,16 @@ ck account human-token [--method github|google|email|apple|passkey]
   single-use completion code to the CLI's numeric loopback listener; `--paste` instead
   asks the person to paste that code for a headless ceremony. Cancelled enrollment recovery is retired before
   a fresh explicit login, using the same key and respecting the service's cooldown.
-- In a terminal (stdin and stdout), a new sign-in asks two questions before any vault key,
-  Connected Devices step, account request or browser launch: first "Open browser here" or
+- In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
+  this computer's saved state and before any new vault key, Connected Devices step,
+  enrollment request or browser launch: first "Open browser here" or
   "Show link to copy", then GitHub, Google, Apple or Passkey. Email is never offered. The
   copied link uses `--no-browser --paste` behaviour, and before it starts the CLI explains
   checking the comparison phrase, typing the terminal user code into the page, and pasting
   the completion code back into the original terminal. Choosing "Open browser here" opens
   the browser without a second "Press Enter" prompt. `--paste` or `--no-browser` skips the
   first question with its usual meaning, and `--method` skips the second. An empty answer,
-  end of input or an unlisted number cancels with nothing started. Resuming a pending
+  end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default.
 - Machine metadata and the owner-only pending enrollment token live under

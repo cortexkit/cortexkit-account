@@ -1,7 +1,8 @@
 //! The two questions `ck account login` asks in a terminal before a new sign-in
 //! starts: first where the sign-in page opens, then which sign-in method to use.
-//! Both are answered before any vault key, Connected Devices step, account request
-//! or browser launch, so cancelling either one leaves nothing behind. Flags that
+//! Login asks them after its checks of this computer's saved state, and before it
+//! creates a new vault key, stages Connected Devices, starts an enrollment request or
+//! launches a browser, so cancelling either one starts no new enrollment. Flags that
 //! already answer a question skip it, and nothing is asked without a terminal.
 
 use cortexkit_account_cli::flow::{prompt, FlowError, LoginMethod};

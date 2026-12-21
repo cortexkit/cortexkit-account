@@ -43,7 +43,17 @@ use crate::{exit_code, AppError};
 
 pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the previous account was deleted, run `ck account forget` first, then `ck account login` to sign in again.
 
-In a terminal, a new sign-in first asks where the sign-in page opens: in a browser on this computer, or as a link to copy to another device. It then asks for the sign-in method: GitHub, Google, Apple or passkey. --paste or --no-browser skips the first question and keeps its usual meaning, and --method skips the second. With a copied link, approve only if the page shows the same comparison phrase as this terminal, type this terminal's short user code into the page, then paste the page's completion code back into this terminal. Nothing starts until both questions are answered, and an empty answer cancels. Finishing an earlier request, or a computer that is already enrolled, asks nothing. Without a terminal nothing is asked, and GitHub is the default.
+In a terminal, a new sign-in asks two questions:
+  1. Where to open the sign-in page:
+     Open browser here: sign in on this computer; the browser returns to this terminal.
+     Show link to copy: open the link on another device, then paste its completion code here.
+  2. Which method: GitHub, Google, Apple or passkey.
+--paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
+With a copied link, approve only if the page shows this terminal's comparison phrase,
+and type this terminal's short user code into the page when it asks.
+An empty answer cancels before any new enrollment starts.
+Finishing an earlier request, or an already enrolled computer, asks nothing.
+Without a terminal nothing is asked, and GitHub is the default.
 
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
