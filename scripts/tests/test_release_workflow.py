@@ -210,6 +210,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_packaged_binary_has_the_expected_version_and_full_checked_revision(self):
         library = self.root / 'scripts/lib'
         library.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/check_windows_imports.py', library.parent / 'check_windows_imports.py')
+        self.executable('dumpbin.exe', '''test -f "$3" || exit 99
+printf 'File Type: EXECUTABLE IMAGE\\nImage has the following dependencies:\\nKERNEL32.dll\\nImage has the following delay load dependencies:\\n%s\\nSummary\\n' "${STUB_DLL:-USER32.dll}"''')
         shutil.copyfile(ROOT / 'scripts/lib/ckdev-binary.sh', library / 'ckdev-binary.sh')
         self.executable('git', f'[[ "$*" == "rev-parse HEAD" ]] && echo {SHA}')
         for runner, platform, ext in (('Linux', 'linux-x64', ''), ('Windows', 'windows-arm64', '.exe')):
@@ -224,6 +227,11 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                     self.assertEqual(zipped.read(binary.name), binary.read_bytes())
                 self.assertEqual(Path(str(archive) + '.sha256').read_text(),
                                  f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+                if runner == 'Windows':
+                    result = self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
+                                           CRATE_VERSION='1.2.3', STUB_VERSION='1.2.3', STUB_REV=SHA,
+                                           STUB_DLL='VCRUNTIME140.dll')
+                    self.assert_refused(result, 'non-inbox VC runtime imports')
                 for version, revision, refusal in (
                     ('1.2.3', SHA, None),
                     ('1.2.30', SHA, 'does not report crate version'),
