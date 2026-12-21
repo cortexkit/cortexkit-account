@@ -35,10 +35,15 @@ webhook relay (`hooks.cortexkit.io`).
 
 ## Flows
 
-- **`login`:** machine enrollment by GitHub (default), passkey or Apple. The browser hands a
+- **`login`:** machine enrollment by GitHub (default without a terminal), Google, Apple or
+  passkey. In a terminal, a new sign-in first asks whether to open the browser here or show
+  a link to copy to another device, then which method to use; `--paste`/`--no-browser` skip
+  the first question and `--method` the second, and nothing starts until both are answered.
+  The browser hands a
   single-use completion code back to a listener on numeric IPv4 loopback, or the person
-  pastes it (`--paste`). A computer that already holds a working machine key stops at
-  "already enrolled"; one whose key was revoked enrolls a new key `<n+1>`.
+  pastes it (`--paste`, or the copied link, which also explains the comparison phrase and
+  terminal user code first). A computer that already holds a working machine key stops at
+  "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
 - **`human-token`:** an interactive sign-in that writes a 15-minute account JWT (and,
   optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
   Callosum device enrollment uses it.

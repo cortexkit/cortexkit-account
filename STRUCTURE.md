@@ -6,6 +6,7 @@ search the code for a specific symbol.
 ```text
 crates/account-cli/src/
   main.rs                 command line (clap) and the login / human-token / link commands
+  login_choice.rs         login's terminal questions: where the sign-in page opens, then which method
   flow.rs                 browser sign-in flows per method (GitHub, Google, email, Apple, passkey)
   client.rs               HTTP client for the account service
   machine.rs              machine.json, enrollment, recovery, purpose-bound proofs and exchanges
@@ -36,7 +37,7 @@ docs/                          CLI design notes
   `main.rs`, and a test against the service's recorded vector, vendored with its `SOURCE`
   and SHA-256 pin.
 - **A sign-in method:** `LoginMethod` and its flow in `flow.rs`; machine enrollment also needs
-  the method allowed in `main.rs` `login` and its identity case in `machine_identity.rs`.
+  the method in `login_choice.rs` `METHODS` (which `login` accepts and offers in a terminal) and its identity case in `machine_identity.rs`.
 - **Anything that writes a secret file:** `secret_file.rs`, never a plain `fs::write`.
 - **Tests:** integration tests in `crates/account-cli/tests/` drive the real binary against
   stand-in servers that replay the recorded exchanges (`tests/support/standin.rs`, and the
