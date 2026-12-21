@@ -45,7 +45,7 @@ pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or 
 
 In a terminal, a new sign-in asks two questions:
   1. Where to open the sign-in page:
-     Open browser here: sign in on this computer; the browser returns to this terminal.
+     Open browser here: sign in on this computer. If prompted, paste the completion code here.
      Show link to copy: open the link on another device, then paste its completion code here.
   2. Which method: GitHub, Google, Apple or passkey.
 --paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.

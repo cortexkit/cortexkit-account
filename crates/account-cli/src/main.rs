@@ -116,8 +116,7 @@ enum Command {
     Forget,
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
-        /// Sign-in method for enrollment: github, google, apple or passkey. In a terminal,
-        /// leaving it out asks which one to use. Without a terminal it is
+        /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
         /// github (default), passkey, apple or google.
         #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,

@@ -88,7 +88,7 @@ fn login_method_help_names_only_the_four_enrollment_methods() {
             assert!(method.contains(name), "{flag}: {method}");
         }
         assert!(
-            method.contains("Without a terminal it is github (default), passkey, apple or google"),
+            method.contains("Without a terminal, use github (default), passkey, apple or google"),
             "{flag}: {method}"
         );
     }
