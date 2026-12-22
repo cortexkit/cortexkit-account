@@ -130,15 +130,11 @@ pub fn validate_view_roster(field: &'static str, s: &str) -> Result<()> {
     }
 }
 
-/// The only platform values an enrollment view may carry. `unknown` means the server
-/// could not attribute the enrollment's operating system; this CLI displays it as no
-/// platform rather than refusing the view.
+/// The operating system an enrollment view names. New kinds of device bring new names,
+/// so any short display text is accepted: refusing one would hide every other request in
+/// the same reply. `platform_label` decides which names this CLI can show.
 pub fn validate_platform(field: &'static str, s: &str) -> Result<()> {
-    if matches!(s, "macos" | "linux" | "windows" | "unknown") {
-        Ok(())
-    } else {
-        invalid(field, Grammar::Platform)
-    }
+    validate_display_text(field, s, 32).or_else(|_| invalid(field, Grammar::Platform))
 }
 
 /// Enrollment provenance reported by the server. `legacy_unknown` is only for
@@ -295,8 +291,16 @@ mod tests {
     }
 
     #[test]
-    fn unknown_platform_is_accepted_for_display() {
-        assert!(validate_platform("platform", "unknown").is_ok());
-        assert!(validate_platform("platform", "plan9").is_err());
+    fn a_new_platform_name_is_accepted_but_not_unsafe_text() {
+        for name in ["unknown", "ios", "android", "plan9", &"a".repeat(32)] {
+            assert!(validate_platform("platform", name).is_ok(), "{name}");
+        }
+        for name in ["", "a\nb", "a\u{1b}[2J", &"a".repeat(33)] {
+            assert!(
+                validate_platform("platform", name).is_err(),
+                "{}",
+                name.escape_debug()
+            );
+        }
     }
 }

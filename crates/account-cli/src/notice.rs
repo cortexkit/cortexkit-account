@@ -264,13 +264,15 @@ pub struct TargetPresentation {
 }
 
 /// The canonical form of a platform value. The server may report `unknown` for an
-/// enrollment whose operating system it could not attribute; this CLI shows that as
-/// no platform at all rather than refusing the view.
+/// enrollment whose operating system it could not attribute, or a name newer than this
+/// CLI; both show as no platform at all rather than refusing the view.
 pub fn platform_label(platform: &str) -> Option<&'static str> {
     match platform {
         "macos" => Some("macOS"),
         "linux" => Some("Linux"),
         "windows" => Some("Windows"),
+        "ios" => Some("iPhone or iPad"),
+        "android" => Some("Android"),
         _ => None,
     }
 }
@@ -714,6 +716,21 @@ mod tests {
         view.validate().unwrap();
         assert_eq!(platform_label(&view.platform), None);
         assert_eq!(view.target().unwrap().code.to_string(), "5409-6318-7797");
+    }
+
+    #[test]
+    fn a_phone_or_newer_platform_does_not_hide_the_request() {
+        for (platform, label) in [
+            ("ios", Some("iPhone or iPad")),
+            ("android", Some("Android")),
+            ("a-later-system", None),
+        ] {
+            let mut value = enrollment_value();
+            value["platform"] = json!(platform);
+            let view: EnrollmentView = serde_json::from_value(value).unwrap();
+            view.validate().unwrap();
+            assert_eq!(platform_label(&view.platform), label);
+        }
     }
 
     #[test]
