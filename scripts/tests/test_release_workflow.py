@@ -108,16 +108,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_linux_build_targets_glibc_2_28_and_checks_the_binary_before_packaging(self):
         rows = json.loads(self.release_matrix())['include']
         self.executable('cargo', 'printf "%s\n" "$CK_BUILD_REV" "$@"')
+        self.executable('rustc', 'if [ "$1" = --print ]; then echo /toolchain; else echo "host: $TEST_HOST"; fi')
         for row in rows:
             platform = row['platform']
             runner_os = {'linux': 'Linux', 'darwin': 'macOS', 'windows': 'Windows'}[platform.split('-')[0]]
             target = row.get('rust_target', '')
             with self.subTest(platform=platform):
                 result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
-                                       CK_BUILD_REV=SHA)
+                                       CK_BUILD_REV=SHA, TEST_HOST=row['host'], cwd=ROOT)
                 self.assert_ok(result)
-                args = (['zigbuild', '--locked', '--release', '--target', f'{target}.2.28'] if target else
-                        ['build', '--locked', '--release'])
+                config = ['--config', 'target/release-paths.toml']
+                # Without the static runtime the Windows programs need Microsoft's installed.
+                written = (ROOT / config[1]).read_text()
+                self.assertEqual('+crt-static' in written, runner_os == 'Windows')
+                self.assertIn('--remap-path-prefix=/toolchain=/rust', written)
+                args = (['zigbuild', *config, '--locked', '--release', '--target', f'{target}.2.28'] if target else
+                        ['build', *config, '--locked', '--release'])
                 self.assertEqual(result.stdout.splitlines(), [SHA, *args, '--bin', 'ck-account'])
         labels = [label.removeprefix('name: ') for label, _ in steps()]
         check = 'Check Linux glibc requirements'

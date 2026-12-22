@@ -358,15 +358,22 @@ jobs:
         env:
           CK_BUILD_REV: ${{ steps.rev.outputs.sha }}
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
-          fi
+          mkdir -p target
+          # Every platform builds on its own kind of runner, so the target is the host.
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          python3 scripts/release-paths.py config "$host" > target/release-paths.toml
           if [[ "$RUNNER_OS" == Linux ]]; then
             # aws-lc's C code would otherwise use the runner's newer glibc headers.
-            cargo zigbuild --locked --release --target "$LINUX_RUST_TARGET.2.28" --bin ck-account
+            cargo zigbuild --config target/release-paths.toml --locked --release --target "$LINUX_RUST_TARGET.2.28" --bin ck-account
           else
-            cargo build --locked --release --bin ck-account
+            cargo build --config target/release-paths.toml --locked --release --bin ck-account
           fi
+
+      - name: Check that no build folder is in the programs
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; else ext=; fi
+          python3 scripts/release-paths.py check "$RELEASE_DIR/ck-account$ext"
 
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
