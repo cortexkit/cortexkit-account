@@ -49,7 +49,7 @@ In a terminal, a new sign-in asks two questions:
      Show link to copy: open the link on another device, then paste its completion code here.
   2. Which method: GitHub, Google, Apple or passkey.
 --paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
-With a copied link, approve only if the page shows this terminal's comparison phrase,
+With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
 An empty answer cancels before any new enrollment starts.
 Finishing an earlier request, or an already enrolled computer, asks nothing.

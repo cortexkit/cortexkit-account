@@ -1104,12 +1104,12 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
         (
             3,
             "connected_devices_refused",
-            "Connected Devices refused this step (helper_refused): No recognized refusal reason was provided.",
+            "Connected Devices refused this step (blocked): This version of ck account doesn't know the reason.",
         ),
         (
             4,
             "connected_devices_unavailable",
-            "Connected Devices is not available right now (helper_refused): No recognized refusal reason was provided.",
+            "Connected Devices is not available right now (blocked): This version of ck account doesn't know the reason.",
         ),
     ] {
         let replay = PairReplay::new();

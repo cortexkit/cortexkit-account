@@ -389,7 +389,8 @@ fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
 fn refusal_code(bytes: &[u8]) -> String {
     serde_json::from_slice::<WireError>(bytes)
         .ok()
-        .and_then(|wire| refusal_text(&wire.error).map(|_| wire.error))
+        .map(|wire| wire.error)
+        .filter(|code| is_printable_code(code))
         .unwrap_or_else(|| "http_error".into())
 }
 
@@ -452,10 +453,24 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
     })
 }
 
-fn refusal_diagnostic(code: &str) -> String {
+/// Shown for a refusal this version has no sentence for.
+pub(crate) const UNKNOWN_REASON: &str = "This version of ck account doesn't know the reason.";
+
+/// Whether an unknown code from outside is safe to print: a short lowercase name, with no
+/// room for a sentence, an address or a terminal control sequence.
+pub(crate) fn is_printable_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code.as_bytes()[0].is_ascii_lowercase()
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub(crate) fn refusal_diagnostic(code: &str) -> String {
     match refusal_text(code) {
         Some(text) => format!("{text} [{code}]"),
-        None => "No recognized refusal reason was provided.".into(),
+        None if is_printable_code(code) => format!("{UNKNOWN_REASON} [{code}]"),
+        None => UNKNOWN_REASON.into(),
     }
 }
 
@@ -707,6 +722,26 @@ mod tests {
         }
         let error = api_error(StatusCode::FORBIDDEN, br#"{"error":"machine_revoked"}"#);
         assert!(error.to_string().contains("The computer was revoked."));
+    }
+
+    #[test]
+    fn a_new_refusal_code_is_shown_but_never_other_text() {
+        let error = api_error(StatusCode::FORBIDDEN, br#"{"error":"later_reason_2"}"#);
+        assert!(error
+            .to_string()
+            .ends_with("This version of ck account doesn't know the reason. [later_reason_2]"));
+        for code in [
+            "",
+            "Later",
+            "two words",
+            "a.b",
+            "a\u{1b}[2J",
+            "_a",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_printable_code(code), "{}", code.escape_debug());
+        }
+        assert!(is_printable_code(&"a".repeat(64)));
     }
 
     #[test]

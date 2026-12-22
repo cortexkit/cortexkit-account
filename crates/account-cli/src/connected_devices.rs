@@ -17,6 +17,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
+    client::{is_printable_code, UNKNOWN_REASON},
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
     helper::Helper,
     helper_io::run_bounded,
@@ -115,11 +116,25 @@ struct ErrorBody {
     #[serde(rename = "message")]
     _message: String,
     #[serde(default)]
-    #[serde(rename = "detail")]
-    _detail: Option<serde::de::IgnoredAny>,
+    detail: Option<Value>,
 }
 
-fn helper_refusal(code: &str) -> (&'static str, &'static str) {
+impl ErrorBody {
+    /// The most exact name for the refusal: a join step's `detail.reason` where Connected
+    /// Devices sends one, otherwise its code.
+    fn reason(&self) -> &str {
+        self.detail
+            .as_ref()
+            .and_then(|detail| detail.get("reason"))
+            .and_then(Value::as_str)
+            .filter(|reason| is_printable_code(reason))
+            .unwrap_or(&self.code)
+    }
+}
+
+/// The code and sentence shown for a helper's refusal. Its own message never reaches the
+/// terminal, but an unknown code does: it is the only clue to what went wrong.
+fn helper_refusal(code: &str) -> (&str, &'static str) {
     match code {
         "not_running" => ("not_running", "Connected Devices is not running."),
         "not_ready" => ("not_ready", "Connected Devices is not ready yet."),
@@ -127,10 +142,12 @@ fn helper_refusal(code: &str) -> (&'static str, &'static str) {
         "device_removed" => ("device_removed", "This device was removed"),
         "write_failed" => ("write_failed", "Could not save the name"),
         "vault_unavailable" => ("vault_unavailable", "The vault is not available."),
-        _ => (
-            "helper_refused",
-            "No recognized refusal reason was provided.",
-        ),
+        "already_joined" => (code, "This computer has already joined an account."),
+        "already_waiting" => (code, "Another request of this computer is still waiting."),
+        "no_machine_key" => (code, "The vault has no account key for this computer."),
+        "ended" => (code, "The request has ended. Start a new sign-in."),
+        _ if is_printable_code(code) => (code, UNKNOWN_REASON),
+        _ => ("helper_refused", UNKNOWN_REASON),
     }
 }
 
@@ -236,15 +253,15 @@ impl ConnectedDevices {
             (_, Some(code @ (3 | 4))) | (CallosumStep::Rename(_), Some(code @ 1)) => {
                 let reply: ErrorReply =
                     serde_json::from_slice(&stdout).map_err(|_| StepError::Invalid)?;
-                let error_code = reply.error.code;
-                if let Some(terminal) = match error_code.as_str() {
+                let error_code = reply.error.code.as_str();
+                if let Some(terminal) = match error_code {
                     ACCOUNT_DELETED => Some(TerminalRefusal::Deleted),
                     DELETION_PENDING => Some(TerminalRefusal::Pending),
                     _ => None,
                 } {
                     return Err(StepError::Terminal(terminal));
                 }
-                let (error_code, message) = helper_refusal(&error_code);
+                let (error_code, message) = helper_refusal(reply.error.reason());
                 let error_code = error_code.into();
                 let message = message.into();
                 Err(match code {
@@ -276,6 +293,46 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: Zeroizing<Vec<u8>>) -> Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_named_by_its_reason_then_its_code() {
+        let refusal = |body: &str| {
+            let reply: ErrorReply = serde_json::from_str(body).unwrap();
+            let (code, message) = helper_refusal(reply.error.reason());
+            (code.to_owned(), message)
+        };
+        assert_eq!(
+            refusal(
+                r#"{"error":{"code":"refused","message":"m","detail":{"reason":"already_joined","more":1}}}"#
+            ),
+            (
+                "already_joined".into(),
+                "This computer has already joined an account."
+            )
+        );
+        assert_eq!(
+            refusal(r#"{"error":{"code":"refused","message":"m","detail":{"reason":"mismatch"}}}"#),
+            ("mismatch".into(), UNKNOWN_REASON)
+        );
+        for detail in [
+            r#""text""#,
+            r#"{"reason":"See http://x"}"#,
+            r#"{"reason":3}"#,
+            "null",
+        ] {
+            assert_eq!(
+                refusal(&format!(
+                    r#"{{"error":{{"code":"refused","message":"m","detail":{detail}}}}}"#
+                ))
+                .0,
+                "refused"
+            );
+        }
+        assert_eq!(
+            refusal(r#"{"error":{"code":"Not a code","message":"m"}}"#).0,
+            "helper_refused"
+        );
+    }
 
     #[test]
     fn join_status_reads_the_members_connected_devices_sends() {

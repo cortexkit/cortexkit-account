@@ -62,7 +62,7 @@ pub enum Error {
         "This computer has a pending pair enrollment. Run `ck account login --pair` to finish it."
     )]
     ResumePair,
-    #[error("The vault refused machine signing or returned an invalid reply.")]
+    #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]
     Vault,
     #[error(transparent)]
     Helper(#[from] crate::helper::Error),

@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     client::{
-        refusal_text, AccountClient, AppleStart, DeviceStart, EmailStart, FlowResult,
+        refusal_diagnostic, AccountClient, AppleStart, DeviceStart, EmailStart, FlowResult,
         PasskeyPrepare, VerifyResult,
     },
     deletion::{CompletedSignIn, SIGN_IN_INTENT},
@@ -686,7 +686,7 @@ pub enum FlowError {
     UnknownMethod(String),
     #[error("login expired before completion")]
     Expired,
-    #[error("login was refused. {}", refusal_text(.0).unwrap_or("No recognized refusal reason was provided."))]
+    #[error("login was refused. {}", refusal_diagnostic(.0))]
     Denied(String),
     #[error("account service returned an unexpected sign-in status")]
     UnexpectedStatus,

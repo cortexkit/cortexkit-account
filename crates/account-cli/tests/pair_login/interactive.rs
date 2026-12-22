@@ -129,7 +129,7 @@ fn json_pair_login_never_asks_even_in_a_terminal() {
     .finish(
         vec![refused(
             "connected_devices_unavailable",
-            "Connected Devices is not available right now (helper_refused): No recognized refusal reason was provided.",
+            "Connected Devices is not available right now (blocked): This version of ck account doesn't know the reason.",
         )],
         4,
     );

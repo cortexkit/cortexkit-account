@@ -71,12 +71,12 @@ const OPEN_HERE: &str = "Open browser here";
 const SHOW_LINK: &str = "Show link to copy (sign in on another device)";
 
 /// Explains the copied-link handoff before it starts. The words match what the
-/// handoff prints: "Your code" is the comparison phrase, and "Terminal user code" is
+/// handoff prints: "Your code" is the one to compare, and "Terminal user code" is
 /// the short code the sign-in page asks for before it shows the completion code.
 const LINK_STEPS: [&str; 5] = [
     "To sign in on another device:",
     "  1. Open the link this terminal shows next on that device, and sign in.",
-    "  2. Approve only if the page shows the same comparison phrase as \"Your code\" here.",
+    "  2. Approve only if the page shows the same code as \"Your code\" here.",
     "  3. When the page asks, type the \"Terminal user code\" shown here.",
     "  4. The page then shows a completion code. Paste it back into this terminal.",
 ];
@@ -119,23 +119,29 @@ pub fn choose(
     Ok(sign_in)
 }
 
-/// Lists numbered options and returns the index chosen. An empty answer, end of
-/// input or anything other than a listed number cancels; nothing is chosen for the
-/// person.
+/// Lists numbered options and returns the index chosen. An empty answer or end of
+/// input cancels; anything other than a listed number asks again. Nothing is chosen
+/// for the person.
 fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, AppError> {
     for (index, option) in options.iter().enumerate() {
         terminal.show(&format!("  {}. {option}", index + 1));
     }
-    let answer = terminal.ask(&format!(
-        "Select 1-{}, or press Enter to cancel: ",
-        options.len()
-    ))?;
-    answer
-        .parse::<usize>()
-        .ok()
-        .filter(|number| (1..=options.len()).contains(number))
-        .map(|number| number - 1)
-        .ok_or(AppError::LoginNotChosen)
+    loop {
+        let answer = terminal.ask(&format!(
+            "Select 1-{}, or press Enter to cancel: ",
+            options.len()
+        ))?;
+        if answer.trim().is_empty() {
+            return Err(AppError::LoginNotChosen);
+        }
+        match answer.trim().parse::<usize>() {
+            Ok(number) if (1..=options.len()).contains(&number) => return Ok(number - 1),
+            _ => terminal.show(&format!(
+                "Please type a number from 1 to {}.",
+                options.len()
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,13 +273,19 @@ mod tests {
             .iter()
             .any(|line| line.to_lowercase().contains("email")));
         assert!(!enrolls_computers(LoginMethod::Email));
-        for answer in ["5", "email", "0", "-1", "1.0", " "] {
+        for answer in ["5", "email", "0", "-1", "1.0"] {
             let mut terminal = Scripted::new(&["1", answer]);
             assert!(matches!(
                 choose(requested(None, false, false), true, &mut terminal),
                 Err(AppError::LoginNotChosen)
             ));
+            // Asked where, which, and which again; the empty answer then cancels.
+            assert_eq!(terminal.asked, 3, "{answer}");
         }
+        let mut terminal = Scripted::new(&["7", "1", "x", "3"]);
+        let chosen = choose(requested(None, false, false), true, &mut terminal).unwrap();
+        assert_eq!(chosen, sign_in(LoginMethod::Apple, false, false, false));
+        assert_eq!(terminal.asked, 4);
     }
 
     #[test]
