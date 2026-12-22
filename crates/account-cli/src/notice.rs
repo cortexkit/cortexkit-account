@@ -278,16 +278,18 @@ pub fn platform_label(platform: &str) -> Option<&'static str> {
 }
 
 /// The canonical form of a sign-in method. `legacy_unknown` is shown as such: it is
-/// grandfathered history, never a guess at how that person signed in.
-pub fn signin_label(method: &str) -> Option<&'static str> {
+/// grandfathered history, never a guess at how that person signed in. A method newer
+/// than this CLI keeps the server's own word, because the person approving must see
+/// that it isn't one they know. `validate` has already refused text unsafe to print.
+pub fn signin_label(method: &str) -> String {
     match method {
-        "email" => Some("email code"),
-        "github" => Some("GitHub"),
-        "passkey" => Some("passkey"),
-        "apple" => Some("Apple"),
-        "google" => Some("Google"),
-        "legacy_unknown" => Some("not recorded"),
-        _ => None,
+        "email" => "email code".into(),
+        "github" => "GitHub".into(),
+        "passkey" => "passkey".into(),
+        "apple" => "Apple".into(),
+        "google" => "Google".into(),
+        "legacy_unknown" => "not recorded".into(),
+        other => format!("{other} (unknown to this version of ck account)"),
     }
 }
 
@@ -719,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_or_newer_platform_does_not_hide_the_request() {
+    fn a_phone_or_a_newer_system_or_method_does_not_hide_the_request() {
         for (platform, label) in [
             ("ios", Some("iPhone or iPad")),
             ("android", Some("Android")),
@@ -731,6 +733,14 @@ mod tests {
             view.validate().unwrap();
             assert_eq!(platform_label(&view.platform), label);
         }
+        let mut value = enrollment_value();
+        value["signin_method"] = json!("later-method");
+        let view: EnrollmentView = serde_json::from_value(value).unwrap();
+        view.validate().unwrap();
+        assert_eq!(
+            signin_label(&view.signin_method),
+            "later-method (unknown to this version of ck account)"
+        );
     }
 
     #[test]

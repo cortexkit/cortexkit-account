@@ -138,16 +138,10 @@ pub fn validate_platform(field: &'static str, s: &str) -> Result<()> {
 }
 
 /// Enrollment provenance reported by the server. `legacy_unknown` is only for
-/// grandfathered history, and this CLI only displays it.
+/// grandfathered history. This CLI only displays the method, so like the platform a
+/// newer one must not hide the other requests.
 pub fn validate_signin_method(field: &'static str, s: &str) -> Result<()> {
-    if matches!(
-        s,
-        "email" | "github" | "passkey" | "apple" | "google" | "legacy_unknown"
-    ) {
-        Ok(())
-    } else {
-        invalid(field, Grammar::SigninMethod)
-    }
+    validate_display_text(field, s, 32).or_else(|_| invalid(field, Grammar::SigninMethod))
 }
 
 pub fn validate_action(field: &'static str, s: &str) -> Result<()> {
@@ -291,9 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_platform_name_is_accepted_but_not_unsafe_text() {
+    fn new_platforms_and_signin_methods_are_accepted_but_not_unsafe_text() {
         for name in ["unknown", "ios", "android", "plan9", &"a".repeat(32)] {
             assert!(validate_platform("platform", name).is_ok(), "{name}");
+            assert!(validate_signin_method("signin_method", name).is_ok());
         }
         for name in ["", "a\nb", "a\u{1b}[2J", &"a".repeat(33)] {
             assert!(
@@ -301,6 +296,7 @@ mod tests {
                 "{}",
                 name.escape_debug()
             );
+            assert!(validate_signin_method("signin_method", name).is_err());
         }
     }
 }

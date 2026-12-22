@@ -454,10 +454,7 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
         "  Platform: {}",
         platform_label(&view.platform).unwrap_or("not reported")
     );
-    println!(
-        "  Sign-in method: {}",
-        signin_label(&view.signin_method).unwrap_or("not reported")
-    );
+    println!("  Sign-in method: {}", signin_label(&view.signin_method));
     println!(
         "  Created: {}",
         crate::device_scalar::decimal_value("created_at_ms", &view.created_at_ms)
