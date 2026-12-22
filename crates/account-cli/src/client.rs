@@ -714,6 +714,42 @@ mod tests {
     }
 
     #[test]
+    fn recorded_sign_in_replies_are_readable() {
+        use sha2::{Digest, Sha256};
+        const REPLIES: &[u8] = include_bytes!("../tests/fixtures/account-login-v1/replies.json");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(REPLIES)),
+            "5f70367e422902f0eb61c537899b767cfd0e89834b469a423e773e94acc3c8a0"
+        );
+        let cases: Vec<serde_json::Value> = serde_json::from_slice(REPLIES).unwrap();
+        for case in &cases {
+            // The recording replaces each secret with its name in angle brackets.
+            let body = case["body"]
+                .as_str()
+                .unwrap()
+                .replace("<signin_context>", "YQ.Yg");
+            let body = body.as_bytes();
+            let status = StatusCode::from_u16(case["status"].as_u64().unwrap() as u16).unwrap();
+            let read = if status.is_success() {
+                match case["request"]["path"].as_str().unwrap() {
+                    "/v1/login/start" => serde_json::from_slice::<DeviceStart>(body).map(drop),
+                    "/v1/login/poll" => serde_json::from_slice::<FlowResult>(body).map(drop),
+                    "/v1/login/verify" => serde_json::from_slice::<VerifyResult>(body).map(drop),
+                    "/v1/login/email/start" => serde_json::from_slice::<EmailStart>(body).map(drop),
+                    "/v1/login/apple/start" => serde_json::from_slice::<AppleStart>(body).map(drop),
+                    "/v1/login/passkey/prepare" => {
+                        serde_json::from_slice::<PasskeyPrepare>(body).map(drop)
+                    }
+                    path => panic!("no reader for {path}"),
+                }
+            } else {
+                serde_json::from_slice::<WireError>(body).map(drop)
+            };
+            assert!(read.is_ok(), "{}: {}", case["name"], read.unwrap_err());
+        }
+    }
+
+    #[test]
     fn sign_in_replies_ignore_members_they_do_not_know() {
         fn reads<T: serde::de::DeserializeOwned>(mut reply: serde_json::Value) {
             reply["added_later"] = serde_json::json!({"nested": [1]});

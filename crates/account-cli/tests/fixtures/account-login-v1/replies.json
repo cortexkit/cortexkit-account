@@ -1,0 +1,554 @@
+[
+  {
+    "name": "github-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}"
+  },
+  {
+    "name": "google-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"google\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"user_code\":\"<user_code>\",\"verification_uri\":\"https://www.google.com/device\",\"interval\":5,\"expires_in\":1800}"
+  },
+  {
+    "name": "poll-slow-down",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"slow_down\",\"retry_after\":5}"
+  },
+  {
+    "name": "poll-pending",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"pending\",\"retry_after\":5}"
+  },
+  {
+    "name": "poll-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"account_jwt\":\"<account_jwt>\",\"signin_context\":\"<signin_context>\"}"
+  },
+  {
+    "name": "poll-unknown-handle",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<unknown_login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"expired\"}"
+  },
+  {
+    "name": "poll-provider-error",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"provider_error\"}"
+  },
+  {
+    "name": "poll-provider-slow-down",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"slow_down\",\"retry_after\":10}"
+  },
+  {
+    "name": "poll-denied",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"denied\"}"
+  },
+  {
+    "name": "email-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/email/start",
+      "body": "{\"email\":\"account-login-vectors@example.test\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"status\":\"sent\",\"expires_in\":600}"
+  },
+  {
+    "name": "verify-wrong-code",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<login_handle>\",\"code\":\"<wrong_code>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"invalid\"}"
+  },
+  {
+    "name": "verify-complete",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<login_handle>\",\"code\":\"<email_code>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"complete\",\"account_jwt\":\"<account_jwt>\",\"signin_context\":\"<signin_context>\"}"
+  },
+  {
+    "name": "verify-too-many-attempts",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<login_handle>\",\"code\":\"<wrong_code>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"too_many_attempts\"}"
+  },
+  {
+    "name": "email-address-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/email/start",
+      "body": "{\"email\":\"account-login-vectors@example.test\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"status\":\"rate_limited\",\"expires_in\":600}"
+  },
+  {
+    "name": "apple-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/apple/start",
+      "body": null
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"authorize_url\":\"https://appleid.apple.com/auth/authorize?client_id=io.cortexkit.account.test&redirect_uri=https%3A%2F%2Faccount.example.test%2Fv1%2Flogin%2Fapple%2Fcallback&response_type=code+id_token&scope=name+email&response_mode=form_post&state=%3Clogin_handle%3E&nonce=%3Capple_nonce%3E\"}"
+  },
+  {
+    "name": "passkey-start",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/passkey/prepare",
+      "body": "{\"mode\":\"authenticate\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"login_handle\":\"<login_handle>\",\"browser_url\":\"http://localhost/login/passkey#<login_handle>\",\"mode\":\"authenticate\",\"expires_in\":600}"
+  },
+  {
+    "name": "start-provider-error",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\"}"
+    },
+    "status": 502,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"provider_error\"}"
+  },
+  {
+    "name": "start-unknown-method",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"unsupported\"}"
+    },
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"bad_request\"}"
+  },
+  {
+    "name": "start-malformed-json",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{"
+    },
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"bad_request\"}"
+  },
+  {
+    "name": "poll-missing-handle",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{}"
+    },
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"bad_request\"}"
+  },
+  {
+    "name": "email-invalid-address",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/email/start",
+      "body": "{\"email\":\"invalid\"}"
+    },
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"bad_request\"}"
+  },
+  {
+    "name": "verify-missing-code",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<login_handle>\"}"
+    },
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"bad_request\"}"
+  },
+  {
+    "name": "start-unsupported-intent",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\",\"intent\":\"machine_enroll\"}"
+    },
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"enrollment_method_unsupported\"}"
+  },
+  {
+    "name": "start-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/start",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "start-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/start",
+      "body": "{\"method\":\"github\"}"
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "poll-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/poll",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "poll-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/poll",
+      "body": "{\"login_handle\":\"<unknown_login_handle>\"}"
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "email-unsupported-intent",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/email/start",
+      "body": "{\"email\":\"account-login-vectors@example.test\",\"intent\":\"machine_enroll\"}"
+    },
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"enrollment_method_unsupported\"}"
+  },
+  {
+    "name": "email-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/email/start",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "email-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/email/start",
+      "body": "{\"email\":\"account-login-vectors@example.test\"}"
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "apple-unsupported-intent",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/apple/start",
+      "body": "{\"intent\":\"machine_enroll\"}"
+    },
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"enrollment_method_unsupported\"}"
+  },
+  {
+    "name": "apple-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/apple/start",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "apple-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/apple/start",
+      "body": null
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "passkey-unsupported-intent",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/passkey/prepare",
+      "body": "{\"mode\":\"authenticate\",\"intent\":\"machine_enroll\"}"
+    },
+    "status": 403,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"enrollment_method_unsupported\"}"
+  },
+  {
+    "name": "passkey-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/passkey/prepare",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "passkey-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/passkey/prepare",
+      "body": "{\"mode\":\"authenticate\"}"
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "verify-wrong-http-method",
+    "request": {
+      "method": "GET",
+      "path": "/v1/login/verify",
+      "body": null
+    },
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"error\":\"not_found\"}"
+  },
+  {
+    "name": "verify-ip-rate-limited",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<unknown_login_handle>\",\"code\":\"<wrong_code>\"}"
+    },
+    "status": 429,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "900"
+    },
+    "body": "{\"error\":\"rate_limited\"}"
+  },
+  {
+    "name": "verify-expired-handle",
+    "request": {
+      "method": "POST",
+      "path": "/v1/login/verify",
+      "body": "{\"login_handle\":\"<login_handle>\",\"code\":\"<email_code>\"}"
+    },
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": "{\"status\":\"expired\"}"
+  }
+]
