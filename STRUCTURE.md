@@ -22,6 +22,7 @@ crates/account-cli/src/
   relay.rs, relay_cli.rs, relay_wire.rs     webhook relay operations, commands and reply decoding
   relay_vault.rs, relay_secret.rs           storing the relay credential in the vault
   plexus_relay.rs         Plexus's own relay status
+  private_group.rs        whether a group-writable folder is still private (Unix)
   secret_file.rs          owner-only atomic file writes (Unix); secret_file/windows.rs (Windows access controls and pinned handles)
 crates/account-cli/tests/      integration tests; support/ (stand-in servers); fixtures/ (vendored service vectors)
 crates/account-cli/examples/   generate_device_approval_vectors (writes test-vectors/device-approval)

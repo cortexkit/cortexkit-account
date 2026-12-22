@@ -356,7 +356,9 @@ fn check_directory(
     // Root-owned system ancestors (such as / and /home) are trusted, never as
     // the output folder itself. Beneath a sticky shared directory only a private
     // child owned by the caller is safe to traverse.
-    let shared = mode & 0o022 != 0;
+    let writable_only_by_own_group =
+        mode & 0o1022 == 0o020 && owned && crate::private_group::is_private_to_caller(stat.st_gid);
+    let shared = mode & 0o022 != 0 && !writable_only_by_own_group;
     let safe = if under_shared {
         owned && mode == 0o700
     } else if final_parent {
@@ -536,7 +538,7 @@ pub fn write_secret_atomic(_path: &Path, _secret: &[u8]) -> Result<(), SecretFil
 #[derive(Debug, Error)]
 pub enum SecretFileError {
     #[cfg(unix)]
-    #[error("refusing unsafe secret folder {path}; use a folder you own that other users cannot write to (mode 0700 under a shared temporary folder)")]
+    #[error("refusing unsafe secret folder {path}; use a folder you own that other users cannot write to (mode 0700 under a shared temporary folder). If the folder is yours, this makes it private: chmod go-w {path}")]
     UnsafeUnixParent { path: PathBuf },
     #[cfg(windows)]
     #[error("LOCALAPPDATA is unavailable; cannot locate CortexKit account state")]
@@ -631,19 +633,28 @@ mod tests {
     }
 
     #[test]
-    fn refuses_group_writable_output_folder_and_ancestor() {
-        let dir = crate::test_support::private_tempdir();
-        let shared = dir.path().canonicalize().unwrap().join("shared");
-        fs::create_dir(&shared).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
-        for path in [shared.join("account.jwt"), shared.join("child/account.jwt")] {
-            assert!(matches!(
-                write_secret_atomic(&path, b"secret"),
-                Err(SecretFileError::UnsafeUnixParent { path }) if path == shared
-            ));
-            assert!(!path.exists());
+    fn refuses_writable_output_folder_and_ancestor_unless_the_group_is_private() {
+        for mode in [0o770, 0o775, 0o777, 0o702] {
+            let dir = crate::test_support::private_tempdir();
+            let shared = dir.path().canonicalize().unwrap().join("shared");
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+            // Whether this account has a group of its own depends on the test machine.
+            let gid = fs::metadata(&shared).unwrap().gid();
+            let accepted = mode & 0o002 == 0 && crate::private_group::is_private_to_caller(gid);
+            for path in [shared.join("account.jwt"), shared.join("child/account.jwt")] {
+                let result = write_secret_atomic(&path, b"secret");
+                assert_eq!(result.is_ok(), accepted, "mode {mode:o}");
+                assert_eq!(path.exists(), accepted);
+                if !accepted {
+                    assert!(matches!(
+                        result,
+                        Err(SecretFileError::UnsafeUnixParent { path }) if path == shared
+                    ));
+                }
+            }
+            assert_eq!(shared.join("child").exists(), accepted);
         }
-        assert!(!shared.join("child").exists());
     }
 
     #[test]

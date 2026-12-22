@@ -19,6 +19,8 @@ pub mod notice;
 pub mod oauth;
 pub mod pair_login;
 pub mod plexus_relay;
+#[cfg(unix)]
+mod private_group;
 pub mod proof;
 pub mod relay;
 mod relay_secret;
