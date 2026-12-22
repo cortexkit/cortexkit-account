@@ -1184,7 +1184,7 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
                     assert_eq!(request.bearer(), None);
                 })
                 .reply_with(|request| json!({
-                    "login_handle": "fresh-removal-login", "mode": "authenticate",
+                    "login_handle": "fresh-removal-login", "mode": "authenticate", "expires_in": 600,
                     "browser_url": format!("http://{}/login/passkey#fresh-removal-login", request.header("host").unwrap()),
                 })),
             Step::new("POST", "/v1/login/verify", signed_in).expect(|request| {

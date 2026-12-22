@@ -474,8 +474,11 @@ pub(crate) fn refusal_diagnostic(code: &str) -> String {
     }
 }
 
+// The sign-in replies below ignore members they don't know, so the service can add one
+// without breaking installed versions. Each flow checks that it got exactly the tokens it
+// asked for.
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeviceStart {
     #[serde(deserialize_with = "secret")]
     pub login_handle: Zeroizing<String>,
@@ -486,18 +489,13 @@ pub struct DeviceStart {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EmailStart {
     #[serde(deserialize_with = "secret")]
     pub login_handle: Zeroizing<String>,
     pub status: String,
-    // The service may also send its code expiry, which it enforces at verification.
-    #[serde(rename = "expires_in")]
-    _expires_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AppleStart {
     #[serde(deserialize_with = "secret")]
     pub login_handle: Zeroizing<String>,
@@ -506,7 +504,6 @@ pub struct AppleStart {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PasskeyPrepare {
     #[serde(deserialize_with = "secret")]
     pub login_handle: Zeroizing<String>,
@@ -516,17 +513,12 @@ pub struct PasskeyPrepare {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LinkPrepare {
     #[serde(deserialize_with = "secret")]
     pub link_handle: Zeroizing<String>,
-    // Older link prepares did not include the server-enforced expiration duration.
-    #[serde(rename = "expires_in")]
-    _expires_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FlowResult {
     pub status: String,
     pub retry_after: Option<u64>,
@@ -548,7 +540,6 @@ pub struct FlowResult {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VerifyResult {
     pub status: String,
     #[serde(default, deserialize_with = "optional_secret")]
@@ -636,7 +627,6 @@ fn optional_signin_context<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LinkResult {
     pub status: String,
     pub operation_id: String,
@@ -656,15 +646,9 @@ impl std::fmt::Debug for LinkResult {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct WireError {
+    // Any other member, such as a human message, does not decide the local refusal text.
     error: String,
-    // Some refusal routes also return a human message or a numeric retry hint.
-    // Neither field is authoritative for the local refusal message.
-    #[serde(rename = "message")]
-    _message: Option<String>,
-    #[serde(rename = "retry_after_s")]
-    _retry_after_s: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -710,18 +694,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_refusals_hide_unrecognized_text_and_require_an_exact_error() {
+    fn account_refusals_hide_unrecognized_text() {
         for body in [
             br#"{"error":"secret.account.jwt"}"#.as_slice(),
             br#"{"error":"machine_revoked","error":"auth_failed"}"#,
-            br#"{"error":"machine_revoked","extra":"secret.account.jwt"}"#,
         ] {
             let error = api_error(StatusCode::FORBIDDEN, body);
             assert!(matches!(&error, ClientError::Api { code, .. } if code == "http_error"));
             assert!(!error.to_string().contains("secret.account.jwt"));
         }
-        let error = api_error(StatusCode::FORBIDDEN, br#"{"error":"machine_revoked"}"#);
-        assert!(error.to_string().contains("The computer was revoked."));
+        for body in [
+            br#"{"error":"machine_revoked"}"#.as_slice(),
+            br#"{"error":"machine_revoked","extra":"secret.account.jwt"}"#,
+        ] {
+            let text = api_error(StatusCode::FORBIDDEN, body).to_string();
+            assert!(text.contains("The computer was revoked."));
+            assert!(!text.contains("secret.account.jwt"));
+        }
+    }
+
+    #[test]
+    fn sign_in_replies_ignore_members_they_do_not_know() {
+        fn reads<T: serde::de::DeserializeOwned>(mut reply: serde_json::Value) {
+            reply["added_later"] = serde_json::json!({"nested": [1]});
+            assert!(serde_json::from_value::<T>(reply).is_ok());
+        }
+        use serde_json::json;
+        reads::<DeviceStart>(json!({"login_handle": "h", "user_code": "A-1",
+            "verification_uri": "https://github.com/login/device", "interval": 5, "expires_in": 900}));
+        reads::<EmailStart>(json!({"login_handle": "h", "status": "sent", "expires_in": 600}));
+        reads::<AppleStart>(
+            json!({"login_handle": "h", "authorize_url": "https://appleid.apple.com/"}),
+        );
+        reads::<PasskeyPrepare>(json!({"login_handle": "h", "mode": "authenticate",
+            "browser_url": "https://account.cortexkit.io/login/passkey#h", "expires_in": 600}));
+        reads::<LinkPrepare>(json!({"link_handle": "h", "expires_in": 600}));
+        reads::<FlowResult>(json!({"status": "pending", "retry_after": 5}));
+        reads::<VerifyResult>(json!({"status": "complete", "account_jwt": "t"}));
     }
 
     #[test]

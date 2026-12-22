@@ -2321,7 +2321,7 @@ fn full_unbind_step_up(
     if method == "passkey" {
         steps.extend([
             constructed_step("/v1/login/passkey/prepare", "POST", json!({"mode":"authenticate"}),
-                json!({"login_handle":"bootstrap","mode":"authenticate","browser_url":"https://account.cortexkit.io/login/passkey#bootstrap"})),
+                json!({"login_handle":"bootstrap","mode":"authenticate","expires_in":600,"browser_url":"https://account.cortexkit.io/login/passkey#bootstrap"})),
             constructed_step("/v1/login/verify", "POST", json!({"login_handle":"bootstrap","code":"12345678"}), signed_in),
         ]);
     } else {
