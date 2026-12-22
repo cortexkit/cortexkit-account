@@ -22,8 +22,8 @@ webhook relay (`hooks.cortexkit.io`).
   CLI decodes the signed-in identity from the service's sealed challenge (GitHub login,
   verified email or Apple address, or the account id for a passkey), shows it, and asks
   `Join this computer to this account? [y/N]` (`machine_identity.rs`). Without a terminal,
-  `--account` must name the same identity. Device removal and relay unbind ask nothing but
-  refuse before signing when the sign-in's account differs from the enrolled one.
+  `--account` must name the same identity. Removing another computer and unbinding a relay
+  installation refuse to sign when the sign-in's account differs from the enrolled one.
 - **Replies are checked against what was asked.** Each signed operation is bound to the
   challenge, account, target and generation the person saw, and success is reported only when
   the service's reply shows exactly that state (`approval.rs`, `devices.rs`). Decoders refuse
@@ -49,11 +49,22 @@ webhook relay (`hooks.cortexkit.io`).
   optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
   Callosum device enrollment uses it.
 - **`link`:** merges a second account into the main one.
+- **`devices list | remove`:** lists waiting requests, notices and live account keys. Remove
+  takes an exact name or key ID from the list, or this computer's public key. If a name is
+  shared, use a key ID. Removing this computer uses its own key. Removing another computer
+  requires a fresh sign-in.
 - **`relay connect | status | disconnect | unbind`:** connects the GitHub webhook relay. The
   relay credential is stored in the local vault as `relay:github` (`ck auth put --replace`,
   so Plexus keeps its read grant). Each mint is journaled before it is sent, so a lost reply
   is reconciled by request id and this computer's key, never by deleting another computer's
-  credential. `status` also reports Plexus's own relay state.
+  credential. `status` also reports Plexus's own relay state. `unbind` needs a fresh sign-in.
+- **Fresh sign-in for removal and unbind:** both parts of the confirmation use the same
+  method. Use `--method` to choose it directly. Otherwise they use the account's only
+  supported method or ask in a terminal. Enter cancels. Without a terminal, they take the
+  first available method in this order: GitHub, Google, Apple, passkey, email. If the account
+  methods cannot be read, they offer all five in a terminal or use GitHub without one.
+  When the account methods are known, email is only offered if no other supported method
+  is available.
 
 ## Local state
 

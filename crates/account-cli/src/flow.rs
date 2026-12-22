@@ -684,6 +684,10 @@ pub enum FlowError {
     Io(#[from] io::Error),
     #[error("unsupported login method")]
     UnknownMethod(String),
+    #[error("No sign-in option was chosen, so no new sign-in was started.")]
+    SignInNotChosen,
+    #[error("Your account has no sign-in method to confirm this change.")]
+    NoConfirmationMethod,
     #[error("login expired before completion")]
     Expired,
     #[error("login was refused. {}", refusal_diagnostic(.0))]

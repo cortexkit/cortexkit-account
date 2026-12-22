@@ -1,7 +1,10 @@
 use clap::Subcommand;
 use serde::Serialize;
 
-use cortexkit_account_cli::relay::{self, Config, ConnectOptions, Progress, Relay};
+use cortexkit_account_cli::{
+    flow::LoginMethod,
+    relay::{self, Config, ConnectOptions, Progress, Relay},
+};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -11,6 +14,9 @@ pub enum Command {
         /// Use paste hand-back instead of loopback for the human approval.
         #[arg(long)]
         paste: bool,
+        /// Use this sign-in method to confirm. Otherwise, choose from your account's methods.
+        #[arg(long, value_enum)]
+        method: Option<LoginMethod>,
     },
     /// Connect a relay event source to this machine.
     Connect {
@@ -91,9 +97,11 @@ pub async fn run(
             Command::Unbind {
                 installation_id,
                 paste,
-                ..
+                method,
             } => {
-                relay.unbind(installation_id, paste, no_browser).await?;
+                relay
+                    .unbind(installation_id, paste, no_browser, method)
+                    .await?;
                 output(
                     json,
                     "Installation unbound for every machine.",

@@ -24,14 +24,20 @@ installation, after checking their ownership and permissions, and never searches
 | --- | --- |
 | `ck-account login` | Sign in and enroll this computer. |
 | `ck-account status` | Show the signed-in account and this computer. |
-| `ck-account devices` | Review approvals and manage connected devices. |
+| `ck account devices list` | Show waiting requests, this computer's notices and the computers in your account. |
+| `ck account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. |
 | `ck-account rename <name>` | Rename this computer. |
 | `ck-account link` | Merge a second account into your main account. |
 | `ck-account relay connect github` | Connect GitHub event delivery. |
+| `ck account relay unbind <installation-id> [--method <method>]` | Unbind a GitHub installation for every computer on the account. This needs a fresh sign-in. |
 | `ck-account publisher-key --scope <name>` | Register or recover a catalog publisher key. |
 | `ck-account delete` | Request account deletion. |
 
 Run `ck-account --help` for all commands and options.
+
+For fresh sign-in, choose a method from your account or give `--method` with `github`,
+`google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
+computers, use `ck callosum devices remove`.
 
 ## Security
 

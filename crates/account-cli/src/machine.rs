@@ -1913,6 +1913,7 @@ pub async fn start_step_up(
     public: &str,
     target: &Value,
     handoff: &Handoff,
+    method: crate::flow::LoginMethod,
 ) -> Result<Start, Error> {
     unhex(public, 32)?;
     ulid(text(target, "account")?)?;
@@ -1928,7 +1929,7 @@ pub async fn start_step_up(
     {
         return Err(Error::Invalid);
     }
-    let mut body = json!({"method":"github","ed25519_pubkey_hex":public,"operation":"relay_installation_unbind","target":target,"mutation_body":{}});
+    let mut body = json!({"method":method.as_str(),"ed25519_pubkey_hex":public,"operation":"relay_installation_unbind","target":target,"mutation_body":{}});
     handoff.fields(&mut body);
     post(client, "/v1/machine/step-up/start", &body, Some(human)).await
 }

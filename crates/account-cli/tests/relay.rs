@@ -2201,7 +2201,7 @@ async fn malformed_required_fields_and_unsafe_urls_stop_before_mint() {
 #[tokio::test]
 async fn unbind_without_authoritative_generation_refuses_before_human_login() {
     let mut h = Harness::new(vec![step("GET", "/status", 200, status(&[], true, false))]);
-    let error = h.relay().unbind(123, true, true).await.unwrap_err();
+    let error = h.relay().unbind(123, true, true, None).await.unwrap_err();
     assert!(error
         .to_string()
         .contains("server does not report the installation binding generation"));

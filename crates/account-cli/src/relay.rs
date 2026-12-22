@@ -14,7 +14,9 @@ use thiserror::Error;
 pub use crate::relay_wire::{Consumer, Installation, LastClose, Timestamp};
 use crate::{
     client::AccountClient,
+    flow::LoginMethod,
     helper::{self, Helper},
+    login_choice,
     machine::{self, Machine},
     machine_signer::VaultSigner,
     relay_secret::Secret,
@@ -520,6 +522,7 @@ impl Relay {
         installation_id: u64,
         paste: bool,
         no_browser: bool,
+        requested_method: Option<LoginMethod>,
     ) -> Result<(), Error> {
         let (jwt, _) = self.jwt().await?;
         let status = self.remote(Source::Github, &jwt).await?;
@@ -535,9 +538,24 @@ impl Relay {
         let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
         let account =
             AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+        let account_jwt = if requested_method.is_none() {
+            self.worker_token(&account, &machine, machine::ACCOUNT_AUD)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let method = login_choice::for_confirmation(
+            &account,
+            requested_method,
+            &machine.account,
+            account_jwt.as_ref().map(|jwt| jwt.as_str()),
+        )
+        .await
+        .map_err(|error| machine_error(error.into()))?;
         let human = crate::flow::authenticate(
             &account,
-            crate::flow::LoginMethod::Github,
+            method,
             None,
             false,
             crate::flow::Binding::Ordinary,
@@ -552,7 +570,7 @@ impl Relay {
         let handoff = machine::Handoff::new(paste).map_err(machine_error)?;
         let target = serde_json::json!({"account":machine.account,"source":Source::Github.as_str(),"installation_id":installation_id,"binding_gen":generation});
         println!("Unbinding affects every machine on this account. Incoming unbound events drop, not pause.");
-        let start = machine::start_step_up(&account, &human, &public, &target, &handoff)
+        let start = machine::start_step_up(&account, &human, &public, &target, &handoff, method)
             .await
             .map_err(machine_error)?;
         let code = handoff
@@ -606,18 +624,28 @@ impl Relay {
             .ok_or_else(|| machine_error(machine::Error::NotEnrolled))?;
         let client =
             AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
-        let signer = VaultSigner::with_helper(self.helper.clone())
-            .for_machine(machine.vault_key_id.as_deref())
-            .map_err(machine_error)?;
         Ok((
             Secret(
-                machine
-                    .exchange(&client, &signer, machine::RELAY_AUD)
-                    .await
-                    .map_err(machine_error)?,
+                self.worker_token(&client, &machine, machine::RELAY_AUD)
+                    .await?,
             ),
             key_id,
         ))
+    }
+
+    async fn worker_token(
+        &self,
+        client: &AccountClient,
+        machine: &Machine,
+        audience: &str,
+    ) -> Result<zeroize::Zeroizing<String>, Error> {
+        let signer = VaultSigner::with_helper(self.helper.clone())
+            .for_machine(machine.vault_key_id.as_deref())
+            .map_err(machine_error)?;
+        machine
+            .exchange(client, &signer, audience)
+            .await
+            .map_err(machine_error)
     }
 
     fn load(&self) -> Result<State, Error> {

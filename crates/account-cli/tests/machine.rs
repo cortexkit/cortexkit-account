@@ -175,6 +175,12 @@ impl Server {
                     .unwrap();
                     payload["key_fingerprint"] =
                         json!(fingerprint(channel_public.as_deref().unwrap()).unwrap());
+                    if let Some(method) = step["confirmation_method"].as_str() {
+                        payload["signed_in_as"]["method"] = json!(method);
+                        if method != "github" {
+                            payload["signed_in_as"]["github_login"] = Value::Null;
+                        }
+                    }
                     // The fake issuer's opaque challenge binds the key supplied at start.
                     // Completion must sign this exact issued string with that key.
                     let challenge = format!(
@@ -194,6 +200,12 @@ impl Server {
                     response = response.replace(
                         "https://account.cortexkit.io/v1/machine/enroll?",
                         &format!("{origin}/v1/machine/enroll?"),
+                    );
+                }
+                if step["request"]["path"] == "/v1/login/passkey/prepare" {
+                    response = response.replace(
+                        "https://account.cortexkit.io/login/passkey",
+                        &format!("{origin}/login/passkey"),
                     );
                 }
                 reply(
@@ -1236,6 +1248,7 @@ async fn exact_unbind_step_up_and_generation_race_are_not_retried() {
         PUBLIC,
         &body_start["target"],
         &Handoff { listener: None },
+        cortexkit_account_cli::flow::LoginMethod::Github,
     )
     .await
     .unwrap();
@@ -2200,10 +2213,10 @@ fn constructed_step(path: &str, method: &str, request: Value, response: Value) -
     json!({"request":{"method":method,"path":path,"headers":{},"body":if request.is_null() {String::new()} else {request.to_string()}},"reply":{"status":200,"body":response.to_string()}})
 }
 
-fn full_unbind_step_up() -> Vec<Vec<String>> {
+fn unbind_status() -> Value {
     let record: Value =
         serde_json::from_str(include_str!("fixtures/webhook-relay/status.jsonl")).unwrap();
-    let status: Value = serde_json::from_str(
+    serde_json::from_str(
         &record["body"]
             .as_str()
             .unwrap()
@@ -2211,11 +2224,50 @@ fn full_unbind_step_up() -> Vec<Vec<String>> {
             .replace("<other_credential_id>", "other_credential")
             .replace("<legacy_credential_id>", "legacy_credential"),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn unbind_reads(status: Value, methods: Option<Value>) -> Vec<Value> {
+    let mut steps = vec![
+        observation("worker:cortexkit-webhook-relay:challenge"),
+        observation("worker:cortexkit-webhook-relay:accepted"),
+        constructed_step("/v1/relay/github/status", "GET", Value::Null, status),
+    ];
+    if let Some(methods) = methods {
+        let accepted = observation("worker:cortexkit-account:accepted");
+        let mut reply = constructed_step(
+            "/v1/machine/account",
+            "GET",
+            Value::Null,
+            json!({
+                "account_id": ACCOUNT, "created_at_ms": 1_800_000_000_000u64, "methods": methods,
+            }),
+        );
+        reply["request"]["headers"]["Authorization"] =
+            json!(format!("Bearer {}", s(&body(&accepted, "reply"), "jwt")));
+        if methods.is_null() {
+            reply["reply"]["status"] = json!(404);
+        }
+        steps.extend([
+            observation("worker:cortexkit-account:challenge"),
+            accepted,
+            reply,
+        ]);
+    }
+    steps
+}
+
+fn full_unbind_step_up(
+    method: &str,
+    methods: Option<Value>,
+    terminal_input: Option<&str>,
+) -> Vec<Vec<String>> {
+    let status = unbind_status();
     let generation = status["installations"][0]["binding_gen"].as_u64().unwrap();
     let mut start = observation("relay_installation_unbind:start");
     let mut start_body = body(&start, "request");
     start_body["target"]["binding_gen"] = json!(generation);
+    start_body["method"] = json!(method);
     start["request"]["body"] = json!(start_body.to_string());
     start["memory_channel"] = json!(true);
     let human = observation("relay_installation_unbind:start")["request"]["headers"]
@@ -2255,6 +2307,7 @@ fn full_unbind_step_up() -> Vec<Vec<String>> {
     completion["memory_channel"] = json!(true);
     let mut challenge = observation("relay_installation_unbind:challenge");
     challenge["memory_channel"] = json!(true);
+    challenge["confirmation_method"] = json!(method);
     let mut deletion = constructed_step(
         "/v1/relay/github/installations/42",
         "DELETE",
@@ -2262,50 +2315,30 @@ fn full_unbind_step_up() -> Vec<Vec<String>> {
         json!({}),
     );
     deletion["request"]["headers"] = json!({"Authorization":format!("Bearer {}",s(&completed,"jwt")),"CK-Step-Up":s(&completed,"attestation")});
-    let server = Server::new(vec![
-        observation("worker:cortexkit-webhook-relay:challenge"),
-        observation("worker:cortexkit-webhook-relay:accepted"),
-        constructed_step("/v1/relay/github/status", "GET", Value::Null, status),
-        constructed_step(
-            "/v1/login/start",
-            "POST",
-            json!({"method":"github"}),
-            json!({"login_handle":"bootstrap","user_code":"ABCD-EFGH","verification_uri":"https://github.com/login/device","interval":1,"expires_in":60}),
-        ),
-        constructed_step(
-            "/v1/login/poll",
-            "POST",
-            json!({"login_handle":"bootstrap"}),
-            json!({"status":"complete","account_jwt":human}),
-        ),
-        start,
-        challenge,
-        completion,
-        deletion,
-    ]);
+    let explicit = methods.is_none().then_some(method);
+    let mut steps = unbind_reads(status, methods);
+    let signed_in = json!({"status":"complete","account_jwt":human});
+    if method == "passkey" {
+        steps.extend([
+            constructed_step("/v1/login/passkey/prepare", "POST", json!({"mode":"authenticate"}),
+                json!({"login_handle":"bootstrap","mode":"authenticate","browser_url":"https://account.cortexkit.io/login/passkey#bootstrap"})),
+            constructed_step("/v1/login/verify", "POST", json!({"login_handle":"bootstrap","code":"12345678"}), signed_in),
+        ]);
+    } else {
+        let url = if method == "google" {
+            "https://www.google.com/device"
+        } else {
+            "https://github.com/login/device"
+        };
+        steps.extend([
+            constructed_step("/v1/login/start", "POST", json!({"method":method}),
+                json!({"login_handle":"bootstrap","user_code":"ABCD-EFGH","verification_uri":url,"interval":1,"expires_in":60})),
+            constructed_step("/v1/login/poll", "POST", json!({"login_handle":"bootstrap"}), signed_in),
+        ]);
+    }
+    steps.extend([start, challenge, completion, deletion]);
+    let server = Server::new(steps);
     let dir = dir();
-    let auth = fake_vault(dir.path(), true);
-    let state = dir.path().join("state/cortexkit/account/machine.json");
-    machine().save(&state).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
-        .args([
-            "--base-url",
-            &server.base,
-            "--relay-base-url",
-            &server.base,
-            "--no-browser",
-            "relay",
-            "unbind",
-            "42",
-            "--paste",
-        ])
-        .env("CK_AUTH_BIN", auth)
-        .env(platform::STATE_ENV, dir.path().join("state"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
     let code = body(
         &observation("relay_installation_unbind:complete"),
         "request",
@@ -2313,13 +2346,19 @@ fn full_unbind_step_up() -> Vec<Vec<String>> {
         .as_str()
         .unwrap()
         .to_owned();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{code}\n").as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+    let confirmation = if method == "passkey" {
+        "12345678\n"
+    } else {
+        ""
+    };
+    let input = format!("{}{confirmation}{code}\n", terminal_input.unwrap_or(""));
+    let output = run_unbind(
+        &server,
+        dir.path(),
+        explicit,
+        terminal_input.is_some(),
+        &input,
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -2337,14 +2376,116 @@ fn full_unbind_step_up() -> Vec<Vec<String>> {
         .collect()
 }
 
+fn run_unbind(
+    server: &Server,
+    dir: &std::path::Path,
+    explicit: Option<&str>,
+    terminal: bool,
+    input: &str,
+) -> std::process::Output {
+    let auth = fake_vault(dir, true);
+    machine()
+        .save(&dir.join("state/cortexkit/account/machine.json"))
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+    command.args([
+        "--base-url",
+        &server.base,
+        "--relay-base-url",
+        &server.base,
+        "--no-browser",
+        "relay",
+        "unbind",
+        "42",
+        "--paste",
+    ]);
+    if let Some(method) = explicit {
+        command.args(["--method", method]);
+    }
+    if terminal {
+        command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
+    } else {
+        command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
+    }
+    let mut child = command
+        .env("CK_AUTH_BIN", auth)
+        .env(platform::STATE_ENV, dir.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn unbind_binary_uses_authoritative_generation_human_step_up_and_bodyless_delete() {
-    full_unbind_step_up();
+    full_unbind_step_up("google", None, None);
+}
+
+#[test]
+fn unbind_uses_the_accounts_passkey_for_both_sign_ins() {
+    full_unbind_step_up(
+        "passkey",
+        Some(json!([{"kind": "passkey", "label": "Passkey"}])),
+        None,
+    );
+}
+
+fn unbind_several_methods() -> Value {
+    json!([
+        {"kind": "passkey", "label": "Passkey"},
+        {"kind": "email", "label": "Email"},
+        {"kind": "google", "label": "Google"},
+    ])
+}
+
+#[test]
+fn unbind_without_a_terminal_uses_account_order_or_github_if_unreadable() {
+    full_unbind_step_up("google", Some(unbind_several_methods()), None);
+    full_unbind_step_up("github", Some(Value::Null), None);
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn unbind_with_a_terminal_uses_the_number_chosen_after_a_wrong_number() {
+    full_unbind_step_up("passkey", Some(unbind_several_methods()), Some("8\n2\n"));
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn unbind_with_a_terminal_can_cancel_before_sign_in_or_step_up() {
+    for (methods, menu) in [
+        (unbind_several_methods(), "  1. Google\n  2. Passkey\n"),
+        (
+            Value::Null,
+            "  1. GitHub\n  2. Google\n  3. Apple\n  4. Passkey\n  5. Email\n",
+        ),
+    ] {
+        let server = Server::new_guarded(unbind_reads(unbind_status(), Some(methods)));
+        let dir = dir();
+        let output = run_unbind(&server, dir.path(), None, true, "8\n\n");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(menu) && text.contains("Please type a number from 1 to "),
+            "{text}"
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no new sign-in was started"));
+        assert_eq!(server.requests.lock().unwrap().len(), 6);
+        server.finish();
+    }
 }
 
 #[test]
 fn full_unbind_step_up_never_mints_or_removes_vault_keys() {
-    let calls = full_unbind_step_up();
+    let calls = full_unbind_step_up("github", None, None);
     assert!(
         !calls.iter().any(|args| args[0] == "mint-signing-key"),
         "step-up minted a vault key: {calls:?}"
@@ -2493,7 +2634,8 @@ fn recovery_and_step_up_targets_are_exact_not_guessed() {
                 "human",
                 PUBLIC,
                 &target,
-                &Handoff { listener: None }
+                &Handoff { listener: None },
+                cortexkit_account_cli::flow::LoginMethod::Github,
             )),
             Err(Error::Invalid)
         ));

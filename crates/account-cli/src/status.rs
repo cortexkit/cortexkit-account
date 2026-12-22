@@ -8,13 +8,14 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    client::{AccountClient, ClientError},
+    client::{is_printable_code, AccountClient, ClientError},
     devices::{DevicesError, Session},
+    flow::LoginMethod,
     machine::{self, Machine},
     notice::local_time,
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MethodKind {
     Github,
@@ -22,29 +23,41 @@ pub enum MethodKind {
     Apple,
     Email,
     Passkey,
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl MethodKind {
-    fn plain_name(self) -> &'static str {
+    fn plain_name(&self) -> &str {
         match self {
             Self::Github => "GitHub",
             Self::Google => "Google",
             Self::Apple => "Apple",
             Self::Email => "Email",
             Self::Passkey => "Passkey",
+            Self::Other(name) => name,
         }
+    }
+
+    pub(crate) fn login_method(&self) -> Option<LoginMethod> {
+        Some(match self {
+            Self::Github => LoginMethod::Github,
+            Self::Google => LoginMethod::Google,
+            Self::Apple => LoginMethod::Apple,
+            Self::Email => LoginMethod::Email,
+            Self::Passkey => LoginMethod::Passkey,
+            Self::Other(_) => return None,
+        })
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct SignInMethod {
     pub kind: MethodKind,
     pub label: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct AccountSelf {
     pub account_id: String,
     pub created_at_ms: u64,
@@ -52,13 +65,11 @@ pub struct AccountSelf {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct KeyList {
     pub keys: Vec<MachineKey>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MachineKey {
     pub key_id: String,
     pub public_key: String,
@@ -198,6 +209,21 @@ impl Report {
 const DELETION_STATUS_UNAVAILABLE: &str = "deletion_status_unavailable";
 const DELETION_STATUS_MESSAGE: &str = "Deletion status: unavailable";
 
+pub(crate) async fn read_account(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<AccountSelf, ClientError> {
+    client
+        .machine_request(Method::GET, "/v1/machine/account", None, Some(jwt), None)
+        .await
+}
+
+pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyList, ClientError> {
+    client
+        .machine_request(Method::GET, "/v1/machine/keys", None, Some(jwt), None)
+        .await
+}
+
 /// Reads local state and, when possible, refreshes it from the account service.
 /// Local metadata and vault failures remain ordinary command errors; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
@@ -226,10 +252,7 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     if let Some(computer) = &mut local.computer {
         computer.label = crate::display::label(&machine.label, 64, &[&jwt]);
     }
-    let account: AccountSelf = match client
-        .machine_request(Method::GET, "/v1/machine/account", None, Some(&jwt), None)
-        .await
-    {
+    let account = match read_account(client, &jwt).await {
         Ok(account) => account,
         Err(error) => return Ok(service_failure(local, error)),
     };
@@ -243,10 +266,7 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
             true,
         ));
     }
-    let keys: KeyList = match client
-        .machine_request(Method::GET, "/v1/machine/keys", None, Some(&jwt), None)
-        .await
-    {
+    let keys = match read_keys(client, &jwt).await {
         Ok(keys) => keys,
         Err(error) => return Ok(service_failure(local, error)),
     };
@@ -270,6 +290,11 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
             .into_iter()
             .map(|mut method| {
                 method.label = crate::display::label(&method.label, 254, &[&jwt]);
+                if let MethodKind::Other(name) = &mut method.kind {
+                    if !is_printable_code(name) || crate::display::contains_secret(name, &[&jwt]) {
+                        *name = "unknown".into();
+                    }
+                }
                 method
             })
             .collect(),
@@ -422,7 +447,7 @@ fn print_human(report: &Report) {
 }
 
 fn format_method(method: &SignInMethod, width: usize) -> String {
-    if is_generic_label(&method.label) {
+    if !matches!(method.kind, MethodKind::Other(_)) && is_generic_label(&method.label) {
         method.label.clone()
     } else {
         format!("{:<width$}  {}", method.kind.plain_name(), method.label)

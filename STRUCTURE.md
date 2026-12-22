@@ -6,7 +6,7 @@ search the code for a specific symbol.
 ```text
 crates/account-cli/src/
   main.rs                 command line (clap) and the login / human-token / link commands
-  login_choice.rs         login's terminal questions: where the sign-in page opens, then which method
+  login_choice.rs         sign-in questions for login, device removal and relay unbind
   flow.rs                 browser sign-in flows per method (GitHub, Google, email, Apple, passkey)
   client.rs               HTTP client for the account service
   machine.rs              machine.json, enrollment, recovery, purpose-bound proofs and exchanges
@@ -18,6 +18,7 @@ crates/account-cli/src/
   devices.rs, devices_cli.rs   `ck account devices` and `link cancel`
   device_scalar.rs, device_transcript.rs   device-approval grammar and signed transcripts
   notice.rs               device-approval views and the machine notice inbox
+  status.rs               read account methods and computer keys; show account status
   proof.rs                link client proofs
   relay.rs, relay_cli.rs, relay_wire.rs     webhook relay operations, commands and reply decoding
   relay_vault.rs, relay_secret.rs           storing the relay credential in the vault

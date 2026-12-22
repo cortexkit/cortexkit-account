@@ -1,13 +1,11 @@
-//! The two questions `ck account login` asks in a terminal before a new sign-in
-//! starts: first where the sign-in page opens, then which sign-in method to use.
-//! Login asks them after its checks of this computer's saved state, and before it
-//! creates a new vault key, stages Connected Devices, starts an enrollment request or
-//! launches a browser, so cancelling either one starts no new enrollment. Flags that
-//! already answer a question skip it, and nothing is asked without a terminal.
+//! The terminal sign-in questions for joining a computer and confirming a change.
+//! Cancelling a question never starts a sign-in. Flags that answer a question skip it.
 
-use cortexkit_account_cli::flow::{prompt, FlowError, LoginMethod};
-
-use crate::AppError;
+use crate::{
+    client::AccountClient,
+    flow::{prompt, terminal_assumed, FlowError, LoginMethod},
+    status,
+};
 
 /// The sign-in methods that can enroll a computer, in the order they are offered.
 /// Email sign-in cannot enroll a computer, so it is never offered here.
@@ -64,7 +62,7 @@ pub fn interactive(json: bool) -> bool {
     use std::io::IsTerminal;
     !json
         && ((std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-            || cortexkit_account_cli::flow::terminal_assumed())
+            || terminal_assumed())
 }
 
 const OPEN_HERE: &str = "Open browser here";
@@ -85,7 +83,7 @@ pub fn choose(
     requested: Requested,
     interactive: bool,
     terminal: &mut impl Terminal,
-) -> Result<SignIn, AppError> {
+) -> Result<SignIn, FlowError> {
     let mut sign_in = SignIn {
         method: requested.method.unwrap_or(LoginMethod::Github),
         paste: requested.paste,
@@ -112,17 +110,79 @@ pub fn choose(
         }
     }
     if requested.method.is_none() {
-        terminal.show("Sign in with:");
-        let names = METHODS.map(|(_, name)| name);
-        sign_in.method = METHODS[pick(terminal, &names)?].0;
+        sign_in.method = pick_method(terminal, &METHODS)?;
     }
     Ok(sign_in)
+}
+
+/// Chooses one method for both the fresh sign-in and the confirmation that follows it.
+pub(crate) async fn for_confirmation(
+    client: &AccountClient,
+    requested: Option<LoginMethod>,
+    account_id: &str,
+    jwt: Option<&str>,
+) -> Result<LoginMethod, FlowError> {
+    if let Some(method) = requested {
+        return Ok(method);
+    }
+    let account = if let Some(jwt) = jwt {
+        status::read_account(client, jwt)
+            .await
+            .ok()
+            .filter(|account| account.account_id == account_id)
+    } else {
+        None
+    };
+    let mut offered = METHODS.to_vec();
+    if let Some(account) = account {
+        offered.retain(|(method, _)| {
+            account
+                .methods
+                .iter()
+                .any(|entry| entry.kind.login_method() == Some(*method))
+        });
+        if offered.is_empty()
+            && account
+                .methods
+                .iter()
+                .any(|entry| entry.kind.login_method() == Some(LoginMethod::Email))
+        {
+            offered.push((LoginMethod::Email, "Email"));
+        }
+        if let [(method, name)] = offered.as_slice() {
+            let name = match method {
+                LoginMethod::Passkey => "your passkey",
+                LoginMethod::Email => "your email",
+                _ => name,
+            };
+            println!("Sign in with {name} to confirm.");
+        }
+        if offered.is_empty() {
+            return Err(FlowError::NoConfirmationMethod);
+        }
+    } else {
+        offered.push((LoginMethod::Email, "Email"));
+    }
+    if offered.len() == 1 || !interactive(false) {
+        Ok(offered[0].0)
+    } else {
+        pick_method(&mut LiveTerminal, &offered)
+    }
+}
+
+fn pick_method(
+    terminal: &mut impl Terminal,
+    offered: &[(LoginMethod, &str)],
+) -> Result<LoginMethod, FlowError> {
+    terminal.show("Sign in with:");
+    let names: Vec<_> = offered.iter().map(|(_, name)| *name).collect();
+    Ok(offered[pick(terminal, &names)?].0)
 }
 
 /// Lists numbered options and returns the index chosen. An empty answer or end of
 /// input cancels; anything other than a listed number asks again. Nothing is chosen
 /// for the person.
-fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, AppError> {
+fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, FlowError> {
     for (index, option) in options.iter().enumerate() {
         terminal.show(&format!("  {}. {option}", index + 1));
     }
@@ -132,7 +192,7 @@ fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, AppErro
             options.len()
         ))?;
         if answer.trim().is_empty() {
-            return Err(AppError::LoginNotChosen);
+            return Err(FlowError::SignInNotChosen);
         }
         match answer.trim().parse::<usize>() {
             Ok(number) if (1..=options.len()).contains(&number) => return Ok(number - 1),
@@ -277,7 +337,7 @@ mod tests {
             let mut terminal = Scripted::new(&["1", answer]);
             assert!(matches!(
                 choose(requested(None, false, false), true, &mut terminal),
-                Err(AppError::LoginNotChosen)
+                Err(FlowError::SignInNotChosen)
             ));
             // Asked where, which, and which again; the empty answer then cancels.
             assert_eq!(terminal.asked, 3, "{answer}");
@@ -331,7 +391,7 @@ mod tests {
             let mut terminal = Scripted::new(answers);
             assert!(matches!(
                 choose(requested(None, false, false), true, &mut terminal),
-                Err(AppError::LoginNotChosen)
+                Err(FlowError::SignInNotChosen)
             ));
         }
     }

@@ -755,6 +755,7 @@ fn recorded_opt_in_inbox_displays_both_deletion_notices() {
             "/v1/machine/merges",
             json!({"merges":[], "cursor":null}),
         ),
+        Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
     ]);
     let server = StandIn::new(steps);
     let out = home.run(&server, &["devices", "list"], false, "");
@@ -764,7 +765,7 @@ fn recorded_opt_in_inbox_displays_both_deletion_notices() {
     assert_line(&out, "time moves once the last hold clears");
     assert_line(&out, "Notice 01VPE31M4867GRWTM3CG8PJ9CZ (sequence 3)");
     assert_line(&out, "cancelled on request");
-    assert_eq!(server.requests().len(), 7);
+    assert_eq!(server.requests().len(), 8);
     server.finish();
 }
 
@@ -814,6 +815,7 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
             "/v1/machine/merges",
             json!({"merges":[], "cursor":null}),
         ),
+        Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
     ]);
     let server = StandIn::new(steps);
     let out = home.run(&server, &["devices", "list"], false, "");
@@ -822,7 +824,7 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
     assert_line(&out, "time moves once the last hold clears");
     assert_line(&out, "cancelled because you are the only admin");
     assert_line(&out, "A notice this version cannot read (future-notice");
-    assert_eq!(server.requests().len(), 8);
+    assert_eq!(server.requests().len(), 9);
     server.finish();
 }
 

@@ -388,6 +388,44 @@ fn status_signed_in_with_multiple_methods_human_and_json() {
 }
 
 #[test]
+fn status_accepts_new_members_and_prints_safe_future_method_names() {
+    let methods = json!([
+        {"kind":"passkey", "label":"Passkey", "extra": true},
+        {"kind":"later_method", "label":"Future sign-in"},
+        {"kind":"unsafe\nkind", "label":"Another sign-in"}
+    ]);
+    for args in [&["status"][..], &["status", "--json"][..]] {
+        let home = StateHome::new(true);
+        let mut steps = live_steps(methods.clone(), None, None);
+        steps[2].reply["extra"] = json!(true);
+        steps[3].reply["extra"] = json!(true);
+        steps[3].reply["keys"][0]["extra"] = json!(true);
+        let server = StandIn::new(steps);
+        let output = home.run(Some(&server.base), args);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("unsafe"), "{text}");
+        if args.contains(&"--json") {
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["reachable"], true);
+            assert_eq!(value["account_id"], ACCOUNT);
+            assert_eq!(value["computer"]["key_id"], KEY_ID);
+            assert_eq!(
+                value["methods"],
+                json!([
+                    {"kind":"passkey", "label":"Passkey"},
+                    {"kind":"later_method", "label":"Future sign-in"},
+                    {"kind":"unknown", "label":"Another sign-in"},
+                ])
+            );
+        } else {
+            assert!(text.contains("later_method  Future sign-in"), "{text}");
+        }
+        server.finish();
+    }
+}
+
+#[test]
 fn status_generic_labels_and_yesterday_human_and_json() {
     for json_output in [false, true] {
         let home = StateHome::new(true);

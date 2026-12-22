@@ -3,7 +3,6 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 
 mod deletion_cli;
 mod devices_cli;
-mod login_choice;
 mod login_output;
 mod publisher_cli;
 mod relay_cli;
@@ -27,6 +26,7 @@ use cortexkit_account_cli::{
     flow::{
         authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
     },
+    login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
     machine_signer::{MachineSigner, VaultSigner},
@@ -683,7 +683,11 @@ async fn login(
         },
         login_choice::interactive(output.is_json()),
         &mut login_choice::LiveTerminal,
-    )?;
+    )
+    .map_err(|error| match error {
+        FlowError::SignInNotChosen => AppError::LoginNotChosen,
+        error => error.into(),
+    })?;
     if pair {
         let public = signer.ensure_key()?;
         signer.grant_connected_devices_read(output.is_json())?;

@@ -23,13 +23,16 @@ use crate::{
     client::{AccountClient, ClientError, RawReply},
     device_scalar::{validate_ulid, RETRY_SECONDS},
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
-    enrollment_state, flow,
+    display, enrollment_state,
+    flow::{self, LoginMethod},
+    login_choice,
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
         hold_sentence, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
         MachineNotice, MergeView, NoticeView, RemovalView,
     },
+    status::{self, MachineKey},
 };
 
 /// The terminal side of one command: prompts, the clock and the waits between polls.
@@ -525,7 +528,7 @@ impl Devices<'_> {
             shown += 1;
         }
         for view in &removals {
-            show_removal(view);
+            show_removal(view, removal_is_local(view, &session.machine));
             shown += 1;
         }
         for view in &merges {
@@ -568,6 +571,31 @@ impl Devices<'_> {
                     Err(_) => unreadable_notice(&notice.kind, &notice.notice_id),
                 },
             }
+        }
+        println!();
+        println!("Computers in your account:");
+        match status::read_keys(self.client, &principal.jwt).await {
+            Ok(keys) => {
+                let mut live = live_keys(&keys.keys, &principal.jwt).peekable();
+                if live.peek().is_none() {
+                    println!("  No computers to show.");
+                }
+                for key in live {
+                    let name = display::label(&key.label, 64, &[&principal.jwt]);
+                    let own = if session.machine.key_id.as_deref() == Some(&key.key_id) {
+                        " (this computer)"
+                    } else {
+                        ""
+                    };
+                    let added = local_time(key.created_at_ms);
+                    let used = key.last_used_at_ms.map_or_else(
+                        || "never used".to_owned(),
+                        |ms| format!("last used {}", local_time(ms)),
+                    );
+                    println!("  {name} ({}){own} — added {added}; {used}", key.key_id);
+                }
+            }
+            Err(_) => println!("  Could not read the computer list."),
         }
         Ok(())
     }
@@ -673,27 +701,60 @@ impl Devices<'_> {
     /// another device asks the account for a protected removal with a fresh human
     /// sign-in and its exact-target step-up, and then shows the removal's state: it is
     /// never called removed while it is still pending.
-    pub async fn remove(&self, target: &str, terminal: &impl Terminal) -> Result<(), DevicesError> {
+    pub async fn remove(
+        &self,
+        target: &str,
+        requested_method: Option<LoginMethod>,
+    ) -> Result<(), DevicesError> {
         let session = Session::load()?;
         let is_self = target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
-            return self.self_revoke(&session).await;
+            return self.self_revoke(&session, None).await;
         }
-        let key_id = target.to_owned();
-        validate_ulid("key_id", &key_id).map_err(|_| {
-            DevicesError::Usage(
-                "this route removes machine keys; give the key id from `ck account devices list`"
-                    .into(),
-            )
-        })?;
-        println!("Removing another device needs a protected removal, so it takes a fresh sign-in on this computer and the usual confirmation.");
-        let human = self.fresh_human_sign_in(terminal).await?;
+        let jwt = session
+            .machine
+            .exchange(self.client, &session.signer, machine::ACCOUNT_AUD)
+            .await
+            .ok();
+        let keys = match &jwt {
+            Some(jwt) => status::read_keys(self.client, jwt).await.ok(),
+            None => None,
+        };
+        let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
+        let keys = keys.as_ref().map_or(&[][..], |keys| keys.keys.as_slice());
+        let key = resolve_computer(target, keys, worker_jwt)?;
+        let key_id = key.map_or(target, |key| key.key_id.as_str());
+        if session.machine.key_id.as_deref() == Some(key_id) {
+            return self.self_revoke(&session, jwt).await;
+        }
+        let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
+        match &name {
+            Some(name) => println!("Removing {name} ({key_id})."),
+            None => println!("Removing the other computer ({key_id})."),
+        }
+        let method = login_choice::for_confirmation(
+            self.client,
+            requested_method,
+            &session.machine.account,
+            jwt.as_ref().map(|jwt| jwt.as_str()),
+        )
+        .await?;
+        let human = flow::authenticate(
+            self.client,
+            method,
+            None,
+            false,
+            flow::Binding::Ordinary,
+            self.no_browser,
+        )
+        .await?
+        .token;
         let signer = StepUpSigner::generate();
         let public = signer.public_key()?;
         let handoff = machine::Handoff::new(self.paste)?;
         let mut body = json!({
-            "method": "github",
+            "method": method.as_str(),
             "ed25519_pubkey_hex": public,
             "operation": "machine_revoke_other",
             "target": {"account": session.machine.account, "key_id": key_id},
@@ -742,12 +803,31 @@ impl Devices<'_> {
         }
         match DeleteReply::decode(&reply.body).map_err(DevicesError::Approval)? {
             DeleteReply::Pending(removal) => {
-                show_removal(&removal);
+                show_removal(&removal, false);
                 println!("The removal is pending. It has not happened yet.");
             }
             DeleteReply::Retiring(removal) => {
-                show_removal(&removal);
-                println!("The removal is recorded. This computer is retired once the record shows it is removed.");
+                show_removal(&removal, false);
+                let name = name.or_else(|| {
+                    (removal.account == session.machine.account
+                        && removal.target_roster == "machine"
+                        && removal.target_device_id == key_id)
+                        .then(|| {
+                            safe_computer_name(
+                                &removal.device_name,
+                                &[
+                                    worker_jwt,
+                                    &human,
+                                    &completed.authorization,
+                                    &completed.attestation,
+                                    &code,
+                                ],
+                            )
+                        })
+                        .flatten()
+                });
+                let subject = name.as_deref().unwrap_or("The other computer");
+                println!("The removal is recorded. {subject} is retired once the record shows it is removed.");
             }
             DeleteReply::Revoked => {
                 println!("The key is retired for this account, and relay cleanup is still being delivered. It is not called removed until that finishes.");
@@ -756,15 +836,26 @@ impl Devices<'_> {
         Ok(())
     }
 
-    async fn self_revoke(&self, session: &Session) -> Result<(), DevicesError> {
-        let principal = session
-            .principal_calling(self.client)
-            .await
-            .map_err(|refusal| {
-                refusal
-                    .error
-                    .unwrap_or_else(|| DevicesError::Usage(refusal.message))
-            })?;
+    async fn self_revoke(
+        &self,
+        session: &Session,
+        jwt: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<(), DevicesError> {
+        let principal = if let Some(jwt) = jwt {
+            Principal {
+                machine: session.machine.clone(),
+                jwt,
+            }
+        } else {
+            session
+                .principal_calling(self.client)
+                .await
+                .map_err(|refusal| {
+                    refusal
+                        .error
+                        .unwrap_or_else(|| DevicesError::Usage(refusal.message))
+                })?
+        };
         let challenge = principal
             .self_removal_challenge(self.client)
             .await
@@ -786,7 +877,7 @@ impl Devices<'_> {
             )
             .await
             .map_err(operation_reply_error)?;
-        show_removal(&removal);
+        show_removal(&removal, true);
         println!("This computer's key is retired once the removal shows it is removed.");
         Ok(())
     }
@@ -802,7 +893,7 @@ impl Devices<'_> {
         if view.state != "pending" {
             return Err(approval_refusal("removal_already_decided"));
         }
-        show_removal(view);
+        show_removal(view, removal_is_local(view, &session.machine));
         let challenge = principal
             .challenge_removal(self.client, RemovalAction::Cancel, view)
             .await
@@ -818,7 +909,7 @@ impl Devices<'_> {
             )
             .await
             .map_err(operation_reply_error)?;
-        show_removal(&cancelled);
+        show_removal(&cancelled, removal_is_local(&cancelled, &session.machine));
         println!("The removal was cancelled, so the device keeps its access.");
         Ok(())
     }
@@ -860,24 +951,58 @@ impl Devices<'_> {
         println!("The merge was vetoed, so the two accounts stay separate.");
         Ok(())
     }
+}
 
-    async fn fresh_human_sign_in(
-        &self,
-        terminal: &impl Terminal,
-    ) -> Result<zeroize::Zeroizing<String>, DevicesError> {
-        let _ = terminal;
-        flow::authenticate(
-            self.client,
-            flow::LoginMethod::Github,
-            None,
-            false,
-            flow::Binding::Ordinary,
-            self.no_browser,
-        )
-        .await
-        .map(|signed_in| signed_in.token)
-        .map_err(DevicesError::Flow)
+fn live_keys<'a: 'j, 'j>(
+    keys: &'a [MachineKey],
+    jwt: &'j str,
+) -> impl Iterator<Item = &'a MachineKey> + 'j {
+    keys.iter().filter(move |key| {
+        key.revoked_at_ms.is_none()
+            && validate_ulid("key_id", &key.key_id).is_ok()
+            && !display::contains_secret(&key.key_id, &[jwt])
+    })
+}
+
+fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
+    let name = display::label(label, 64, secrets);
+    (name != "[unavailable]").then_some(name)
+}
+
+fn resolve_computer<'a>(
+    target: &str,
+    keys: &'a [MachineKey],
+    jwt: &str,
+) -> Result<Option<&'a MachineKey>, DevicesError> {
+    let mut keys = live_keys(keys, jwt);
+    if validate_ulid("key_id", target).is_ok() {
+        // The list is only used to add a name. An exact key ID works without it.
+        return Ok(keys.find(|key| key.key_id == target));
     }
+    if safe_computer_name(target, &[jwt]).as_deref() != Some(target) {
+        // A redacted, escaped or shortened label is not an exact name.
+        return Err(unknown_computer());
+    }
+    let mut matching = keys.filter(|key| key.label == target);
+    let key = matching.next().ok_or_else(unknown_computer)?;
+    let mut ids = matching.map(|key| key.key_id.as_str()).peekable();
+    if ids.peek().is_some() {
+        let ids = std::iter::once(key.key_id.as_str())
+            .chain(ids)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(DevicesError::Usage(format!(
+            "More than one computer has the name {target}. Use one of these key IDs: {ids}."
+        )));
+    }
+    Ok(Some(key))
+}
+
+fn unknown_computer() -> DevicesError {
+    DevicesError::Usage(
+        "Computer not found. Use its exact name or key ID from `ck account devices list`. To remove a Connected Device, use `ck callosum devices remove`."
+            .into(),
+    )
 }
 
 fn approval_refusal(code: &str) -> DevicesError {
@@ -983,7 +1108,11 @@ fn show_card(view: &EnrollmentView, heading: &str) {
     print_enrollment(view, heading);
 }
 
-fn show_removal(view: &RemovalView) {
+fn removal_is_local(view: &RemovalView, machine: &Machine) -> bool {
+    view.target_roster == "machine" && machine.key_id.as_deref() == Some(&view.target_device_id)
+}
+
+fn show_removal(view: &RemovalView, is_local: bool) {
     println!();
     match view.kind.as_str() {
         "rotate-token" => println!("Token rotation for a device:"),
@@ -1007,10 +1136,10 @@ fn show_removal(view: &RemovalView) {
     println!(
         "  State: {}{}{}",
         view.state,
-        if view.owner_fenced {
-            ", this computer's authority is already retired"
-        } else {
-            ""
+        match (view.owner_fenced, is_local) {
+            (true, true) => ", this computer's authority is already retired",
+            (true, false) => ", the other computer's authority is already retired",
+            (false, _) => "",
         },
         if view.external_cleanup_pending {
             ", cleanup of other services is still pending"

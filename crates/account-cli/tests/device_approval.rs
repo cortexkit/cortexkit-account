@@ -287,6 +287,30 @@ fn token_steps() -> Vec<support::standin::Step> {
     ]
 }
 
+fn keys_step(keys: Value) -> Step {
+    Step::new("GET", "/v1/machine/keys", json!({"keys": keys})).expect(|request| {
+        assert_eq!(request.bearer(), Some(WORKER_JWT));
+        assert!(request.raw_body.is_empty());
+    })
+}
+
+fn account_methods_step(methods: Value) -> Step {
+    Step::new(
+        "GET",
+        "/v1/machine/account",
+        json!({"account_id": ACCOUNT, "created_at_ms": 1_800_000_000_000u64, "methods": methods}),
+    )
+    .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT)))
+}
+
+fn live_key(id: &str, label: &str, last_used: Option<u64>) -> Value {
+    json!({
+        "key_id": id, "label": label, "public_key": COMPUTER_PUBLIC,
+        "fingerprint": fingerprint(COMPUTER_PUBLIC), "created_at_ms": 1_800_000_000_000u64,
+        "last_used_at_ms": last_used, "revoked_at_ms": null
+    })
+}
+
 fn devices<'a>(
     server: &'a StandIn,
     client: &'a cortexkit_account_cli::client::AccountClient,
@@ -581,6 +605,7 @@ async fn list_acks_every_notice_with_its_own_family_body() {
             assert_eq!(request.body()["kind"], "device-merge-v1");
         }),
     );
+    steps.push(keys_step(json!([])));
     let server = StandIn::new(steps);
     let client = server.client();
     devices(&server, &client)
@@ -621,6 +646,7 @@ fn devices_list_shows_held_links_even_when_the_notice_inbox_is_empty() {
             assert!(request.query.is_none());
         }),
     ]);
+    steps.push(keys_step(json!([])).refusal(404, "not_found"));
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
@@ -644,6 +670,60 @@ fn devices_list_shows_held_links_even_when_the_notice_inbox_is_empty() {
     assert!(text.contains("01GRZ3NDEKTSV4RRFFQ69G5FAV"), "{text}");
     assert!(text.contains("State: pending"), "{text}");
     assert!(text.contains("No notices."), "{text}");
+    assert!(text.contains("Could not read the computer list."), "{text}");
+    server.finish();
+}
+
+#[test]
+fn devices_list_ends_with_the_live_computers_and_sanitizes_their_names() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend(reply_roster(vec![], vec![]));
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/merges",
+        json!({"merges": [], "cursor": null}),
+    ));
+    let mut revoked = live_key(ENROLLMENT_ID, "Gone computer", None);
+    revoked["revoked_at_ms"] = json!(1_800_000_000_001u64);
+    steps.push(keys_step(json!([
+        live_key(KEY_ID, "Here", None),
+        live_key(
+            OTHER_KEY_ID,
+            &format!("Other\u{1b}\n computer {WORKER_JWT}"),
+            Some(1_800_000_000_001)
+        ),
+        revoked,
+    ])));
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (requests, computers) = text.split_once("Computers in your account:\n").unwrap();
+    assert!(
+        requests.contains("Nothing is waiting for approval, removal or linking."),
+        "{text}"
+    );
+    assert!(requests.contains("No notices."), "{text}");
+    let lines: Vec<_> = computers.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(
+        lines[0].starts_with(&format!("  Here ({KEY_ID}) (this computer) — added ")),
+        "{text}"
+    );
+    assert!(lines[0].ends_with("; never used"), "{text}");
+    assert!(
+        lines[1].starts_with(&format!("  [unavailable] ({OTHER_KEY_ID}) — added ")),
+        "{text}"
+    );
+    assert!(lines[1].contains("; last used "), "{text}");
+    assert!(
+        !computers.contains(['\u{1b}']) && !computers.contains(WORKER_JWT),
+        "{text}"
+    );
     server.finish();
 }
 
@@ -689,6 +769,7 @@ fn devices_list_stops_reading_notices_at_the_first_empty_page() {
             json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"}),
         ),
     ]);
+    steps.push(keys_step(json!([])));
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
@@ -736,6 +817,7 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         })).expect(|request| assert_eq!(request.body(), &json!({
             "server_seq":"7", "kind":"device-approval-v1", "operation_id":ENROLLMENT_ID, "state_version":"1"
         }))),
+        keys_step(json!([])),
     ]);
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
@@ -752,7 +834,7 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         text.contains(&format!("Device request {ENROLLMENT_ID}")),
         "{text}"
     );
-    assert_eq!(server.requests().len(), 9);
+    assert_eq!(server.requests().len(), 10);
     server.finish();
 }
 
@@ -901,7 +983,8 @@ async fn a_notice_whose_view_names_another_operation_is_never_acknowledged() {
         "/v1/machine/merges",
         json!({"merges": [], "cursor": null}),
     ));
-    // No ack step: the stand-in answers 599 to any request past its steps.
+    // There is no acknowledgement for the rejected notice; the next request must read the keys.
+    steps.push(keys_step(json!([])));
     let server = StandIn::new(steps);
     let client = server.client();
     devices(&server, &client)
@@ -1060,7 +1143,7 @@ async fn a_delete_refused_as_device_approval_required_is_never_retried_with_the_
     server.finish();
 }
 
-fn protected_removal_server(reply: Value, status: u16) -> StandIn {
+fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> Vec<Step> {
     use ed25519_dalek::Signer;
     use sha2::{Digest, Sha256};
 
@@ -1092,23 +1175,56 @@ fn protected_removal_server(reply: Value, status: u16) -> StandIn {
     );
     let issued = attestation.clone();
 
-    StandIn::new(vec![
-        Step::new("POST", "/v1/login/start", json!({
-            "login_handle": "fresh-removal-login", "user_code": "ABCD-EFGH",
-            "verification_uri": "https://github.com/login/device", "interval": 1, "expires_in": 60,
-        })).expect(|request| {
-            assert_eq!(request.body(), &json!({"method": "github"}));
-            assert_eq!(request.bearer(), None);
-        }),
-        Step::new("POST", "/v1/login/poll", json!({"status": "complete", "account_jwt": "fresh.human.jwt"}))
-            .expect(|request| {
-                assert_eq!(request.body(), &json!({"login_handle": "fresh-removal-login"}));
+    let signed_in = json!({"status": "complete", "account_jwt": "fresh.human.jwt"});
+    let mut steps = if method == "passkey" {
+        vec![
+            Step::new("POST", "/v1/login/passkey/prepare", Value::Null)
+                .expect(|request| {
+                    assert_eq!(request.body(), &json!({"mode": "authenticate"}));
+                    assert_eq!(request.bearer(), None);
+                })
+                .reply_with(|request| json!({
+                    "login_handle": "fresh-removal-login", "mode": "authenticate",
+                    "browser_url": format!("http://{}/login/passkey#fresh-removal-login", request.header("host").unwrap()),
+                })),
+            Step::new("POST", "/v1/login/verify", signed_in).expect(|request| {
+                assert_eq!(request.body(), &json!({"login_handle": "fresh-removal-login", "code": "12345678"}));
                 assert_eq!(request.bearer(), None);
             }),
+        ]
+    } else {
+        let url = match method {
+            "github" => "https://github.com/login/device",
+            "google" => "https://www.google.com/device",
+            _ => panic!("unsupported test method: {method}"),
+        };
+        vec![
+            Step::new(
+                "POST",
+                "/v1/login/start",
+                json!({
+                    "login_handle": "fresh-removal-login", "user_code": "ABCD-EFGH",
+                    "verification_uri": url, "interval": 1, "expires_in": 60,
+                }),
+            )
+            .expect(move |request| {
+                assert_eq!(request.body(), &json!({"method": method}));
+                assert_eq!(request.bearer(), None);
+            }),
+            Step::new("POST", "/v1/login/poll", signed_in).expect(|request| {
+                assert_eq!(
+                    request.body(),
+                    &json!({"login_handle": "fresh-removal-login"})
+                );
+                assert_eq!(request.bearer(), None);
+            }),
+        ]
+    };
+    steps.extend([
         Step::new("POST", "/v1/machine/step-up/start", Value::Null).reply_with(move |request| {
             exactly(request.body(), &["method", "ed25519_pubkey_hex", "operation", "target", "mutation_body", "handoff_mode"]);
             assert_eq!(request.bearer(), Some("fresh.human.jwt"));
-            assert_eq!(request.body()["method"], "github");
+            assert_eq!(request.body()["method"], method);
             assert_eq!(request.body()["operation"], "machine_revoke_other");
             assert_eq!(request.body()["target"], json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID}));
             assert_eq!(request.body()["mutation_body"], json!({}));
@@ -1133,7 +1249,11 @@ fn protected_removal_server(reply: Value, status: u16) -> StandIn {
                 "key_fingerprint": hex(&Sha256::digest(unhex32(public))), "nonce": NONCE,
                 "issued_at_ms": 1800000000000u64, "expires_at_ms": 1800000300000u64,
                 "flow_id": CHALLENGE_ID, "completion_code_hash": hex(&Sha256::digest([0; 32])),
-                "signed_in_as": {"email": null, "github_login": "Vector-Owner", "method": "github"},
+                 "signed_in_as": match method {
+                    "passkey" => json!({"email": null, "github_login": null, "method": "passkey"}),
+                    "google" => json!({"email": "vector@example.com", "github_login": null, "method": "google"}),
+                    _ => json!({"email": null, "github_login": "Vector-Owner", "method": "github"}),
+                 },
             });
             let sealed = format!("{}.{NONCE}", URL_SAFE_NO_PAD.encode(payload.to_string()));
             ceremony["challenge"] = json!(sealed);
@@ -1160,16 +1280,28 @@ fn protected_removal_server(reply: Value, status: u16) -> StandIn {
                 assert_eq!(request.header("ck-step-up"), Some(attestation.as_str()));
                 assert!(request.raw_body.is_empty());
             }),
-    ])
+    ]);
+    steps
 }
 
-fn run_protected_removal(server: &StandIn) -> std::process::Output {
+fn run_protected_removal(
+    server: &StandIn,
+    args: &[&str],
+    input: &str,
+    terminal: bool,
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+    if terminal {
+        command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
+    } else {
+        command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
+    }
+    let mut child = command
         .args([
             "--base-url",
             &server.base,
@@ -1177,8 +1309,8 @@ fn run_protected_removal(server: &StandIn) -> std::process::Output {
             "--paste",
             "devices",
             "remove",
-            OTHER_KEY_ID,
         ])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1188,7 +1320,7 @@ fn run_protected_removal(server: &StandIn) -> std::process::Output {
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{NONCE}\n").as_bytes())
+        .write_all(input.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
 }
@@ -1196,11 +1328,20 @@ fn run_protected_removal(server: &StandIn) -> std::process::Output {
 #[test]
 fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
-    let server = protected_removal_server(
+    let mut steps = token_steps();
+    steps.push(keys_step(json!([])).refusal(404, "not_found"));
+    steps.extend(protected_removal_steps(
         json!({"status": "pending", "removal": machine_removal("pending")}),
         200,
+        "github",
+    ));
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(
+        &server,
+        &[OTHER_KEY_ID, "--method", "github"],
+        &format!("{NONCE}\n"),
+        false,
     );
-    let output = run_protected_removal(&server);
     assert!(
         output.status.success(),
         "{}",
@@ -1213,23 +1354,175 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     );
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
-    assert_eq!(server.requests().len(), 6);
+    assert_eq!(server.requests().len(), 9);
     server.finish();
 }
 
 #[test]
 fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     let _home = StateHome::with_machine();
-    let server = protected_removal_server(message_refusal("device_approval_required"), 403);
-    let output = run_protected_removal(&server);
+    let mut steps = token_steps();
+    steps.push(keys_step(json!([])));
+    steps.extend(protected_removal_steps(
+        message_refusal("device_approval_required"),
+        403,
+        "github",
+    ));
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(
+        &server,
+        &[OTHER_KEY_ID, "--method", "github"],
+        &format!("{NONCE}\n"),
+        false,
+    );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("device_approval_required"));
     assert_eq!(
         server.requests().len(),
-        6,
+        9,
         "a refusal must not retry with any other credential"
     );
     server.finish();
+}
+
+#[test]
+fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.push(keys_step(json!([live_key(
+        OTHER_KEY_ID,
+        "Work laptop",
+        None
+    )])));
+    steps.push(account_methods_step(json!([
+        {"kind": "later_method", "label": "Later", "extra": true},
+        {"kind": "passkey", "label": "Passkey"},
+    ])));
+    steps.extend(protected_removal_steps(
+        json!({"status": "retiring", "removal": machine_removal("retiring")}),
+        200,
+        "passkey",
+    ));
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(
+        &server,
+        &["Work laptop"],
+        &format!("12345678\n{NONCE}\n"),
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.starts_with(&format!(
+            "Removing Work laptop ({OTHER_KEY_ID}).\nSign in with your passkey to confirm.\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("Work laptop is retired once the record shows it is removed."),
+        "{text}"
+    );
+    assert!(!text.contains("this computer's authority"), "{text}");
+    server.finish();
+}
+
+fn several_account_methods() -> Step {
+    account_methods_step(json!([
+        {"kind": "passkey", "label": "Passkey"},
+        {"kind": "email", "label": "Email"},
+        {"kind": "google", "label": "Google"},
+        {"kind": "later_method", "label": "Later"},
+        {"kind": "passkey", "label": "Another passkey"},
+    ]))
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn removing_another_computer_cancelled_at_method_prompt_starts_no_step_up() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend([keys_step(json!([])), several_account_methods()]);
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(&server, &[OTHER_KEY_ID], "9\n\n", true);
+    assert!(!output.status.success());
+    let requests = server.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.path == "/v1/machine/step-up/start"),
+        "cancelling must not start a step-up"
+    );
+    assert_eq!(
+        requests.len(),
+        4,
+        "cancelling must not start a sign-in or step-up"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Sign in with:\n  1. Google\n  2. Passkey\nSelect 1-2, or press Enter to cancel: Please type a number from 1 to 2.\nSelect 1-2, or press Enter to cancel: "), "{text}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no new sign-in was started"));
+    server.finish();
+}
+
+#[test]
+fn removing_another_computer_picks_an_account_method_without_a_terminal() {
+    let _home = StateHome::with_machine();
+    for (methods, expected) in [
+        (several_account_methods(), "google"),
+        (
+            account_methods_step(json!([])).refusal(404, "not_found"),
+            "github",
+        ),
+    ] {
+        let mut steps = token_steps();
+        steps.extend([keys_step(json!([])), methods]);
+        steps.extend(protected_removal_steps(
+            json!({"status": "pending", "removal": machine_removal("pending")}),
+            200,
+            expected,
+        ));
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[OTHER_KEY_ID], &format!("{NONCE}\n"), false);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Select 1-"));
+        server.finish();
+    }
+}
+
+#[test]
+fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
+    let _home = StateHome::with_machine();
+    for target in ["Work laptop", "Gone computer", "Unknown computer"] {
+        let mut steps = token_steps();
+        let mut gone = live_key(ENROLLMENT_ID, "Gone computer", None);
+        gone["revoked_at_ms"] = json!(1);
+        steps.push(keys_step(json!([
+            live_key(KEY_ID, "Work laptop", None),
+            live_key(OTHER_KEY_ID, "Work laptop", None),
+            gone
+        ])));
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[target], "", false);
+        assert!(!output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        if target == "Work laptop" {
+            assert!(
+                text.contains(&format!("{KEY_ID}, {OTHER_KEY_ID}")),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("ck account devices list")
+                    && text.contains("ck callosum devices remove"),
+                "{text}"
+            );
+        }
+        assert_eq!(server.requests().len(), 3);
+        server.finish();
+    }
 }
 
 #[tokio::test]
@@ -1998,7 +2291,15 @@ async fn reply_merge_detail_and_actor_are_bound_before_signing() {
 
 #[tokio::test]
 async fn reply_self_removal_is_bound_before_signing() {
-    for mismatch in ["target", "account", "public-key", "generation", "matching"] {
+    for mismatch in [
+        "target",
+        "account",
+        "public-key",
+        "generation",
+        "matching",
+        "matching-name",
+        "matching-public",
+    ] {
         let home = StateHome::with_machine();
         let mut challenge = reply_vector("D", Some("authorize"));
         challenge["target_device_id"] = json!(KEY_ID);
@@ -2014,12 +2315,15 @@ async fn reply_self_removal_is_bound_before_signing() {
             _ => {}
         }
         let mut steps = token_steps();
+        if mismatch == "matching-name" {
+            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+        }
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
             challenge.clone(),
         ));
-        if mismatch == "matching" {
+        if mismatch.starts_with("matching") {
             steps.push(Step::new(
                 "POST",
                 "/v1/machine/removals/self",
@@ -2028,10 +2332,13 @@ async fn reply_self_removal_is_bound_before_signing() {
         }
         let server = StandIn::new(steps);
         let client = server.client();
-        let outcome = devices(&server, &client)
-            .remove(KEY_ID, &Scripted::new(&[]))
-            .await;
-        if mismatch == "matching" {
+        let target = match mismatch {
+            "matching-name" => "Local computer",
+            "matching-public" => COMPUTER_PUBLIC,
+            _ => KEY_ID,
+        };
+        let outcome = devices(&server, &client).remove(target, None).await;
+        if mismatch.starts_with("matching") {
             assert!(outcome.is_ok(), "{outcome:?}");
         } else {
             assert!(outcome.is_err());
@@ -2238,6 +2545,7 @@ fn reply_rejected_notices_escape_both_untrusted_fields() {
             "/v1/machine/merges",
             json!({"merges": [], "cursor": null}),
         ));
+        steps.push(keys_step(json!([])));
         let server = StandIn::new(steps);
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
             .args([
