@@ -77,6 +77,11 @@ class MacOSReleaseScriptTests(unittest.TestCase):
             [[ "$*" == *"--sign $IDENTITY --identifier ck-account "* ]] || exit 90
             [[ "${REFUSE_SIGN:-0}" == 0 ]] || exit 1
             printf '# developer-id-signed\\n' >> "$target" ;;
+          '--verify --strict --check-notarization --test-requirement==notarized '*)
+            [[ "${NOTARIZED_CHECK:-ok}" == ok ]] || exit 1
+            [[ -f "$HOME/quarantine-path" && -f "$HOME/quarantine-value" ]] || exit 91
+            [[ "$(< "$HOME/quarantine-path")" == "$target" ]] || exit 92
+            [[ "$(< "$HOME/quarantine-value")" == '0083;00000000;Safari;' ]] || exit 93 ;;
           '--verify --strict '*)
             if [[ -n "${STRICT_FAILURE_ON:-}" && "$target" == *"$STRICT_FAILURE_ON"* ]]; then
               exit 1
@@ -98,11 +103,6 @@ class MacOSReleaseScriptTests(unittest.TestCase):
               "$target" "$identifier" "$authority" "$team" "$flags" ;;
           '-d --entitlements - '*)
             printf '<?xml version="1.0"?><plist><dict>%s</dict></plist>\\n' "${STUB_ENTITLEMENTS-}" ;;
-          '--test-requirement==notarized --verify '*)
-            [[ "${NOTARIZED_CHECK:-ok}" == ok ]] || exit 1
-            [[ -f "$HOME/quarantine-path" && -f "$HOME/quarantine-value" ]] || exit 91
-            [[ "$(< "$HOME/quarantine-path")" == "$target" ]] || exit 92
-            [[ "$(< "$HOME/quarantine-value")" == '0083;00000000;Safari;' ]] || exit 93 ;;
           *) exit 99 ;;
         esac''')
         self.executable('xcrun', '''printf 'xcrun:%s\\n' "$*" >> "$HOME/tool-order"
@@ -184,8 +184,8 @@ class MacOSReleaseScriptTests(unittest.TestCase):
         self.assertLess(self.event_index('xcrun:notarytool submit'), self.event_index('shasum:-a 256'))
         self.assertLess(self.event_index('shasum:-a 256'), self.event_index('unzip:'))
         self.assertLess(self.event_index('unzip:'), self.event_index('xattr:-w'))
-        self.assertLess(self.event_index('xattr:-w'), self.event_index('codesign:--test-requirement==notarized'))
-        strict = [event for event in self.events() if event.startswith('codesign:--verify --strict')]
+        self.assertLess(self.event_index('xattr:-w'), self.event_index('codesign:--verify --strict --check-notarization'))
+        strict = [event for event in self.events() if event.startswith('codesign:--verify --strict /')]
         self.assertEqual(len(strict), 2)
         self.assertIn('/extracted/ck-account', strict[1])
         quarantine_path = (self.root / 'quarantine-path').read_text()
@@ -263,7 +263,7 @@ class MacOSReleaseScriptTests(unittest.TestCase):
 
     def test_quarantine_and_online_notarization_checks_cannot_be_skipped(self):
         self.assert_refused(self.run_script(XATTR_FAILURE='1'), 'cannot apply quarantine')
-        self.assertFalse(any(event.startswith('codesign:--test-requirement==notarized')
+        self.assertFalse(any(event.startswith('codesign:--verify --strict --check-notarization')
                              for event in self.events()))
         self.assert_refused(self.run_script(NOTARIZED_CHECK='fail'),
                             'Apple did not confirm notarization for a quarantined copy')

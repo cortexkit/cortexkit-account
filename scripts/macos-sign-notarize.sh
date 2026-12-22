@@ -132,11 +132,10 @@ unzip -q "$archive" -d "$extracted"
 [[ -f "$extracted/ck-account" ]] || refuse "the final ZIP does not contain ck-account"
 verify_developer_id "$extracted/ck-account"
 
-# Assess a fresh copy which has never been executed. spctl's install/open policy
-# does not give a reliable answer for a bare command-line program on the GitHub
-# macOS runners, so use codesign's special notarized requirement instead. That
-# check asks Apple's notarization service online; the quarantine xattr makes the
-# test model a browser download without executing this copy.
+# Assess a fresh copy which has never been executed, with the quarantine attribute a
+# browser download would carry. --check-notarization makes codesign ask Apple's online
+# service. Without it, the `notarized` requirement fails for a notarized bare program
+# too, because this computer has no ticket for it yet.
 quarantined="$work/quarantined"
 mkdir "$quarantined"
 quarantined_binary="$quarantined/ck-account"
@@ -147,7 +146,7 @@ xattr -w com.apple.quarantine "$quarantine_value" "$quarantined_binary" || \
 actual_quarantine=$(xattr -p com.apple.quarantine "$quarantined_binary") || \
   refuse "cannot read back quarantine on the packaged copy"
 [[ "$actual_quarantine" == "$quarantine_value" ]] || refuse "quarantine was not applied to the packaged copy"
-codesign --test-requirement="=notarized" --verify "$quarantined_binary" || \
+codesign --verify --strict --check-notarization --test-requirement="=notarized" "$quarantined_binary" || \
   refuse "Apple did not confirm notarization for a quarantined copy of $archive_name"
 
 printf 'Signed, notarized and verified %s\n' "$archive_name"
