@@ -375,7 +375,7 @@ jobs:
       # Every download carries the license texts of the code compiled into it. The step
       # reads crates from Cargo.lock and everything else from licenses/components.json.
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           manifest-paths: crates/account-cli/Cargo.toml
           target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
@@ -508,7 +508,7 @@ jobs:
           rm "$out/$notices"
 
       - name: Check third-party notices in the archive
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           manifest-paths: crates/account-cli/Cargo.toml
           target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
