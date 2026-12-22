@@ -128,6 +128,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for label in ('Package assets', 'Upload to the release', 'Upload rehearsal archives'):
             self.assertLess(labels.index(check), labels.index(label))
 
+    def test_the_archive_carries_checked_third_party_notices_for_its_own_target(self):
+        generate = step('Generate third-party notices')
+        check = step('Check third-party notices in the archive')
+        action = re.compile(r'uses: (cortexkit/commons/\.github/actions/third-party-notices@[0-9a-f]{40})\n')
+        self.assertEqual(action.search(generate)[1], action.search(check)[1])
+        inputs = ('manifest-paths: crates/account-cli/Cargo.toml\n', 'target: ${{ matrix.host }}\n',
+                  'program-name: ck account\n')
+        for text in inputs:
+            self.assertIn(text, generate)
+            self.assertIn(text, check)
+        self.assertIn('output: target/notices/THIRD-PARTY-NOTICES.md\n', generate)
+        self.assertIn('mode: check\n', check)
+        self.assertIn('archive: dist/ck-account-${{ matrix.platform }}.zip\n', check)
+        self.assertNotIn('if:', check)
+        names = [name for name, _ in steps()]
+        order = [names.index('name: ' + name) for name in (
+            'Generate third-party notices', 'Package assets', 'Check third-party notices in the archive',
+            'Upload to the release', 'Upload rehearsal archives')]
+        self.assertEqual(order, sorted(order))
+
     def test_rehearsal_never_calls_gh_release_and_verify_gates_publish(self):
         release_steps = [(label, body) for label, body in steps() if re.search(r'\bgh\s+release\b', body)]
         self.assertCountEqual([label for label, _ in release_steps], [
@@ -215,6 +235,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
 printf 'File Type: EXECUTABLE IMAGE\\nImage has the following dependencies:\\nKERNEL32.dll\\nImage has the following delay load dependencies:\\n%s\\nSummary\\n' "${STUB_DLL:-USER32.dll}"''')
         shutil.copyfile(ROOT / 'scripts/lib/ckdev-binary.sh', library / 'ckdev-binary.sh')
         self.executable('git', f'[[ "$*" == "rev-parse HEAD" ]] && echo {SHA}')
+        notices = self.root / 'target/notices/THIRD-PARTY-NOTICES.md'
+        notices.parent.mkdir(parents=True)
+        notices.write_text('license texts\n')
         for runner, platform, ext in (('Linux', 'linux-x64', ''), ('Windows', 'windows-arm64', '.exe')):
             with self.subTest(platform=platform):
                 binary = self.executable('ck-account' + ext, '''[ "$*" = --version ] || exit 99
@@ -223,10 +246,13 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                                              RELEASE_DIR=str(binary.parent)))
                 archive = self.root / 'dist' / f'ck-account-{platform}.zip'
                 with zipfile.ZipFile(archive) as zipped:
-                    self.assertEqual(zipped.namelist(), [binary.name])
+                    self.assertEqual(sorted(zipped.namelist()), sorted([binary.name, notices.name]))
+                    self.assertEqual(zipped.read(notices.name), notices.read_bytes())
                     self.assertEqual(zipped.read(binary.name), binary.read_bytes())
                 self.assertEqual(Path(str(archive) + '.sha256').read_text(),
                                  f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+                self.assertEqual(sorted(path.name for path in archive.parent.iterdir()),
+                                 [archive.name, archive.name + '.sha256'])
                 if runner == 'Windows':
                     result = self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
                                            CRATE_VERSION='1.2.3', STUB_VERSION='1.2.3', STUB_REV=SHA,

@@ -278,14 +278,10 @@ jobs:
     env:
       LINUX_RUST_TARGET: ${{ matrix.rust_target }}
       RELEASE_DIR: ${{ matrix.rust_target && format('target/{0}/release', matrix.rust_target) || 'target/release' }}
-    defaults:
-      run:
-        working-directory: cortexkit-account
     steps:
       - name: Checkout account CLI
         uses: actions/checkout@v5
         with:
-          path: cortexkit-account
           ref: ${{ needs.prepare.outputs.checked_sha }}
           persist-credentials: false
 
@@ -416,32 +412,46 @@ jobs:
       # same stem. Computed after the zip exists and verified against it here rather than
       # trusted: a digest that does not describe its own artifact is worse than none,
       # because the installer's integrity check would pass on the wrong file.
+      # Every download carries the license texts of the code compiled into it. The step
+      # reads crates from Cargo.lock and everything else from licenses/components.json.
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/account-cli/Cargo.toml
+          target: ${{ matrix.host }}
+          program-name: ck account
+          output: target/notices/THIRD-PARTY-NOTICES.md
+
       - name: Package assets
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          # $1 = zip name, $2 = file, run from inside the directory holding both.
+          # $1 = zip name, the rest = files, run from inside the directory holding them.
           make_zip() {
             if command -v zip >/dev/null 2>&1; then
-              zip -q "$1" "$2"
+              zip -q "$@"
             elif command -v 7z >/dev/null 2>&1; then
-              7z a -tzip -bso0 -bsp0 "$1" "$2" >/dev/null
+              7z a -tzip -bso0 -bsp0 "$@" >/dev/null
             elif command -v powershell >/dev/null 2>&1; then
+              local archive="$1" paths; shift
+              paths=$(printf "'%s'," "$@")
               powershell -NoProfile -NonInteractive -Command \
-                "Compress-Archive -Path '$2' -DestinationPath '$1' -Force"
+                "Compress-Archive -Path ${paths%,} -DestinationPath '$archive' -Force"
             else
               echo "REFUSING: no archiver on this runner (tried zip, 7z, powershell)" >&2
               exit 1
             fi
           }
           out="dist"; mkdir -p "$out"
+          notices=THIRD-PARTY-NOTICES.md
+          cp "target/notices/$notices" "$out/$notices"
           ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
           for b in ck-account; do
             name="$b-$PLATFORM"
             cp "$RELEASE_DIR/$b$ext" "$out/$b$ext"
-            (cd "$out" && make_zip "$name.zip" "$b$ext" && rm -f "$b$ext")
+            (cd "$out" && make_zip "$name.zip" "$b$ext" "$notices" && rm -f "$b$ext")
             # TWO-FIELD `shasum` FORMAT (hex, two spaces, filename), NOT bare hex.
             # The installer accepts bare hex, but `shasum -c` rejects it as malformed
             # even if the digest matches. Use the format both consumers accept.
@@ -464,6 +474,17 @@ jobs:
             fi
             echo "$name.zip  $(awk '{print $1}' "$out/$name.zip.sha256")"
           done
+          # Everything left in dist is uploaded.
+          rm "$out/$notices"
+
+      - name: Check third-party notices in the archive
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/account-cli/Cargo.toml
+          target: ${{ matrix.host }}
+          program-name: ck account
+          mode: check
+          archive: dist/ck-account-${{ matrix.platform }}.zip
 
       # The binary from the zip must answer for itself. Running a binary from the
       # build directory cannot catch packaging the wrong file. Each runner can
@@ -546,14 +567,13 @@ jobs:
         run: |
           gh release upload "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" --clobber
-        working-directory: cortexkit-account
 
       - name: Upload rehearsal archives
         if: inputs.rehearse
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-${{ matrix.platform }}
-          path: cortexkit-account/dist/
+          path: dist/
           if-no-files-found: error
           overwrite: true
 
