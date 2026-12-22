@@ -104,22 +104,13 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
 }
 
 /// The reply to `GET /v1/machine/enrollments/:id`: one enrollment view and the server's
-/// polling hint, which this client uses as its floor.
+/// hint for the next status read.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentStatus {
     pub enrollment: EnrollmentView,
     #[serde(deserialize_with = "small_integer")]
     pub retry_after_s: u64,
-}
-
-impl EnrollmentStatus {
-    /// The seconds to wait before the next poll: at least the documented 60, and never
-    /// longer than the server asked for.
-    pub fn wait_seconds(&self) -> u64 {
-        self.retry_after_s
-            .clamp(RETRY_SECONDS, crate::devices::MAX_POLL_SECONDS)
-    }
 }
 
 #[derive(Deserialize)]

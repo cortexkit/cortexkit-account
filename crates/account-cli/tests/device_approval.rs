@@ -1762,6 +1762,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
     active["installation_acknowledged"] = json!(true);
     active["access_ready"] = json!(true);
     let server = StandIn::new(vec![
+        Step::new("GET", format!("/v1/machine/enrollments/{ENROLLMENT_ID}"), json!({"enrollment": pending.clone(), "retry_after_s": 5})),
         Step::new("GET", format!("/v1/machine/enrollments/{ENROLLMENT_ID}"), json!({"enrollment": pending, "retry_after_s": 60})),
         Step::new("GET", format!("/v1/machine/enrollments/{ENROLLMENT_ID}"), json!({"enrollment": active, "retry_after_s": 60})),
         Step::new("POST", format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"), possession("collect"))
@@ -1788,8 +1789,9 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
         )
         .await
         .unwrap();
-    assert_eq!(terminal.waited().len(), 1);
-    assert!((60..=72).contains(&terminal.waited()[0]));
+    assert_eq!(terminal.waited().len(), 2);
+    assert!((5..=6).contains(&terminal.waited()[0]));
+    assert!((60..=72).contains(&terminal.waited()[1]));
     assert!(terminal.now_ms() >= deadline);
     assert_eq!(state.key_id.as_deref(), Some(KEY_ID));
     assert!(!home.enrollment_path().exists());
@@ -2011,6 +2013,13 @@ fn poll_delays_stay_inside_the_documented_bounds() {
         next_poll_seconds(LOGIN_POLL_SECONDS, 0, 1, 0),
         ERROR_POLL_SECONDS
     );
+    // A young request is read every few seconds while the server says so.
+    for jitter in 0..40u64 {
+        for (hint, expected) in [(1, 4..=6), (5, 5..=6), (60, 60..=72)] {
+            let next = next_poll_seconds(LOGIN_POLL_SECONDS, hint, 0, jitter);
+            assert!(expected.contains(&next), "{hint}: {next}");
+        }
+    }
     assert!(next_poll_seconds(LOGIN_POLL_SECONDS, 90, 0, 0) >= 90);
     assert!(next_poll_seconds(LOGIN_POLL_SECONDS, 400, 1, 0) >= 400);
 }

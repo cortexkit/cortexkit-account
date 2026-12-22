@@ -271,11 +271,9 @@ impl Session {
                 Ok(Collected::Nothing)
             }
             _ => {
-                let wait_seconds = status.wait_seconds();
                 self.pending = Some(enrollment.state.clone());
                 Ok(Collected::StillPending {
                     enrollment: Box::new(status.enrollment),
-                    wait_seconds,
                 })
             }
         }
@@ -378,10 +376,7 @@ fn pending_message(
 
 pub enum Collected {
     Nothing,
-    StillPending {
-        enrollment: Box<EnrollmentView>,
-        wait_seconds: u64,
-    },
+    StillPending { enrollment: Box<EnrollmentView> },
     Now,
 }
 
@@ -391,13 +386,19 @@ pub const ERROR_POLL_SECONDS: u64 = 300;
 /// A server hint can slow polling without suspending a foreground command indefinitely.
 pub const MAX_POLL_SECONDS: u64 = 600;
 
-/// The seconds until the next status poll: the documented minute with up to twenty
-/// percent jitter, raised to the server's hint and to the five-minute error floor.
+/// The shortest wait a server hint can ask for between two status polls.
+pub const MIN_POLL_SECONDS: u64 = 5;
+
+/// The seconds until the next status poll: `base`, or the server's shorter hint, with up
+/// to twenty percent jitter. A longer hint and the five-minute wait after a transport
+/// error win over both. A hint of 0 means that the server gave none.
 pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, jitter: u64) -> u64 {
     let base = if transport_errors > 0 {
         ERROR_POLL_SECONDS
-    } else {
+    } else if retry_after_s == 0 {
         base
+    } else {
+        base.min(retry_after_s.max(MIN_POLL_SECONDS))
     };
     let spread = base / 5;
     // The five-minute error backoff is the wait itself; only a healthy poll jitters.
