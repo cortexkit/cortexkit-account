@@ -831,7 +831,11 @@ impl Devices<'_> {
                 println!("The removal is recorded. {subject} is retired once the record shows it is removed.");
             }
             DeleteReply::Revoked => {
-                println!("The key is retired for this account, and relay cleanup is still being delivered. It is not called removed until that finishes.");
+                // The key stopped working when the service answered. Only the relay for
+                // GitHub events hears about it a little later.
+                let subject = name.as_deref().unwrap_or("The other computer");
+                println!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
+                println!("Connected Devices keeps its own list. To remove it there too, use `ck callosum devices remove`.");
             }
         }
         Ok(())

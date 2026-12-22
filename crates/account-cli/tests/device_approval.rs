@@ -1387,6 +1387,21 @@ fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
 
 #[test]
 fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
+    remove_by_name_with_passkey(
+        json!({"status": "retiring", "removal": machine_removal("retiring")}),
+        "Work laptop is retired once the record shows it is removed.",
+    );
+}
+
+#[test]
+fn a_finished_removal_says_that_the_computer_is_removed() {
+    remove_by_name_with_passkey(
+        json!({"revoked": true, "relay_propagation": "pending"}),
+        "Work laptop is removed from your account.",
+    );
+}
+
+fn remove_by_name_with_passkey(reply: Value, expected: &str) {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.push(keys_step(json!([live_key(
@@ -1398,11 +1413,7 @@ fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
         {"kind": "later_method", "label": "Later", "extra": true},
         {"kind": "passkey", "label": "Passkey"},
     ])));
-    steps.extend(protected_removal_steps(
-        json!({"status": "retiring", "removal": machine_removal("retiring")}),
-        200,
-        "passkey",
-    ));
+    steps.extend(protected_removal_steps(reply, 200, "passkey"));
     let server = StandIn::new(steps);
     let output = run_protected_removal(
         &server,
@@ -1422,10 +1433,7 @@ fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
         )),
         "{text}"
     );
-    assert!(
-        text.contains("Work laptop is retired once the record shows it is removed."),
-        "{text}"
-    );
+    assert!(text.contains(expected), "{text}");
     assert!(!text.contains("this computer's authority"), "{text}");
     server.finish();
 }
