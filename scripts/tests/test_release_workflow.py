@@ -133,8 +133,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         check = step('Check third-party notices in the archive')
         action = re.compile(r'uses: (cortexkit/commons/\.github/actions/third-party-notices@[0-9a-f]{40})\n')
         self.assertEqual(action.search(generate)[1], action.search(check)[1])
-        inputs = ('manifest-paths: crates/account-cli/Cargo.toml\n', 'target: ${{ matrix.host }}\n',
-                  'program-name: ck account\n')
+        inputs = ('manifest-paths: crates/account-cli/Cargo.toml\n',
+                  # The Linux programs are linked by Zig against glibc 2.28.
+                  "target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}\n",
+                  "linker: ${{ runner.os == 'Linux' && 'zig' || '' }}\n", 'program-name: ck account\n')
         for text in inputs:
             self.assertIn(text, generate)
             self.assertIn(text, check)

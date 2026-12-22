@@ -415,10 +415,11 @@ jobs:
       # Every download carries the license texts of the code compiled into it. The step
       # reads crates from Cargo.lock and everything else from licenses/components.json.
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: crates/account-cli/Cargo.toml
-          target: ${{ matrix.host }}
+          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: ck account
           output: target/notices/THIRD-PARTY-NOTICES.md
 
@@ -478,10 +479,11 @@ jobs:
           rm "$out/$notices"
 
       - name: Check third-party notices in the archive
-        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
         with:
           manifest-paths: crates/account-cli/Cargo.toml
-          target: ${{ matrix.host }}
+          target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}
+          linker: ${{ runner.os == 'Linux' && 'zig' || '' }}
           program-name: ck account
           mode: check
           archive: dist/ck-account-${{ matrix.platform }}.zip

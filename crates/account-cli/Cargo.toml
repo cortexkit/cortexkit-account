@@ -4,6 +4,8 @@ version = "0.1.2"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
+# The release's license texts link here where a linked part asks for the source.
+repository = "https://github.com/cortexkit/cortexkit-account"
 publish = false
 
 [features]
