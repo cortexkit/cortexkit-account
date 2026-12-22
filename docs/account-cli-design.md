@@ -14,7 +14,7 @@ The account service remains the only provider-token holder. The CLI receives onl
 - Binary: `ck-account`; the fleet dispatcher exposes `ck account` by executing `ck-<domain>` from `PATH`.
 - Owner: `cortexkit-account`, never the provider-credential vault.
 - Implementation: native Rust crate `crates/account-cli` in a root Cargo workspace.
-- Install: see the README for signed releases. The `ck` dispatcher discovers the binary on `PATH`.
+- Install: see the README for signed releases. The macOS program is Developer ID signed and its ZIP is notarized by Apple. The `ck` dispatcher discovers the binary on `PATH`.
 - CI: Rust format, clippy, tests and a release-build install smoke.
 
 A Node wrapper is rejected because the command must work outside a configured mise shell and project checkout.

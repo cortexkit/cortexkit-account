@@ -150,6 +150,89 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'Upload to the release', 'Upload rehearsal archives')]
         self.assertEqual(order, sorted(order))
 
+    def test_macos_release_signs_notarizes_and_cleans_up_before_upload(self):
+        labels = [label.removeprefix('name: ') for label, _ in steps()]
+        ordered = (
+            'Generate third-party notices', 'Import Developer ID certificate (macOS)',
+            'Sign, package, notarize and verify macOS archive', 'Remove signing credentials (macOS)',
+            'Check third-party notices in the archive', 'Verify packaged versions and revisions',
+            'Upload to the release', 'Upload rehearsal archives',
+        )
+        positions = [labels.index(label) for label in ordered]
+        self.assertEqual(positions, sorted(positions))
+        imported = step('Import Developer ID certificate (macOS)')
+        signed = step('Sign, package, notarize and verify macOS archive')
+        cleanup = step('Remove signing credentials (macOS)')
+        for body in (imported, signed):
+            self.assertIn("        if: runner.os == 'macOS'\n", body)
+            self.assertNotIn('rehearse', body)
+            self.assertNotIn('continue-on-error', body)
+        self.assertIn("        if: always() && runner.os == 'macOS'\n", cleanup)
+        self.assertIn("        if: runner.os != 'macOS'\n", step('Package assets'))
+        for secret in (
+            'DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64', 'DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD',
+            'APP_STORE_CONNECT_API_KEY', 'APP_STORE_CONNECT_API_KEY_ID', 'APP_STORE_CONNECT_API_ISSUER_ID',
+        ):
+            self.assertIn('${{ secrets.' + secret + ' }}', WORKFLOW)
+        self.assertIn('security create-keychain', imported)
+        self.assertIn('security set-key-partition-list', imported)
+        self.assertIn('bash scripts/macos-sign-notarize.sh', signed)
+        self.assertIn('unset APP_STORE_CONNECT_API_KEY', signed)
+        for credential in ('developer-id.p12', 'notary-key.p8', 'developer-id.keychain-db'):
+            self.assertIn(credential, cleanup)
+        self.assertIn('security delete-keychain', cleanup)
+        # The only general packaging step cannot run on macOS, and no workflow
+        # step can bypass Developer ID signing with an ad hoc signature.
+        self.assertNotRegex(WORKFLOW, r'codesign[^\n]*--sign\s+-')
+        self.assertNotIn('stapler', WORKFLOW)
+
+    def test_macos_credentials_are_required_and_cleanup_removes_them(self):
+        runner_temp = self.root
+        certificate_cases = (
+            ({'DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64': '',
+              'DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD': 'password'}, 'missing Developer ID certificate'),
+            ({'DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64': 'Y2VydGlmaWNhdGU=',
+              'DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD': ''}, 'missing Developer ID certificate password'),
+        )
+        for env, message in certificate_cases:
+            with self.subTest(message=message):
+                self.assert_refused(self.run_step('Import Developer ID certificate (macOS)',
+                                                  RUNNER_TEMP=str(runner_temp), **env), message)
+        key_env = dict(PLATFORM='darwin-arm64', RELEASE_DIR='target/release', RUNNER_TEMP=str(runner_temp),
+                       APP_STORE_CONNECT_API_KEY='private-key', APP_STORE_CONNECT_API_KEY_ID='key-id',
+                       APP_STORE_CONNECT_API_ISSUER_ID='issuer-id')
+        for name, message in (
+            ('APP_STORE_CONNECT_API_KEY', 'missing App Store Connect API key'),
+            ('APP_STORE_CONNECT_API_KEY_ID', 'missing App Store Connect API key ID'),
+            ('APP_STORE_CONNECT_API_ISSUER_ID', 'missing App Store Connect API issuer ID'),
+        ):
+            with self.subTest(name=name):
+                env = dict(key_env, **{name: ''})
+                self.assert_refused(self.run_step('Sign, package, notarize and verify macOS archive', **env), message)
+                self.assertFalse((runner_temp / 'notary-key.p8').exists())
+
+        self.executable('security', '''case "$1" in
+            create-keychain) touch "${@: -1}" ;;
+            delete-keychain) rm -f "$2" ;;
+        esac''')
+        password = 'certificate-password'
+        encoded = 'Y2VydGlmaWNhdGU='
+        result = self.run_step('Import Developer ID certificate (macOS)', RUNNER_TEMP=str(runner_temp),
+                               DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64=encoded,
+                               DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD=password)
+        self.assert_ok(result)
+        self.assertNotIn(password, result.stdout)
+        self.assertNotIn(encoded, result.stdout)
+        certificate = runner_temp / 'developer-id.p12'
+        key = runner_temp / 'notary-key.p8'
+        self.assertFalse(certificate.exists())
+        certificate.write_text('certificate')
+        key.write_text('private-key')
+        self.assert_ok(self.run_step('Remove signing credentials (macOS)', RUNNER_TEMP=str(runner_temp)))
+        self.assertFalse(certificate.exists())
+        self.assertFalse(key.exists())
+        self.assertFalse((runner_temp / 'developer-id.keychain-db').exists())
+
     def test_rehearsal_never_calls_gh_release_and_verify_gates_publish(self):
         release_steps = [(label, body) for label, body in steps() if re.search(r'\bgh\s+release\b', body)]
         self.assertCountEqual([label for label, _ in release_steps], [
@@ -165,9 +248,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('    needs: [prepare, verify]\n', publish)
         for label in ('Upload rehearsal manifest', 'Upload rehearsal archives', 'Download rehearsal artifacts'):
             self.assertIn('        if: inputs.rehearse\n', step(label))
-        for label in ('Build release binaries', 'Package assets', 'Verify packaged versions and revisions',
+        for label in ('Build release binaries', 'Verify packaged versions and revisions',
                       'Verify uploaded asset names and checksums'):
             self.assertNotIn('        if:', step(label))
+        self.assertIn("        if: runner.os != 'macOS'\n", step('Package assets'))
 
     def test_build_uses_only_the_ancestry_checked_commit_and_serializes_by_tag(self):
         self.assertIn('  group: release-${{ inputs.tag || github.ref_name }}\n  cancel-in-progress: false', WORKFLOW)
@@ -311,8 +395,8 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
         notes.write_text(extra)
         self.assert_ok(self.run_step(label, **env))
         captured = capture.read_text()
-        for phrase in ('SHA-256', 'sidecar', 'ad-hoc signed, not notarized', 'quarantine',
-                       'Gatekeeper', 'curl', 'REQUIRES subc-core 9.8.7 OR NEWER'):
+        for phrase in ('SHA-256', 'sidecar', 'Developer ID signed', 'notarized by',
+                       'quarantined, never-executed', 'Apple', 'REQUIRES subc-core 9.8.7 OR NEWER'):
             self.assertIn(phrase, captured)
         self.assertTrue(captured.endswith(extra))
         env['PUBLISHED'] = 'true'

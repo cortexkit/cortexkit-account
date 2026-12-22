@@ -8,8 +8,10 @@ connected devices and sign-in methods, and connects GitHub events to this comput
 ## Install
 
 See the [releases page](https://github.com/cortexkit/cortexkit-account/releases) for
-signed releases. Download the build for your platform and follow the release's
-verification and installation instructions.
+signed releases. The macOS program is signed with Developer ID and its ZIP is
+notarized by Apple, so browser downloads can pass Gatekeeper's notarization check.
+Download the build for your platform and follow the release's verification and
+installation instructions.
 
 `ck-account` runs from the CortexKit installation that `ck setup` creates
 (`<root>/bin/ck-account`). It runs `ck-auth` and `ck` only from that same
