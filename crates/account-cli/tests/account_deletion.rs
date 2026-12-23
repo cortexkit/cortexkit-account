@@ -566,7 +566,7 @@ fn computer_cancel_is_unsigned_and_reports_cancellation_or_refusal() {
                 .reply
                 .apply(cancel_step(Value::Null)),
             0,
-            "cancelled on request",
+            "was cancelled. Nothing is pending.",
         ),
         (
             sample("computer-cancel-cancelled")
@@ -625,7 +625,7 @@ fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
         (
             Some("computer-read-cancelled"),
             Value::Null,
-            "cancelled on request",
+            "was cancelled. Nothing is pending.",
         ),
         (
             None,
@@ -764,7 +764,7 @@ fn recorded_opt_in_inbox_displays_both_deletion_notices() {
     assert_line(&out, "Account deletion is pending (not before ");
     assert_line(&out, "time moves once the last hold clears");
     assert_line(&out, "Notice 01VPE31M4867GRWTM3CG8PJ9CZ (sequence 3)");
-    assert_line(&out, "cancelled on request");
+    assert_line(&out, "was cancelled. Nothing is pending.");
     assert_eq!(server.requests().len(), 8);
     server.finish();
 }

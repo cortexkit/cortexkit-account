@@ -391,6 +391,8 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
             *"--json isDraft"*) echo false ;;
             *"release view"*) [ "$PUBLISHED" = true ] ;;
             *"release create"*"--draft --verify-tag"*|*"release edit"*"--draft=true"*)
+                while [ "$1" != --title ]; do shift; done
+                printf %s "$2" > "$HOME/title"
                 cp release-notes.txt "$HOME/captured-notes" ;;
             *) exit 99 ;;
         esac''')
@@ -406,9 +408,9 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
         notes.write_text(extra)
         self.assert_ok(self.run_step(label, **env))
         captured = capture.read_text()
-        for phrase in ('SHA-256', 'sidecar', 'Developer ID signed', 'notarized by',
-                       'quarantined, never-executed', 'Apple', 'REQUIRES subc-core 9.8.7 OR NEWER'):
-            self.assertIn(phrase, captured)
+        self.assertIn('It needs CortexKit 9.8.7 or newer.', captured)
+        self.assertIn('run `ck setup`, or `ck upgrade`', captured)
+        self.assertEqual((self.root / 'title').read_text(), 'CortexKit Account (ck account) 0.1.0')
         self.assertTrue(captured.endswith(extra))
         env['PUBLISHED'] = 'true'
         capture.unlink()
@@ -466,7 +468,6 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
     def test_verify_downloads_draft_bytes_and_publish_preserves_the_body(self):
         _, env = self.uploaded_release()
         self.executable('gh', '''case "$*" in
-            *"--json body"*) echo "Permanent notes plus tracked release notes." ;;
             *"release download"*)
                 shift 3
                 destination=.; patterns=()
@@ -482,13 +483,13 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
                 for pattern in "${patterns[@]}"; do
                     cp "$HOME/uploaded/"$pattern "$destination/"
                 done ;;
-            *"release edit"*"--draft=false"*) cp release-notes.txt "$HOME/published-notes" ;;
+            *"release edit"*"--draft=false"*) printf '%s\n' "$@" > "$HOME/publish-args" ;;
             *) exit 99 ;;
         esac''')
         env.update(ASSET_DIR=str(self.root / 'downloaded'), TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo')
         for label in ('Download draft release assets', 'Verify uploaded asset names and checksums', 'Undraft the release'):
             self.assert_ok(self.run_step(label, **env))
-        self.assertEqual((self.root / 'published-notes').read_text(), 'Permanent notes plus tracked release notes.\n')
+        self.assertNotRegex((self.root / 'publish-args').read_text(), '--(notes|title)')
 
     def test_local_staging_refuses_dirty_source_and_hashes_after_signing(self):
         scripts = self.root / 'scripts'

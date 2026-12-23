@@ -202,30 +202,16 @@ jobs:
             echo "REFUSING: missing or empty tracked release notes: $notes_source" >&2
             exit 1
           fi
-          cat > release-notes.txt <<'NOTES'
-          Assets are built on the platform they run on. Each zip has a SHA-256
-          sidecar holding the digest of the zip bytes.
+          title="CortexKit Account (ck account) ${TAG#v}"
+          # One line per paragraph, because GitHub shows every line break.
+          cat - "$notes_source" > release-notes.txt <<NOTES
+          \`ck account\` signs this computer in to your CortexKit account and manages the devices in it.
 
-          The macOS program is Developer ID signed and its ZIP is notarized by
-          Apple. Before upload, the release checks a quarantined, never-executed
-          copy from the final ZIP against Apple's notarization service.
+          CortexKit installs this for you: run \`ck setup\`, or \`ck upgrade\` if you already have it. You don't need to download the files below.
 
-          REQUIRES subc-core __REQUIRES_CORE__ OR NEWER. Upgrade the supervisor
-          before installing this release.
+          This is an alpha version. It needs CortexKit $REQUIRES_CORE or newer.
+
           NOTES
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-
-          notes = Path("release-notes.txt")
-          body = notes.read_text()
-          marker = "__REQUIRES_CORE__"
-          if body.count(marker) != 1:
-              raise SystemExit("REFUSING: release notes must contain one core-version marker")
-          notes.write_text(body.replace(marker, os.environ["REQUIRES_CORE"]))
-          PY
-          printf '\n' >> release-notes.txt
-          cat "$notes_source" >> release-notes.txt
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
             if [ "$draft" != "true" ] && [ "$REPLACE_PUBLISHED" != "true" ]; then
@@ -233,10 +219,11 @@ jobs:
               exit 1
             fi
             # Hide the release while its replacement asset set is incomplete.
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=true --notes-file release-notes.txt
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=true \
+              --title "$title" --notes-file release-notes.txt
           else
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" --draft --verify-tag \
+              --title "$title" --draft --verify-tag \
               --notes-file release-notes.txt
           fi
 
@@ -730,5 +717,5 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > release-notes.txt
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.txt --draft=false
+          # The text was set with the draft. Reading it back and writing it again could change it.
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -156,20 +156,29 @@ impl DeletionView {
     }
 
     pub fn lines(&self) -> Vec<String> {
+        let shown = |ms: &str| ms.parse().map(local_time).unwrap_or_else(|_| ms.into());
         let mut lines = match self.state {
-            State::Pending => {
-                let time = self
-                    .execute_after_ms
-                    .parse()
-                    .map(local_time)
-                    .unwrap_or_else(|_| self.execute_after_ms.clone());
-                vec![format!("Account deletion is pending (not before {time}).")]
+            State::Pending => vec![format!(
+                "Account deletion is pending (not before {}).",
+                shown(&self.execute_after_ms)
+            )],
+            // Status shows this for days after the cancellation, so it must not read as if
+            // something were still going on.
+            State::Cancelled => {
+                let reason = match self.cancel_reason {
+                    Some(CancelReason::OrgAdminRequired) => {
+                        " because you are the only admin of an organization with other members"
+                    }
+                    _ => "",
+                };
+                return vec![format!(
+                    "A deletion requested on {} was cancelled{reason}. Nothing is pending.",
+                    shown(&self.created_at_ms)
+                )];
             }
-            State::Cancelled => vec![match self.cancel_reason {
-                Some(CancelReason::OrgAdminRequired) => "Account deletion was cancelled because you are the only admin of an organization with other members.".into(),
-                _ => "Account deletion was cancelled on request.".into(),
-            }],
-            State::Erasing => return vec!["The account was deleted at once. Erasure is underway.".into()],
+            State::Erasing => {
+                return vec!["The account was deleted at once. Erasure is underway.".into()]
+            }
             State::Erased => return vec!["The account has been erased.".into()],
         };
         lines.push(format!(
