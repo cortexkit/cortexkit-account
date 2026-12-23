@@ -107,7 +107,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_linux_build_targets_glibc_2_28_and_checks_the_binary_before_packaging(self):
         rows = json.loads(self.release_matrix())['include']
-        self.executable('cargo', 'printf "%s\n" "$CK_BUILD_REV" "$@"')
+        self.executable('cargo', 'printf "%s\n" "$CK_BUILD_REV" "$@" "CFLAGS=$CFLAGS"')
+        # aws-lc doesn't remove its folder from its C code itself on Windows.
+        c_flags = {'windows-x64': '-d1trimfile:/cargo-home',
+                   'windows-arm64': '-Xclang -fmacro-prefix-map=/cargo-home='}
         self.executable('rustc', 'if [ "$1" = --print ]; then echo /toolchain; else echo "host: $TEST_HOST"; fi')
         for row in rows:
             platform = row['platform']
@@ -115,7 +118,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             target = row.get('rust_target', '')
             with self.subTest(platform=platform):
                 result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
-                                       CK_BUILD_REV=SHA, CARGO_HOME='/cargo-home', TEST_HOST=row['host'], cwd=ROOT)
+                                       CK_BUILD_REV=SHA, CARGO_HOME='/cargo-home', CFLAGS='',
+                                       TEST_HOST=row['host'], cwd=ROOT)
                 self.assert_ok(result)
                 config = ['--config', 'target/release-paths.toml']
                 # Without the static runtime the Windows programs need Microsoft's installed.
@@ -124,7 +128,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn('--remap-path-prefix=/toolchain=/rust', written)
                 args = (['zigbuild', *config, '--locked', '--release', '--target', f'{target}.2.28'] if target else
                         ['build', *config, '--locked', '--release'])
-                self.assertEqual(result.stdout.splitlines(), [SHA, *args, '--bin', 'ck-account'])
+                self.assertEqual(result.stdout.splitlines(), [SHA, *args, '--bin', 'ck-account',
+                                                              'CFLAGS=' + c_flags.get(platform, '')])
         labels = [label.removeprefix('name: ') for label, _ in steps()]
         check = 'Check Linux glibc requirements'
         self.assertIn("if: runner.os == 'Linux'", step(check))
