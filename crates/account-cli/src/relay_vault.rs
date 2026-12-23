@@ -106,10 +106,11 @@ fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
                 .as_str()
                 .filter(|id| !id.is_empty())
                 .ok_or_else(unrecognizable)?;
-            // An existing credential occupies its ID even if it can't be used.
+            // An existing credential occupies its ID in every state, also in one that a
+            // newer vault adds.
             match entry["state"].as_str() {
-                Some("active" | "needs_reauth" | "retired" | "corrupt") => Ok(id.to_owned()),
-                _ => Err(unrecognizable()),
+                Some(_) => Ok(id.to_owned()),
+                None => Err(unrecognizable()),
             }
         })
         .collect()
@@ -139,15 +140,18 @@ fn parse_grants(text: &str, id: &str) -> Result<bool, Error> {
     let mut found = false;
     for line in lines {
         let fields: Vec<_> = line.split_whitespace().collect();
-        // REACHES is a credential count, except for an account-token grant, which
-        // names a token audience rather than credentials and prints `token`.
+        // Other modules' grants aren't read here, so a kind of row this version doesn't
+        // know (REACHES has already grown words such as `token`) can't hide this one.
+        if fields.get(..5) != Some(&["reserved", "plexus", "exact", id, "read"][..]) {
+            continue;
+        }
         if fields.len() != 8
-            || (fields[5].parse::<u64>().is_err() && fields[5] != "token")
+            || fields[5].parse::<u64>().is_err()
             || !valid_granted(fields[6], fields[7])
         {
             return Err(unrecognizable());
         }
-        found |= fields[..5] == ["reserved", "plexus", "exact", id, "read"];
+        found = true;
     }
     Ok(found)
 }
@@ -171,10 +175,13 @@ mod tests {
         let exact = format!("{category}reserved  plexus     exact          relay:github  read        1  1970-01-01 00:00:00\n");
         assert!(parse_grants(&exact, "relay:github").unwrap());
         assert!(!parse_grants("no grants\n", "relay:github").unwrap());
-        // An account-token grant prints `token` for REACHES; it must not make the
-        // whole table unreadable (it did, the moment the first one was granted).
-        let with_token = format!("{exact}reserved  sample     audience       cortexkit-runners  account_token  token  2026-10-19 15:20:33\n");
-        assert!(parse_grants(&with_token, "relay:github").unwrap());
+        // Other modules' rows must not make the table unreadable, whatever they hold. The
+        // first `token` and the first `account` in REACHES each did.
+        let others = "reserved  sample  audience  cortexkit-runners  account_token  token  2026-10-19 15:20:33\n\
+             reserved  sample  audience  cortexkit-account  account_identity  account  2026-12-17 09:59:04\n\
+             reserved  sample  a future kind of row\n";
+        assert!(parse_grants(&format!("{exact}{others}"), "relay:github").unwrap());
+        assert!(!parse_grants(&format!("{HEADER}{others}"), "relay:github").unwrap());
         for row in [
             "reserved plexus exact relay:github read 1 1970-01-01",
             "reserved plexus exact relay:github read 1 1970-02-30 00:00:00",
@@ -212,7 +219,8 @@ mod tests {
             {"id":"relay:github","state":"active"},
             {"id":"relay:github-other","state":"needs_reauth"},
             {"id":"retired-id","state":"retired"},
-            {"id":"corrupt-id","state":"corrupt"}
+            {"id":"corrupt-id","state":"corrupt"},
+            {"id":"later-id","state":"a_state_of_a_later_vault"}
         ]}"#;
         let ids = parse_inventory(text).unwrap();
         assert_eq!(
@@ -221,7 +229,8 @@ mod tests {
                 "relay:github",
                 "relay:github-other",
                 "retired-id",
-                "corrupt-id"
+                "corrupt-id",
+                "later-id"
             ]
         );
         assert!(!ids.iter().any(|id| id == "relay:git"));
@@ -245,7 +254,6 @@ mod tests {
             r#"{"v":1,"credentials":[{"id":"","state":"active"}]}"#,
             r#"{"v":1,"credentials":[{"id":"relay:github"}]}"#,
             r#"{"v":1,"credentials":[{"id":"relay:github","state":null}]}"#,
-            r#"{"v":1,"credentials":[{"id":"relay:github","state":"active"},{"id":"other","state":"unknown"}]}"#,
         ] {
             let error = parse_inventory(text).unwrap_err();
             assert_eq!(
