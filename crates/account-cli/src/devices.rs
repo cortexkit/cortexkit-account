@@ -545,6 +545,13 @@ impl Devices<'_> {
         if notices.is_empty() {
             println!("  No notices.");
         }
+        let deletions: Vec<_> = notices
+            .iter()
+            .filter_map(|notice| match notice {
+                InboxNotice::Deletion(notice) if notice.valid() => Some(&notice.deletion),
+                _ => None,
+            })
+            .collect();
         for notice in &notices {
             match notice {
                 InboxNotice::Deletion(notice) if notice.valid() => {
@@ -552,7 +559,15 @@ impl Devices<'_> {
                         "  Notice {} (sequence {}):",
                         notice.notice_id, notice.server_seq
                     );
-                    for line in notice.deletion.lines() {
+                    let lines = if deletions
+                        .iter()
+                        .any(|other| notice.deletion.ended_by(other))
+                    {
+                        notice.deletion.ended_lines()
+                    } else {
+                        notice.deletion.lines()
+                    };
+                    for line in lines {
                         println!("    {line}");
                     }
                     // This notice is delivered when it enters the inbox; no receipt is required.

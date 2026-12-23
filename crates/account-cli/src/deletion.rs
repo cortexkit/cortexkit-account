@@ -146,6 +146,10 @@ pub struct DeletionView {
     pub cancel_reason: Option<CancelReason>,
 }
 
+fn shown_time(ms: &str) -> String {
+    ms.parse().map(local_time).unwrap_or_else(|_| ms.into())
+}
+
 impl DeletionView {
     fn valid(&self) -> bool {
         (self.state == State::Cancelled) == self.cancel_reason.is_some()
@@ -155,8 +159,25 @@ impl DeletionView {
         self.valid() && matches!(self.state, State::Pending | State::Cancelled)
     }
 
+    /// Whether `other` reports the cancellation of this pending deletion. A deletion is never
+    /// pending again after it was cancelled, so the order of the notices doesn't matter.
+    pub fn ended_by(&self, other: &Self) -> bool {
+        self.state == State::Pending
+            && other.state == State::Cancelled
+            && self.deletion_id == other.deletion_id
+    }
+
+    /// The inbox keeps the request beside its cancellation. Read from the top, the request alone
+    /// would say that the account is about to be deleted.
+    pub fn ended_lines(&self) -> Vec<String> {
+        vec![format!(
+            "Account deletion was requested on {} and has been cancelled since.",
+            shown_time(&self.created_at_ms)
+        )]
+    }
+
     pub fn lines(&self) -> Vec<String> {
-        let shown = |ms: &str| ms.parse().map(local_time).unwrap_or_else(|_| ms.into());
+        let shown = shown_time;
         let mut lines = match self.state {
             State::Pending => vec![format!(
                 "Account deletion is pending (not before {}).",

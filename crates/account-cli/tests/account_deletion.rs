@@ -25,6 +25,7 @@ const APPLE_ATTESTATION: &str = "fixture-apple-attestation";
 const EMAIL: &str = "deletion@example.invalid";
 const WORKER: &str = "worker.account.jwt";
 const DELETION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FA9";
+const SECOND_DELETION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAF";
 const NOTICE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAB";
 const DELETED_KEY: &str = "signing:ck-account-machine:2";
 const OLDER_KEY: &str = "signing:ck-account-machine:1";
@@ -761,8 +762,9 @@ fn recorded_opt_in_inbox_displays_both_deletion_notices() {
     let out = home.run(&server, &["devices", "list"], false, "");
     assert_exit(&out, 0);
     assert_line(&out, "Notice 01VPE31M48D8SCQ0ER3R95JJW9 (sequence 2)");
-    assert_line(&out, "Account deletion is pending (not before ");
-    assert_line(&out, "time moves once the last hold clears");
+    // The request stays in the inbox beside its cancellation, and must not alarm anybody.
+    assert_line(&out, "and has been cancelled since.");
+    assert!(!text(&out).contains("deletion is pending"));
     assert_line(&out, "Notice 01VPE31M4867GRWTM3CG8PJ9CZ (sequence 3)");
     assert_line(&out, "was cancelled. Nothing is pending.");
     assert_eq!(server.requests().len(), 8);
@@ -781,6 +783,10 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
             "state_version":version, "deletion":view(state, reason, (state == "pending").then_some("coverage_incomplete"))
         })
     };
+    // A second request after the cancellation is still pending and has to say so.
+    let mut requested_again = notice("01ARZ3NDEKTSV4RRFFQ69G5FAE", "3", "pending", None, "1");
+    requested_again["operation_id"] = json!(SECOND_DELETION_ID);
+    requested_again["deletion"]["deletion_id"] = json!(SECOND_DELETION_ID);
     steps.extend([
         Step::new(
             "GET",
@@ -802,7 +808,8 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
             "/v1/machine/notices?accept=account-deletion-v1&cursor=page-1",
             json!({"notices":[
             notice("01ARZ3NDEKTSV4RRFFQ69G5FAC", "2", "cancelled", Some("org_admin_required"), "2"),
-            {"notice_id":"01ARZ3NDEKTSV4RRFFQ69G5FAD", "kind":"future-notice", "future":null}
+            {"notice_id":"01ARZ3NDEKTSV4RRFFQ69G5FAD", "kind":"future-notice", "future":null},
+            requested_again
         ], "cursor":"page-2"}),
         ),
         Step::new(
@@ -820,7 +827,13 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
     let server = StandIn::new(steps);
     let out = home.run(&server, &["devices", "list"], false, "");
     assert_exit(&out, 0);
-    assert_line(&out, "Account deletion is pending (not before ");
+    assert_eq!(
+        text(&out)
+            .matches("Account deletion is pending (not before ")
+            .count(),
+        1
+    );
+    assert_eq!(text(&out).matches("has been cancelled since.").count(), 1);
     assert_line(&out, "time moves once the last hold clears");
     assert_line(&out, "cancelled because you are the only admin");
     assert_line(&out, "A notice this version cannot read (future-notice");
