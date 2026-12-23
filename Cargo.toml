@@ -3,4 +3,4 @@ resolver = "2"
 members = ["crates/account-cli"]
 
 [workspace.metadata.release]
-requires_core = "0.24.99"
+requires_core = "0.25.12"
