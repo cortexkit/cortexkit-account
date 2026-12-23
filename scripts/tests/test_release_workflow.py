@@ -115,7 +115,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             target = row.get('rust_target', '')
             with self.subTest(platform=platform):
                 result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
-                                       CK_BUILD_REV=SHA, TEST_HOST=row['host'], cwd=ROOT)
+                                       CK_BUILD_REV=SHA, CARGO_HOME='/cargo-home', TEST_HOST=row['host'], cwd=ROOT)
                 self.assert_ok(result)
                 config = ['--config', 'target/release-paths.toml']
                 # Without the static runtime the Windows programs need Microsoft's installed.
