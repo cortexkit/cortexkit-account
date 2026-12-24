@@ -333,7 +333,7 @@ fn service_failure(local: Report, error: ClientError) -> Report {
             }
         }
         ClientError::Transport(error) => {
-            let reason = if let Some(host) = crate::client::untrusted_certificate_host(error) {
+            let reason = if let Some(host) = crate::client::untrusted_certificate_host(&error) {
                 format!("This computer doesn't trust the certificate of {host}.")
             } else if error.is_timeout() {
                 "request timed out".into()
