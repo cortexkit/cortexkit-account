@@ -155,6 +155,17 @@ fn helper_refusal(code: &str) -> (&str, &'static str) {
     }
 }
 
+/// The code and sentence shown when Connected Devices couldn't be reached. That mostly
+/// means the computer was just switched on, so an unknown code gets advice, too.
+fn helper_unavailable(code: &str) -> (&str, &'static str) {
+    match helper_refusal(code) {
+        (code, UNKNOWN_REASON) => (code, STARTING),
+        known => known,
+    }
+}
+
+const STARTING: &str = "It may still be starting. Try again in a minute.";
+
 /// The steps a pair login needs from Connected Devices, behind a trait so the flow can
 /// be tested against recorded replies without a running Connected Devices.
 pub trait JoinSteps {
@@ -265,7 +276,12 @@ impl ConnectedDevices {
                 } {
                     return Err(StepError::Terminal(terminal));
                 }
-                let (error_code, message) = helper_refusal(reply.error.reason());
+                let reason = reply.error.reason();
+                let (error_code, message) = if code == 4 {
+                    helper_unavailable(reason)
+                } else {
+                    helper_refusal(reason)
+                };
                 let error_code = error_code.into();
                 let message = message.into();
                 Err(match code {

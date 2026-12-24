@@ -1275,7 +1275,7 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
         (
             4,
             "connected_devices_unavailable",
-            "Connected Devices is not available right now (blocked): This version of ck account doesn't know the reason.",
+            "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
         ),
     ] {
         let replay = PairReplay::new();
