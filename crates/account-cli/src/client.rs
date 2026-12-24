@@ -785,6 +785,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_unknown_issuer_is_called_untrusted() {
+        use rustls::CertificateError::{Expired, NotValidForName, UnknownIssuer};
+        for (reason, untrusted) in [
+            (UnknownIssuer, true),
+            (NotValidForName, false),
+            (Expired, false),
+        ] {
+            let tls = rustls::Error::InvalidCertificate(reason.clone());
+            // The way a failed handshake arrives: the TLS error inside an I/O error.
+            let error = std::io::Error::other(tls);
+            assert_eq!(is_unknown_issuer(&error), untrusted, "{reason:?}");
+        }
+    }
+
+    #[test]
     fn account_refusals_hide_unrecognized_text() {
         for body in [
             br#"{"error":"secret.account.jwt"}"#.as_slice(),
