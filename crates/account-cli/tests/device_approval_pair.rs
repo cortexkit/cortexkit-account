@@ -79,6 +79,13 @@ fn the_refusals_of_a_join_are_the_ones_the_services_sent() {
                 400,
                 json!({"error": "label_invalid"})
             ),
+            ("/v1/device/pair", 409, json!({"error": "key_limit"})),
+            // The same request again, five minutes after its sign-in.
+            (
+                "/v1/device/pair",
+                403,
+                json!({"error": "signin_context_required"})
+            ),
         ]
     );
 }
