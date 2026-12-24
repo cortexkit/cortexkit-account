@@ -7,6 +7,8 @@
 //!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
 //!   service has retired this computer's key and the sign-in has to use a new one.
+//!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
+//!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!
@@ -22,7 +24,8 @@
 //! `connected_devices_failed`, `connected_devices_invalid`, `invalid_base_url`,
 //! `insecure_base_url`, `base_url_has_query_or_fragment`, `response_too_large`,
 //! `malformed_response`, `malformed_signin_context`, `service_refused`,
-//! `transport_error`, `login_failed`.
+//! `transport_error`, `login_failed`. With `--signed-in` also `invalid_sign_in_input` and
+//! the service's own codes in `first_computer::KNOWN_REFUSALS`.
 
 use std::{
     cell::Cell,
@@ -35,6 +38,7 @@ use cortexkit_account_cli::{
     connected_devices::StepError,
     deletion::{self, TerminalRefusal},
     devices::{DevicesError, LiveTerminal, Terminal},
+    first_computer::{known_refusal, InputError},
     machine::{self, EnrollmentProgress, Handoff, Start},
     machine_identity::{Confirmer, LiveConfirmer},
     pair_login::PairError,
@@ -81,7 +85,22 @@ account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, j
  unproven_account, enrollment_busy, resume_pair, connected_devices_refused,
 connected_devices_unavailable, connected_devices_failed, connected_devices_invalid,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
-malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.";
+malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.
+
+Notes for --signed-in:
+For an app that has just signed the person in. Works only with --pair --json, not with --account.
+Write one line of JSON to stdin within 10 seconds, at most 16 KiB, then keep stdin open or close it:
+  {\"account\", \"account_jwt\", \"signin_context\"}, all three non-empty strings and nothing else.
+If the account never had a computer, this one joins with that sign-in: no link and no waiting for
+sign_in, only what follows them. If it has or had one, the run goes on with the browser: link follows,
+for the same account. --method then chooses the method; GitHub is the default.
+A computer that is in the account already, or waits for approval there, behaves as without the flag.
+More refusal codes: invalid_sign_in_input (the line is missing or not as above), account_mismatch
+(the token is another account's), and these codes of the account service as they are:
+account_not_active, approval_unavailable, auth_failed, authentication_unavailable,
+enrollment_conflict, enrollment_cooldown, fresh_login_required, invalid_label, invalid_request,
+key_already_enrolled, key_limit, label_invalid, rate_limited, sequence_exhausted,
+signin_context_required. A code this version doesn't know is service_refused, with the code in message.";
 
 pub struct Output {
     json: bool,
@@ -273,7 +292,13 @@ fn refusal_code(error: &AppError) -> &'static str {
         },
         AppError::Machine(error) => machine_code(error),
         AppError::Client(error) => client_code(error),
-        AppError::KeyTaken { .. } | AppError::KeyRetired(_) => "service_refused",
+        AppError::SignInInput(InputError::OtherAccount(error)) => machine_code(error),
+        AppError::SignInInput(InputError::Missing | InputError::Invalid) => "invalid_sign_in_input",
+        AppError::FirstComputer(error) => {
+            known_refusal(error).unwrap_or_else(|| client_code(error))
+        }
+        AppError::KeyTaken { code, .. } => code.unwrap_or("service_refused"),
+        AppError::KeyRetired(_) => "service_refused",
         _ => "login_failed",
     }
 }
@@ -323,5 +348,23 @@ fn terminal_code(terminal: TerminalRefusal) -> &'static str {
     match terminal {
         TerminalRefusal::Deleted => deletion::ACCOUNT_DELETED,
         TerminalRefusal::Pending => deletion::DELETION_PENDING,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cortexkit_account_cli::first_computer::KNOWN_REFUSALS;
+
+    #[test]
+    fn the_help_page_lists_every_known_refusal_of_an_apps_sign_in() {
+        let (_, notes) = super::HELP
+            .split_once("these codes of the account service as they are:")
+            .unwrap();
+        let (list, _) = notes.split_once('.').unwrap();
+        let listed: Vec<_> = list
+            .split([',', ' ', '\n'])
+            .filter(|w| !w.is_empty())
+            .collect();
+        assert_eq!(listed, KNOWN_REFUSALS);
     }
 }

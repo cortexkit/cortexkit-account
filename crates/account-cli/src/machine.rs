@@ -887,9 +887,12 @@ impl std::fmt::Debug for Completed {
 }
 
 /// The completion credentials are usable for enrollment only after their attestation
-/// agrees with the account in the exact challenge the person confirmed.
+/// agrees with the account the person confirmed, or with the account of the app's
+/// sign-in that asked for them.
 pub struct ConfirmedEnrollment {
-    pub(crate) identity: crate::machine_identity::Identity,
+    pub(crate) account: String,
+    /// Unknown for an app's sign-in. The registration reply names it later.
+    pub(crate) method: Option<crate::flow::LoginMethod>,
     pub(crate) credentials: Completed,
 }
 
@@ -898,13 +901,30 @@ impl ConfirmedEnrollment {
         identity: crate::machine_identity::Identity,
         credentials: Completed,
     ) -> Result<Self, Error> {
-        if enrollment_claims(&credentials.attestation)?.account != identity.account {
+        let method = identity.method();
+        let mut confirmed = Self::for_account(identity.account, credentials)?;
+        confirmed.method = Some(method);
+        Ok(confirmed)
+    }
+
+    /// For credentials that a sign-in in another app asked for, so there is no
+    /// completion challenge that names the identity.
+    pub(crate) fn for_account(account: String, credentials: Completed) -> Result<Self, Error> {
+        if enrollment_claims(&credentials.attestation)?.account != account {
             return Err(Error::EnrollmentIdentityMismatch);
         }
         Ok(Self {
-            identity,
+            account,
+            method: None,
             credentials,
         })
+    }
+
+    /// The sign-in flow the service names in the attestation.
+    pub fn flow_id(&self) -> Result<String, Error> {
+        let flow = enrollment_claims(&self.credentials.attestation)?.flow;
+        ulid(&flow)?;
+        Ok(flow)
     }
 
     #[cfg(feature = "test-seam")]
@@ -1114,12 +1134,12 @@ where
 {
     let loaded_pending = load_pending(&paths.enrollment)?;
     let ConfirmedEnrollment {
-        identity,
+        account,
+        method,
         credentials: completed,
     } = complete_enrollment(client, signer, public, &start.flow_id, code, confirmation).await?;
     let claims = enrollment_claims(&completed.attestation)?;
-    let signin_method = Some(identity.method().as_str().into());
-    let account = identity.account;
+    let signin_method = method.map(|method| method.as_str().into());
     let jti = claims.jti;
     let transcript = enroll_transcript(&account, public, &jti, None, label)?;
     if claims.purpose != "machine_enroll"

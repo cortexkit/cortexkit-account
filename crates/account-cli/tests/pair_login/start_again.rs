@@ -8,7 +8,7 @@ use std::process::Output;
 /// The body an earlier run saved. It differs from every recorded one, so a test sees
 /// whether the saved request or a new one is sent.
 const SAVED_BODY: &str = r#"{"saved": "by an earlier run"}"#;
-const SECOND_KEY_ID: &str = "signing:ck-account-machine:2";
+pub(super) const SECOND_KEY_ID: &str = "signing:ck-account-machine:2";
 const DAY_MS: u64 = enrollment_state::PAIR_RETRY_WINDOW_MS;
 const FIRST_TRY_LOST: &str =
     "The first try to join this computer didn't get through. Starting a new sign-in.";
@@ -17,13 +17,13 @@ fn already_on_account() -> Value {
     refused("service_refused", "This computer is on the account already, or was there before. On another device, run `ck account devices list` and look for it. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is one of your computers, run `ck account devices remove <name-or-key-id>` and `ck callosum devices remove <device>`. Then, or if it isn't listed any more, sign in here again.")
 }
 
-fn resumed() -> Value {
+pub(super) fn resumed() -> Value {
     json!({"event": "resumed"})
 }
 
 /// A join that starts with key 1 and may move on to key 2. Only the recorded computer's
 /// key can complete the recorded sign-in, so `recorded` says which of the two it is.
-fn with_two_keys(recorded: &'static str) -> PairReplay {
+pub(super) fn with_two_keys(recorded: &'static str) -> PairReplay {
     let mut replay = PairReplay::new();
     let other = if recorded == MACHINE_KEY_ID {
         SECOND_KEY_ID
@@ -81,16 +81,16 @@ fn save_lost_request(replay: &PairReplay, base: &str, saved_at_ms: u64) {
 }
 
 /// A minute and a half ago: the challenge in the request has expired since.
-fn after_the_challenge_expired() -> u64 {
+pub(super) fn after_the_challenge_expired() -> u64 {
     machine::now_ms() - 90_000
 }
 
-fn repeat() -> Step {
+pub(super) fn repeat() -> Step {
     Step::new("POST", "/v1/device/pair", Value::Null)
         .expect(|request| assert_eq!(request.raw_body, SAVED_BODY))
 }
 
-fn join_steps(replay: &PairReplay) -> Vec<Step> {
+pub(super) fn join_steps(replay: &PairReplay) -> Vec<Step> {
     let mut steps = vec![
         replay.challenge_step(replay.challenge()),
         replay.pair_step(),
@@ -107,7 +107,7 @@ fn new_sign_in(replay: &PairReplay, earlier: Vec<Step>, later: Vec<Step>) -> Fre
     Fresh::build(replay, earlier, true, later, ACCOUNT)
 }
 
-fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
+pub(super) fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
     let fresh = new_sign_in(replay, earlier, join_steps(replay));
     save_lost_request(replay, &fresh.server.base, saved_at_ms);
     fresh.run_after(
@@ -126,7 +126,7 @@ fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
     assert_joined(replay);
 }
 
-fn assert_joined(replay: &PairReplay) {
+pub(super) fn assert_joined(replay: &PairReplay) {
     let machine = Machine::load(&replay.run.paths.machine).unwrap();
     assert!(machine.key_id.is_some());
     assert_eq!(machine.vault_key_id.as_deref(), Some(replay.key_id));
@@ -134,7 +134,7 @@ fn assert_joined(replay: &PairReplay) {
     assert!(!replay.run.paths.enrollment.exists());
 }
 
-fn vault_keys(replay: &PairReplay) -> Value {
+pub(super) fn vault_keys(replay: &PairReplay) -> Value {
     serde_json::from_slice(&fs::read(replay.run._dir.path().join("key-present")).unwrap()).unwrap()
 }
 
@@ -434,7 +434,7 @@ fn plain_login(replay: &PairReplay, base: &str, code: &str) -> Output {
 /// sign-in gets a new key either way, so the person is not stuck after removing it there.
 const KEY_TAKEN: [&str; 2] = ["key_already_enrolled", "enrollment_conflict"];
 
-fn key_taken_text(command: &str) -> String {
+pub(super) fn key_taken_text(command: &str) -> String {
     format!("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `{command}` again.")
 }
 
@@ -560,7 +560,7 @@ fn a_computer_name_is_sent_in_normalization_form_c() {
 }
 
 /// The join steps of a sign-in whose registration the service refuses.
-fn refused_join(replay: &PairReplay, status: u16, code: &str) -> Vec<Step> {
+pub(super) fn refused_join(replay: &PairReplay, status: u16, code: &str) -> Vec<Step> {
     vec![
         replay.challenge_step(replay.challenge()),
         replay.pair_step().refusal(status, code),
@@ -737,6 +737,19 @@ fn a_computer_that_is_still_in_another_account_stops_and_keeps_its_key() {
     replay.finish_script();
     server.finish();
     assert!(!replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+}
+
+/// An app's sign-in saved this request, and another computer joined first. The browser
+/// way then works with the same key, also in a run without the app.
+#[test]
+fn a_saved_request_that_is_not_the_first_computer_any_more_needs_the_browser() {
+    let replay = PairReplay::new();
+    joins(
+        &replay,
+        vec![repeat().refusal(409, "not_first_computer")],
+        after_the_challenge_expired(),
+    );
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
 }
 

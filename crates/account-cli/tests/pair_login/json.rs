@@ -4,6 +4,8 @@
 
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "signed_in.rs"]
+mod signed_in;
 #[path = "start_again.rs"]
 mod start_again;
 
@@ -38,6 +40,34 @@ const ACCOUNT: &str = "01K00000000000000000000F02";
 const GITHUB_LOGIN: &str = "pair-vector";
 const CODE: &str = "6240-0849-9931";
 const PHRASE: &str = "0123-4567-89ab";
+/// The two secrets of an app's sign-in: the signature of its token, and its context.
+const APP_TOKEN_SIGNATURE: &str = "YXBwLXRva2VuLXNpZ25hdHVyZQ";
+const SIGNIN_CONTEXT: &str = "YXBwLXNpZ25pbi1jb250ZXh0.c2VhbA";
+
+/// The account token of an app's sign-in, in the shape the service issues.
+fn app_token(account: &str) -> String {
+    let claims = json!({"account_id": account, "iss": "https://account.cortexkit.io",
+        "aud": "cortexkit", "sub": account, "iat": 1_800_000_000, "exp": 1_800_000_900,
+        "jti": "00000000-0000-4000-8000-000000000000"});
+    format!(
+        "{}.{}.{APP_TOKEN_SIGNATURE}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","kid":"test","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+/// The line an app writes, with a token of `token_account`.
+fn app_line(account: &str, token_account: &str) -> String {
+    let line = json!({"account": account, "account_jwt": app_token(token_account),
+        "signin_context": SIGNIN_CONTEXT});
+    format!("{line}\n")
+}
+
+fn assert_no_app_secret(text: &str) {
+    for secret in [APP_TOKEN_SIGNATURE, SIGNIN_CONTEXT] {
+        assert!(!text.contains(secret), "{text}");
+    }
+}
 
 fn refused(code: &str, message: &str) -> Value {
     json!({"event": "refused", "code": code, "message": message})
@@ -65,6 +95,13 @@ struct Stream {
 }
 
 impl Stream {
+    /// Writes to the program's stdin and leaves it open, as an app does.
+    fn write(&mut self, input: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
     fn start(command: &mut Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
@@ -92,6 +129,7 @@ impl Stream {
                 panic!("expected stream event {expected}: {error}");
             });
         assert!(line.ends_with('\n'));
+        assert_no_app_secret(&line);
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
     }
 
@@ -109,6 +147,7 @@ impl Stream {
         std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut stderr).unwrap();
         assert!(!stderr.contains(CODE));
         assert!(!stderr.contains(PHRASE));
+        assert_no_app_secret(&stderr);
     }
 }
 
@@ -130,6 +169,8 @@ struct PairReplay {
     active: bool,
     /// The vault id of the recorded computer's key.
     key_id: &'static str,
+    /// What an app writes to stdin, for a run with `--signed-in`.
+    app_input: Option<String>,
 }
 
 impl PairReplay {
@@ -163,7 +204,40 @@ impl PairReplay {
             view_method: None,
             active: false,
             key_id: MACHINE_KEY_ID,
+            app_input: None,
         }
+    }
+
+    /// Runs `command` and, with `--signed-in`, hands it the app's sign-in.
+    fn stream(&self, mut command: Command) -> Stream {
+        let mut stream = Stream::start(&mut command);
+        if let Some(input) = &self.app_input {
+            stream.write(input);
+        }
+        stream
+    }
+
+    /// The service lets this computer join as the first one of the account.
+    fn first_step(&self) -> Step {
+        let completed = self.replay.completed();
+        let request = json!({
+            "signin_context": SIGNIN_CONTEXT,
+            "ed25519_pubkey_hex": self.replay.computer()["device"]["machine_ed25519_hex"],
+            "label": self.replay.computer()["name"],
+            "platform": test_platform()
+        });
+        Step::new(
+            "POST",
+            "/v1/machine/enroll/first",
+            json!({
+                "enrollment_authorization": completed.authorization.as_str(),
+                "attestation": completed.attestation.as_str()
+            }),
+        )
+        .expect(move |req| {
+            assert_eq!(req.body(), &request);
+            assert_eq!(req.bearer(), Some(app_token(ACCOUNT).as_str()));
+        })
     }
 
     fn script_path(&self) -> PathBuf {
@@ -186,6 +260,9 @@ impl PairReplay {
         }
         if self.method != "github" {
             command.args(["--method", self.method]);
+        }
+        if self.app_input.is_some() {
+            command.arg("--signed-in");
         }
         command
     }
@@ -636,7 +713,7 @@ impl Fresh {
         let mut script = before_material;
         script.push(replay.material(&self.server.base));
         script.extend(after_material);
-        let mut stream = Stream::start(&mut replay.command(&self.server.base, script, account));
+        let mut stream = replay.stream(replay.command(&self.server.base, script, account));
         self.hand_back(&stream);
         stream.finish(tail, exit);
         replay.finish_script();

@@ -24,6 +24,7 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ```text
 ck account login [--method github|google|apple|passkey] [--paste]
                  [--no-browser] [--base-url URL]
+                 [--pair [--json [--signed-in]]]
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
@@ -48,6 +49,12 @@ ck account human-token [--method github|google|email|apple|passkey]
   end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default.
+- `--signed-in`, only with `--pair --json` and never with `--account`, is for an app that has
+  just signed the person in. It reads `{account, account_jwt, signin_context}` as one line of
+  JSON from stdin (at most 16 KiB, within 10 seconds) and adds the account's first computer
+  with that sign-in. On an account that has or had a computer the run goes on in the browser
+  for the same account. `ck account login --help` describes the lines and refusal codes, and
+  `crates/account-cli/tests/fixtures/login-pair-signed-in-v1` holds recorded runs.
 - Machine metadata and the owner-only pending enrollment token live under
   `$XDG_STATE_HOME/cortexkit/account/`, else `~/.local/state/cortexkit/account/`.
   Ordinary commands never silently fall back to a saved human JWT.

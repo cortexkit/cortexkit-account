@@ -22,7 +22,9 @@ webhook relay (`hooks.cortexkit.io`).
   CLI decodes the signed-in identity from the service's sealed challenge (GitHub login,
   verified email or Apple address, or the account id for a passkey), shows it, and asks
   `Join this computer to this account? [y/N]` (`machine_identity.rs`). Without a terminal,
-  `--account` must name the same identity. Removing another computer and unbinding a relay
+  `--account` must name the same identity. The one exception is an account's first computer
+  with `--signed-in`: there the app's own sign-in is the proof, the account it names must be
+  the token's, and the service refuses it once the account has or had a computer. Removing another computer and unbinding a relay
   installation refuse to sign when the sign-in's account differs from the enrolled one.
 - **Replies are checked against what was asked.** Each signed operation is bound to the
   challenge, account, target and generation the person saw, and success is reported only when
@@ -52,6 +54,14 @@ webhook relay (`hooks.cortexkit.io`).
   sign-in. A temporary fault (no connection, 5xx, 429 `rate_limited`) keeps it. The new sign-in
   uses the same vault key, because the service then gives the computer its first request
   back. `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+- **`login --pair --json --signed-in`:** an app that has just signed the person in, such as
+  Alfonso, writes `{account, account_jwt, signin_context}` as one line to stdin. In place of
+  the browser step the CLI calls `POST /v1/machine/enroll/first` (`first_computer.rs`), and
+  the registration is the same as after a browser sign-in. A lost reply or a 5xx is asked for
+  again with the same body, at most three times. On `not_first_computer`, also at the
+  registration, the same run goes on in the browser with the same key. After `key_retired` the
+  new key uses the app's sign-in once more, unless less than 30 seconds of its five minutes
+  are left. The two secrets are never stored or shown.
 - **A key that an account already has:** a computer with no saved key id can sign in with a
   vault key that belongs to another account. The service then answers `enrollment_conflict`
   or `key_already_enrolled`, also when the computer was removed there. The run stops, and the
