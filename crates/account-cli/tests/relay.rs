@@ -4414,6 +4414,7 @@ mod connect_json_stream {
         vault: (bool, bool, bool),
         journal: Option<Value>,
         exit: i32,
+        expected_state: Option<&'static str>,
     }
 
     fn single_object_samples() -> Vec<(&'static str, SingleObjectPlan)> {
@@ -4431,6 +4432,7 @@ mod connect_json_stream {
                     vault: (false, false, false),
                     journal: None,
                     exit: 0,
+                    expected_state: Some("not_connected"),
                 },
             ),
             (
@@ -4441,6 +4443,7 @@ mod connect_json_stream {
                     vault: (true, true, false),
                     journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
                     exit: 0,
+                    expected_state: Some("connected"),
                 },
             ),
             (
@@ -4451,6 +4454,7 @@ mod connect_json_stream {
                     vault: (false, false, false),
                     journal: None,
                     exit: 1,
+                    expected_state: None,
                 },
             ),
             (
@@ -4464,6 +4468,7 @@ mod connect_json_stream {
                     vault: (true, true, false),
                     journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
                     exit: 0,
+                    expected_state: Some("not_connected"),
                 },
             ),
         ]
@@ -4506,6 +4511,9 @@ mod connect_json_stream {
         );
         assert!(stdout.ends_with('\n'));
         let value: Value = serde_json::from_str(stdout.trim_end()).unwrap();
+        if let Some(state) = plan.expected_state {
+            assert_eq!(value["outcome"]["state"], state, "{stdout}");
+        }
         match (plan.verb, plan.exit) {
             ("status", 0) => {
                 assert!(stderr.is_empty());
