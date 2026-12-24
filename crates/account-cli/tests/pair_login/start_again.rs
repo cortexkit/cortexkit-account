@@ -780,7 +780,7 @@ fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
 fn a_full_account_says_what_to_do_and_keeps_no_request() {
     for (code, message) in [
         ("key_limit", "This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again."),
-        ("enroll_limit", "This account has no place left for another device. In Alfonso on another device, remove the computers and phones that you no longer use. Then sign in here again."),
+        ("enroll_limit", "This account has no place left for another device. On one of its computers, run `ck callosum devices list`, then `ck callosum devices remove <device>` for each computer or phone that you no longer use. Then sign in here again."),
     ] {
         let full = || refused("account_full", message);
         let replay = PairReplay::new();

@@ -130,7 +130,7 @@ pub enum PairError {
     EnrolledElsewhere,
     #[error("This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again.")]
     TooManyComputers,
-    #[error("This account has no place left for another device. In Alfonso on another device, remove the computers and phones that you no longer use. Then sign in here again.")]
+    #[error("This account has no place left for another device. On one of its computers, run `ck callosum devices list`, then `ck callosum devices remove <device>` for each computer or phone that you no longer use. Then sign in here again.")]
     TooManyDevices,
     #[error("This computer's join request is kept, because the answer to it could not be understood. {0} Run `ck account login --pair` again to retry it.")]
     UnknownConflict(ClientError),
