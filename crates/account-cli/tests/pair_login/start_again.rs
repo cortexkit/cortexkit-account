@@ -288,6 +288,7 @@ fn a_new_sign_in_that_gets_the_first_request_back_finishes_it() {
 #[test]
 fn a_temporary_fault_keeps_the_saved_request() {
     for (status, code) in [
+        (403, "account_not_active"),
         (500, "internal"),
         (503, "approval_unavailable"),
         (429, "rate_limited"),
