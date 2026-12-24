@@ -23,7 +23,7 @@ jobs:
         run: scripts/check-cortexkit-layout.sh
 
       # A pinned compiler, so that a new Rust release can't fail the checks on its own day.
-      # Raise it here and in release.yml together.
+      # Raise it here, in the macOS job and in release.yml together.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -46,3 +46,17 @@ jobs:
           install -m 0755 target/release/ck-account "$RUNNER_TEMP/cortexkit-share/bin/ck-account"
           ln -s "$RUNNER_TEMP/cortexkit-share/bin/ck-account" "$RUNNER_TEMP/cortexkit-path/ck-account"
           PATH="$RUNNER_TEMP/cortexkit-path:$PATH" ck-account --help
+
+  # The oldest macOS that CortexKit supports. The release workflow tests the newest one.
+  cli-macos:
+    name: Account CLI (macOS 15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Test
+        run: cargo test --locked --workspace --features test-seam
