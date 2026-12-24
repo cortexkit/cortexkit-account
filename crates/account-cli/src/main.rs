@@ -6,6 +6,7 @@ mod devices_cli;
 mod login_output;
 mod publisher_cli;
 mod relay_cli;
+mod relay_connect_output;
 mod rename_cli;
 
 use std::{
@@ -340,7 +341,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
         }
         Command::Forget => deletion_cli::forget(&client).await?,
         Command::Relay { command } => {
-            relay_cli::run(command, relay_base_url, base_url, cli.no_browser).await?;
+            return relay_cli::run(command, relay_base_url, base_url, cli.no_browser)
+                .await
+                .map_err(AppError::from);
         }
         Command::HumanToken {
             method,

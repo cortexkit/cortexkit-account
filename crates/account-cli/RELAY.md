@@ -70,9 +70,15 @@ setup without a new browser attempt. A provisioned connection reuses its
 credential and exact Plexus read grant. `--add-repositories` authorizes again
 without minting. A rerun after an interrupted connect resumes the saved attempt
 and says so. Finish in the original browser tab or use `--restart` to start a new
-attempt. Authorization URLs are not saved or included in progress. If a browser
-does not open, the CLI prints the link once; with `--json` that line goes to
-stderr so the JSON stays free of authorization URLs. Do not retain the link in logs.
+attempt. Authorization URLs are never saved in `relay.json`, and never appear in
+`Progress` events either, so serializing `Progress` values cannot leak the link.
+In addition to human `Progress::Message` lines, the library emits typed `Progress`
+milestones (`Waiting`, `Resumed`, `Saving`) for stream callers; the text CLI ignores
+them, so without `--json` text output is unchanged. If a browser does not open in
+text mode, the CLI prints the link once to stdout. With `connect --json` the
+program never opens a browser and never writes the URL to stderr: its
+`Config::open_browser` callback emits the `link` event on stdout instead (before
+`waiting` and before the first poll). Never log that link.
 `--rotate` replaces the vault payload before revoking the old
 recorded id. Local state journals owned ids before calling ck-auth so failed
 cleanup can be retried by disconnect; the current id changes only after put
@@ -156,20 +162,31 @@ unrecognized Plexus state is reported as `unknown`, not as server-supplied text.
 
 ## CLI JSON schema
 
-All three verbs accept `--json`. Standard output contains one JSON object, with
-progress collected rather than printed. Errors retain the usual nonzero exit
-and plain stderr diagnostic.
+`relay status <source> --json` and `relay disconnect <source> --json` keep printing
+one JSON object on standard output, with progress collected in `progress` rather
+than streamed. Errors keep the usual nonzero exit code and plain stderr diagnostic.
+(`relay unbind` has no `--json` flag.)
+
+`relay connect <source> --json` instead streams one flushed JSON object per stdout
+line as `ck account login --pair --json` does. Its last line is `done` or `refused`
+(unless stdout itself closes early). It replaces the earlier single connect object.
 
 ```text
-Success = { ok: true, outcome: Connect | Status | Disconnect, progress: Progress[] }
+# connect --json: one flushed JSON object per line
+ConnectEvent =
+  { event: "link", url: string, sensitive: true } |
+  { event: "waiting", for: "github", reason?: string } |
+  { event: "resumed" } |
+  { event: "saving" } |
+  { event: "done", state: "connected" | "already_connected",
+    installations: Installation[], repositories: integer } |
+  { event: "refused", code: ConnectRefusalCode, message: string }
+
+# status / disconnect --json (single object):
+Success = { ok: true, outcome: Status | Disconnect, progress: Progress[] }
 Failure = { ok: false, error: Error, message: string, progress: Progress[] }
 Progress = { event: "message", message: string }
 Source = "github" | "github-apps"
-Connect = {
-  source: Source, state: "connected" | "already_connected", message: string,
-  installation_count: integer, repository_count: integer,
-  installations: Installation[]
-}
 Installation = {
   installation_id: integer, account_login: string, repository_count: integer,
   binding_gen?: integer
@@ -178,7 +195,8 @@ Status = {
   source: Source, state: "connected" | "needs_attention" | "not_connected",
   message: string, credential_recorded: boolean, credential_present: boolean,
   credential_live: boolean, live_credential_ids: string[], plexus_grant: boolean,
-  installation_count: integer, repository_count: integer, consumer: Consumer,
+  installation_count: integer, repository_count: integer,
+  installations: Installation[], consumer: Consumer,
   plexus: PlexusStatus
 }
 PlexusStatus = {
@@ -195,7 +213,10 @@ Consumer = {
   connected: boolean, connected_at: RFC3339 | null,
   last_close: { code: integer, reason: string, at: RFC3339 } | null
 }
-Disconnect = { source: Source, message: string }
+Disconnect = {
+  source: Source, message: string, state: "not_connected",
+  installations: Installation[]
+}
 Error = { error: ErrorKind, ...variant_fields }
 ErrorKind = "no_session" | "unauthorized" | "machine" | "refused" | "retryable"
           | "transport" | "invalid_response" | "state" | "auth_unavailable"
@@ -204,26 +225,104 @@ ErrorKind = "no_session" | "unauthorized" | "machine" | "refused" | "retryable"
           | "missing_credentials" | "add_repositories_unsupported" | "github_apps_cleanup"
 ```
 
-`refused`, `retryable`, and `attempt_ended` carry `reason` and `message`.
-`machine`, `helper`, `vault`, `cleanup` and `github_apps_cleanup` carry `message`;
-`unsupported` carries `source_name`.
-Other error variants have only the discriminant. The envelope's `message` is
-always the plain user-facing `Display` text. Status outcomes include all live
+### `connect --json` stream rules
+
+- **Browser and link:** with `--json` the program never opens a browser and never
+  writes the URL to stderr. `link` is written and flushed before the first poll of
+  a new attempt. Its URL is one-time and marked `sensitive: true`; never log it.
+  Account tokens, relay credentials and machine keys never appear in any line.
+- **`waiting` and `reason`:** plain `waiting` (`for: "github"`) follows `link` and
+  `resumed`. After a `pending` poll carries a `reason` matching `[a-z_]{1,64}` that
+  was not the previous poll's reason, `waiting` carries `reason` too. A person who
+  cancels on GitHub stays `pending` with `reason: "missing_code"`: they came back
+  without finishing and can open the same `link` again.
+- **`resumed`:** an earlier saved attempt is picked up; no new `link` is emitted
+  because its URL is not kept (offer `--restart`). If the saved attempt gets
+  `attempt_not_found` from the service, a new attempt starts in the same run and
+  emits `link` and `waiting` later.
+- **`saving`:** emitted right before minting/storing the relay credential in the
+  vault. Omitted when the existing vault credential is reused (for example
+  `already_connected` or `--add-repositories` with a live vault credential).
+- **`done`:** `installations` uses the outcome's `installations` members.
+  `repositories` is the total repository count across those installations — the
+  same number `relay status --json` reports as `outcome.repository_count`, computed
+  from the installation replies without an extra call.
+- **`refused`:** `message` is the text a person sees today (`relay::Error` display,
+  keeping its line break escaped as `\n` and stripping other control characters).
+  Exit code is today's: 5 for `account_deleted`, 6 for `account_deletion_pending`,
+  1 otherwise. `account_login_required` comes from `no_session` (this computer is
+  not signed in / enrolled); the app offers `ck account login`. For `github-apps`,
+  there is no browser step: `saving` (if storing) then `done`/`refused`.
+- **Signals and pipes:** Ctrl-C and SIGTERM terminate the process by default
+  disposition, as in pair login. The attempt was saved in `relay.json` before
+  `link`, so a later run resumes it (`--restart` abandons it). Closed stdin is
+  never read and does not interrupt the attempt. Closed stdout on any line ends
+  the process immediately with exit code 1 and no panic or stderr output.
+
+`status` lets the app read `outcome.state` (`connected`, `needs_attention`,
+`not_connected`) and `outcome.installations`; `needs_attention` means part of the
+connection needs attention. After a successful `disconnect`, `outcome.state` is
+`not_connected` and `outcome.installations` lists the GitHub installations that
+still exist on GitHub — this computer no longer receives their events (disconnect
+does not uninstall GitHub Apps). All pre-existing members of `status` and
+`disconnect` objects are unchanged.
+
+### `connect --json` refusal codes
+
+All 37 codes (also listed in the `src/relay_connect_output.rs` module comment and
+`relay connect --help`, pinned by tests): `account_deleted`,
+`account_deletion_pending`, `account_inactive`, `account_login_required`,
+`account_status_unavailable`, `account_unavailable`,
+`add_repositories_unsupported`, `attempt_not_found`, `auth_unavailable`,
+`binding_pending`, `busy`, `cleanup_unconfirmed`, `consent_unavailable`,
+`credential_configuration`, `credential_limit`, `credential_unconfirmed`,
+`exchange_disabled`, `expired`, `github_not_linked`, `github_unavailable`,
+`helper_error`, `installation_not_authorized`, `invalid_response`,
+`machine_error`, `mint_unconfirmed`, `missing_credentials`, `relay_refused`,
+`relay_security_unavailable`, `resume_login`, `state_error`, `timed_out`,
+`transport_error`, `unauthorized`, `unknown_source`, `unsafe_url`,
+`unsupported_source`, `vault_error`.
+
+`refused`/`retryable`/`attempt_ended` errors use their `reason` as the code when it
+is one of the known relay reasons above (including `installation_not_authorized`,
+which tells a non-owner of a GitHub organization to ask one of its owners to
+connect it); an unknown reason becomes `relay_refused`. `Vault` and `Payload` use
+`vault_error`, `Cleanup` and `GithubAppsCleanup` use `cleanup_unconfirmed`, and
+Windows `LocalAppDataUnavailable` uses `state_error`, so the code list is the same
+on every platform.
+
+`refused`, `retryable`, and `attempt_ended` carry `reason` and `message` in the
+non-connect error object. `machine`, `helper`, `vault`, `cleanup` and
+`github_apps_cleanup` carry `message`; `unsupported` carries `source_name`. Other
+error variants have only the discriminant. The single-object envelope's `message`
+is always the plain user-facing `Display` text. Status outcomes include all live
 credential ids reported for the account in `live_credential_ids`; when more than
 one is live, text progress also lists them for cleanup diagnostics. These ids are
-identifiers, not bearer credentials. Connect and disconnect outcomes omit credential
-ids; attempt ids and secret payloads never appear in outcomes. Refusal reasons and
+identifiers, not bearer credentials. Status and disconnect outcomes omit credential
+ids; attempt ids and secret payloads never appear in them. Refusal reasons and
 messages redact the current request's bearer. Consumer timestamps retain the wire's
 RFC 3339 UTC millisecond representation.
 
 `plexus` is always present in CLI status JSON. Library-only `Relay::status`
 outcomes omit it until merged with `with_plexus`.
 
-Example already-connected JSON from the offline CLI test:
+Recorded examples of every connect stream case plus the `status`/`disconnect`
+single-object replies are in `tests/fixtures/relay-connect-json-v1/` (real runs
+checked byte-for-byte by `recorded_samples_match_real_cli_runs`). Example
+`already-connected.jsonl` line:
 
 ```json
-{"ok":true,"outcome":{"source":"github","state":"already_connected","message":"Already connected GitHub: example-org (3 repositories)","installation_count":1,"repository_count":3,"installations":[{"installation_id":123,"account_login":"example-org","repository_count":3}]},"progress":[]}
+{"event":"done","installations":[{"account_login":"example-org","installation_id":123,"repository_count":3}],"repositories":3,"state":"already_connected"}
 ```
+
+Example `status` `--json` shape (see `status-connected.json` in that fixture set for a
+real complete single-line object):
+
+```json
+{"ok":true,"outcome":{"source":"github","state":"connected","installation_count":1,"repository_count":3,"installations":[{"installation_id":123,"account_login":"example-org","repository_count":3}]},"progress":[]}
+```
+(The abbreviated example above omits the other `Status` members listed earlier for
+brevity; `status-connected.json` has the complete real object with two installations.)
 
 ## Exact help text
 

@@ -1,0 +1,4 @@
+{"event":"link","sensitive":true,"url":"https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=two-use"}
+{"event":"waiting","for":"github"}
+{"event":"saving"}
+{"event":"done","installations":[{"account_login":"example-org","installation_id":123,"repository_count":3}],"repositories":3,"state":"connected"}

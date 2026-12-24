@@ -79,6 +79,8 @@ struct Step {
     // share one request line, so a repeated step followed by another step
     // with the same path could not tell which reply to send.
     repeat: bool,
+    // Optional test hook run by the server thread right before sending this reply.
+    before_reply: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Step {
     fn requires_owned(mut self) -> Self {
@@ -98,6 +100,10 @@ impl Step {
         self.repeat = true;
         self
     }
+    fn before_reply(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_reply = Some(Arc::new(hook));
+        self
+    }
 }
 fn step(method: &'static str, suffix: &str, code: u16, body: Value) -> Step {
     Step {
@@ -110,6 +116,7 @@ fn step(method: &'static str, suffix: &str, code: u16, body: Value) -> Step {
         owned: false,
         pending_request: false,
         repeat: false,
+        before_reply: None,
     }
 }
 
@@ -142,6 +149,7 @@ fn step_from_vector(record: &Value, substitutions: &[(&str, &str)]) -> Step {
         owned: false,
         pending_request: false,
         repeat: false,
+        before_reply: None,
     }
 }
 
@@ -432,6 +440,9 @@ impl Harness {
                             )
                             .unwrap();
                             continue;
+                        }
+                        if let Some(hook) = &expected.before_reply {
+                            hook();
                         }
                         let body = expected
                             .raw_body
@@ -1396,10 +1407,13 @@ fn cli_github_apps_add_repositories_is_refused_without_network_or_vault() {
         .unwrap();
     assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["event"], "refused");
+    assert_eq!(result["code"], "add_repositories_unsupported");
     assert_eq!(
         result["message"],
         "--add-repositories is only supported for github, not github-apps."
     );
+    assert_eq!(output.status.code(), Some(1));
     assert!(!h.dir.path().join("machine-requests.log").exists());
     assert!(!h.dir.path().join("auth.log").exists());
     assert!(h.requests.lock().unwrap().is_empty());
@@ -1762,8 +1776,9 @@ async fn resumed_attempt_announces_itself_without_saving_or_repeating_its_url() 
         .unwrap();
     let lines: Vec<String> = events
         .iter()
-        .map(|event| match event {
-            Progress::Message { message } => message.clone(),
+        .filter_map(|event| match event {
+            Progress::Message { message } => Some(message.clone()),
+            _ => None,
         })
         .collect();
     assert!(
@@ -2014,12 +2029,22 @@ fn cli_help_and_json_outcome_are_machine_readable() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["ok"], true);
-    assert_eq!(result["outcome"]["state"], "already_connected");
-    assert_eq!(result["outcome"]["repository_count"], 3);
-    h.assert_private(&String::from_utf8_lossy(&output.stdout));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains(ID));
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    let values: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(values.len(), 1, "{text}");
+    assert_eq!(values[0]["event"], "done");
+    assert_eq!(values[0]["state"], "already_connected");
+    assert_eq!(values[0]["repositories"], 3);
+    assert_eq!(
+        values[0]["installations"],
+        json!([{"installation_id":123,"account_login":"example-org","repository_count":3}])
+    );
+    assert!(output.stderr.is_empty());
+    h.assert_private(&text);
+    assert!(!text.contains(ID));
     h.finish();
     for command in [
         vec!["relay", "--help"],
@@ -2973,5 +2998,1623 @@ async fn relay_parent_status_legacy_guidance_depends_on_journal() {
         assert_eq!(h.requests.lock().unwrap().len(), 1);
         assert!(!h.log().contains("DELETE"));
         h.finish();
+    }
+}
+
+mod connect_json_stream {
+    use super::*;
+    use cortexkit_account_cli::{deletion, relay::CONNECT_REFUSAL_CODES};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::BTreeSet,
+        io::{BufRead, BufReader, Read},
+        path::Path,
+        process::{Child, Stdio},
+        sync::mpsc,
+    };
+
+    const LINK_URL: &str = "https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=one-use";
+
+    fn link_url() -> String {
+        reqwest::Url::parse(LINK_URL).unwrap().as_str().to_owned()
+    }
+
+    fn link_event() -> Value {
+        json!({"event": "link", "url": link_url(), "sensitive": true})
+    }
+
+    fn waiting_event() -> Value {
+        json!({"event": "waiting", "for": "github"})
+    }
+
+    fn reason_waiting(reason: &str) -> Value {
+        json!({"event": "waiting", "for": "github", "reason": reason})
+    }
+
+    fn resumed_event() -> Value {
+        json!({"event": "resumed"})
+    }
+
+    fn saving_event() -> Value {
+        json!({"event": "saving"})
+    }
+
+    fn one_installation() -> Value {
+        json!([{"installation_id": 123, "account_login": "example-org", "repository_count": 3}])
+    }
+
+    fn done_event(state: &str, installations: Value, repositories: u64) -> Value {
+        json!({"event": "done", "state": state, "installations": installations, "repositories": repositories})
+    }
+
+    fn refused_event(code: &str, message: &str) -> Value {
+        json!({"event": "refused", "code": code, "message": message})
+    }
+
+    fn pending_reason(reason: Value) -> Value {
+        let mut body = attempt("pending");
+        body["reason"] = reason;
+        body
+    }
+
+    fn assert_no_secrets(text: &str) {
+        for secret in [
+            SECRET,
+            "ckwr_",
+            "worker.account.jwt",
+            "test.permit",
+            "saved.account.jwt",
+            support::SEED,
+        ] {
+            assert!(!text.contains(secret), "secret {secret} leaked in:\n{text}");
+        }
+    }
+
+    fn cli_state_home(h: &Harness, signed_in: bool) -> PathBuf {
+        // Harness looks for a CLI journal under xdg/cortexkit/account as well as at its root.
+        let state_home = h.dir.path().join("xdg");
+        let account = state_home.join("cortexkit/account");
+        fs::create_dir_all(&account).unwrap();
+        if signed_in {
+            support::machine()
+                .save(&account.join("machine.json"))
+                .unwrap();
+        }
+        state_home
+    }
+
+    fn cli_relay_journal(state_home: &Path) -> Value {
+        let path = state_home.join("cortexkit/account/relay.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn connect_command(
+        h: &Harness,
+        state_home: &Path,
+        source: &str,
+        extra_args: &[&str],
+    ) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .arg("--relay-base-url")
+            .arg(&h.base)
+            .arg("--base-url")
+            .arg(&h.base)
+            .arg("relay")
+            .arg("connect")
+            .arg(source)
+            .args(extra_args)
+            .env(platform::STATE_ENV, state_home)
+            .env("HOME", state_home)
+            .env("USERPROFILE", state_home)
+            .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+            .env("CK_ACCOUNT_TEST_RELAY_POLL_INTERVAL_MS", "5")
+            // Without --json this records a browser launch; with --json it must never exist.
+            .env(
+                "CK_ACCOUNT_TEST_BROWSER_LOG",
+                h.dir.path().join("browser-opened.log"),
+            )
+            .env(
+                "SUBC_CONNECTION_FILE",
+                h.dir.path().join("absent.connection"),
+            );
+        command
+    }
+
+    #[derive(Debug)]
+    struct RunResult {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        lines: Vec<Value>,
+    }
+
+    fn run_command(mut command: Command) -> RunResult {
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let lines: Vec<Value> = stdout
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|error| {
+                    panic!("stdout line is not one JSON object {line:?}: {error}")
+                })
+            })
+            .collect();
+        assert_eq!(
+            lines.len(),
+            stdout.bytes().filter(|b| *b == b'\n').count(),
+            "every JSON object ends with one newline: {stdout:?}"
+        );
+        RunResult {
+            code: output.status.code(),
+            stdout,
+            stderr,
+            lines,
+        }
+    }
+
+    fn assert_single_json_object(stdout: &str) -> Value {
+        assert_eq!(
+            stdout.bytes().filter(|b| *b == b'\n').count(),
+            1,
+            "{stdout}"
+        );
+        serde_json::from_str(stdout.trim_end()).unwrap()
+    }
+
+    struct Stream {
+        child: Child,
+        lines: mpsc::Receiver<String>,
+        raw: Vec<String>,
+        values: Vec<Value>,
+    }
+
+    impl Stream {
+        fn start(command: &mut Command) -> Self {
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (send, lines) = mpsc::channel();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if send.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Self {
+                child,
+                lines,
+                raw: Vec::new(),
+                values: Vec::new(),
+            }
+        }
+
+        fn expect(&mut self, expected: Value) {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|error| panic!("expected {expected}: {error}"));
+            assert!(line.ends_with('\n'));
+            assert!(!line[..line.len() - 1].contains('\n'));
+            let value: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("invalid JSON line {line:?}: {error}"));
+            assert_eq!(value, expected, "unexpected line {line}");
+            self.raw.push(line);
+            self.values.push(value);
+        }
+
+        fn close_stdin(&mut self) {
+            drop(self.child.stdin.take());
+        }
+
+        fn wait_exit(&mut self, code: i32) {
+            self.close_stdin();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let status = loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    panic!("child did not exit in time");
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(code), "unexpected exit {status:?}");
+        }
+
+        fn finish(&mut self, expected_code: i32, h: &Harness) {
+            self.wait_exit(expected_code);
+            assert_eq!(
+                self.lines.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected),
+                "no stdout lines may follow the last event"
+            );
+            let mut stderr = String::new();
+            self.child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(stderr.is_empty(), "stderr must stay empty: {stderr}");
+            let all = self.raw.concat();
+            assert_no_secrets(&all);
+            assert!(!h.dir.path().join("browser-opened.log").exists());
+            h.assert_private(&all);
+        }
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn gate_hook() -> (
+        Arc<AtomicBool>,
+        impl Fn() + Send + Sync + 'static,
+        mpsc::Sender<()>,
+    ) {
+        let entered = Arc::new(AtomicBool::new(false));
+        let hook_entered = entered.clone();
+        let (send, recv) = mpsc::channel::<()>();
+        let recv = Arc::new(Mutex::new(recv));
+        let hook = move || {
+            hook_entered.store(true, Ordering::SeqCst);
+            // Dropping the sender also releases the hook if the test fails or panics.
+            let _ = recv.lock().unwrap().recv();
+        };
+        (entered, hook, send)
+    }
+
+    #[tokio::test]
+    async fn library_open_browser_callback_runs_before_first_poll_and_progress_has_no_url() {
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let mut config = h.config();
+        config.poll_interval = Duration::from_millis(1);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let browser_order = order.clone();
+        let log_path = h.dir.path().join("order.log");
+        let browser_log = log_path.clone();
+        config.open_browser = Box::new(move |url| {
+            // This callback is what writes `link` in --json mode: at this point the
+            // first poll of the new attempt has not been sent yet.
+            assert_eq!(url.as_str(), link_url());
+            let log = fs::read_to_string(&browser_log).unwrap_or_default();
+            assert!(
+                !log.contains("GET /v1/relay/github/connect/"),
+                "open_browser callback ran after first poll: {log}"
+            );
+            browser_order.lock().unwrap().push("open_browser");
+            false
+        });
+        let relay = Relay::new(config).unwrap();
+        let callback_order = order.clone();
+        relay
+            .connect("github", ConnectOptions::default(), move |event| {
+                // No Progress value ever serializes the authorization URL.
+                assert!(!serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("github.com/"));
+                let mut order = callback_order.lock().unwrap();
+                match event {
+                    Progress::Waiting { reason: None } => order.push("waiting"),
+                    Progress::Saving => order.push("saving"),
+                    Progress::Message { .. }
+                    | Progress::Waiting { reason: Some(_) }
+                    | Progress::Resumed => {}
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["open_browser", "waiting", "saving"]
+        );
+        h.finish();
+    }
+
+    #[test]
+    fn json_streams_events_in_order_and_link_flushed_before_first_poll() {
+        let (poll_entered, gate, release) = gate_hook();
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")).before_reply(gate),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        // Do not pass --no-browser: --json itself must never open a browser.
+        let mut stream =
+            Stream::start(&mut connect_command(&h, &state_home, "github", &["--json"]));
+        stream.expect(link_event());
+        stream.expect(waiting_event());
+        // Both lines arrived and were flushed while the first poll reply is still held back.
+        assert!(!h.dir.path().join("browser-opened.log").exists());
+        release.send(()).unwrap();
+        stream.expect(saving_event());
+        stream.expect(done_event("connected", one_installation(), 3));
+        stream.finish(0, &h);
+        assert!(poll_entered.load(Ordering::SeqCst));
+        h.finish();
+    }
+
+    #[test]
+    fn json_waiting_reason_only_on_first_or_changed_valid_reason() {
+        let long_reason = "a".repeat(65);
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("BAD_REASON")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!(long_reason)),
+            ),
+            step("GET", "/connect/attempt_1", 200, attempt("pending")),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("missing_code")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("missing_code")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("another_reason")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("another_reason")),
+            ),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert!(run.stderr.is_empty());
+        assert_eq!(
+            run.lines,
+            vec![
+                link_event(),
+                waiting_event(),
+                reason_waiting("missing_code"),
+                reason_waiting("another_reason"),
+                saving_event(),
+                done_event("connected", one_installation(), 3),
+            ]
+        );
+        assert_no_secrets(&run.stdout);
+        assert!(!h.dir.path().join("browser-opened.log").exists());
+        h.finish();
+    }
+
+    fn run_text(mut command: Command) -> RunResult {
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        RunResult {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_json_text_output_is_byte_for_byte_unchanged() {
+        // With --no-browser the manual URL line goes to stdout; missing_code adds no line.
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("missing_code")),
+            ),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_text(connect_command(
+            &h,
+            &state_home,
+            "github",
+            &["--no-browser"],
+        ));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!(
+                "Connect GitHub: opening GitHub authorization...\n\
+                 Open this URL manually: {}\n\
+                 Waiting for you to finish in your browser. Press Ctrl-C to stop.\n\
+                 Saving this machine's relay credential in the vault...\n\
+                 Granting Plexus read access to the relay credential...\n\
+                 Connected GitHub: example-org (3 repositories)\n",
+                link_url()
+            )
+        );
+        assert!(run.stderr.is_empty());
+        h.finish();
+
+        // Without --no-browser the non-JSON path still opens the browser.
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_text(connect_command(&h, &state_home, "github", &[]));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "Connect GitHub: opening GitHub authorization...\n\
+             Waiting for you to finish in your browser. Press Ctrl-C to stop.\n\
+             Saving this machine's relay credential in the vault...\n\
+             Granting Plexus read access to the relay credential...\n\
+             Connected GitHub: example-org (3 repositories)\n"
+        );
+        assert_eq!(
+            fs::read_to_string(h.dir.path().join("browser-opened.log")).unwrap(),
+            format!("{}\n", link_url())
+        );
+        assert!(run.stderr.is_empty());
+        h.finish();
+
+        // Resumed text output is byte-for-byte what it was before.
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        write_journal(
+            &state_home.join("cortexkit/account"),
+            &json!({"sources":{"github":{"attempt":{"attempt_id":"attempt_1","expires_at":EXPIRY}}}}),
+        );
+        let run = run_text(connect_command(
+            &h,
+            &state_home,
+            "github",
+            &["--no-browser"],
+        ));
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "Resuming the GitHub connection you started earlier.\n\
+             Waiting for GitHub. If the original browser tab is closed, press Ctrl-C and run `ck account relay connect github --restart`.\n\
+             Saving this machine's relay credential in the vault...\n\
+             Granting Plexus read access to the relay credential...\n\
+             Connected GitHub: example-org (3 repositories)\n"
+        );
+        assert!(run.stderr.is_empty());
+        h.finish();
+
+        // Non-JSON refusal text and stderr are unchanged except for the pinned new reason.
+        for (body, expected_stderr) in [
+            (
+                attempt("expired"),
+                "ck account: The GitHub authorization expired.\nRun connect again to retry.\n".to_owned(),
+            ),
+            (
+                {
+                    let mut body = attempt("refused");
+                    body["reason"] = json!("installation_not_authorized");
+                    body
+                },
+                "ck account: Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it.\nRun connect again to retry.\n".to_owned(),
+            ),
+        ] {
+            let mut h = Harness::new(vec![
+                step("GET", "/status", 200, status(&[], false, false)),
+                start(),
+                step("GET", "/connect/attempt_1", 200, body),
+            ]);
+            let state_home = cli_state_home(&h, true);
+            let run = run_text(connect_command(
+                &h,
+                &state_home,
+                "github",
+                &["--no-browser"],
+            ));
+            assert_eq!(run.code, Some(1));
+            assert_eq!(
+                run.stdout,
+                format!(
+                    "Connect GitHub: opening GitHub authorization...\n\
+                     Open this URL manually: {}\n\
+                     Waiting for you to finish in your browser. Press Ctrl-C to stop.\n",
+                    link_url()
+                )
+            );
+            assert_eq!(run.stderr, expected_stderr);
+            h.finish();
+        }
+    }
+
+    #[test]
+    fn json_closed_stdin_does_not_stop_the_attempt() {
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("pending")),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let mut stream =
+            Stream::start(&mut connect_command(&h, &state_home, "github", &["--json"]));
+        stream.expect(link_event());
+        stream.expect(waiting_event());
+        // Close stdin while the helper is waiting on GitHub.
+        stream.close_stdin();
+        stream.expect(saving_event());
+        stream.expect(done_event("connected", one_installation(), 3));
+        stream.finish(0, &h);
+        h.finish();
+    }
+
+    #[test]
+    fn json_closed_stdout_exits_quietly_with_error_code_and_no_panic() {
+        // Case 1: stdout closed before any event is written.
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let mut command = connect_command(&h, &state_home, "github", &["--json"]);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.is_empty(), "closed stdout must be quiet: {stderr}");
+        assert_eq!(
+            cli_relay_journal(&state_home)["sources"]["github"]["attempt"]["attempt_id"],
+            "attempt_1",
+            "attempt stays resumable after closed stdout"
+        );
+        assert!(!h.log().contains("/credentials"));
+        h.finish();
+
+        // Case 2: stdout closes after link and waiting, before saving is written.
+        let (_entered, gate, release) = gate_hook();
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")).before_reply(gate),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let mut child = connect_command(&h, &state_home, "github", &["--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (send, lines) = mpsc::channel();
+        let (stop_send, stop_recv) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+            let _ = stop_recv.recv();
+            // Dropping `reader` here closes the last read end of the child's stdout pipe.
+            drop(reader);
+        });
+        let line1 = lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("link before close");
+        assert_eq!(serde_json::from_str::<Value>(&line1).unwrap(), link_event());
+        let line2 = lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiting before close");
+        assert_eq!(
+            serde_json::from_str::<Value>(&line2).unwrap(),
+            waiting_event()
+        );
+        drop(stop_send);
+        handle.join().unwrap();
+        drop(child.stdin.take());
+        release.send(()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.is_empty(),
+            "closed stdout must not print a panic: {stderr}"
+        );
+        assert!(!h.log().contains("/credentials"));
+        assert_eq!(
+            cli_relay_journal(&state_home)["sources"]["github"]["attempt"]["attempt_id"],
+            "attempt_1"
+        );
+        h.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_sigint_and_sigterm_leave_attempt_resumable() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let mut h1 = Harness::new(vec![
+                step("GET", "/status", 200, status(&[], false, false)),
+                start(),
+                step("GET", "/connect/attempt_1", 200, attempt("pending")).repeatable(),
+            ]);
+            let state_home = cli_state_home(&h1, true);
+            let mut stream = Stream::start(&mut connect_command(
+                &h1,
+                &state_home,
+                "github",
+                &["--json"],
+            ));
+            stream.expect(link_event());
+            stream.expect(waiting_event());
+            // Let a few polls happen so the attempt is actively being polled.
+            thread::sleep(Duration::from_millis(150));
+            assert!(unsafe { libc::kill(stream.child.id() as i32, signal) } == 0);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let exit_status = loop {
+                if let Some(status) = stream.child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "signal {signal} did not stop child"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(
+                exit_status.signal(),
+                Some(signal),
+                "default signal behavior"
+            );
+            assert_eq!(
+                cli_relay_journal(&state_home)["sources"]["github"]["attempt"]["attempt_id"],
+                "attempt_1"
+            );
+            h1.finish();
+
+            // A later run resumes the saved attempt without a new link and finishes.
+            // Put the journal in h2's expected CLI state directory (same saved state,
+            // fresh stand-in HTTP port and fresh stand-in vault process).
+            let state_home2 = cli_state_home(&h2, false);
+            let from_dir = state_home.join("cortexkit/account");
+            let to_dir = state_home2.join("cortexkit/account");
+            fs::copy(from_dir.join("machine.json"), to_dir.join("machine.json")).unwrap();
+            fs::copy(from_dir.join("relay.json"), to_dir.join("relay.json")).unwrap();
+            let run = run_command(connect_command(&h2, &state_home2, "github", &["--json"]));
+            assert_eq!(run.code, Some(0), "{}", run.stderr);
+            assert!(run.stderr.is_empty());
+            assert_eq!(
+                run.lines,
+                vec![
+                    resumed_event(),
+                    waiting_event(),
+                    saving_event(),
+                    done_event("connected", one_installation(), 3),
+                ]
+            );
+            assert_no_secrets(&run.stdout);
+            assert!(!h2.dir.path().join("browser-opened.log").exists());
+            h2.finish();
+        }
+    }
+
+    #[test]
+    fn json_refused_last_lines_cover_codes_exit_codes_and_never_echo_secrets() {
+        // Account deletion terminal refusals keep their exit codes 5 and 6.
+        for (http, wire_code, code, message, exit) in [
+            (
+                403,
+                "account_deleted",
+                "account_deleted",
+                deletion::DELETED_MESSAGE,
+                5,
+            ),
+            (
+                409,
+                "account_deletion_pending",
+                "account_deletion_pending",
+                deletion::PENDING_MESSAGE,
+                6,
+            ),
+        ] {
+            let mut h = Harness::new(vec![step(
+                "GET",
+                "/status",
+                http,
+                json!({"error": wire_code}),
+            )]);
+            let state_home = cli_state_home(&h, true);
+            let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+            assert_eq!(run.code, Some(exit), "{run:?}");
+            assert!(run.stderr.is_empty());
+            assert_eq!(run.lines, vec![refused_event(code, message)]);
+            assert_eq!(
+                assert_single_json_object(&run.stdout),
+                refused_event(code, message)
+            );
+            assert_no_secrets(&run.stdout);
+            h.finish();
+        }
+
+        // Transport failure and unsupported source also end with one refused line.
+        let mut h = Harness::new(vec![step("GET", "/status", 0, json!({}))]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert_eq!(
+            run.lines,
+            vec![refused_event(
+                "transport_error",
+                "Could not reach the webhook relay. Please try again."
+            )]
+        );
+        h.finish();
+
+        let mut h = Harness::new(vec![]);
+        let state_home = cli_state_home(&h, false);
+        let run = run_command(connect_command(&h, &state_home, "gitlab", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert_eq!(
+            run.lines,
+            vec![refused_event(
+                "unsupported_source",
+                "gitlab is not supported yet. Only github is supported."
+            )]
+        );
+        h.finish();
+
+        // Hostile service fields carrying tokens or URLs never leak into any line.
+        let hostile_poll = {
+            let mut body = attempt("refused");
+            body["reason"] = json!("worker.account.jwt\u{1b}[2J");
+            body["message"] = json!("ckwr_supersecret123\nworker.account.jwt");
+            body
+        };
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, hostile_poll),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert!(run.stderr.is_empty());
+        assert_eq!(
+            run.lines[0],
+            json!({"event": "link", "url": link_url(), "sensitive": true})
+        );
+        assert_eq!(run.lines.len(), 3);
+        assert_eq!(run.lines[2]["event"], "refused");
+        assert_eq!(run.lines[2]["code"], "relay_refused");
+        assert!(!run.lines[2].to_string().contains("url"));
+        assert!(!run.lines[1..]
+            .iter()
+            .any(|v| v.to_string().contains("github.com")));
+        assert!(!run.stdout.contains('\u{1b}'));
+        assert_no_secrets(&run.stdout);
+        assert_no_secrets(&run.stderr);
+        h.assert_private(&run.stdout);
+        h.finish();
+
+        // An authorization URL containing a secret is refused without writing link.
+        let mut unsafe_start = start();
+        unsafe_start.body["authorize_url"] = json!(format!(
+            "https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state={}",
+            SECRET
+        ));
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            unsafe_start,
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert_eq!(
+            run.lines,
+            vec![refused_event(
+                "unsafe_url",
+                "The relay returned an unsafe authorization link."
+            )]
+        );
+        assert_no_secrets(&run.stdout);
+        assert_no_secrets(&run.stderr);
+        h.finish();
+    }
+
+    #[test]
+    fn json_success_lines_only_link_carries_sensitive_url_and_no_secrets() {
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step("GET", "/connect/attempt_1", 200, attempt("pending")),
+            step("GET", "/connect/attempt_1", 200, attempt("connected")),
+            mint(),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(0));
+        assert!(run.stderr.is_empty());
+        assert_eq!(run.lines[0]["sensitive"], true);
+        assert_eq!(run.lines[0]["event"], "link");
+        for line in &run.lines[1..] {
+            assert!(line.get("sensitive").is_none(), "{line}");
+            assert!(line.get("url").is_none(), "{line}");
+        }
+        assert!(!run.stdout.contains("https://github.com") || run.lines[0]["url"] == link_url());
+        assert_eq!(
+            run.stdout.matches("https://github.com").count(),
+            1,
+            "the URL appears only in the link line"
+        );
+        assert_no_secrets(&run.stdout);
+        assert_no_secrets(&run.stderr);
+        h.assert_private(&run.stdout);
+        assert!(!h.dir.path().join("browser-opened.log").exists());
+        h.finish();
+    }
+
+    #[test]
+    fn status_and_disconnect_json_keep_one_object_with_state_and_installations() {
+        // status: connected and not_connected, with installations and existing members.
+        for (installed, vault_present, expected_state) in
+            [(true, true, "connected"), (false, false, "not_connected")]
+        {
+            let credential_ids: &[&str] = if installed { &[ID] } else { &[] };
+            let mut h = Harness::new(vec![step(
+                "GET",
+                "/status",
+                200,
+                status(credential_ids, installed, true),
+            )]);
+            h.vault(vault_present, vault_present, false);
+            let state_home = cli_state_home(&h, true);
+            if vault_present {
+                write_journal(
+                    &state_home.join("cortexkit/account"),
+                    &json!({"sources":{"github":{"current":ID,"ids":[ID]}}}),
+                );
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+                .args([
+                    "--relay-base-url",
+                    &h.base,
+                    "--base-url",
+                    &h.base,
+                    "relay",
+                    "status",
+                    "github",
+                    "--json",
+                ])
+                .env(platform::STATE_ENV, &state_home)
+                .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+                .env(
+                    "SUBC_CONNECTION_FILE",
+                    h.dir.path().join("absent.connection"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let result: Value = serde_json::from_str(stdout.trim_end()).unwrap();
+            assert_eq!(result["ok"], true);
+            assert!(result["progress"].is_array());
+            assert_eq!(result["outcome"]["state"], expected_state, "{stdout}");
+            assert_eq!(
+                result["outcome"]["installations"],
+                if installed {
+                    one_installation()
+                } else {
+                    json!([])
+                },
+                "{stdout}"
+            );
+            assert_eq!(
+                result["outcome"]["installation_count"],
+                if installed { 1 } else { 0 }
+            );
+            assert!(result["outcome"].get("repository_count").is_some());
+            assert_no_secrets(&stdout);
+            h.finish();
+        }
+
+        // disconnect: state not_connected and the GitHub installations still on GitHub.
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[ID], true, false)),
+            revoke(ID),
+        ]);
+        h.vault(true, true, false);
+        let state_home = cli_state_home(&h, true);
+        write_journal(
+            &state_home.join("cortexkit/account"),
+            &json!({"sources":{"github":{"current":ID,"ids":[ID]}}}),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args([
+                "--relay-base-url",
+                &h.base,
+                "--base-url",
+                &h.base,
+                "relay",
+                "disconnect",
+                "github",
+                "--json",
+            ])
+            .env(platform::STATE_ENV, &state_home)
+            .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let result = assert_single_json_object(&stdout);
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["outcome"]["state"], "not_connected");
+        assert_eq!(result["outcome"]["installations"], one_installation());
+        assert_eq!(
+            result["outcome"]["message"],
+            "Disconnected. The GitHub App is still installed in your GitHub settings; uninstall it there if you no longer want it."
+        );
+        assert!(result["outcome"].get("source").is_some());
+        assert_no_secrets(&stdout);
+        h.finish();
+    }
+
+    #[test]
+    fn connect_help_lists_every_refusal_code_and_documents_events_and_disconnect() {
+        let run_help = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let connect_help = run_help(&["relay", "connect", "--help"]);
+        for word in [
+            "link",
+            "sensitive",
+            "waiting",
+            "reason",
+            "resumed",
+            "saving",
+            "done",
+            "refused",
+            "repositories",
+            "account_login_required",
+            "--restart",
+        ] {
+            assert!(connect_help.contains(word), "missing {word} in help");
+        }
+        let listed: Vec<&str> = connect_help
+            .split_once("Refusal codes:")
+            .unwrap()
+            .1
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .split(|ch: char| !(ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'))
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert_eq!(listed, CONNECT_REFUSAL_CODES.as_slice());
+
+        let disconnect_help = run_help(&["relay", "disconnect", "--help"]);
+        assert!(disconnect_help.contains("still exist on GitHub"));
+        assert!(disconnect_help.contains("no longer receives their events"));
+        assert!(disconnect_help.contains("not_connected"));
+        assert!(disconnect_help.contains("installations"));
+
+        let status_help = run_help(&["relay", "status", "--help"]);
+        assert!(status_help.contains("installations"));
+        assert!(status_help.contains("not_connected"));
+    }
+
+    struct SamplePlan {
+        steps: Vec<Step>,
+        extra_args: Vec<&'static str>,
+        signed_in: bool,
+        journal: Option<Value>,
+        vault: Option<(bool, bool, bool)>,
+        exit: i32,
+        events: Vec<Value>,
+    }
+
+    fn sample_plans() -> Vec<(&'static str, SamplePlan)> {
+        let mut two_installations = attempt("connected");
+        two_installations["installations"] = json!([
+            {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+            {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+        ]);
+        let two_done_installations = json!([
+            {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+            {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+        ]);
+        let mut not_authorized_poll = attempt("refused");
+        not_authorized_poll["reason"] = json!("installation_not_authorized");
+        not_authorized_poll["message"] = json!("Installation is not authorized.");
+        let journal_live = Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}}));
+        let restart_url = "https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=two-use";
+        let mut restart_start = start();
+        restart_start.body["authorize_url"] = json!(restart_url);
+        let restart_link = json!({
+            "event": "link",
+            "url": reqwest::Url::parse(restart_url).unwrap().as_str(),
+            "sensitive": true
+        });
+
+        vec![
+            (
+                "new-connection.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, attempt("pending")),
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: None,
+                    exit: 0,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        saving_event(),
+                        done_event("connected", one_installation(), 3),
+                    ],
+                },
+            ),
+            (
+                "already-connected.jsonl",
+                SamplePlan {
+                    steps: vec![step("GET", "/status", 200, status(&[ID], true, true))],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: journal_live.clone(),
+                    vault: Some((true, true, false)),
+                    exit: 0,
+                    events: vec![done_event("already_connected", one_installation(), 3)],
+                },
+            ),
+            (
+                "resumed.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        step("GET", "/connect/attempt_1", 200, attempt("pending")),
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: Some(json!({"sources":{"github":{"attempt":{"attempt_id":"attempt_1","expires_at":EXPIRY}}}})),
+                    vault: None,
+                    exit: 0,
+                    events: vec![
+                        resumed_event(),
+                        waiting_event(),
+                        saving_event(),
+                        done_event("connected", one_installation(), 3),
+                    ],
+                },
+            ),
+            (
+                "added-repositories.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[ID], true, true)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, two_installations),
+                    ],
+                    extra_args: vec!["--add-repositories", "--json"],
+                    signed_in: true,
+                    journal: journal_live,
+                    vault: Some((true, true, false)),
+                    exit: 0,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        done_event("connected", two_done_installations, 5),
+                    ],
+                },
+            ),
+            (
+                "cancelled-then-connected.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, attempt("pending")),
+                        step("GET", "/connect/attempt_1", 200, pending_reason(json!("missing_code"))),
+                        step("GET", "/connect/attempt_1", 200, pending_reason(json!("missing_code"))),
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: None,
+                    exit: 0,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        reason_waiting("missing_code"),
+                        saving_event(),
+                        done_event("connected", one_installation(), 3),
+                    ],
+                },
+            ),
+            (
+                "expired.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, attempt("expired")),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: None,
+                    exit: 1,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        refused_event(
+                            "expired",
+                            "The GitHub authorization expired.\nRun connect again to retry.",
+                        ),
+                    ],
+                },
+            ),
+            (
+                "not-signed-in.jsonl",
+                SamplePlan {
+                    steps: vec![],
+                    extra_args: vec!["--json"],
+                    signed_in: false,
+                    journal: None,
+                    vault: None,
+                    exit: 1,
+                    events: vec![refused_event(
+                        "account_login_required",
+                        "Run `ck account login` first.",
+                    )],
+                },
+            ),
+            (
+                "vault-unavailable.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                        revoke(ID),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: Some((false, false, true)),
+                    exit: 1,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        saving_event(),
+                        refused_event(
+                            "vault_error",
+                            "ck-auth could not complete the vault operation.",
+                        ),
+                    ],
+                },
+            ),
+            (
+                "installation-not-authorized.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        start(),
+                        step("GET", "/connect/attempt_1", 200, not_authorized_poll),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: None,
+                    exit: 1,
+                    events: vec![
+                        link_event(),
+                        waiting_event(),
+                        refused_event(
+                            "installation_not_authorized",
+                            "Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it.\nRun connect again to retry.",
+                        ),
+                    ],
+                },
+            ),
+            (
+                "github-not-linked.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        vector_step("github-not-linked", &[]),
+                    ],
+                    extra_args: vec!["--json"],
+                    signed_in: true,
+                    journal: None,
+                    vault: None,
+                    exit: 1,
+                    events: vec![refused_event(
+                        "github_not_linked",
+                        "Link GitHub to your CortexKit account first, then try again.",
+                    )],
+                },
+            ),
+            (
+                "restarted.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        restart_start,
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                    ],
+                    extra_args: vec!["--restart", "--json"],
+                    signed_in: true,
+                    journal: Some(
+                        json!({"sources":{"github":{"attempt":{"attempt_id":"old_attempt","expires_at":EXPIRY}}}}),
+                    ),
+                    vault: None,
+                    exit: 0,
+                    events: vec![
+                        restart_link,
+                        waiting_event(),
+                        saving_event(),
+                        done_event("connected", one_installation(), 3),
+                    ],
+                },
+            ),
+        ]
+    }
+
+    fn run_sample(plan: &SamplePlan) -> String {
+        let mut h = Harness::new(plan.steps.clone());
+        if let Some((present, grant, fail)) = plan.vault {
+            h.vault(present, grant, fail);
+        }
+        let state_home = cli_state_home(&h, plan.signed_in);
+        if let Some(journal) = &plan.journal {
+            write_journal(&state_home.join("cortexkit/account"), journal);
+        }
+        let run = run_command(connect_command(&h, &state_home, "github", &plan.extra_args));
+        assert_eq!(
+            run.code,
+            Some(plan.exit),
+            "stdout: {}\nstderr: {}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+        assert_eq!(run.lines, plan.events, "events mismatch: {}", run.stdout);
+        assert_no_secrets(&run.stdout);
+        assert!(!h.dir.path().join("browser-opened.log").exists());
+        h.assert_private(&run.stdout);
+        h.finish();
+        run.stdout
+    }
+
+    /// Produces and pins every file of `fixtures/relay-connect-json-v1/`.
+    #[test]
+    fn recorded_samples_match_real_cli_runs() {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1");
+        let plans = sample_plans();
+        assert_eq!(plans.len(), 11);
+        for (file, plan) in &plans {
+            let stdout = run_sample(plan);
+            if *file == "restarted.jsonl" {
+                let values: Vec<Value> = stdout
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(values.iter().any(|v| v["event"] == "link"));
+                assert!(!values.iter().any(|v| v["event"] == "resumed"));
+            }
+            let last = plan.events.last().unwrap();
+            assert!(
+                matches!(last["event"].as_str(), Some("done" | "refused")),
+                "{file}: last event must be done or refused"
+            );
+            for earlier in &plan.events[..plan.events.len() - 1] {
+                assert!(
+                    !matches!(earlier["event"].as_str(), Some("done" | "refused")),
+                    "{file}: terminal event appeared before the last line"
+                );
+            }
+            write_or_compare(&dir, file, &stdout);
+        }
+
+        let json_plans = single_object_samples();
+        assert_eq!(json_plans.len(), 4);
+        for (file, plan) in &json_plans {
+            let stdout = run_single_object_sample(plan);
+            write_or_compare(&dir, file, &stdout);
+        }
+    }
+
+    fn write_or_compare(dir: &Path, file: &str, actual: &str) {
+        let expected = fs::read_to_string(dir.join(file))
+            .unwrap_or_else(|error| panic!("missing sample {file}: {error}"));
+        assert_eq!(
+            actual, expected,
+            "sample {file} does not match recorded bytes"
+        );
+    }
+    struct SingleObjectPlan {
+        verb: &'static str,
+        steps: Vec<Step>,
+        vault: (bool, bool, bool),
+        journal: Option<Value>,
+        exit: i32,
+        expected_state: Option<&'static str>,
+    }
+
+    fn single_object_samples() -> Vec<(&'static str, SingleObjectPlan)> {
+        let mut two_status = status(&[ID], true, true);
+        two_status["installations"] = json!([
+            {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+            {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+        ]);
+        vec![
+            (
+                "status-not-connected.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 200, status(&[], false, false))],
+                    vault: (false, false, false),
+                    journal: None,
+                    exit: 0,
+                    expected_state: Some("not_connected"),
+                },
+            ),
+            (
+                "status-connected.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 200, two_status)],
+                    vault: (true, true, false),
+                    journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
+                    exit: 0,
+                    expected_state: Some("connected"),
+                },
+            ),
+            (
+                "status-no-answer.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 0, json!({}))],
+                    vault: (false, false, false),
+                    journal: None,
+                    exit: 1,
+                    expected_state: None,
+                },
+            ),
+            (
+                "disconnected.json",
+                SingleObjectPlan {
+                    verb: "disconnect",
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[ID], true, false)),
+                        revoke(ID),
+                    ],
+                    vault: (true, true, false),
+                    journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
+                    exit: 0,
+                    expected_state: Some("not_connected"),
+                },
+            ),
+        ]
+    }
+
+    fn run_single_object_sample(plan: &SingleObjectPlan) -> String {
+        let mut h = Harness::new(plan.steps.clone());
+        h.vault(plan.vault.0, plan.vault.1, plan.vault.2);
+        let state_home = cli_state_home(&h, true);
+        if let Some(journal) = &plan.journal {
+            write_journal(&state_home.join("cortexkit/account"), journal);
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args([
+                "--relay-base-url",
+                &h.base,
+                "--base-url",
+                &h.base,
+                "relay",
+                plan.verb,
+                "github",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .env(platform::STATE_ENV, &state_home)
+            .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+            .env(
+                "SUBC_CONNECTION_FILE",
+                h.dir.path().join("absent.connection"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(plan.exit), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stdout.bytes().filter(|b| *b == b'\n').count(),
+            1,
+            "single JSON object on one line: {stdout}"
+        );
+        assert!(stdout.ends_with('\n'));
+        let value: Value = serde_json::from_str(stdout.trim_end()).unwrap();
+        if let Some(state) = plan.expected_state {
+            assert_eq!(value["outcome"]["state"], state, "{stdout}");
+        }
+        match (plan.verb, plan.exit) {
+            ("status", 0) => {
+                assert!(stderr.is_empty());
+                assert_eq!(value["ok"], true);
+                let expected_installations = if value["outcome"]["state"] == "connected" {
+                    json!([
+                        {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+                        {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+                    ])
+                } else {
+                    json!([])
+                };
+                assert_eq!(value["outcome"]["installations"], expected_installations);
+            }
+            ("status", _) => {
+                assert_eq!(value["ok"], false);
+                assert_eq!(value["error"]["error"], "transport");
+                assert_eq!(
+                    value["message"],
+                    "Could not reach the webhook relay. Please try again."
+                );
+                assert_eq!(
+                    stderr,
+                    "ck account: Could not reach the webhook relay. Please try again.\n"
+                );
+            }
+            ("disconnect", 0) => {
+                assert!(stderr.is_empty());
+                assert_eq!(value["ok"], true);
+                assert_eq!(value["outcome"]["state"], "not_connected");
+                assert_eq!(value["outcome"]["installations"], one_installation());
+            }
+            other => panic!("unexpected plan {other:?}"),
+        }
+        assert_no_secrets(&stdout);
+        assert_no_secrets(&stderr);
+        h.assert_private(&stdout);
+        h.finish();
+        stdout
+    }
+
+    #[test]
+    fn recorded_samples_sha256sums_cover_readme_and_every_jsonl() {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1");
+        let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        let mut pinned = BTreeSet::new();
+        for line in sums.lines() {
+            let (digest, name) = line.split_once("  ").unwrap();
+            let bytes = fs::read(dir.join(name)).unwrap();
+            assert_eq!(
+                cortexkit_account_cli::machine::hex(&Sha256::digest(&bytes)),
+                digest,
+                "checksum mismatch for {name}"
+            );
+            assert!(pinned.insert(name.to_owned()), "duplicate entry {name}");
+        }
+        let mut expected: BTreeSet<String> = sample_plans()
+            .into_iter()
+            .map(|(file, _)| file.to_owned())
+            .collect();
+        for (file, _) in single_object_samples() {
+            expected.insert(file.to_owned());
+        }
+        expected.insert("README.md".to_owned());
+        assert_eq!(pinned, expected, "SHA256SUMS file list mismatch");
+
+        for (file, _) in sample_plans() {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            let values: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(!values.is_empty(), "{file} is empty");
+            assert!(matches!(
+                values.last().unwrap()["event"].as_str(),
+                Some("done" | "refused")
+            ));
+            assert!(!text.contains("ckwr_"));
+            assert!(!text.contains("worker.account.jwt"));
+            assert!(!text.contains("test.permit"));
+        }
+        for (file, _) in single_object_samples() {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert_eq!(text.lines().count(), 1, "{file} is one line");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert!(value.get("ok").is_some(), "{file} has an ok member");
+            assert!(!text.contains("ckwr_"));
+            assert!(!text.contains("worker.account.jwt"));
+        }
     }
 }

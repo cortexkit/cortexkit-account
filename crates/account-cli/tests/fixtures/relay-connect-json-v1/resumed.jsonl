@@ -1,0 +1,4 @@
+{"event":"resumed"}
+{"event":"waiting","for":"github"}
+{"event":"saving"}
+{"event":"done","installations":[{"account_login":"example-org","installation_id":123,"repository_count":3}],"repositories":3,"state":"connected"}
