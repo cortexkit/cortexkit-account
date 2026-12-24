@@ -120,6 +120,14 @@ async fn transport_error_class_is_kept_for_an_untrusted_certificate() {
         error.to_string(),
         "This computer doesn't trust the certificate of 127.0.0.1."
     );
+    let ClientError::Transport(inner) = &error else {
+        unreachable!()
+    };
+    assert_eq!(
+        inner.url().map(|url| url.path()),
+        Some("/"),
+        "an error keeps the server's name, not the path"
+    );
     let app_bytes = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("server thread reported received bytes");

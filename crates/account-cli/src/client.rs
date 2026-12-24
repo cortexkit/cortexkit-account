@@ -713,7 +713,13 @@ pub enum ClientError {
 }
 
 impl From<reqwest::Error> for ClientError {
-    fn from(error: reqwest::Error) -> Self {
+    fn from(mut error: reqwest::Error) -> Self {
+        // Only the server's name is needed for a message. A path or query can carry ids
+        // that don't belong in an error or a log.
+        if let Some(url) = error.url_mut() {
+            url.set_path("");
+            url.set_query(None);
+        }
         Self::Transport(error)
     }
 }
