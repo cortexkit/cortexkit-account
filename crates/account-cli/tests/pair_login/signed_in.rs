@@ -951,8 +951,7 @@ async fn flow_old_key_replaces_key_at_key_retired_with_the_same_sign_in() {
         &run_old.registration,
     )
     .await
-    .err()
-    .expect("a retired key is refused at the registration");
+    .expect_err("a retired key is refused at the registration");
     let PairError::Machine(machine::Error::Client(client_error)) = &error else {
         panic!("expected a client refusal from the registration, got {error:?}");
     };
@@ -1272,8 +1271,7 @@ async fn flow_two_at_once_other_computer_pair_refusal_matches_bytes() {
         &run.registration,
     )
     .await
-    .err()
-    .expect("the second registration is refused as not the first computer");
+    .expect_err("the second registration is refused as not the first computer");
     let PairError::Machine(machine::Error::Client(client_error)) = &error else {
         panic!("expected a client refusal, got {error:?}");
     };
