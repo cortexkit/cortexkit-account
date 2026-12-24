@@ -288,9 +288,10 @@ jobs:
           fi
           echo "sha=$built_sha" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned as in ci.yml: raise both together.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
-          toolchain: stable-${{ matrix.host }}
+          toolchain: 1.100.1-${{ matrix.host }}
 
       # Windows on Arm can run x64 tools under emulation. Check the runner and Rust
       # host on every leg so emulation cannot satisfy the native test gate.
