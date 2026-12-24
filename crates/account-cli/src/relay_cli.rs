@@ -11,14 +11,14 @@ use crate::relay_connect_output;
 const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach this machine";
 const STATUS_HELP: &str = "Show whether events from a relay source can reach this machine.
 
---json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code.
-In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (needs_attention means part of the connection needs attention). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
+--json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
+In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (needs_attention means part of the connection needs attention; not_connected also when the GitHub App is still installed at GitHub). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
 
 const DISCONNECT_SUMMARY: &str =
     "Disconnect a relay event source from this machine without uninstalling any GitHub Apps";
 const DISCONNECT_HELP: &str = "Disconnect a relay event source from this machine without uninstalling any GitHub Apps.
 
---json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code.
+--json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
 After a successful disconnect, outcome.state is not_connected: this computer no longer receives events. outcome.installations is the GitHub installations that still exist on GitHub; this computer no longer receives their events. Each entry has installation_id, account_login, repository_count, and binding_gen if present.";
 
 #[derive(Subcommand)]
@@ -190,7 +190,7 @@ pub async fn run(
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"ok":false,"error":error,"message":error.to_string(),"progress":events})
+                    serde_json::json!({"ok":false,"error":relay::connect_refusal_code(&error),"message":error.to_string(),"progress":events})
                 );
             }
             Err(error)

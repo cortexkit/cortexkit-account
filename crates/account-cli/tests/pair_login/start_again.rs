@@ -775,6 +775,35 @@ fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
     );
 }
 
+/// The answer is final, so nothing may stay behind that a later run would send again.
+#[test]
+fn a_full_account_says_what_to_do_and_keeps_no_request() {
+    for (code, message) in [
+        ("key_limit", "This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again."),
+        ("enroll_limit", "This account has no place left for another device. In Alfonso on another device, remove the computers and phones that you no longer use. Then sign in here again."),
+    ] {
+        let full = || refused("account_full", message);
+        let replay = PairReplay::new();
+        Fresh::new(&replay, true, refused_join(&replay, 409, code)).run(
+            &replay,
+            vec![replay.proofs(), cancel()],
+            Some(ACCOUNT),
+            vec![full()],
+            1,
+        );
+        assert!(!replay.run.registration.exists(), "{code}");
+
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![repeat().refusal(409, code)]);
+        save_lost_request(&replay, &server.base, after_the_challenge_expired());
+        Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+            .finish(vec![resumed(), full()], 1);
+        replay.finish_script();
+        server.finish();
+        assert!(!replay.run.registration.exists(), "{code}");
+    }
+}
+
 #[test]
 fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
     let replay = PairReplay::new();
@@ -798,5 +827,16 @@ fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
         "{stderr}"
     );
     fresh.server.finish();
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+}
+
+#[test]
+fn a_request_whose_sign_in_is_too_old_by_now_is_replaced_by_a_new_sign_in() {
+    let replay = PairReplay::new();
+    joins(
+        &replay,
+        vec![repeat().refusal(403, "signin_context_required")],
+        after_the_challenge_expired(),
+    );
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
 }

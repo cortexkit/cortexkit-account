@@ -463,6 +463,18 @@ impl StatusOutcome {
             self.message = format!("{label} needs attention ({message})");
             return;
         }
+        // Nothing of a connection is on this computer. The App can still be installed at
+        // GitHub, for another computer or because the person never removed it there.
+        if !self.credential_recorded
+            && !self.credential_present
+            && self.legacy_credential_ids.is_empty()
+            && (self.this_computer_credential_ids.is_empty()
+                || self.installation_count == 0 && self.this_computer_credential_ids.len() == 1)
+        {
+            self.state = StatusState::NotConnected;
+            self.message = format!("{label}: not connected");
+            return;
+        }
         if let Some(message) = self.plexus.as_ref().and_then(|s| s.attention()) {
             self.state = StatusState::NeedsAttention;
             self.message = format!("{label} needs attention ({message})");
@@ -501,15 +513,7 @@ impl StatusOutcome {
         } else {
             None
         };
-        if !self.credential_recorded
-            && !self.credential_present
-            && self.installation_count == 0
-            && self.this_computer_credential_ids.len() <= 1
-            && self.legacy_credential_ids.is_empty()
-        {
-            self.state = StatusState::NotConnected;
-            self.message = format!("{label}: not connected");
-        } else if let Some(missing) = missing {
+        if let Some(missing) = missing {
             self.state = StatusState::NeedsAttention;
             self.message = format!("{label} needs attention ({missing})");
         } else {
@@ -1146,10 +1150,14 @@ impl Relay {
                 if crate::display::contains_secret(&new.attempt_id, &[&jwt.0]) {
                     return Err(Error::InvalidResponse);
                 }
+                let url = crate::oauth::authorization_url(
+                    &new.authorize_url,
+                    crate::oauth::Provider::RelayGithub,
+                    &self.client,
+                    None,
+                    &[jwt.0.as_str()],
+                )
                 .ok_or(Error::UnsafeUrl)?;
-                if crate::display::contains_secret(url.as_str(), &[jwt.0.as_str()]) {
-                    return Err(Error::UnsafeUrl);
-                }
                 let saved = SavedAttempt {
                     attempt_id: new.attempt_id,
                     expires_at: new.expires_at,

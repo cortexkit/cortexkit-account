@@ -128,6 +128,10 @@ pub enum PairError {
     AlreadyOnAccount,
     #[error("This computer is still in another CortexKit account. Remove it there first.")]
     EnrolledElsewhere,
+    #[error("This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again.")]
+    TooManyComputers,
+    #[error("This account has no place left for another device. In Alfonso on another device, remove the computers and phones that you no longer use. Then sign in here again.")]
+    TooManyDevices,
     #[error("This computer's join request is kept, because the answer to it could not be understood. {0} Run `ck account login --pair` again to retry it.")]
     UnknownConflict(ClientError),
     #[error("The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")]
@@ -362,7 +366,11 @@ pub async fn send_registration(
     // the new sign-in.
     // An app's sign-in can add only the account's first computer, so a request that lost
     // that place needs a sign-in in the browser, and the same key still works there.
-    if auth_failed(&error) || label_invalid(&error) || not_first_computer(&error) {
+    if auth_failed(&error)
+        || sign_in_too_old(&error)
+        || label_invalid(&error)
+        || not_first_computer(&error)
+    {
         Ok(Resent::StartAgain(Ended::NotReceived))
     } else if conflict_code(&error) == Some("enrollment_cancelled") {
         Ok(Resent::StartAgain(Ended::Cancelled))
@@ -459,15 +467,23 @@ async fn send_journal(
 /// Whether the refusal settles what became of the request, also when it answers a
 /// repeat. For 24 hours the service answers a repeat of an accepted request with the
 /// stored registration before it checks the challenge or the authorization, so within
-/// that time `auth_failed` proves that no earlier send was accepted.
+/// that time `auth_failed` and `signin_context_required` prove that no earlier send was
+/// accepted.
 fn definitive_refusal(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::Terminal(_) | ClientError::EnrollmentCooldown(_)
     ) || auth_failed(error)
+        || sign_in_too_old(error)
         || matches!(
             conflict_code(error),
-            Some("enroll_conflict" | "enrollment_cancelled" | "enrolled_elsewhere")
+            Some(
+                "enroll_conflict"
+                    | "enrollment_cancelled"
+                    | "enrolled_elsewhere"
+                    | "key_limit"
+                    | "enroll_limit"
+            )
         )
         || key_retired(error)
         || key_taken(error)
@@ -478,6 +494,14 @@ fn definitive_refusal(error: &ClientError) -> bool {
 fn auth_failed(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status, code }
         if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
+}
+
+/// The answer to a request that wasn't accepted within five minutes of its sign-in, for
+/// example because the account was full then. Later the service forgets the sign-in and
+/// answers `auth_failed`.
+fn sign_in_too_old(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api { status, code }
+        if *status == reqwest::StatusCode::FORBIDDEN && code == "signin_context_required")
 }
 
 /// The vault key already belongs to an account. The service keeps the keys of removed
@@ -518,6 +542,10 @@ fn refusal(error: ClientError) -> PairError {
     match conflict_code(&error) {
         Some("enroll_conflict") => PairError::AlreadyOnAccount,
         Some("enrolled_elsewhere") => PairError::EnrolledElsewhere,
+        // The service counts the keys of computers and the Connected Devices apart, and
+        // removing a device from one list doesn't free a place in the other.
+        Some("key_limit") => PairError::TooManyComputers,
+        Some("enroll_limit") => PairError::TooManyDevices,
         _ => error.into(),
     }
 }

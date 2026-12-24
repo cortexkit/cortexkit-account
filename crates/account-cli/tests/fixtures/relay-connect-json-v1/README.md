@@ -9,7 +9,7 @@ The test `connect_json_stream::recorded_samples_match_real_cli_runs` in `tests/r
 runs the real program against a local stand-in service and a stand-in vault and
 compares every byte of stdout with these files; the test
 `connect_json_stream::recorded_samples_sha256sums_cover_readme_and_every_jsonl`
-checks `SHA256SUMS` (which pins `README.md` and all fifteen sample files).
+checks `SHA256SUMS` (which pins `README.md` and all sixteen sample files).
 
 Every name, login, URL state, installation and token here is synthetic test data. The
 GitHub URL is a test authorization link whose `state` is `one-use` (or `two-use` for
@@ -85,12 +85,17 @@ Files:
   `waiting`, `saving`, `done` (`connected`); exit code 0.
 
 The `.json` single-object replies (`{ok: true, outcome, progress}` on success,
-`{ok: false, error, message, progress}` on failure):
+`{ok: false, error, message, progress}` on failure, where `error` is one of the codes
+that `refused` carries as `code`):
 
 - `status-not-connected.json`: `relay status github --json` when this computer has no
   connection. `outcome.state` is `"not_connected"`, `outcome.installations` is `[]`;
   `ok` is `true`, exit code 0, stderr empty. Existing members (`credential_recorded`,
   `installation_count`, `repository_count`, etc.) are all still present.
+- `status-after-disconnect.json`: `relay status github --json` after a disconnect, or on
+  a computer that never connected while the GitHub App is still installed at GitHub.
+  `outcome.state` is `"not_connected"` here too, and `outcome.installations` lists what
+  is still installed (`example-org`).
 - `status-connected.json`: `relay status github --json` when connected, with TWO
   GitHub installations (`example-org` id 123 with 3 repositories and `example-user`
   id 124 with 2 repositories). `outcome.state` is `"connected"`,
@@ -101,7 +106,7 @@ The `.json` single-object replies (`{ok: true, outcome, progress}` on success,
   grant and installations are all in place.)
 - `status-no-answer.json`: `relay status github --json` when the relay service cannot
   be reached (connection drops without an answer). `stdout` is one object with `ok`
-  `false`, `error` `{"error":"transport"}` and `message` `"Could not reach the webhook
+  `false`, `error` `"transport_error"` and `message` `"Could not reach the webhook
   relay. Please try again."`; exit code 1. Unlike connect, status `--json` also writes
   `ck account: Could not reach the webhook relay. Please try again.` to stderr on
   failure; that stderr line is not in the `.json` file.

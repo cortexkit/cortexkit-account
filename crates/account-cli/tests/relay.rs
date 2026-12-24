@@ -2399,8 +2399,7 @@ fn relay_defense_cli_refusal_text_and_json_are_safe() {
             if json_output {
                 let value: Value = serde_json::from_str(&stdout).unwrap();
                 assert_eq!(value["ok"], false);
-                assert_eq!(value["error"]["reason"], "relay_refused");
-                assert_eq!(value["message"], value["error"]["message"]);
+                assert_eq!(value["error"], "relay_refused");
                 assert!(value["message"]
                     .as_str()
                     .unwrap()
@@ -2635,12 +2634,11 @@ fn cli_json_documents_machine_errors() {
     assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["ok"], false);
-    assert_eq!(result["error"]["error"], "machine");
+    assert_eq!(result["error"], "machine_error");
     assert_eq!(
-        result["error"]["message"],
+        result["message"],
         "This machine key is retired. Run `ck account login` to enroll a new key."
     );
-    assert_eq!(result["message"], result["error"]["message"]);
     h.finish();
 }
 
@@ -3736,6 +3734,11 @@ mod connect_json_stream {
             h1.finish();
 
             // A later run resumes the saved attempt without a new link and finishes.
+            let mut h2 = Harness::new(vec![
+                step("GET", "/status", 200, status(&[], false, false)),
+                step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                mint(),
+            ]);
             // Put the journal in h2's expected CLI state directory (same saved state,
             // fresh stand-in HTTP port and fresh stand-in vault process).
             let state_home2 = cli_state_home(&h2, false);
@@ -4405,7 +4408,7 @@ mod connect_json_stream {
         }
 
         let json_plans = single_object_samples();
-        assert_eq!(json_plans.len(), 4);
+        assert_eq!(json_plans.len(), 5);
         for (file, plan) in &json_plans {
             let stdout = run_single_object_sample(plan);
             write_or_compare(&dir, file, &stdout);
@@ -4443,6 +4446,17 @@ mod connect_json_stream {
                     steps: vec![step("GET", "/status", 200, status(&[], false, false))],
                     vault: (false, false, false),
                     journal: None,
+                    exit: 0,
+                    expected_state: Some("not_connected"),
+                },
+            ),
+            (
+                "status-after-disconnect.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 200, status(&[], true, false))],
+                    vault: (false, false, false),
+                    journal: Some(json!({"sources":{}})),
                     exit: 0,
                     expected_state: Some("not_connected"),
                 },
@@ -4535,6 +4549,8 @@ mod connect_json_stream {
                         {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
                         {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
                     ])
+                } else if plan.journal.is_some() {
+                    one_installation()
                 } else {
                     json!([])
                 };
@@ -4542,7 +4558,7 @@ mod connect_json_stream {
             }
             ("status", _) => {
                 assert_eq!(value["ok"], false);
-                assert_eq!(value["error"]["error"], "transport");
+                assert_eq!(value["error"], "transport_error");
                 assert_eq!(
                     value["message"],
                     "Could not reach the webhook relay. Please try again."

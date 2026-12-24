@@ -28,7 +28,7 @@ required-features = ["test-seam"]
 [dependencies]
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
-cortexkit-tls = "0.1.1"
+cortexkit-tls = "0.1.2"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider", "socks"] }

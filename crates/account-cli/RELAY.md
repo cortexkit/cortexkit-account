@@ -184,7 +184,7 @@ ConnectEvent =
 
 # status / disconnect --json (single object):
 Success = { ok: true, outcome: Status | Disconnect, progress: Progress[] }
-Failure = { ok: false, error: Error, message: string, progress: Progress[] }
+Failure = { ok: false, error: ConnectRefusalCode, message: string, progress: Progress[] }
 Progress = { event: "message", message: string }
 Source = "github" | "github-apps"
 Installation = {
@@ -217,12 +217,6 @@ Disconnect = {
   source: Source, message: string, state: "not_connected",
   installations: Installation[]
 }
-Error = { error: ErrorKind, ...variant_fields }
-ErrorKind = "no_session" | "unauthorized" | "machine" | "refused" | "retryable"
-          | "transport" | "invalid_response" | "state" | "auth_unavailable"
-          | "helper" | "vault" | "payload" | "unsafe_url" | "cleanup" | "busy"
-          | "resume_login" | "timed_out" | "attempt_ended" | "unsupported"
-          | "missing_credentials" | "add_repositories_unsupported" | "github_apps_cleanup"
 ```
 
 ### `connect --json` stream rules
@@ -291,11 +285,8 @@ connect it); an unknown reason becomes `relay_refused`. `Vault` and `Payload` us
 Windows `LocalAppDataUnavailable` uses `state_error`, so the code list is the same
 on every platform.
 
-`refused`, `retryable`, and `attempt_ended` carry `reason` and `message` in the
-non-connect error object. `machine`, `helper`, `vault`, `cleanup` and
-`github_apps_cleanup` carry `message`; `unsupported` carries `source_name`. Other
-error variants have only the discriminant. The single-object envelope's `message`
-is always the plain user-facing `Display` text. Status outcomes include all live
+The `error` of a failed `status` or `disconnect` is one of the same codes, and its
+`message` is always the plain user-facing `Display` text. Status outcomes include all live
 credential ids reported for the account in `live_credential_ids`; when more than
 one is live, text progress also lists them for cleanup diagnostics. These ids are
 identifiers, not bearer credentials. Status and disconnect outcomes omit credential
