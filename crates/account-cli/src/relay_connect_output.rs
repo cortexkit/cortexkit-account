@@ -60,10 +60,7 @@ use std::io::{self, Write};
 
 use cortexkit_account_cli::{
     display,
-    relay::{
-        connect_refusal_code, Config, ConnectOptions, ConnectOutcome, Progress, Relay,
-        CONNECT_REFUSAL_CODES,
-    },
+    relay::{connect_refusal_code, Config, ConnectOptions, ConnectOutcome, Progress, Relay},
 };
 use serde_json::{json, Value};
 
@@ -206,6 +203,7 @@ fn exit_code(error: &cortexkit_account_cli::relay::Error) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cortexkit_account_cli::relay::CONNECT_REFUSAL_CODES;
 
     fn codes_in(text: &str) -> Vec<String> {
         text.split_once("Refusal codes:")
