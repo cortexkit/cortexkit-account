@@ -994,16 +994,18 @@ fn resolve_computer<'a>(
     keys: &'a [MachineKey],
     jwt: &str,
 ) -> Result<Option<&'a MachineKey>, DevicesError> {
+    let target = &machine::nfc_name(target);
     let mut keys = live_keys(keys, jwt);
     if validate_ulid("key_id", target).is_ok() {
         // The list is only used to add a name. An exact key ID works without it.
-        return Ok(keys.find(|key| key.key_id == target));
+        return Ok(keys.find(|key| key.key_id == *target));
     }
-    if safe_computer_name(target, &[jwt]).as_deref() != Some(target) {
+    if safe_computer_name(target, &[jwt]).as_ref() != Some(target) {
         // A redacted, escaped or shortened label is not an exact name.
         return Err(unknown_computer());
     }
-    let mut matching = keys.filter(|key| key.label == target);
+    // A computer that joined with an older version can have a name in another form.
+    let mut matching = keys.filter(|key| machine::nfc_name(&key.label) == *target);
     let key = matching.next().ok_or_else(unknown_computer)?;
     let mut ids = matching.map(|key| key.key_id.as_str()).peekable();
     if ids.peek().is_some() {
@@ -1290,5 +1292,31 @@ impl From<crate::device_scalar::ScalarError> for DevicesError {
 impl From<io::Error> for DevicesError {
     fn from(_: io::Error) -> Self {
         DevicesError::NeedsTerminal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_computer_is_found_by_a_name_written_in_either_unicode_form() {
+        let key = |label: &str| MachineKey {
+            key_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ".into(),
+            public_key: String::new(),
+            fingerprint: String::new(),
+            label: label.into(),
+            created_at_ms: 0,
+            last_used_at_ms: None,
+            revoked_at_ms: None,
+        };
+        let (composed, decomposed) = ("B\u{fc}ro", "Bu\u{308}ro");
+        for saved in [composed, decomposed] {
+            for typed in [composed, decomposed] {
+                let keys = [key(saved)];
+                assert!(resolve_computer(typed, &keys, "").unwrap().is_some());
+            }
+        }
+        assert!(resolve_computer("Buro", &[key(composed)], "").is_err());
     }
 }

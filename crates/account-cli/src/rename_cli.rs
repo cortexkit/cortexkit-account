@@ -1,6 +1,6 @@
 use cortexkit_account_cli::{
     approval::refusal_next_step,
-    client::{AccountClient, ClientError},
+    client::{refusal_text, AccountClient, ClientError},
     connected_devices::{ConnectedDevices, StepError},
     deletion::TerminalRefusal,
     devices::{DevicesError, Session},
@@ -11,6 +11,7 @@ use cortexkit_account_cli::{
 const RETRY: &str = "run the same `ck account rename` command again to finish";
 
 pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
+    let name = &machine::nfc_name(name);
     if machine::label_hash(name).is_err() {
         println!(
             "Account: name refused; use 1 to 64 UTF-8 bytes without control characters or '|'."
@@ -84,6 +85,7 @@ fn report_account_failure(error: DevicesError) -> i32 {
                 "machine_revoked" | "machine_not_found" => Some(
                     "This computer is no longer enrolled. Run `ck account login` first.",
                 ),
+                "label_invalid" => refusal_text(&code),
                 _ => refusal_next_step(&code),
             };
             let status_number = status.as_u16();

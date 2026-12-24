@@ -600,12 +600,23 @@ pub fn system_name() -> Option<String> {
     // such override.
     #[cfg(feature = "test-seam")]
     if let Some(name) = std::env::var_os("CK_ACCOUNT_TEST_SYSTEM_NAME") {
-        return name.into_string().ok();
+        return usable_name(&name.into_string().ok()?);
     }
-    let name = friendly_name()
-        .or_else(os_hostname)
-        .map(|name| name.trim().to_owned())?;
+    usable_name(&friendly_name().or_else(os_hostname)?)
+}
+
+fn usable_name(reported: &str) -> Option<String> {
+    let name = nfc_name(reported).trim().to_owned();
     (!name.is_empty()).then_some(name)
+}
+
+/// The name in Unicode's Normalization Form C, the only form the account service accepts.
+/// The same visible name can be typed as different characters, for example an accented
+/// letter as one character or as a letter and an accent. Every name must pass through
+/// here before it is measured, signed, saved or compared.
+pub fn nfc_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -1980,6 +1991,29 @@ mod system_name_tests {
         );
         assert_eq!(pretty_hostname("PRETTY_HOSTNAME=\"\"\n"), None);
         assert_eq!(pretty_hostname("CHASSIS=laptop\n"), None);
+    }
+
+    #[test]
+    fn names_are_normalized_before_they_are_trimmed_and_measured() {
+        for (reported, name) in [
+            ("  Rene\u{301} Mac ", "Ren\u{e9} Mac"),
+            // These Hindi and Bengali letters have a single character each, but Form C
+            // always writes them as a letter and a dot.
+            ("\u{958}\u{932}\u{92e}", "\u{915}\u{93c}\u{932}\u{92e}"),
+            (
+                "\u{9ac}\u{9be}\u{9dc}\u{9bf}",
+                "\u{9ac}\u{9be}\u{9a1}\u{9bc}\u{9bf}",
+            ),
+        ] {
+            assert_eq!(usable_name(reported).as_deref(), Some(name));
+            assert_eq!(nfc_name(name), name);
+        }
+        let reported = "e\u{301}".repeat(30);
+        assert!(label_hash(&reported).is_err(), "90 bytes as reported");
+        let name = usable_name(&reported).unwrap();
+        assert_eq!(name.len(), 60);
+        assert!(label_hash(&name).is_ok());
+        assert_eq!(usable_name("  "), None);
     }
 
     #[test]

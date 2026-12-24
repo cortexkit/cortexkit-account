@@ -310,6 +310,59 @@ fn rename_updates_both_halves_without_approval() {
 }
 
 #[test]
+fn both_halves_get_the_name_in_normalization_form_c() {
+    for (typed, sent) in [
+        ("Bu\u{308}ro", "B\u{fc}ro".to_owned()),
+        // These Hindi and Bengali letters are always two characters in Form C.
+        (
+            "\u{958}\u{932}\u{92e}",
+            "\u{915}\u{93c}\u{932}\u{92e}".to_owned(),
+        ),
+        (
+            "\u{9ac}\u{9be}\u{9dc}\u{9bf}",
+            "\u{9ac}\u{9be}\u{9a1}\u{9bc}\u{9bf}".to_owned(),
+        ),
+        // 90 bytes as typed, 60 as sent.
+        (&"e\u{301}".repeat(30), "\u{e9}".repeat(30)),
+    ] {
+        let fixture = Fixture::new();
+        let label = sent.clone();
+        let mut steps = token_steps();
+        steps.push(
+            Step::new("PUT", LABEL_PATH, Value::Null)
+                .status(204)
+                .expect(move |request| assert_eq!(request.body(), &json!({"label": label}))),
+        );
+        let server = StandIn::new(steps);
+        let output = fixture
+            .command(&server)
+            .args(["rename", "--", typed])
+            .env("RENAME_EXPECTED_NAME", &sent)
+            .env("RENAME_EXIT", "0")
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&output, 0),
+            format!("Account: renamed to {sent}\nConnected Devices: renamed\n")
+        );
+        server.finish();
+    }
+}
+
+#[test]
+fn a_name_the_account_refuses_is_reported() {
+    let fixture = Fixture::new();
+    let server = StandIn::new(steps(400, json!({"error": "label_invalid"})));
+    let output = fixture.run(&server, NAME, 0);
+    let text = stdout(&output, 3);
+    assert!(
+        text.contains("The computer name was refused. (label_invalid, HTTP 400)"),
+        "{text}"
+    );
+    server.finish();
+}
+
+#[test]
 fn device_unavailable_says_to_rerun_and_the_same_name_finishes() {
     let fixture = Fixture::new();
     let mut replies = steps(200, json!({"label":NAME}));
