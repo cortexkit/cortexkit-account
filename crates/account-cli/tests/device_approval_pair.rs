@@ -44,7 +44,43 @@ fn the_copied_vectors_match_their_published_checksums() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 5);
+    assert_eq!(checked, 6);
+}
+
+/// The join tests serve these refusals from a stand-in as `{"error": <code>}` with the
+/// status below. This ties them to what the real routes answered.
+#[test]
+fn the_refusals_of_a_join_are_the_ones_the_services_sent() {
+    let recorded = fixture("pair-refusals.json");
+    let refusals: Vec<_> = recorded["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["reply"]["status"].as_u64().unwrap() >= 400)
+        .map(|case| {
+            (
+                text(&case["request"], "path"),
+                case["reply"]["status"].as_u64().unwrap(),
+                serde_json::from_str::<Value>(text(&case["reply"], "body")).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refusals,
+        [
+            ("/v1/device/pair", 409, json!({"error": "key_retired"})),
+            (
+                "/v1/device/pair",
+                409,
+                json!({"error": "enrolled_elsewhere"})
+            ),
+            (
+                "/v1/machine/enroll/start",
+                400,
+                json!({"error": "label_invalid"})
+            ),
+        ]
+    );
 }
 
 #[test]

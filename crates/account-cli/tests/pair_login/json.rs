@@ -977,6 +977,23 @@ fn status_must_name_the_pending_account_before_collect() {
 }
 
 #[test]
+fn status_says_that_this_computer_waits_and_not_that_it_was_never_added() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    replay.store_pending(&server.base);
+    fs::write(replay.script_path(), "[]").unwrap();
+    let output = replay.cli(&server.base).arg("status").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        text.contains("This computer waits for approval on another device of yours."),
+        "{text}"
+    );
+    assert!(text.contains("ck account login --pair"), "{text}");
+    server.finish();
+}
+
+#[test]
 fn saved_pair_identity_and_issuer_are_checked_before_adoption() {
     for wrong_issuer in [false, true] {
         let replay = PairReplay::new();

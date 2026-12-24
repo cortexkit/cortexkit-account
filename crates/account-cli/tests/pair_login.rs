@@ -23,7 +23,7 @@ use cortexkit_account_cli::{
     connected_devices::{
         Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
-    devices::{DevicesError, Terminal},
+    devices::{pending_text, DevicesError, Terminal},
     enrollment_state,
     machine::{self, hex, Completed, Error, Machine, Paths},
     machine_signer::{MachineSigner, Signature},
@@ -178,6 +178,29 @@ impl Terminal for Patient {
     }
     fn interactive(&self) -> bool {
         false
+    }
+}
+
+/// Keeps what a person reads about a waiting request.
+#[derive(Default)]
+struct Reader(Mutex<Vec<String>>);
+
+impl Terminal for Reader {
+    fn prompt(&self, _: &str) -> Result<String, DevicesError> {
+        Err(DevicesError::NeedsTerminal)
+    }
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+    async fn wait(&self, _: u64) {}
+    fn enrollment_progress(
+        &self,
+        progress: machine::EnrollmentProgress<'_>,
+    ) -> Result<(), machine::Error> {
+        if let machine::EnrollmentProgress::Pending(view) = progress {
+            self.0.lock().unwrap().push(pending_text(view));
+        }
+        Ok(())
     }
 }
 
@@ -477,6 +500,55 @@ async fn an_enforced_account_registers_waits_hands_over_and_collects() {
     assert!(enrollment_state::load(&run.paths.enrollment)
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "enforced",
+    };
+    let registered = replay.registered();
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
+    let waiting = registered["enrollment"].clone();
+    let mut held = waiting.clone();
+    held["automatic_hold"] = json!("security_email_unavailable");
+    let mut cancelled = waiting.clone();
+    cancelled["state"] = json!("cancelled");
+    let polls = [&waiting, &waiting, &waiting, &held, &held, &cancelled];
+    let mut steps = vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), None),
+    ];
+    steps.extend(polls.map(|view| status_step(enrollment_id, machine_token, view)));
+    let server = Recorded::new(steps);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    register(&replay, &server.base, &join, &run).await.unwrap();
+
+    let client = AccountClient::new(&server.base).unwrap();
+    let signer = VectorSigner(seed(
+        replay.computer()["machine_ed25519_seed_hex"]
+            .as_str()
+            .unwrap(),
+    ));
+    let reader = Reader::default();
+    let ended = Machine::load(&run.paths.machine)
+        .unwrap()
+        .wait_for_join(&client, &signer, &run.paths.enrollment, &reader, &join)
+        .await;
+    assert!(matches!(ended, Err(machine::Error::EnrollmentCancelled)));
+    server.finish();
+
+    let shown = reader.0.lock().unwrap();
+    let [first, second] = shown.as_slice() else {
+        panic!("shown {} times: {shown:?}", shown.len());
+    };
+    assert!(first.starts_with("Approve this computer on another device of yours.\n  Code: "));
+    assert!(first.contains("\n  No other device? It turns on by itself at "));
+    assert!(second.contains("\n  No other device? Waiting alone isn't enough, because"));
+    assert!(!second.contains("by itself at"), "{second}");
 }
 
 #[tokio::test]

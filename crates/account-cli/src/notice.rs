@@ -502,7 +502,6 @@ impl EnrollmentView {
                 grammar: crate::device_scalar::Grammar::Action,
             }));
         }
-        check_hold(self.automatic_hold.as_deref())?;
         if let Some(failure) = &self.projection_failure {
             if !matches!(
                 failure.as_str(),
@@ -583,7 +582,6 @@ impl RemovalView {
         validate_decimal("created_at_ms", &self.created_at_ms, false)?;
         validate_decimal("execute_after_ms", &self.execute_after_ms, false)?;
         validate_decimal("state_version", &self.state_version, true)?;
-        check_hold(self.automatic_hold.as_deref())?;
         let kind_ok = self.kind == "revoke"
             || (self.kind == "rotate-token" && self.target_roster == "rendezvous");
         let state_ok = matches!(
@@ -639,7 +637,6 @@ impl MergeView {
         validate_decimal("state_version", &self.state_version, true)?;
         validate_decimal("created_at_ms", &self.created_at_ms, false)?;
         validate_decimal("execute_after_ms", &self.execute_after_ms, false)?;
-        check_hold(self.automatic_hold.as_deref())?;
         if matches!(
             self.state.as_str(),
             "pending" | "cancelled" | "closing" | "merged"
@@ -654,37 +651,28 @@ impl MergeView {
     }
 }
 
-fn check_hold(hold: Option<&str>) -> Result<(), ViewError> {
-    match hold {
-        None => Ok(()),
-        Some(
-            "coverage_incomplete"
-            | "security_email_unavailable"
-            | "recipient_unusable"
-            | "capacity_unavailable",
-        ) => Ok(()),
-        Some(_) => Err(ViewError::Scalar(ScalarError::InvalidField {
-            field: "automatic_hold",
-            grammar: crate::device_scalar::Grammar::Action,
-        })),
-    }
-}
-
-/// The plain sentence for a hold that keeps automatic activation from happening on
-/// time. A hold never shortens the wait, so it is shown beside the provisional time.
-pub fn hold_sentence(hold: &str) -> &'static str {
-    match hold {
-        "coverage_incomplete" => {
-            "Notices have not reached every existing device yet, so automatic activation is held and the time can move later."
+/// What a person reads about something that happens after a wait unless it is cancelled:
+/// `timed` names what happens and when. A hold changes that. Some holds end by themselves,
+/// so only the time can move. Two of them can last for ever, so no time is named then.
+pub fn by_itself_lines(timed: &str, hold: Option<&str>) -> Vec<String> {
+    let longer = match hold {
+        None => return vec![timed.into()],
+        Some("security_email_unavailable") => {
+            return vec!["Waiting alone isn't enough, because your account has no confirmed email address for the warning.".into()]
         }
-        "security_email_unavailable" => {
-            "No verified security email can receive the notice, so automatic activation is held."
+        Some("recipient_unusable") => {
+            return vec!["Waiting alone isn't enough now, because one of your devices has never read its notices. Running `ck account devices list` on that device reads them.".into()]
         }
-        "recipient_unusable" => {
-            "An existing device cannot receive the notice right now, so automatic activation is held."
+        Some("coverage_incomplete") => {
+            "This can take longer, because not all your devices have received the notice yet."
         }
-        _ => "This account is at its device limit, so automatic activation is held.",
-    }
+        Some("capacity_unavailable") => {
+            "This can take longer, because your account is at its device limit."
+        }
+        // A reason that a newer service sends.
+        Some(_) => "This can take longer.",
+    };
+    vec![timed.into(), longer.into()]
 }
 
 /// Accepts the small integer `retry_after_s` on device-approval replies, defaulting to
@@ -741,6 +729,34 @@ mod tests {
             signin_label(&view.signin_method),
             "later-method (unknown to this version of ck account)"
         );
+    }
+
+    #[test]
+    fn a_time_is_named_only_when_waiting_leads_to_it() {
+        const TIMED: &str = "It joins at noon.";
+        assert_eq!(by_itself_lines(TIMED, None), [TIMED]);
+        for hold in [
+            "coverage_incomplete",
+            "capacity_unavailable",
+            "a_later_hold",
+        ] {
+            let lines = by_itself_lines(TIMED, Some(hold));
+            assert_eq!((lines.len(), lines[0].as_str()), (2, TIMED), "{hold}");
+            assert!(lines[1].starts_with("This can take longer"), "{hold}");
+        }
+        for hold in ["security_email_unavailable", "recipient_unusable"] {
+            let lines = by_itself_lines(TIMED, Some(hold));
+            assert_eq!(lines.len(), 1, "{hold}");
+            assert!(lines[0].starts_with("Waiting alone isn't enough"), "{hold}");
+        }
+    }
+
+    #[test]
+    fn a_hold_that_a_newer_service_sends_does_not_hide_the_request() {
+        let mut value = enrollment_value();
+        value["automatic_hold"] = json!("a_later_hold");
+        let view: EnrollmentView = serde_json::from_value(value).unwrap();
+        view.validate().unwrap();
     }
 
     #[test]

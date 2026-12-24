@@ -14,8 +14,8 @@ use crate::{
     display,
     machine::Machine,
     notice::{
-        local_time, platform_label, signin_label, EnrollmentView, InboxNotice, MachineNotice,
-        MergeView, NoticeView, RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        MachineNotice, MergeView, NoticeView, RemovalView,
     },
 };
 
@@ -383,23 +383,6 @@ fn time(ms: &str) -> String {
     number(ms).map_or_else(|| ms.to_owned(), local_time)
 }
 
-/// Why something with a planned time may take longer. The reasons for a wait are the same
-/// for a request, a removal and a merge, so the sentence names none of them.
-fn wait_reason(hold: &str) -> &'static str {
-    match hold {
-        "coverage_incomplete" => {
-            "This can take longer, because not all your devices have received the notice yet."
-        }
-        "security_email_unavailable" => {
-            "This can take longer, because your account has no confirmed email address for security messages."
-        }
-        "recipient_unusable" => {
-            "This can take longer, because one of your devices can't receive the notice right now."
-        }
-        _ => "This can take longer, because your account is at its device limit.",
-    }
-}
-
 fn failure_reason(failure: &str) -> &'static str {
     match failure {
         "enroll_limit" => "your account is at its device limit",
@@ -501,15 +484,13 @@ impl<'a> Words<'a> {
             ),
         ];
         if pending {
-            lines.push(format!(
-                "It joins by itself at {} unless cancelled.",
-                time(&view.activate_after_ms)
+            lines.extend(by_itself_lines(
+                &format!(
+                    "It joins by itself at {} unless cancelled.",
+                    time(&view.activate_after_ms)
+                ),
+                view.automatic_hold.as_deref(),
             ));
-            lines.extend(
-                view.automatic_hold
-                    .as_deref()
-                    .map(|h| wait_reason(h).into()),
-            );
             commands.push(format!(
                 "If you know it, run this and type the code from its screen: ck account devices approve {id}"
             ));
@@ -566,12 +547,11 @@ impl<'a> Words<'a> {
                 "To keep it",
             )
         };
-        let mut lines = vec![subject, requested, what_happens];
-        lines.extend(
-            view.automatic_hold
-                .as_deref()
-                .map(|h| wait_reason(h).into()),
-        );
+        let mut lines = vec![subject, requested];
+        lines.extend(by_itself_lines(
+            &what_happens,
+            view.automatic_hold.as_deref(),
+        ));
         commands.push(format!(
             "{command}, run: ck account devices removal-cancel {}",
             view.removal_id
@@ -601,16 +581,14 @@ impl<'a> Words<'a> {
         let mut lines = vec![
             format!("{from} is going to be merged into {into}."),
             requested,
-            format!(
+        ];
+        lines.extend(by_itself_lines(
+            &format!(
                 "It happens at {} unless cancelled.",
                 time(&view.execute_after_ms)
             ),
-        ];
-        lines.extend(
-            view.automatic_hold
-                .as_deref()
-                .map(|h| wait_reason(h).into()),
-        );
+            view.automatic_hold.as_deref(),
+        ));
         commands.push(format!(
             "To stop it, run: ck account link cancel {}",
             view.merge_id

@@ -30,7 +30,7 @@ use crate::{
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
-        hold_sentence, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
         MergeView, RemovalView,
     },
     status::{self, MachineKey},
@@ -199,6 +199,18 @@ impl Session {
                 .pending
                 .as_ref()
                 .is_some_and(|p| enrollment_state::belongs_to(p, &self.machine))
+    }
+
+    /// Why this computer can't use the account yet: it was never added, or its request
+    /// still waits.
+    pub fn not_enrolled(&self) -> DevicesError {
+        match self.pending.as_ref().filter(|_| self.is_pending()) {
+            Some(pending) if pending.pair.is_some() => MachineError::ResumePair.into(),
+            Some(pending) => {
+                DevicesError::Pending(pending_message(Some(pending), Some(&self.machine)))
+            }
+            None => MachineError::NotEnrolled.into(),
+        }
     }
 
     /// Checks the stored enrollment once before this command's own work: collect it
@@ -416,30 +428,42 @@ pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, j
     jittered.max(retry_after_s).clamp(1, MAX_POLL_SECONDS)
 }
 
-/// Prints the facts a person needs while a request waits: the locally computed code,
-/// the time automatic activation happens, and any hold on it.
-pub fn print_pending(enrollment: &EnrollmentView) {
-    let target = enrollment.target().ok();
-    println!();
-    println!("This computer must be approved by another device before it can use your account.");
-    if let Some(target) = &target {
-        println!("  Code: {}", target.code);
+/// The facts a person needs while a request waits: the locally computed code, and whether
+/// and when the computer joins without an approval.
+pub fn pending_text(enrollment: &EnrollmentView) -> String {
+    let mut lines = vec!["Approve this computer on another device of yours.".to_owned()];
+    if let Ok(target) = enrollment.target() {
+        lines.push(format!("  Code: {}", target.code));
     }
-    println!(
-        "  Turns on by itself at {} unless cancelled.",
-        activate_text(enrollment)
+    let mut timer = timer_lines("It turns on", enrollment).into_iter();
+    lines.extend(
+        timer
+            .next()
+            .map(|line| format!("  No other device? {line}")),
     );
-    if let Some(hold) = &enrollment.automatic_hold {
-        println!("  {}", hold_sentence(hold));
-    }
+    lines.extend(timer.map(|line| format!("  {line}")));
     if let Some(pred) = &enrollment.predecessor {
-        println!(
+        lines.push(format!(
             "  Approving it also retires the device it replaces ({}, generation {}).",
             pred.device_id, pred.approval_generation
-        );
+        ));
     }
-    println!("Press Ctrl-C to stop waiting. The request stays pending and nothing is lost.");
-    println!();
+    lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost.".into());
+    lines.join("\n")
+}
+
+pub fn print_pending(enrollment: &EnrollmentView) {
+    println!("\n{}\n", pending_text(enrollment));
+}
+
+fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
+    by_itself_lines(
+        &format!(
+            "{what} by itself at {} unless cancelled.",
+            activate_text(enrollment)
+        ),
+        enrollment.automatic_hold.as_deref(),
+    )
 }
 
 fn activate_text(enrollment: &EnrollmentView) -> String {
@@ -474,12 +498,8 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
         "  Name this device reports: {}",
         bounded_name(&view.device_name)
     );
-    println!(
-        "  Turns on by itself at {} unless cancelled.",
-        activate_text(view)
-    );
-    if let Some(hold) = &view.automatic_hold {
-        println!("  {}", hold_sentence(hold));
+    for line in timer_lines("It turns on", view) {
+        println!("  {line}");
     }
     if let Some(failure) = &view.projection_failure {
         println!("  The server could not install this device ({failure}).");

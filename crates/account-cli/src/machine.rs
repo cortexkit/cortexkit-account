@@ -59,7 +59,7 @@ pub enum Error {
     #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
     EnrollmentBusy,
     #[error(
-        "This computer has a pending pair enrollment. Run `ck account login --pair` to finish it."
+        "This computer waits for approval on another device of yours. Run `ck account login --pair` to see its code and how long it takes."
     )]
     ResumePair,
     #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]
@@ -298,6 +298,8 @@ impl Machine {
         let pair = enrollment.state.pair.is_some();
         let mut transport_errors = 0_u32;
         let mut told_unavailable = false;
+        // The person reads the request once, and again only when something in it changes.
+        let mut shown = None;
         loop {
             let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
             let connected = !pair
@@ -408,7 +410,11 @@ impl Machine {
                     return self.cancelled_enrollment(enrollment_path, &enrollment);
                 }
                 _ => {
-                    terminal.enrollment_progress(EnrollmentProgress::Pending(&view))?;
+                    let text = crate::devices::pending_text(&view);
+                    if shown.as_ref() != Some(&text) {
+                        terminal.enrollment_progress(EnrollmentProgress::Pending(&view))?;
+                        shown = Some(text);
+                    }
                     let delay = crate::devices::next_poll_seconds(
                         crate::devices::LOGIN_POLL_SECONDS,
                         status.retry_after_s,
