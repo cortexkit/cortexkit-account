@@ -1887,6 +1887,7 @@ mod connect_refusal_code_tests {
             "attempt_not_found",
             "expired",
             "installation_not_authorized",
+            "relay_refused",
             "credential_unconfirmed",
             "mint_unconfirmed",
         ];
