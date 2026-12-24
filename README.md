@@ -39,6 +39,8 @@ For fresh sign-in, choose a method from your account or give `--method` with `gi
 `google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
 
+On networks that inspect connections, CortexKit uses the certificates your computer trusts.
+
 ## Security
 
 Report suspected vulnerabilities privately through GitHub: open this repository's

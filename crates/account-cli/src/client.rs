@@ -71,11 +71,20 @@ impl AccountClient {
         }
         let trimmed_path = base.path().trim_end_matches('/').to_string();
         base.set_path(&trimmed_path);
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("install_tls_provider installs a crypto provider")
+            .clone();
+        let mut tls = cortexkit_tls::client_config(provider)
+            .expect("the aws-lc-rs provider supports rustls's default TLS versions");
+        // Preconfigured TLS settings carry their own ALPN list. Reqwest's HTTP/2
+        // feature is off here, so offer only HTTP/1.1 as its builder did.
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
-            .user_agent("ck-account/0.1");
+            .user_agent("ck-account/0.1")
+            .use_preconfigured_tls(tls);
         #[cfg(feature = "test-seam")]
         let builder = if loopback_http {
             builder.no_proxy()
@@ -695,16 +704,66 @@ pub enum ClientError {
     Api { status: StatusCode, code: String },
     #[error("An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
     EnrollmentCooldown(Option<u64>),
-    #[error("account-service request failed: {}", if .0.is_timeout() { "request timed out" } else { "connection or request error" })]
-    Transport(reqwest::Error),
+    #[error("{}", transport_error_text(.0))]
+    Transport(#[source] reqwest::Error),
     #[error("invalid credential for account-service request")]
     InvalidCredential,
 }
 
 impl From<reqwest::Error> for ClientError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Transport(error.without_url())
+        Self::Transport(error)
     }
+}
+
+/// The host whose untrusted issuer certificate failed verification, when `error`
+/// (anywhere in its chain) is an `UnknownIssuer` refusal from rustls.
+pub(crate) fn untrusted_certificate_host(error: &reqwest::Error) -> Option<&str> {
+    if is_unknown_issuer(error) {
+        error.url().and_then(|url| url.host_str())
+    } else {
+        None
+    }
+}
+
+fn transport_error_text(error: &reqwest::Error) -> String {
+    if let Some(host) = untrusted_certificate_host(error) {
+        return format!("This computer doesn't trust the certificate of {host}.");
+    }
+    format!(
+        "account-service request failed: {}",
+        if error.is_timeout() {
+            "request timed out"
+        } else {
+            "connection or request error"
+        }
+    )
+}
+
+fn is_unknown_issuer(root: &(dyn std::error::Error + 'static)) -> bool {
+    let mut pending = vec![root];
+    while let Some(error) = pending.pop() {
+        if matches!(
+            error.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ) {
+            return true;
+        }
+        // `io::Error::source` returns the boxed error's source rather than the boxed
+        // error itself, so follow `get_ref` too to reach the rustls error inside it.
+        if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io_error.get_ref() {
+                let inner: &(dyn std::error::Error + 'static) = inner;
+                pending.push(inner);
+            }
+        }
+        if let Some(source) = error.source() {
+            pending.push(source);
+        }
+    }
+    false
 }
 
 // `reqwest::Url` re-exports the `url` type but not its error module through a stable path.
