@@ -66,7 +66,7 @@ async fn transport_error_class_is_kept_for_an_untrusted_certificate() {
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();
-        let mut conn = ServerConnection::new(config).unwrap();
+        let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
         let mut app_bytes = 0usize;
         while Instant::now() < deadline {
             while conn.wants_write() {
@@ -100,14 +100,17 @@ async fn transport_error_class_is_kept_for_an_untrusted_certificate() {
     });
 
     let client = AccountClient::new(&base_url).unwrap();
-    let error = client
+    let error = match client
         .public_raw(
             reqwest::Method::POST,
             "/v1/login/start",
             Some(&serde_json::json!({"method": "github"})),
         )
         .await
-        .expect_err("unknown authority certificate must be refused");
+    {
+        Ok(_) => panic!("unknown authority certificate must be refused"),
+        Err(error) => error,
+    };
 
     assert!(
         matches!(&error, ClientError::Transport(inner) if !inner.is_timeout()),
