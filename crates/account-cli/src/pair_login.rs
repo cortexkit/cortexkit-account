@@ -125,6 +125,10 @@ pub enum PairError {
     ReplyUnconfirmed,
     #[error("This computer is on the account already, or was there before. On another device, run `ck account devices list` and look for it. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is one of your computers, run `ck account devices remove <name-or-key-id>` and `ck callosum devices remove <device>`. Then, or if it isn't listed any more, sign in here again.")]
     AlreadyOnAccount,
+    #[error("This computer is still in another CortexKit account. Remove it there first.")]
+    EnrolledElsewhere,
+    #[error("This computer's join request is kept, because the answer to it could not be understood. {0} Run `ck account login --pair` again to retry it.")]
+    UnknownConflict(ClientError),
     #[error("The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")]
     RefusedAgain,
 }
@@ -132,7 +136,10 @@ pub enum PairError {
 impl PairError {
     /// Once the send may have committed, preserve both its journal and the staged keys.
     pub fn may_be_committed(&self) -> bool {
-        matches!(self, Self::ReplyLost | Self::ReplyUnconfirmed)
+        matches!(
+            self,
+            Self::ReplyLost | Self::ReplyUnconfirmed | Self::UnknownConflict(_)
+        )
     }
 
     /// The service refused the request's sign-in or its proofs, without saying which.
@@ -330,6 +337,8 @@ pub enum Ended {
     NotReceived,
     /// It reached the account and was declined, cancelled or removed there.
     Cancelled,
+    /// Its vault key was removed from an account, and the service never accepts it again.
+    KeyRetired,
 }
 
 /// Sends the body an earlier run saved, resending the same bytes once if the reply is
@@ -349,10 +358,14 @@ pub async fn send_registration(
             Sent::Refused(error) => error,
         };
     drop_registration(join, registration, registration_path)?;
-    if auth_failed(&error) {
+    // A name that an older version saved in another form is sent in the accepted form by
+    // the new sign-in.
+    if auth_failed(&error) || label_invalid(&error) {
         Ok(Resent::StartAgain(Ended::NotReceived))
     } else if conflict_code(&error) == Some("enrollment_cancelled") {
         Ok(Resent::StartAgain(Ended::Cancelled))
+    } else if key_retired(&error) {
+        Ok(Resent::StartAgain(Ended::KeyRetired))
     } else {
         Err(refusal(error))
     }
@@ -432,6 +445,9 @@ async fn send_journal(
             }
             Err(ClientError::Transport(_)) => continue,
             Err(error) if definitive_refusal(&error) => return Ok(Sent::Refused(error)),
+            Err(error) if conflict_code(&error).is_some() => {
+                return Err(PairError::UnknownConflict(error))
+            }
             Err(_) => return Err(PairError::ReplyUnconfirmed),
         }
     }
@@ -449,13 +465,35 @@ fn definitive_refusal(error: &ClientError) -> bool {
     ) || auth_failed(error)
         || matches!(
             conflict_code(error),
-            Some("enroll_conflict" | "enrollment_cancelled")
+            Some("enroll_conflict" | "enrollment_cancelled" | "enrolled_elsewhere")
         )
+        || key_retired(error)
+        || key_taken(error)
+        || label_invalid(error)
 }
 
 fn auth_failed(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status, code }
         if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
+}
+
+/// The vault key already belongs to an account. The service keeps the keys of removed
+/// computers too, so this doesn't tell whether this computer is still there.
+pub fn key_taken(error: &ClientError) -> bool {
+    matches!(
+        conflict_code(error),
+        Some("key_already_enrolled" | "enrollment_conflict")
+    )
+}
+
+/// The vault key was removed from an account and is active in none.
+pub fn key_retired(error: &ClientError) -> bool {
+    conflict_code(error) == Some("key_retired")
+}
+
+fn label_invalid(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api { status, code }
+        if *status == reqwest::StatusCode::BAD_REQUEST && code == "label_invalid")
 }
 
 fn conflict_code(error: &ClientError) -> Option<&str> {
@@ -466,11 +504,13 @@ fn conflict_code(error: &ClientError) -> Option<&str> {
 }
 
 /// `enroll_conflict` means the account already has, or once had, this vault key.
+/// `enrolled_elsewhere` can also be about the Connected Devices key, which stays the same
+/// when a person changes accounts, so a new vault key would not help.
 fn refusal(error: ClientError) -> PairError {
-    if conflict_code(&error) == Some("enroll_conflict") {
-        PairError::AlreadyOnAccount
-    } else {
-        error.into()
+    match conflict_code(&error) {
+        Some("enroll_conflict") => PairError::AlreadyOnAccount,
+        Some("enrolled_elsewhere") => PairError::EnrolledElsewhere,
+        _ => error.into(),
     }
 }
 

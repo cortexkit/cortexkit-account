@@ -51,7 +51,15 @@ webhook relay (`hooks.cortexkit.io`).
   or the clock was set back, the saved request is dropped and the same run starts one new
   sign-in. A temporary fault (no connection, 5xx, 429 `rate_limited`) keeps it. The new sign-in
   uses the same vault key, because the service then gives the computer its first request
-  back. Only `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+  back. `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+- **A key that an account already has:** a computer with no saved key id can sign in with a
+  vault key that belongs to another account. The service then answers `enrollment_conflict`
+  or `key_already_enrolled`, also when the computer was removed there. The run stops, and the
+  next sign-in uses key `<n+1>`. With `key_retired` the computer is in no account any more:
+  the same run moves on to key `<n+1>` and signs in once more. With `enrolled_elsewhere` the
+  run stops and keeps the key, because the Connected Devices key can be the one in use.
+- **Computer names** are put into Unicode's Normalization Form C wherever they enter
+  (`machine::nfc_name`), because the service refuses any other form.
 - **`human-token`:** an interactive sign-in that writes a 15-minute account JWT (and,
   optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
   Callosum device enrollment uses it.

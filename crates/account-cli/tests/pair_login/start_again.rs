@@ -430,30 +430,314 @@ fn plain_login(replay: &PairReplay, base: &str, code: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// The key must stay the same here: only with it can `--pair` get the first request back.
+/// Neither code tells whether the computer is still in the other account. The next
+/// sign-in gets a new key either way, so the person is not stuck after removing it there.
+const KEY_TAKEN: [&str; 2] = ["key_already_enrolled", "enrollment_conflict"];
+
+fn key_taken_text(command: &str) -> String {
+    format!("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `{command}` again.")
+}
+
 #[test]
-fn a_login_without_pair_starts_again_too_and_names_pair_if_the_request_counted() {
-    let replay = PairReplay::new();
-    let keys =
-        Step::new("POST", "/v1/machine/keys", Value::Null).refusal(409, "key_already_enrolled");
-    let fresh = Fresh::build_plain(
+fn a_login_without_pair_starts_again_too_and_stops_at_a_key_an_account_has() {
+    for code in KEY_TAKEN {
+        let replay = with_two_keys(MACHINE_KEY_ID);
+        let fresh = Fresh::build_plain(
+            &replay,
+            vec![repeat().refusal(401, "auth_failed")],
+            vec![Step::new("POST", "/v1/machine/keys", Value::Null).refusal(409, code)],
+        );
+        save_lost_request(&replay, &fresh.server.base, after_the_challenge_expired());
+        fs::write(replay.script_path(), json!([cancel()]).to_string()).unwrap();
+        let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains(FIRST_TRY_LOST), "{stdout}\n{stderr}");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr.contains(&key_taken_text("ck account login")),
+            "{stderr}"
+        );
+        replay.finish_script();
+        fresh.server.finish();
+        assert!(!replay.run.registration.exists());
+        assert_next_sign_in_uses_the_second_key(&replay);
+    }
+}
+
+fn assert_next_sign_in_uses_the_second_key(replay: &PairReplay) {
+    assert_eq!(vault_keys(replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(machine.vault_key_id.as_deref(), Some(SECOND_KEY_ID));
+    assert!(machine.key_id.is_none() && machine.enrollment_jti.is_none());
+}
+
+/// No machine.json: the newest key in the vault is used, whichever account it was in.
+#[test]
+fn a_pair_login_with_a_key_from_another_account_stops_and_prepares_a_new_key() {
+    for code in KEY_TAKEN {
+        let replay = with_two_keys(MACHINE_KEY_ID);
+        let steps = vec![
+            replay.challenge_step(replay.challenge()),
+            replay.pair_step().refusal(409, code),
+        ];
+        Fresh::new(&replay, true, steps).run(
+            &replay,
+            vec![replay.proofs(), cancel()],
+            Some(ACCOUNT),
+            vec![refused(
+                "service_refused",
+                &key_taken_text("ck account login --pair"),
+            )],
+            1,
+        );
+        assert!(!replay.run.registration.exists());
+        assert_next_sign_in_uses_the_second_key(&replay);
+    }
+}
+
+/// The service can refuse the key as soon as the sign-in starts. Then nothing is saved on
+/// this computer yet, and the next run takes the newest key in the vault.
+#[test]
+fn a_key_refused_at_the_start_of_the_sign_in_is_replaced_too() {
+    let replay = with_two_keys(SECOND_KEY_ID);
+    let start =
+        |code| Step::new("POST", "/v1/machine/enroll/start", Value::Null).refusal(409, code);
+    let server = StandIn::new(vec![start("key_already_enrolled")]);
+    let mut material = replay.material(&server.base);
+    material["input"]["machine_key_id"] = json!(MACHINE_KEY_ID);
+    Stream::start(&mut replay.command(&server.base, vec![material, cancel()], Some(ACCOUNT)))
+        .finish(
+            vec![refused(
+                "service_refused",
+                &key_taken_text("ck account login --pair"),
+            )],
+            1,
+        );
+    replay.finish_script();
+    server.finish();
+
+    Fresh::new(&replay, true, join_steps(&replay)).run(
         &replay,
-        vec![repeat().refusal(401, "auth_failed")],
-        vec![keys],
+        vec![
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ],
+        Some(ACCOUNT),
+        vec![code_event(), approval_wait(), done()],
+        0,
     );
-    save_lost_request(&replay, &fresh.server.base, after_the_challenge_expired());
-    fs::write(replay.script_path(), json!([cancel()]).to_string()).unwrap();
-    let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stdout.contains(FIRST_TRY_LOST), "{stdout}\n{stderr}");
-    assert_eq!(output.status.code(), Some(1));
+    assert_joined(&replay);
+}
+
+#[test]
+fn a_computer_name_is_sent_in_normalization_form_c() {
+    let replay = PairReplay::new();
+    let sent = "B\u{fc}ro \u{915}\u{93c}\u{9a1}\u{9bc}";
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .refusal(503, "authentication_unavailable")
+    .expect(move |request| assert_eq!(request.body()["label"], sent))]);
+    let script = vec![replay.material(&server.base), cancel()];
+    let mut command = replay.command(&server.base, script, Some(ACCOUNT));
+    command.env(
+        "CK_ACCOUNT_TEST_SYSTEM_NAME",
+        " Bu\u{308}ro \u{958}\u{9dc} ",
+    );
+    let output = command.output().unwrap();
     assert!(
-        stderr.contains("Run `ck account login --pair` to finish that join"),
-        "{stderr}"
+        String::from_utf8_lossy(&output.stdout).contains("authentication_unavailable"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
     replay.finish_script();
-    fresh.server.finish();
+    server.finish();
+}
+
+/// The join steps of a sign-in whose registration the service refuses.
+fn refused_join(replay: &PairReplay, status: u16, code: &str) -> Vec<Step> {
+    vec![
+        replay.challenge_step(replay.challenge()),
+        replay.pair_step().refusal(status, code),
+    ]
+}
+
+#[test]
+fn a_retired_key_is_replaced_and_the_same_run_signs_in_once_more() {
+    let replay = with_two_keys(SECOND_KEY_ID);
+    // Only the recorded key can complete a sign-in, so the retired one is refused at once.
+    let earlier = vec![
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null).refusal(409, "key_retired")
+    ];
+    let fresh = new_sign_in(&replay, earlier, join_steps(&replay));
+    let mut first_material = replay.material(&fresh.server.base);
+    first_material["input"]["machine_key_id"] = json!(MACHINE_KEY_ID);
+    fresh.run_after(
+        &replay,
+        vec![first_material, cancel()],
+        vec![
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ],
+        Some(ACCOUNT),
+        vec![code_event(), approval_wait(), done()],
+        0,
+    );
+    assert_joined(&replay);
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
+}
+
+#[test]
+fn a_saved_request_with_a_retired_key_is_replaced_with_the_next_key() {
+    let replay = with_two_keys(SECOND_KEY_ID);
+    joins(
+        &replay,
+        vec![repeat().refusal(409, "key_retired")],
+        after_the_challenge_expired(),
+    );
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
+}
+
+/// The first refusal answers the join, after a whole sign-in; the second ends the run.
+#[test]
+fn a_second_retired_key_in_the_same_run_ends_it() {
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let mut later = refused_join(&replay, 409, "key_retired");
+    later.push(
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null).refusal(409, "key_retired"),
+    );
+    let fresh = Fresh::new(&replay, true, later);
+    let mut second_material = replay.material(&fresh.server.base);
+    second_material["input"]["machine_key_id"] = json!(SECOND_KEY_ID);
+    fresh.run(
+        &replay,
+        vec![replay.proofs(), cancel(), second_material, cancel()],
+        Some(ACCOUNT),
+        vec![refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]")],
+        1,
+    );
     assert!(!replay.run.registration.exists());
+    assert_eq!(
+        vault_keys(&replay),
+        json!([
+            MACHINE_KEY_ID,
+            SECOND_KEY_ID,
+            "signing:ck-account-machine:3"
+        ]),
+        "the next run does not meet the same refusal"
+    );
+}
+
+#[test]
+fn a_retired_key_without_pair_is_replaced_too_and_says_so_once() {
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let later = vec![
+        Step::new("POST", "/v1/machine/keys", Value::Null).refusal(409, "key_retired"),
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+            .refusal(503, "authentication_unavailable"),
+    ];
+    let fresh = Fresh::build_plain(&replay, vec![], later);
+    let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = "This computer gets a new key, so please sign in once more.";
+    assert_eq!(stdout.matches(line).count(), 1, "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[authentication_unavailable]"), "{stderr}");
+    let starts: Vec<_> = fresh
+        .server
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/v1/machine/enroll/start")
+        .map(|request| request.body()["ed25519_pubkey_hex"].clone())
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_ne!(starts[0], starts[1], "the second sign-in uses the new key");
+    fresh.server.finish();
+    assert_next_sign_in_uses_the_second_key(&replay);
+}
+
+/// The key in use elsewhere can be the Connected Devices key, so a new vault key would
+/// not help and none is made.
+#[test]
+fn a_computer_that_is_still_in_another_account_stops_and_keeps_its_key() {
+    let message = "This computer is still in another CortexKit account. Remove it there first.";
+    let replay = PairReplay::new();
+    Fresh::new(
+        &replay,
+        true,
+        refused_join(&replay, 409, "enrolled_elsewhere"),
+    )
+    .run(
+        &replay,
+        vec![replay.proofs(), cancel()],
+        Some(ACCOUNT),
+        vec![refused("service_refused", message)],
+        1,
+    );
+    assert!(!replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+
+    let server = StandIn::new(vec![repeat().refusal(409, "enrolled_elsewhere")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+        .finish(vec![resumed(), refused("service_refused", message)], 1);
+    replay.finish_script();
+    server.finish();
+    assert!(!replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+}
+
+/// An older version may have saved a request with a name in another form. The new sign-in
+/// sends the name in the accepted form, so it can succeed where the repeat can't.
+#[test]
+fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
+    let replay = PairReplay::new();
+    Fresh::new(&replay, true, refused_join(&replay, 400, "label_invalid")).run(
+        &replay,
+        vec![replay.proofs(), cancel()],
+        Some(ACCOUNT),
+        vec![refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]")],
+        1,
+    );
+    assert!(!replay.run.registration.exists());
+
+    let replay = PairReplay::new();
+    joins(
+        &replay,
+        vec![repeat().refusal(400, "label_invalid")],
+        after_the_challenge_expired(),
+    );
+}
+
+#[test]
+fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
+    let replay = PairReplay::new();
+    Fresh::new(&replay, true, refused_join(&replay, 409, "later_reason")).run(
+        &replay,
+        vec![replay.proofs()],
+        Some(ACCOUNT),
+        vec![refused("pair_reply_unconfirmed", "This computer's join request is kept, because the answer to it could not be understood. account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason] Run `ck account login --pair` again to retry it.")],
+        1,
+    );
+    assert!(replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+
+    let replay = PairReplay::new();
+    let keys = Step::new("POST", "/v1/machine/keys", Value::Null).refusal(409, "later_reason");
+    let fresh = Fresh::build_plain(&replay, vec![], vec![keys]);
+    let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("This version of ck account doesn't know the reason. [later_reason]"),
+        "{stderr}"
+    );
+    fresh.server.finish();
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
 }

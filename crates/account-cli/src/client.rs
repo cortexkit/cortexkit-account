@@ -449,6 +449,8 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "invalid_request" => "The request was invalid.",
         "issuance_expired" => "Credential issuance expired.",
         "key_already_enrolled" => "The computer key is already enrolled.",
+        "key_retired" => "This computer's key was removed from an account and can't be used again.",
+        "enrolled_elsewhere" => "This computer is still in another CortexKit account. Remove it there first.",
         "key_limit" => "The account has reached its computer key limit.",
         "machine_action_forbidden" => "This computer is not allowed to perform the action.",
         "machine_not_found" => "The computer was not found.",

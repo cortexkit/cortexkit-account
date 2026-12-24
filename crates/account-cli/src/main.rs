@@ -566,6 +566,7 @@ async fn login(
     // A computer-pair request in flight is finished before anything else, with or
     // without --pair, so a plain login never starts a second request beside it. One
     // that can never finish is dropped, and this run goes on to a new sign-in.
+    let mut got_new_key = false;
     let started_again = match resume_pair(
         client,
         &join,
@@ -574,6 +575,7 @@ async fn login(
         &registration_path,
         output,
         expected_account,
+        pair,
     )
     .await?
     {
@@ -587,14 +589,18 @@ async fn login(
                         "The first try to join this computer didn't get through. Starting a new sign-in.",
                     pair_login::Ended::Cancelled =>
                         "The first try to join this computer was cancelled. Starting a new sign-in.",
+                    pair_login::Ended::KeyRetired => NEW_KEY,
                 }
             ));
-            if ended == pair_login::Ended::Cancelled {
-                // The computer may have been active before it was removed.
+            if ended != pair_login::Ended::NotReceived {
+                // A cancelled computer may have been active before it was removed.
                 let saved = Machine::load(&path)?.vault_key_id;
                 let old = signer.for_machine(saved.as_deref())?;
                 use_next_key(&old, &path)?;
-                retired_key_line(output, old.credential_id());
+                if ended == pair_login::Ended::Cancelled {
+                    retired_key_line(output, old.credential_id());
+                }
+                got_new_key = ended == pair_login::Ended::KeyRetired;
             }
             true
         }
@@ -709,142 +715,161 @@ async fn login(
         FlowError::SignInNotChosen => AppError::LoginNotChosen,
         error => error.into(),
     })?;
-    if pair {
-        let public = signer.ensure_key()?;
-        signer.grant_connected_devices_read(output.is_json())?;
-        // Connected Devices stages its keys before the browser opens, so a stopped or
-        // already-joined Connected Devices fails before the person signs in.
-        let staged = pair_login::Staged::fetch(&join, signer.credential_id(), &public)?;
-        let rendezvous = staged.rendezvous()?;
-        // Until the registration may have reached the account, a failure leaves nothing
-        // there, so Connected Devices drops the keys it staged for this attempt.
-        let signed_up = async {
-            let handoff = if output.is_json() {
-                Handoff::loopback()?
+    loop {
+        let result: Result<String, AppError> = async {
+            if pair {
+                let public = signer.ensure_key()?;
+                signer.grant_connected_devices_read(output.is_json())?;
+                // Connected Devices stages its keys before the browser opens, so a stopped or
+                // already-joined Connected Devices fails before the person signs in.
+                let staged = pair_login::Staged::fetch(&join, signer.credential_id(), &public)?;
+                let rendezvous = staged.rendezvous()?;
+                // Until the registration may have reached the account, a failure leaves nothing
+                // there, so Connected Devices drops the keys it staged for this attempt.
+                let signed_up = async {
+                    let handoff = if output.is_json() {
+                        Handoff::loopback()?
+                    } else {
+                        Handoff::new(paste)?
+                    };
+                    let mut body = json!({
+                        "method": method.as_str(),
+                        "ed25519_pubkey_hex": public,
+                        "label": label,
+                        "replaces": null,
+                        "platform": machine::build_platform(),
+                        "pair": true,
+                    });
+                    handoff.fields(&mut body);
+                    let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+                    let code = output
+                        .receive(handoff, client, &start, no_browser, ask_before_opening)
+                        .await?;
+                    let completed = machine::complete_enrollment(
+                        client,
+                        &signer,
+                        &public,
+                        &start.flow_id,
+                        &code,
+                        &machine_identity::Confirmation {
+                            confirmer: output,
+                            expected_account,
+                            previous_account: previous_account.as_deref(),
+                            expected_method: Some(method),
+                        },
+                    )
+                    .await?;
+                    pair_login::register(
+                        client,
+                        &rendezvous,
+                        &join,
+                        &signer,
+                        &public,
+                        label,
+                        &staged,
+                        pair_login::SignedIn {
+                            flow_id: &start.flow_id,
+                            completed,
+                        },
+                        &paths,
+                        &registration_path,
+                    )
+                    .await?;
+                    Ok::<(), AppError>(())
+                }
+                .await;
+                if let Err(error) = signed_up {
+                    if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
+                        let _ = join.cancel();
+                    }
+                    return Err(match replace_refused_key(error, &signer, &path, pair) {
+                        AppError::Pair(error) if started_again && error.is_auth_failed() => {
+                            pair_login::PairError::RefusedAgain.into()
+                        }
+                        error => error,
+                    });
+                }
+                let mut state = Machine::load(&path)?;
+                state
+                    .wait_for_join(client, &signer, &enrollment_path, output, &join)
+                    .await?;
+                Ok(state.account)
             } else {
-                Handoff::new(paste)?
-            };
-            let mut body = json!({
-                "method": method.as_str(),
-                "ed25519_pubkey_hex": public,
-                "label": label,
-                "replaces": null,
-                "platform": machine::build_platform(),
-                "pair": true,
-            });
-            handoff.fields(&mut body);
-            let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-            let code = output
-                .receive(handoff, client, &start, no_browser, ask_before_opening)
-                .await?;
-            let completed = machine::complete_enrollment(
-                client,
-                &signer,
-                &public,
-                &start.flow_id,
-                &code,
-                &machine_identity::Confirmation {
-                    confirmer: output,
-                    expected_account,
-                    previous_account: previous_account.as_deref(),
-                    expected_method: Some(method),
-                },
-            )
-            .await?;
-            pair_login::register(
-                client,
-                &rendezvous,
-                &join,
-                &signer,
-                &public,
-                label,
-                &staged,
-                pair_login::SignedIn {
-                    flow_id: &start.flow_id,
-                    completed,
-                },
-                &paths,
-                &registration_path,
-            )
-            .await?;
-            Ok::<(), AppError>(())
+                let public = signer.ensure_key()?;
+                let outcome = async {
+                    let handoff = Handoff::new(paste)?;
+                    let mut body = json!({
+                        "method": method.as_str(),
+                        "ed25519_pubkey_hex": public,
+                        "label": label,
+                        "replaces": null,
+                        "platform": machine::build_platform(),
+                    });
+                    handoff.fields(&mut body);
+                    let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+                    let code = handoff
+                        .receive_after(client, &start, no_browser, ask_before_opening)
+                        .await?;
+                    let outcome = machine::enroll(
+                        client,
+                        &signer,
+                        &public,
+                        label,
+                        &start,
+                        &code,
+                        &paths,
+                        &machine_identity::Confirmation {
+                            confirmer: &machine_identity::LiveConfirmer,
+                            expected_account,
+                            previous_account: previous_account.as_deref(),
+                            expected_method: Some(method),
+                        },
+                    )
+                    .await?;
+                    Ok::<_, AppError>(outcome)
+                }
+                .await
+                .map_err(|error| replace_refused_key(error, &signer, &path, pair))?;
+                match outcome {
+                    machine::EnrollmentOutcome::Active(state) => {
+                        println!(
+                            "Machine enrolled for account {}. \
+                     Ordinary commands will not ask you to log in again.",
+                            state.account
+                        );
+                        Ok(state.account)
+                    }
+                    machine::EnrollmentOutcome::Pending(pending) => {
+                        let _ = pending;
+                        wait_for_approval(client, &signer, &path, &enrollment_path, output).await
+                    }
+                }
+            }
         }
         .await;
-        if let Err(error) = signed_up {
-            if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
-                let _ = join.cancel();
+        match result {
+            // A sign-in is bound to its key, so the new key needs a sign-in of its own.
+            Err(AppError::KeyRetired(_)) if !got_new_key => {
+                output.human_line(format_args!("{NEW_KEY}"));
+                signer = signer.next_machine()?;
+                got_new_key = true;
             }
-            return Err(match error {
-                AppError::Pair(pair_login::PairError::AlreadyOnAccount) => {
-                    already_on_account(&signer, &path)
-                }
-                AppError::Pair(error) if started_again && error.is_auth_failed() => {
-                    pair_login::PairError::RefusedAgain.into()
-                }
-                error => error,
-            });
+            result => return result,
         }
-        let mut state = Machine::load(&path)?;
-        state
-            .wait_for_join(client, &signer, &enrollment_path, output, &join)
-            .await?;
-        Ok(state.account)
-    } else {
-        let public = signer.ensure_key()?;
-        let handoff = Handoff::new(paste)?;
-        let mut body = json!({
-            "method": method.as_str(),
-            "ed25519_pubkey_hex": public,
-            "label": label,
-            "replaces": null,
-            "platform": machine::build_platform(),
-        });
-        handoff.fields(&mut body);
-        let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-        let code = handoff
-            .receive_after(client, &start, no_browser, ask_before_opening)
-            .await?;
-        let outcome = machine::enroll(
-            client,
-            &signer,
-            &public,
-            label,
-            &start,
-            &code,
-            &paths,
-            &machine_identity::Confirmation {
-                confirmer: &machine_identity::LiveConfirmer,
-                expected_account,
-                previous_account: previous_account.as_deref(),
-                expected_method: Some(method),
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            // An earlier pair request reached the account under this key. Signing in with
-            // --pair and the same key gets that request back, so the key must not change.
-            machine::Error::Client(ClientError::Api {
-                status: reqwest::StatusCode::CONFLICT,
-                code,
-            }) if matches!(
-                code.as_str(),
-                "key_already_enrolled" | "enrollment_conflict"
-            ) =>
-            {
-                AppError::KeyOnAccount
-            }
-            error => error.into(),
-        })?;
-        match outcome {
-            machine::EnrollmentOutcome::Active(state) => {
-                println!("Machine enrolled for account {}. Ordinary commands will not ask you to log in again.", state.account);
-                Ok(state.account)
-            }
-            machine::EnrollmentOutcome::Pending(pending) => {
-                let _ = pending;
-                wait_for_approval(client, &signer, &path, &enrollment_path, output).await
-            }
+    }
+}
+
+const NEW_KEY: &str = "This computer gets a new key, so please sign in once more.";
+
+/// The account service's refusal inside an error of a sign-in, if it is one.
+fn refusal_of(error: &AppError) -> Option<&ClientError> {
+    match error {
+        AppError::Client(refusal)
+        | AppError::Machine(machine::Error::Client(refusal))
+        | AppError::Pair(pair_login::PairError::Machine(machine::Error::Client(refusal))) => {
+            Some(refusal)
         }
+        _ => None,
     }
 }
 
@@ -860,6 +885,7 @@ enum Resumed {
 /// Finishes a computer-pair request this computer already started: resends a
 /// registration whose reply was lost (the server answers the same bytes for 24 hours),
 /// then waits on the stored pair, handing over its Connected Devices half.
+#[allow(clippy::too_many_arguments)]
 async fn resume_pair(
     client: &AccountClient,
     join: &ConnectedDevices,
@@ -868,6 +894,7 @@ async fn resume_pair(
     registration_path: &std::path::Path,
     output: &login_output::Output,
     expected_account: Option<&str>,
+    pair: bool,
 ) -> Result<Resumed, AppError> {
     use cortexkit_account_cli::enrollment_state;
     // Validate the saved destination before clearing a journal or resending its credentials.
@@ -932,12 +959,12 @@ async fn resume_pair(
             }
             output.resumed()?;
             if let Err(error) = sent {
-                return Err(match error {
-                    pair_login::PairError::AlreadyOnAccount => {
-                        already_on_account(&signer, &paths.machine)
-                    }
-                    error => error.into(),
-                });
+                return Err(replace_refused_key(
+                    error.into(),
+                    &signer,
+                    &paths.machine,
+                    pair,
+                ));
             }
         }
     } else {
@@ -949,14 +976,32 @@ async fn resume_pair(
     Ok(Resumed::Finished(state.account))
 }
 
-/// The service gives a computer that proves the same keys its own request back, so this
-/// refusal means that the vault key can't be used again: a key that was active once stays
-/// refused, even after the computer is removed. So the next sign-in must use a new key, or removing the old
-/// entry, as this error asks, would change nothing. Failing to prepare the key only
-/// means that the next run meets the same refusal and tries again.
-fn already_on_account(signer: &VaultSigner, path: &std::path::Path) -> AppError {
+/// If the service refused this vault key because an account has or had it, makes the next
+/// sign-in use a new key. The service also refuses the keys of removed computers, so
+/// removing the old entry, as the error asks, would not help with the same key. Failing to
+/// prepare the new key only means that the next run meets the same refusal and tries again.
+/// Other errors are returned unchanged.
+fn replace_refused_key(
+    error: AppError,
+    signer: &VaultSigner,
+    path: &std::path::Path,
+    pair: bool,
+) -> AppError {
+    let refusal = refusal_of(&error);
+    let error = if refusal.is_some_and(pair_login::key_taken) {
+        AppError::KeyTaken { pair }
+    } else if refusal.is_some_and(pair_login::key_retired) {
+        AppError::KeyRetired(Box::new(error))
+    } else if matches!(
+        error,
+        AppError::Pair(pair_login::PairError::AlreadyOnAccount)
+    ) {
+        error
+    } else {
+        return error;
+    };
     let _ = use_next_key(signer, path);
-    pair_login::PairError::AlreadyOnAccount.into()
+    error
 }
 
 /// Creates the vault key after `current`, if needed, and records it as this computer's
@@ -1152,8 +1197,10 @@ enum AppError {
     Devices(#[from] cortexkit_account_cli::devices::DevicesError),
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
-    #[error("This computer's key is on the account already, for example from an earlier `ck account login --pair`. Run `ck account login --pair` to finish that join, or to start over if the computer was removed since.")]
-    KeyOnAccount,
+    #[error("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `ck account login{}` again.", if *.pair { " --pair" } else { "" })]
+    KeyTaken { pair: bool },
+    #[error("{0}")]
+    KeyRetired(Box<AppError>),
     #[error("No sign-in option was chosen, so no new sign-in was started. Run `ck account login` again to choose one.")]
     LoginNotChosen,
     #[error("account linking requires an interactive terminal")]

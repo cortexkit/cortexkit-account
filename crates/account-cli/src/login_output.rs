@@ -5,6 +5,8 @@
 //! - `waiting`: `for` is `sign_in` or `approval`.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
 //!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
+//!   `link` and the `sign_in` wait can also come a second time in one run, if the
+//!   service has retired this computer's key and the sign-in has to use a new one.
 //! - `done`: `account` is the account identifier.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!
@@ -66,6 +68,7 @@ Events and their fields:
   code: code, sensitive: true (enter the code on an approving device)
   waiting: for (sign_in or approval)
   resumed: no additional fields. If an earlier request can't be finished, link follows instead.
+link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
   done: account (account identifier)
   refused: code, message (human error message)
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
@@ -255,8 +258,10 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
-            PairError::ReplyUnconfirmed => "pair_reply_unconfirmed",
-            PairError::AlreadyOnAccount | PairError::RefusedAgain => "service_refused",
+            PairError::ReplyUnconfirmed | PairError::UnknownConflict(_) => "pair_reply_unconfirmed",
+            PairError::AlreadyOnAccount
+            | PairError::EnrolledElsewhere
+            | PairError::RefusedAgain => "service_refused",
             PairError::Machine(error) => machine_code(error),
             PairError::Step(step) => match step {
                 StepError::Terminal(terminal) => terminal_code(*terminal),
@@ -268,6 +273,7 @@ fn refusal_code(error: &AppError) -> &'static str {
         },
         AppError::Machine(error) => machine_code(error),
         AppError::Client(error) => client_code(error),
+        AppError::KeyTaken { .. } | AppError::KeyRetired(_) => "service_refused",
         _ => "login_failed",
     }
 }
