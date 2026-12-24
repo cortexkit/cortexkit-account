@@ -10,13 +10,11 @@ for path in .cortexkit/{internal-docs,scripts}/control; do
     exit 2
   fi
 done
-for path in .cortexkit/{skills,rules}/control; do
-  git check-ignore -q --no-index "$path"
-  if [ "$?" -ne 1 ]; then
-    echo "Cannot verify layout: $path must not be ignored" >&2
-    exit 2
-  fi
-done
+git check-ignore -q --no-index .cortexkit/rules/control
+if [ "$?" -ne 1 ]; then
+  echo "Cannot verify layout: .cortexkit/rules/control must not be ignored" >&2
+  exit 2
+fi
 
 if ! tracked=$(git ls-files -- .cortexkit); then
   echo 'Cannot verify layout: git ls-files failed' >&2
@@ -27,7 +25,7 @@ status=0
 while IFS= read -r path; do
   # Git may quote paths with unusual characters; the directory prefix is unchanged.
   case ${path#\"} in
-    ''|.cortexkit/release-notes/*|.cortexkit/skills/*|.cortexkit/rules/*|.cortexkit/WORKER.md) continue ;;
+    ''|.cortexkit/release-notes/*|.cortexkit/rules/*|.cortexkit/WORKER.md) continue ;;
   esac
   if [[ $path =~ ^\.cortexkit/[a-z0-9-]+\.jsonc$ ]]; then
     continue
