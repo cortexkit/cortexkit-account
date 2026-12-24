@@ -399,12 +399,13 @@ impl PairReplay {
     }
 
     fn status(&self, state: &str) -> Value {
+        let view = self.registered()["enrollment"].clone();
         step(
             "status",
             Value::Null,
             json!({"state": state,
-                "enrollment_id": self.registered()["enrollment"]["enrollment_id"],
-                "account": ACCOUNT
+                "enrollment_id": view["enrollment_id"],
+                "account": view["account"]
             }),
         )
     }

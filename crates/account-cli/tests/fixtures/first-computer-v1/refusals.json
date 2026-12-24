@@ -1,0 +1,179 @@
+{
+  "format": "first-computer-refusals-v1",
+  "generated_from": "the login, first-computer, pair and enrollment routes of both services; workers/rendezvous/test/first-computer.integration.ts",
+  "test_only": "Every address, key, seed, code and token here is invented test material, never a production secret.",
+  "clock_ms": 1924260000000,
+  "cases": [
+    {
+      "name": "second computer: not the first",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQVc4MFpITkFDRFhTR1lFMVJaSzEiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREFXODBaSE5BQ0RYU0dZRTFSWksxIiwiaWF0IjoxOTI0MjYwMDAwLCJleHAiOjE5MjQyNjA5MDAsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFhYWRjMzM3YyJ9.aiqa5DhnSV1NOIbIk67h6aYEBGbnaDKqJWIN3di0MwPfR81THqv7sXpp-g-umuD9KL8zlRJtp3SeCZXplIXMCg",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQVc4MFpITkFDRFhTR1lFMVJaSzEiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDAwMDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDAwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiZjYwZjE5NTQ3NTAyYTFjYmU0MmI3NjNiZTI2OGQyNzRkMjNkOWMwZGQyZjkzMjU4Y2QwNmY2MTEwMjRhNjk0OSIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDAwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.mP4Vi2SYa2xlmHseH0RiuJ5eUPjZexdKwcx868IeGxA\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"macos\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"not_first_computer\"}"
+      }
+    },
+    {
+      "name": "machine token instead of the person's",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFSMDNEQVc4MFpITkFDRFhTR1lFMVJaSzEiLCJkZXZpY2UiOiIwMVIwM0RBWTZHS1hWU1hDUk45WEtaWDFCNiIsImlhdCI6MTkyNDI2MDAwNSwiZXhwIjoxOTI0MjYwOTA1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxUjAzREIxNDhENEpFQkpFRjFQU0ZXWVZBIn0.hSOLdF5qisRiITg8LAnrEuueMyBOuaLwCgqBwdBBwPd8g8Euzoa-gEhcAzgjr1E2GCtJxX0oCUuIferc1OvUDg",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQVc4MFpITkFDRFhTR1lFMVJaSzEiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDAwMDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDAwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiZjYwZjE5NTQ3NTAyYTFjYmU0MmI3NjNiZTI2OGQyNzRkMjNkOWMwZGQyZjkzMjU4Y2QwNmY2MTEwMjRhNjk0OSIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDAwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.mP4Vi2SYa2xlmHseH0RiuJ5eUPjZexdKwcx868IeGxA\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"macos\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "two at once: the other computer: pair challenge",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFSMDNEQjE0OERBVzlSTUpSODU2SDE4R1ciLCJleHBpcmVzX2F0X21zIjoxOTI0MjYwMzA1MDAwLCJmbG93X2lkIjoiMDFSMDNEQjE0OEpaOVNIREhZVDNCUEJWV0QiLCJqdGkiOiIwMVIwM0RCMTQ4NDFIMlA5VDdXVzNCWE43WCIsImtleV9maW5nZXJwcmludCI6ImEzYzc2MWU1NmQ1NWY0NWUwNmEzMWMzYzdlMzJmNzljZmJhNDE3ZDNlMmUyMzk3NzY3ZWY1YTQ1M2YzNWZmZTciLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9._qGBPmtv0jxTmqUIyvfBF0rhE-QzVLAjXagThS2SCG8\",\"attestation\":\"eyJhbGciOiJFZERTQSIsInR5cCI6ImNrLW1hY2hpbmUtZW5yb2xsK2p3dCIsImtpZCI6InRlc3Qta2V5LTEifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFSMDNEQjE0OERBVzlSTUpSODU2SDE4R1ciLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFSMDNEQjE0OEpaOVNIREhZVDNCUEJWV0QiLCJrZXlfZmluZ2VycHJpbnQiOiJhM2M3NjFlNTZkNTVmNDVlMDZhMzFjM2M3ZTMyZjc5Y2ZiYTQxN2QzZTJlMjM5Nzc2N2VmNWE0NTNmMzVmZmU3IiwibGFiZWxfaGFzaCI6IjU2NWMwMDMzM2EwYTc0MmNiNGVkYzQ3MDc3MTMxYTFhOWZhODgzOTZlMmNjYWY5OTkwMzM1MGM4YmE3MDdmMGQiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjAzMDUsImp0aSI6IjAxUjAzREIxNDg0MUgyUDlUN1dXM0JYTjdYIn0.1EYXLiOeLX8Y3r3tip04vbFt5gOPIdPzZIKUmjp8k4yRl6aqzoEpIBZw_B3mOeSBrx3i_Cxb8HcEguzCwxNaCQ\",\"machine_ed25519_pubkey_hex\":\"af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d\",\"x25519_pubkey_hex\":\"815fb6314405e007d04ed215c223d5cd4b799d07bb7189ad10dbf324ea534271\",\"ed25519_pubkey_hex\":\"2df04125f0015afb47ce853aef8772094ff9498c14cb1b9e12973c2927da0fa6\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01R03DB148S1413PDWGMJVPNG1\",\"account\":\"01R03DB148DAW9RMJR856H18GW\",\"flow_id\":\"01R03DB148JZ9SHDHYT3BPBVWD\",\"nonce\":\"vZ29pGFd9gp9Su3IVlnjFhBR2PGbxQR8Qf2IiFdl_oQ\",\"server_eph_x25519_pubkey\":\"00c4df5c397467ab1ae4336cffeca3e221ad66b6f0860298543f0fb666dfda10\",\"expires_at_ms\":\"1924260305000\",\"pair_approval_fingerprint\":\"d6c19b941dd26d37eb2d54c7ca566634ed54e76d6247193ef5520c3596b36ce7\",\"metadata_sha256\":\"1863527e6f6dffd896c7941085aad28b08a40ca702792f6be96da087946e01ff\",\"transcript_body\":\"account.cortexkit.io|01R03DB148DAW9RMJR856H18GW|01R03DB148JZ9SHDHYT3BPBVWD|01R03DB148S1413PDWGMJVPNG1|vZ29pGFd9gp9Su3IVlnjFhBR2PGbxQR8Qf2IiFdl_oQ|1924260305000|00c4df5c397467ab1ae4336cffeca3e221ad66b6f0860298543f0fb666dfda10|d6c19b941dd26d37eb2d54c7ca566634ed54e76d6247193ef5520c3596b36ce7|af06a3e3291714e4f356c19c9b15cd1951ec6e6662aa77be07547f289383341d|815fb6314405e007d04ed215c223d5cd4b799d07bb7189ad10dbf324ea534271|2df04125f0015afb47ce853aef8772094ff9498c14cb1b9e12973c2927da0fa6|1863527e6f6dffd896c7941085aad28b08a40ca702792f6be96da087946e01ff\"}"
+      }
+    },
+    {
+      "name": "two at once: the other computer: pair",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFSMDNEQjE0OERBVzlSTUpSODU2SDE4R1ciLCJleHBpcmVzX2F0X21zIjoxOTI0MjYwMzA1MDAwLCJmbG93X2lkIjoiMDFSMDNEQjE0OEpaOVNIREhZVDNCUEJWV0QiLCJqdGkiOiIwMVIwM0RCMTQ4NDFIMlA5VDdXVzNCWE43WCIsImtleV9maW5nZXJwcmludCI6ImEzYzc2MWU1NmQ1NWY0NWUwNmEzMWMzYzdlMzJmNzljZmJhNDE3ZDNlMmUyMzk3NzY3ZWY1YTQ1M2YzNWZmZTciLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9._qGBPmtv0jxTmqUIyvfBF0rhE-QzVLAjXagThS2SCG8\",\"challenge_id\":\"01R03DB148S1413PDWGMJVPNG1\",\"machine_sig_hex\":\"05873cc5bfb3d0985086e324426f0da2b9847a5633e3c455c10deee0d61323d224a614b898c0567fd9db046ccaa3f58043166f5f5a3851516404a21c27c38c01\",\"device_ed25519_sig_hex\":\"30cae63007c891e397bc066c607fd107730a5ce5510f77559bbdb5f579446bafacf3556e4e3530a622c9094c23ad9347b945f80741e6264d8ebcd62e0f9a0c02\",\"device_x25519_proof_hex\":\"4f0d4198f58994c4fc4c1ea28d6df0285423c1180b3bc9b81e534181b581742e\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"not_first_computer\"}"
+      }
+    },
+    {
+      "name": "context of another token",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREIxNDhXVFpEMkNYR0ROSEtCUUpUIiwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjA5MDUsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFmNmZhZGNiNSJ9.cIbLNjjEZZJQUySebidWFbTRAXNgnEFwXusXusQUCrx5DTo-svJp_CG62p993CEM34Di2cwbujAn79ll4i-OBQ",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDA1MDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDUwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiNjRlYzc4ZjhjOTA2ZTEyMWY2Y2E1NDUxZDVmZGQ0Y2RlMGI5M2Y1MmEwMWFjMmY5NDA3YTAxNjU2OTk5NDU0MyIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDUwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.97Z-OH1Ca4V9LPTZdnGCw4i_maJatuR4MsfnX0k-ssg\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"macos\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"signin_context_required\"}"
+      }
+    },
+    {
+      "name": "name not in NFC",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREIxNDhXVFpEMkNYR0ROSEtCUUpUIiwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjA5MDUsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFmNmZhZGNiNSJ9.cIbLNjjEZZJQUySebidWFbTRAXNgnEFwXusXusQUCrx5DTo-svJp_CG62p993CEM34Di2cwbujAn79ll4i-OBQ",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDA1MDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDUwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiYTAxMWYzODk1Nzk5YmRkOGRkNjEzMmQ3YTMwYTc5OGZiYmMwZDFhNTBlOGFkOTdlNjU3Y2RhOTFlOWVhN2YzOCIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDUwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.JBfvp3os6MQqebFEPYkdE2SlkfCH3Vdcy73gHmoDqO4\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Café laptop\",\"platform\":\"macos\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"label_invalid\"}"
+      }
+    },
+    {
+      "name": "unknown system",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREIxNDhXVFpEMkNYR0ROSEtCUUpUIiwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjA5MDUsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFmNmZhZGNiNSJ9.cIbLNjjEZZJQUySebidWFbTRAXNgnEFwXusXusQUCrx5DTo-svJp_CG62p993CEM34Di2cwbujAn79ll4i-OBQ",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDA1MDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDUwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiYTAxMWYzODk1Nzk5YmRkOGRkNjEzMmQ3YTMwYTc5OGZiYmMwZDFhNTBlOGFkOTdlNjU3Y2RhOTFlOWVhN2YzOCIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDUwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.JBfvp3os6MQqebFEPYkdE2SlkfCH3Vdcy73gHmoDqO4\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"unknown\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"invalid_platform\"}"
+      }
+    },
+    {
+      "name": "a member too many",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREIxNDhXVFpEMkNYR0ROSEtCUUpUIiwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjA5MDUsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFmNmZhZGNiNSJ9.cIbLNjjEZZJQUySebidWFbTRAXNgnEFwXusXusQUCrx5DTo-svJp_CG62p993CEM34Di2cwbujAn79ll4i-OBQ",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDA1MDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDUwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiYTAxMWYzODk1Nzk5YmRkOGRkNjEzMmQ3YTMwYTc5OGZiYmMwZDFhNTBlOGFkOTdlNjU3Y2RhOTFlOWVhN2YzOCIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDUwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.JBfvp3os6MQqebFEPYkdE2SlkfCH3Vdcy73gHmoDqO4\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"macos\",\"replaces\":null}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"invalid_request\"}"
+      }
+    },
+    {
+      "name": "context older than five minutes",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enroll/first",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxUjAzREIxNDhXVFpEMkNYR0ROSEtCUUpUIiwiaWF0IjoxOTI0MjYwMDA1LCJleHAiOjE5MjQyNjA5MDUsImp0aSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDFmNmZhZGNiNSJ9.cIbLNjjEZZJQUySebidWFbTRAXNgnEFwXusXusQUCrx5DTo-svJp_CG62p993CEM34Di2cwbujAn79ll4i-OBQ",
+        "body": "{\"signin_context\":\"eyJhY2NvdW50IjoiMDFSMDNEQjE0OFdUWkQyQ1hHRE5IS0JRSlQiLCJhdXRoX3RpbWVfbXMiOiIxOTI0MjYwMDA1MDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MjQyNjAzMDUwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiYTAxMWYzODk1Nzk5YmRkOGRkNjEzMmQ3YTMwYTc5OGZiYmMwZDFhNTBlOGFkOTdlNjU3Y2RhOTFlOWVhN2YzOCIsImlzc3VlZF9hdF9tcyI6IjE5MjQyNjAwMDUwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.JBfvp3os6MQqebFEPYkdE2SlkfCH3Vdcy73gHmoDqO4\",\"ed25519_pubkey_hex\":\"db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d\",\"label\":\"Anna's desktop\",\"platform\":\"macos\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"signin_context_required\"}"
+      }
+    }
+  ]
+}

@@ -23,7 +23,7 @@ use cortexkit_account_cli::{
     connected_devices::{ConnectedDevices, JoinSteps},
     deletion::{self, DeletionError, TerminalRefusal},
     devices::Devices,
-    first_computer::{known_refusal, AppSignIn, FirstError, InputError},
+    first_computer::{AppSignIn, FirstError, InputError},
     flow::{
         authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
     },
@@ -1019,13 +1019,14 @@ fn replace_refused_key(
     path: &std::path::Path,
     pair: bool,
 ) -> AppError {
+    // The route for an app's sign-in doesn't prove whether a key is known, so it never
+    // reports a key as taken or retired; only the registration after it does.
+    if matches!(error, AppError::FirstComputer(_)) {
+        return error;
+    }
     let refusal = refusal_of(&error);
     let error = if refusal.is_some_and(pair_login::key_taken) {
-        let code = match &error {
-            AppError::FirstComputer(refusal) => known_refusal(refusal),
-            _ => None,
-        };
-        AppError::KeyTaken { pair, code }
+        AppError::KeyTaken { pair }
     } else if refusal.is_some_and(pair_login::key_retired) {
         AppError::KeyRetired(Box::new(error))
     } else if matches!(
@@ -1234,11 +1235,7 @@ enum AppError {
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
     #[error("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `ck account login{}` again.", if *.pair { " --pair" } else { "" })]
-    KeyTaken {
-        pair: bool,
-        /// The service's own code, where the stream shows that one.
-        code: Option<&'static str>,
-    },
+    KeyTaken { pair: bool },
     #[error(transparent)]
     SignInInput(#[from] InputError),
     /// A refusal of an app's sign-in, whose code the stream shows as the service sent it.

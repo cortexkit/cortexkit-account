@@ -387,7 +387,7 @@ impl RawReply {
     }
 }
 
-fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
+pub(crate) fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
     if let Some(terminal) = deletion::terminal_reply(status, bytes) {
         return ClientError::Terminal(terminal);
     }
@@ -401,6 +401,19 @@ fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> Clie
         return ClientError::EnrollmentCooldown(wait.ok().or(retry_after));
     }
     ClientError::Api { status, code }
+}
+
+/// When to try again after a 429 `rate_limited` refusal: the seconds from `Retry-After`
+/// when the server sent one, and otherwise the general sentence for the code.
+fn rate_limited_text(seconds: Option<u64>) -> String {
+    match seconds {
+        Some(seconds) => format!(
+            "The service is receiving too many requests. Wait {seconds} seconds (Retry-After), then try again."
+        ),
+        None => refusal_text("rate_limited")
+            .expect("rate_limited has a sentence")
+            .to_owned(),
+    }
 }
 
 /// When a cancelled computer may ask again. Rounded up, so that a person who waits that
@@ -424,11 +437,15 @@ fn refusal_code(bytes: &[u8]) -> String {
 
 pub fn refusal_text(code: &str) -> Option<&'static str> {
     Some(match code {
-        "account_check_unavailable" => "The account could not be checked right now.",
+        "account_check_unavailable" => {
+            "The account could not be checked right now. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+        }
         "account_not_active" => "The account is inactive.",
         "activation_pending" => "Activation is pending.",
         "apple_receipt_expired" => "Apple sign-in confirmation expired.",
-        "approval_unavailable" => "Approval is temporarily unavailable.",
+        "approval_unavailable" => {
+            "Approval is temporarily unavailable. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+        }
         "attestation_expired" => "Sign-in confirmation expired.",
         "attestation_spent" => "Sign-in confirmation was already used.",
         "auth_attempt_expired" => "The sign-in attempt expired.",
@@ -451,10 +468,13 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "enrollment_conflict" => "The enrollment conflicts with another request.",
         "enrollment_method_unsupported" => "This sign-in method is not enabled for enrollment.",
         "enrollment_not_found" => "The enrollment was not found.",
-        "exchange_disabled" => "Credential issuance is disabled.",
+        "exchange_disabled" => {
+            "Credential issuance is disabled. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+        }
         "fresh_login_required" => "Sign in again to continue.",
         "invalid_code" => "The confirmation code was refused.",
         "invalid_label" | "label_invalid" => "The computer name was refused.",
+        "invalid_platform" => "This computer's system (platform) is not one of macos, linux or windows.",
         "invalid_request" => "The request was invalid.",
         "issuance_expired" => "Credential issuance expired.",
         "key_already_enrolled" => "The computer key is already enrolled.",
@@ -472,12 +492,16 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "principal_mismatch" => "The authenticated identity did not match.",
         "provider_denied" => "The sign-in provider denied the request.",
         "provider_error" => "The sign-in provider could not complete the request.",
-        "rate_limited" => "The service is receiving too many requests.",
+        "rate_limited" => {
+            "The service is receiving too many requests. Wait for the delay the server reports (Retry-After), then try again."
+        }
         "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
         "replacement_conflict" => "The computer replacement conflicts with another request.",
         "revocation_fence" => "The installation changed during sign-in.",
         "security_email_unavailable" => "CortexKit has no confirmed email address for one of the two accounts, so it can't send the warning that this step needs. Sign in to that account with an email code once, then try again.",
-        "sequence_exhausted" => "The requested sequence is exhausted.",
+        "sequence_exhausted" => {
+            "An internal counter of the account is used up, and only we can repair it. Write to help@cortexkit.io."
+        }
         "signin_context_required" => "This sign-in is too old or can't add a computer. Sign in again.",
         "signature_invalid" => "The service refused the request's signature.",
         "step_up_required" => "Fresh sign-in confirmation is required.",
@@ -706,6 +730,9 @@ pub enum ClientError {
     Api { status: StatusCode, code: String },
     #[error("An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
     EnrollmentCooldown(Option<u64>),
+    /// A 429 `rate_limited` refusal that carries `Retry-After` in its seconds, if sent.
+    #[error("{}", rate_limited_text(*.0))]
+    RateLimited(Option<u64>),
     #[error("{}", transport_error_text(.0))]
     Transport(#[source] reqwest::Error),
     #[error("invalid credential for account-service request")]
