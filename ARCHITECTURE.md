@@ -45,6 +45,13 @@ webhook relay (`hooks.cortexkit.io`).
   pastes it (`--paste`, or the copied link, which also explains the comparison phrase and
   terminal user code first). A computer that already holds a working machine key stops at
   "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
+- **`login --pair` after a lost reply:** the request is saved before it is sent, and a later
+  login sends the same bytes again (`pair_login.rs`). The service answers a repeat of an
+  accepted request for 24 hours. If it refuses the repeat for good, or the 24 hours are over,
+  or the clock was set back, the saved request is dropped and the same run starts one new
+  sign-in. A temporary fault (no connection, 5xx, 429 `rate_limited`) keeps it. The new sign-in
+  uses the same vault key, because the service then gives the computer its first request
+  back. Only `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
 - **`human-token`:** an interactive sign-in that writes a 15-minute account JWT (and,
   optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
   Callosum device enrollment uses it.

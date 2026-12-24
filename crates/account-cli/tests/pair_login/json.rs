@@ -4,6 +4,8 @@
 
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "start_again.rs"]
+mod start_again;
 
 use super::{body, flow, run_dir, seed, Replay, Run, MACHINE_KEY_ID};
 use crate::support::{
@@ -122,6 +124,12 @@ struct PairReplay {
     run: Run,
     ck: PathBuf,
     method: &'static str,
+    /// The method the registration reply and later views name, if not `method`.
+    view_method: Option<&'static str>,
+    /// The registration reply is for a request that is active already.
+    active: bool,
+    /// The vault id of the recorded computer's key.
+    key_id: &'static str,
 }
 
 impl PairReplay {
@@ -152,6 +160,9 @@ impl PairReplay {
             run,
             ck,
             method,
+            view_method: None,
+            active: false,
+            key_id: MACHINE_KEY_ID,
         }
     }
 
@@ -237,15 +248,17 @@ impl PairReplay {
 
     fn registered(&self) -> Value {
         let mut registered = self.replay.registered();
+        if self.active {
+            registered["status"] = json!("active");
+            registered["enrollment"] = self.active_view();
+        }
         self.adapt_enrollment(&mut registered["enrollment"]);
         registered
     }
 
     fn adapt_enrollment(&self, view: &mut Value) {
         view["platform"] = json!(test_platform());
-        if self.method != "github" {
-            view["signin_method"] = json!(self.method);
-        }
+        view["signin_method"] = json!(self.view_method.unwrap_or(self.method));
     }
 
     fn handoff(&self) -> Value {
@@ -262,7 +275,7 @@ impl PairReplay {
         let request = body(self.replay.case("pair challenge"), "request");
         step(
             "material",
-            json!({"machine_key_id": MACHINE_KEY_ID}),
+            json!({"machine_key_id": self.key_id}),
             json!({
                 "x25519_pubkey_hex": request["x25519_pubkey_hex"],
                 "ed25519_pubkey_hex": request["ed25519_pubkey_hex"],
@@ -287,7 +300,7 @@ impl PairReplay {
                 "server_eph_x25519_pubkey": challenge["server_eph_x25519_pubkey"],
                 "pair_approval_fingerprint": challenge["pair_approval_fingerprint"],
                 "metadata_sha256": challenge["metadata_sha256"],
-                "machine_key_id": MACHINE_KEY_ID,
+                "machine_key_id": self.key_id,
                 "machine_ed25519_pubkey_hex": self.replay.computer()["device"]["machine_ed25519_hex"],
                 "name": self.replay.computer()["name"]
             }),
@@ -337,17 +350,21 @@ impl PairReplay {
     }
 
     fn collect_steps(&self) -> [Step; 3] {
+        [
+            self.poll(self.active_view()),
+            self.recorded_post("after approval: machine collect challenge"),
+            self.recorded_post("after approval: machine collect"),
+        ]
+    }
+
+    fn active_view(&self) -> Value {
         let mut active = body(
             self.replay.case("status after both halves collected"),
             "reply",
         )["enrollment"]
             .clone();
         self.adapt_enrollment(&mut active);
-        [
-            self.poll(active),
-            self.recorded_post("after approval: machine collect challenge"),
-            self.recorded_post("after approval: machine collect"),
-        ]
+        active
     }
 
     fn recorded_post(&self, name: &str) -> Step {
@@ -445,6 +462,33 @@ impl Fresh {
         later_steps: Vec<Step>,
         account: &str,
     ) -> Self {
+        Self::build(replay, vec![], confirm, later_steps, account)
+    }
+
+    /// A sign-in without --pair, whose completion code is pasted into the terminal.
+    fn build_plain(replay: &PairReplay, earlier: Vec<Step>, later: Vec<Step>) -> Self {
+        Self::build_mode(replay, earlier, true, later, ACCOUNT, false)
+    }
+
+    /// A sign-in that the run starts only after the `earlier_steps` were served.
+    fn build(
+        replay: &PairReplay,
+        earlier_steps: Vec<Step>,
+        confirm: bool,
+        later_steps: Vec<Step>,
+        account: &str,
+    ) -> Self {
+        Self::build_mode(replay, earlier_steps, confirm, later_steps, account, true)
+    }
+
+    fn build_mode(
+        replay: &PairReplay,
+        earlier_steps: Vec<Step>,
+        confirm: bool,
+        later_steps: Vec<Step>,
+        account: &str,
+        pair: bool,
+    ) -> Self {
         let flow_id = replay.replay.flow_id();
         let open_token = URL_SAFE_NO_PAD.encode([29; 32]);
         let code_bytes = [30; 32];
@@ -468,19 +512,28 @@ impl Fresh {
         );
         let redirect = Arc::new(Mutex::new(None));
         let redirect_for_start = Arc::clone(&redirect);
-        let start_body = json!({
+        let mut start_body = json!({
             "method": replay.method, "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
             "label": replay.replay.computer()["name"], "replaces": null, "platform": test_platform(),
             "pair": true, "handoff_mode": "loopback"
         });
+        if !pair {
+            start_body.as_object_mut().unwrap().remove("pair");
+            start_body["handoff_mode"] = json!("paste");
+        }
         let start_flow = flow_id.clone();
         let start_token = open_token.clone();
         let complete_body = json!({"flow_id": flow_id, "completion_code": completion_code});
         let challenge_body = complete_body.clone();
-        let mut steps = vec![
+        let mut steps = earlier_steps;
+        steps.extend([
             Step::new("POST", "/v1/machine/enroll/start", Value::Null)
                 .expect(move |req| {
                     let mut received = req.body().clone();
+                    if !pair {
+                        assert_eq!(received, start_body);
+                        return;
+                    }
                     let port = u16::try_from(
                         received
                             .as_object_mut()
@@ -502,10 +555,14 @@ impl Fresh {
                 })
                 .reply_with(move |req| {
                     let base = format!("http://{}", req.header("host").unwrap());
-                    json!({"flow_id": start_flow, "open_token": start_token,
+                    let mut reply = json!({"flow_id": start_flow, "open_token": start_token,
                         "approval_url": approval_url(&base, &start_flow, &start_token),
                         "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 120_000
-                    })
+                    });
+                    if !pair {
+                        reply["paste_user_code"] = json!("ABCD-EFGH");
+                    }
+                    reply
                 }),
             Step::new(
                 "POST",
@@ -513,7 +570,7 @@ impl Fresh {
                 json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 120_000}),
             )
             .expect(move |req| assert_eq!(req.body(), &challenge_body)),
-        ];
+        ]);
         if confirm {
             let transcript = format!("cortexkit-machine-complete|v1|account.cortexkit.io|{account}|{flow_id}|{fingerprint}|{code_hash}|{challenge}");
             let mut request = complete_body;
@@ -563,7 +620,21 @@ impl Fresh {
         tail: Vec<Value>,
         exit: i32,
     ) {
-        let mut script = vec![replay.material(&self.server.base)];
+        self.run_after(replay, vec![], after_material, account, tail, exit);
+    }
+
+    /// `run` with Connected Devices steps that come before it stages its keys.
+    fn run_after(
+        self,
+        replay: &PairReplay,
+        before_material: Vec<Value>,
+        after_material: Vec<Value>,
+        account: Option<&str>,
+        tail: Vec<Value>,
+        exit: i32,
+    ) {
+        let mut script = before_material;
+        script.push(replay.material(&self.server.base));
         script.extend(after_material);
         let mut stream = Stream::start(&mut replay.command(&self.server.base, script, account));
         self.hand_back(&stream);
@@ -781,7 +852,7 @@ fn streams_lost_registration_reply_and_keeps_it_for_retry() {
         replay.pair_step().disconnect(),
     ];
     Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
-        vec![refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours to finish it; no second sign-in is needed.")], 1);
+        vec![refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived.")], 1);
     assert!(
         enrollment_state::load_registration(&replay.run.registration)
             .unwrap()

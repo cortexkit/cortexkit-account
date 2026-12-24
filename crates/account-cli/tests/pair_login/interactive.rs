@@ -10,7 +10,12 @@ const WHICH: &str = "Sign in with:";
 const LINK_STEPS: &str = "To sign in on another device:";
 
 /// A terminal `login --pair` run with Connected Devices following `steps`.
-fn run_in_terminal(replay: &PairReplay, base: &str, steps: Vec<Value>, input: &str) -> Output {
+pub(super) fn run_in_terminal(
+    replay: &PairReplay,
+    base: &str,
+    steps: Vec<Value>,
+    input: &str,
+) -> Output {
     fs::write(replay.script_path(), json!(steps).to_string()).unwrap();
     let mut child = replay
         .cli(base)

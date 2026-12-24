@@ -3,7 +3,8 @@
 //!   the one in the sign-in page before confirming.
 //! - `code`: `code`, `sensitive: true`. Enter this code on an approving device.
 //! - `waiting`: `for` is `sign_in` or `approval`.
-//! - `resumed`: an earlier request was picked up.
+//! - `resumed`: an earlier request was picked up. When an earlier request can never
+//!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
 //! - `done`: `account` is the account identifier.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!
@@ -14,7 +15,7 @@
 //! `invalid_machine_response`, `invalid_identity`, `join_declined`, `needs_account`,
 //! `account_mismatch`, `vault_error`, `sign_in_timeout`, `join_refused`,
 //! `join_unreadable`, `join_ended`, `state_error`, `io_error`, `pair_mismatch`,
-//! `pair_reply_lost`, `pair_reply_unconfirmed`, `pair_registration_time`,
+//! `pair_reply_lost`, `pair_reply_unconfirmed`,
 //! `unproven_account`, `enrollment_busy`, `resume_pair`, `connected_devices_refused`, `connected_devices_unavailable`,
 //! `connected_devices_failed`, `connected_devices_invalid`, `invalid_base_url`,
 //! `insecure_base_url`, `base_url_has_query_or_fragment`, `response_too_large`,
@@ -64,7 +65,7 @@ Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)
   waiting: for (sign_in or approval)
-  resumed: no additional fields
+  resumed: no additional fields. If an earlier request can't be finished, link follows instead.
   done: account (account identifier)
   refused: code, message (human error message)
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
@@ -74,7 +75,7 @@ missing_machine_name, invalid_machine_name, missing_enrollment_token, not_enroll
 enrollment_cancelled, invalid_machine_response, invalid_identity, join_declined, needs_account,
 account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, join_ended,
  state_error, io_error, pair_mismatch, pair_reply_lost, pair_reply_unconfirmed,
- pair_registration_time, unproven_account, enrollment_busy, resume_pair, connected_devices_refused,
+ unproven_account, enrollment_busy, resume_pair, connected_devices_refused,
 connected_devices_unavailable, connected_devices_failed, connected_devices_invalid,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
 malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.";
@@ -125,11 +126,9 @@ impl Output {
             .await
     }
 
-    pub fn resumed(&self, registration: bool) -> Result<(), machine::Error> {
+    pub fn resumed(&self) -> Result<(), machine::Error> {
         if self.json {
             event(json!({"event": "resumed"}))?;
-        } else if registration {
-            println!("Finishing the join request this computer sent earlier.");
         }
         Ok(())
     }
@@ -257,7 +256,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
             PairError::ReplyUnconfirmed => "pair_reply_unconfirmed",
-            PairError::RegistrationTime => "pair_registration_time",
+            PairError::AlreadyOnAccount | PairError::RefusedAgain => "service_refused",
             PairError::Machine(error) => machine_code(error),
             PairError::Step(step) => match step {
                 StepError::Terminal(terminal) => terminal_code(*terminal),

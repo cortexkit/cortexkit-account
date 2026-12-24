@@ -11,7 +11,8 @@
 //!    metadata hash match what it sent, signs it with the vault key, and Connected
 //!    Devices signs it with its own keys.
 //! 4. The registration body is saved owner-only before it is sent, because a lost reply
-//!    is recovered only by resending exactly those bytes.
+//!    is recovered only by resending exactly those bytes. When that can no longer
+//!    succeed, the saved body is dropped and the person signs in again.
 //! 5. The reply is stored as this computer's pending enrollment, including the
 //!    Connected Devices half to hand over. The approval wait then hands it over and
 //!    collects the vault key once the request is active.
@@ -118,18 +119,25 @@ pub enum PairError {
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
     UntrustedRendezvous,
-    #[error("This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours to finish it; no second sign-in is needed.")]
+    #[error("This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived.")]
     ReplyLost,
     #[error("This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")]
     ReplyUnconfirmed,
-    #[error("The saved pair registration is outside its retry window. Cannot safely resume or replace it.")]
-    RegistrationTime,
+    #[error("This computer is on the account already, or was there before. On another device, run `ck account devices list` and look for it. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is one of your computers, run `ck account devices remove <name-or-key-id>` and `ck callosum devices remove <device>`. Then, or if it isn't listed any more, sign in here again.")]
+    AlreadyOnAccount,
+    #[error("The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")]
+    RefusedAgain,
 }
 
 impl PairError {
     /// Once the send may have committed, preserve both its journal and the staged keys.
     pub fn may_be_committed(&self) -> bool {
         matches!(self, Self::ReplyLost | Self::ReplyUnconfirmed)
+    }
+
+    /// The service refused the request's sign-in or its proofs, without saying which.
+    pub fn is_auth_failed(&self) -> bool {
+        matches!(self, Self::Machine(Error::Client(error)) if auth_failed(error))
     }
 }
 
@@ -232,7 +240,8 @@ pub async fn register(
             None,
             None,
         )
-        .await?;
+        .await
+        .map_err(refusal)?;
     if challenge.account != account || challenge.flow_id != flow_id {
         return Err(PairError::Mismatch);
     }
@@ -296,36 +305,93 @@ pub async fn register(
     };
     state.save(&paths.machine)?;
     let registration = crate::enrollment_state::save_registration(registration_path, registration)?;
-    send_journal(
-        client,
-        rendezvous,
-        &registration,
-        paths,
-        registration_path,
-        true,
-    )
-    .await
+    match send_journal(client, rendezvous, &registration, paths, registration_path).await? {
+        Sent::Registered(pending) => Ok(*pending),
+        Sent::Refused(error) => {
+            crate::enrollment_state::clear_registration(registration_path, &registration)
+                .map_err(|_| PairError::ReplyUnconfirmed)?;
+            Err(refusal(error))
+        }
+    }
 }
 
-/// Sends a saved registration body, resending the same bytes once if the reply is
+/// What resending a saved registration came to.
+pub enum Resent {
+    Registered(Box<Pending>),
+    /// The request can never finish and its saved body is gone, so the person has to
+    /// sign in again.
+    StartAgain(Ended),
+}
+
+/// Why a saved registration can never finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It never reached the account, or no answer can be had for it any more.
+    NotReceived,
+    /// It reached the account and was declined, cancelled or removed there.
+    Cancelled,
+}
+
+/// Sends the body an earlier run saved, resending the same bytes once if the reply is
 /// lost, and stores the answer. The saved body is removed only after the pending
-/// enrollment that replaces it is on disk.
+/// enrollment that replaces it is on disk, or once the service has refused it for good.
 pub async fn send_registration(
     client: &AccountClient,
     rendezvous: &Rendezvous,
+    join: &impl JoinSteps,
     registration: &PairRegistration,
     paths: &Paths,
     registration_path: &std::path::Path,
-) -> Result<Pending, PairError> {
-    send_journal(
-        client,
-        rendezvous,
-        registration,
-        paths,
-        registration_path,
-        false,
-    )
-    .await
+) -> Result<Resent, PairError> {
+    let error =
+        match send_journal(client, rendezvous, registration, paths, registration_path).await? {
+            Sent::Registered(pending) => return Ok(Resent::Registered(pending)),
+            Sent::Refused(error) => error,
+        };
+    drop_registration(join, registration, registration_path)?;
+    if auth_failed(&error) {
+        Ok(Resent::StartAgain(Ended::NotReceived))
+    } else if conflict_code(&error) == Some("enrollment_cancelled") {
+        Ok(Resent::StartAgain(Ended::Cancelled))
+    } else {
+        Err(refusal(error))
+    }
+}
+
+/// Drops a saved registration that is too old to be answered, and returns whether it
+/// did. A saved time in the future means the clock was set back, so the real age is
+/// unknown and the registration counts as too old.
+pub fn drop_if_too_late(
+    join: &impl JoinSteps,
+    registration: &PairRegistration,
+    registration_path: &std::path::Path,
+) -> Result<bool, PairError> {
+    let too_late = machine::now_ms()
+        .checked_sub(registration.saved_at_ms)
+        .is_none_or(|age| age >= crate::enrollment_state::PAIR_RETRY_WINDOW_MS);
+    if too_late {
+        drop_registration(join, registration, registration_path)?;
+    }
+    Ok(too_late)
+}
+
+/// Connected Devices drops its keys first, so a run stopped in between still finds the
+/// saved registration and does both again. Its failure is ignored: a computer whose
+/// Connected Devices is stopped or gone must still get rid of the saved registration.
+fn drop_registration(
+    join: &impl JoinSteps,
+    registration: &PairRegistration,
+    registration_path: &std::path::Path,
+) -> Result<(), PairError> {
+    let _ = join.cancel();
+    crate::enrollment_state::clear_registration(registration_path, registration)?;
+    Ok(())
+}
+
+enum Sent {
+    Registered(Box<Pending>),
+    /// The service refused the request for good. The saved body is still on disk.
+    Refused(ClientError),
 }
 
 async fn send_journal(
@@ -334,8 +400,7 @@ async fn send_journal(
     registration: &PairRegistration,
     paths: &Paths,
     registration_path: &std::path::Path,
-    fresh: bool,
-) -> Result<Pending, PairError> {
+) -> Result<Sent, PairError> {
     if registration.service_origin != client.url("/")?.origin().ascii_serialization() {
         return Err(Error::Invalid.into());
     }
@@ -346,53 +411,67 @@ async fn send_journal(
     if saved.origin() != rendezvous.0.url("/")?.origin() {
         return Err(PairError::UntrustedRendezvous);
     }
-    if machine::now_ms()
-        .checked_sub(registration.saved_at_ms)
-        .is_none_or(|age| age >= crate::enrollment_state::PAIR_RETRY_WINDOW_MS)
-    {
-        return Err(PairError::RegistrationTime);
-    }
     let state = Machine::load(&paths.machine)?;
     if state.account != registration.account
         || state.public_key_hex != registration.machine_ed25519_pubkey_hex
-        || state.signin_method.is_none()
     {
         return Err(Error::InvalidIdentity.into());
     }
-    for attempt in 0..2 {
+    for _ in 0..2 {
         match rendezvous
             .0
             .post_saved_json::<Registered>("/v1/device/pair", registration.body.as_bytes())
             .await
         {
             Ok(reply) => {
-                let pending = store_reply(
-                    registration,
-                    state.signin_method.as_deref(),
-                    reply,
-                    &paths.enrollment,
-                )
-                .map_err(|_| PairError::ReplyUnconfirmed)?;
+                let pending = store_reply(registration, state, reply, paths)
+                    .map_err(|_| PairError::ReplyUnconfirmed)?;
                 crate::enrollment_state::clear_registration(registration_path, registration)
                     .map_err(|_| PairError::ReplyUnconfirmed)?;
-                return Ok(pending);
+                return Ok(Sent::Registered(Box::new(pending)));
             }
             Err(ClientError::Transport(_)) => continue,
-            Err(error) if fresh && attempt == 0 && definitive_refusal(&error) => {
-                crate::enrollment_state::clear_registration(registration_path, registration)
-                    .map_err(|_| PairError::ReplyUnconfirmed)?;
-                return Err(error.into());
-            }
+            Err(error) if definitive_refusal(&error) => return Ok(Sent::Refused(error)),
             Err(_) => return Err(PairError::ReplyUnconfirmed),
         }
     }
     Err(PairError::ReplyLost)
 }
 
+/// Whether the refusal settles what became of the request, also when it answers a
+/// repeat. For 24 hours the service answers a repeat of an accepted request with the
+/// stored registration before it checks the challenge or the authorization, so within
+/// that time `auth_failed` proves that no earlier send was accepted.
 fn definitive_refusal(error: &ClientError) -> bool {
-    matches!(error, ClientError::Terminal(_))
-        || matches!(error, ClientError::Api { status, code }
-            if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
+    matches!(
+        error,
+        ClientError::Terminal(_) | ClientError::EnrollmentCooldown(_)
+    ) || auth_failed(error)
+        || matches!(
+            conflict_code(error),
+            Some("enroll_conflict" | "enrollment_cancelled")
+        )
+}
+
+fn auth_failed(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api { status, code }
+        if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
+}
+
+fn conflict_code(error: &ClientError) -> Option<&str> {
+    match error {
+        ClientError::Api { status, code } if *status == reqwest::StatusCode::CONFLICT => Some(code),
+        _ => None,
+    }
+}
+
+/// `enroll_conflict` means the account already has, or once had, this vault key.
+fn refusal(error: ClientError) -> PairError {
+    if conflict_code(&error) == Some("enroll_conflict") {
+        PairError::AlreadyOnAccount
+    } else {
+        error.into()
+    }
 }
 
 /// The registration reply. It has these members in every account mode, whether the
@@ -412,9 +491,9 @@ struct Registered {
 
 fn store_reply(
     registration: &PairRegistration,
-    signin_method: Option<&str>,
+    mut state: Machine,
     reply: Registered,
-    enrollment_path: &std::path::Path,
+    paths: &Paths,
 ) -> Result<Pending, PairError> {
     let view = &reply.enrollment;
     view.validate().map_err(|_| PairError::Mismatch)?;
@@ -429,13 +508,21 @@ fn store_reply(
         || reply.status != view.state
         || view.roster != "pair"
         || view.account != registration.account
-        || signin_method != Some(view.signin_method.as_str())
         || view.fingerprint != fingerprint
         || view.vault_key_hex() != Some(registration.machine_ed25519_pubkey_hex.as_str())
         || view.x25519_pubkey_hex.as_deref() != Some(registration.x25519_pubkey_hex.as_str())
         || view.ed25519_pubkey_hex != registration.ed25519_pubkey_hex
     {
         return Err(PairError::Mismatch);
+    }
+    // A computer that signs in again after losing its reply gets its first request back,
+    // which names the sign-in method used that first time. Later views of this request are
+    // compared with the saved method, so it is updated before the request is stored.
+    let method = view.signin_method.parse::<crate::flow::LoginMethod>();
+    let method = method.ok().map(|method| method.as_str().to_owned());
+    if state.signin_method != method {
+        state.signin_method = method;
+        state.save(&paths.machine)?;
     }
     // Connected Devices gets the reply without the vault's token, plus the challenge
     // it signed proofs for, which it checks before it saves anything.
@@ -477,7 +564,7 @@ fn store_reply(
         }),
     };
     Ok(crate::enrollment_state::save_loaded(
-        enrollment_path,
+        &paths.enrollment,
         &pending,
     )?)
 }

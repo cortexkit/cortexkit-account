@@ -564,8 +564,9 @@ async fn login(
     let join = ConnectedDevices;
     let registration_path = enrollment_state::registration_path()?;
     // A computer-pair request in flight is finished before anything else, with or
-    // without --pair, so a plain login never starts a second request beside it.
-    if let Some(account) = resume_pair(
+    // without --pair, so a plain login never starts a second request beside it. One
+    // that can never finish is dropped, and this run goes on to a new sign-in.
+    let started_again = match resume_pair(
         client,
         &join,
         &signer,
@@ -576,8 +577,28 @@ async fn login(
     )
     .await?
     {
-        return Ok(account);
-    }
+        Resumed::Nothing => false,
+        Resumed::Finished(account) => return Ok(account),
+        Resumed::StartAgain(ended) => {
+            output.human_line(format_args!(
+                "{}",
+                match ended {
+                    pair_login::Ended::NotReceived =>
+                        "The first try to join this computer didn't get through. Starting a new sign-in.",
+                    pair_login::Ended::Cancelled =>
+                        "The first try to join this computer was cancelled. Starting a new sign-in.",
+                }
+            ));
+            if ended == pair_login::Ended::Cancelled {
+                // The computer may have been active before it was removed.
+                let saved = Machine::load(&path)?.vault_key_id;
+                let old = signer.for_machine(saved.as_deref())?;
+                use_next_key(&old, &path)?;
+                retired_key_line(output, old.credential_id());
+            }
+            true
+        }
+    };
     let mut previous_account = None;
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -593,7 +614,7 @@ async fn login(
                 {
                     Ok(outcome) => {
                         if let machine::EnrollmentOutcome::Pending(pending) = outcome {
-                            output.resumed(false)?;
+                            output.resumed()?;
                             output.human_line(format_args!(
                                 "This computer's request is still waiting for approval ({}).",
                                 pending.approval_fingerprint
@@ -649,7 +670,7 @@ async fn login(
                 if code == "device_pending" =>
             {
                 machine_identity::require_saved_account(expected_account, &state.account)?;
-                output.resumed(false)?;
+                output.resumed()?;
                 // The key is stored but the account has not approved it yet.
                 let stored = cortexkit_account_cli::enrollment_state::load(&enrollment_path)?;
                 if stored.is_none() {
@@ -753,7 +774,15 @@ async fn login(
             if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
                 let _ = join.cancel();
             }
-            return Err(error);
+            return Err(match error {
+                AppError::Pair(pair_login::PairError::AlreadyOnAccount) => {
+                    already_on_account(&signer, &path)
+                }
+                AppError::Pair(error) if started_again && error.is_auth_failed() => {
+                    pair_login::PairError::RefusedAgain.into()
+                }
+                error => error,
+            });
         }
         let mut state = Machine::load(&path)?;
         state
@@ -790,7 +819,22 @@ async fn login(
                 expected_method: Some(method),
             },
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // An earlier pair request reached the account under this key. Signing in with
+            // --pair and the same key gets that request back, so the key must not change.
+            machine::Error::Client(ClientError::Api {
+                status: reqwest::StatusCode::CONFLICT,
+                code,
+            }) if matches!(
+                code.as_str(),
+                "key_already_enrolled" | "enrollment_conflict"
+            ) =>
+            {
+                AppError::KeyOnAccount
+            }
+            error => error.into(),
+        })?;
         match outcome {
             machine::EnrollmentOutcome::Active(state) => {
                 println!("Machine enrolled for account {}. Ordinary commands will not ask you to log in again.", state.account);
@@ -804,10 +848,18 @@ async fn login(
     }
 }
 
+/// What the check for an earlier computer-pair request found.
+enum Resumed {
+    Nothing,
+    /// The pair is finished, for this account.
+    Finished(String),
+    /// The request could never finish and is dropped, so a new sign-in is needed.
+    StartAgain(pair_login::Ended),
+}
+
 /// Finishes a computer-pair request this computer already started: resends a
 /// registration whose reply was lost (the server answers the same bytes for 24 hours),
-/// then waits on the stored pair, handing over its Connected Devices half. Returns
-/// the account if a pair was found and finished.
+/// then waits on the stored pair, handing over its Connected Devices half.
 async fn resume_pair(
     client: &AccountClient,
     join: &ConnectedDevices,
@@ -816,7 +868,7 @@ async fn resume_pair(
     registration_path: &std::path::Path,
     output: &login_output::Output,
     expected_account: Option<&str>,
-) -> Result<Option<String>, AppError> {
+) -> Result<Resumed, AppError> {
     use cortexkit_account_cli::enrollment_state;
     // Validate the saved destination before clearing a journal or resending its credentials.
     let registration = enrollment_state::load_registration(registration_path)?
@@ -824,7 +876,14 @@ async fn resume_pair(
         .transpose()?;
     let pending = enrollment_state::load(&paths.enrollment)?;
     if registration.is_none() && pending.as_ref().is_none_or(|p| p.pair.is_none()) {
-        return Ok(None);
+        return Ok(Resumed::Nothing);
+    }
+    // This comes before the check of --account: nothing is sent for a request that is
+    // too old, and the new sign-in checks the account it was given.
+    if let (Some((registration, _)), None) = (&registration, &pending) {
+        if pair_login::drop_if_too_late(join, registration, registration_path)? {
+            return Ok(Resumed::StartAgain(pair_login::Ended::NotReceived));
+        }
     }
     let mut state = Machine::load(&paths.machine)?;
     machine_identity::require_saved_account(expected_account, &state.account)?;
@@ -854,25 +913,68 @@ async fn resume_pair(
             }
             // The matching pending generation proves the registration reply is durable.
             enrollment_state::clear_registration(registration_path, &registration)?;
-            output.resumed(false)?;
+            output.resumed()?;
         } else {
-            output.resumed(true)?;
-            pair_login::send_registration(
+            output.human_line(format_args!(
+                "Finishing the join request this computer sent earlier."
+            ));
+            let sent = pair_login::send_registration(
                 client,
                 &rendezvous,
+                join,
                 &registration,
                 paths,
                 registration_path,
             )
-            .await?;
+            .await;
+            if let Ok(pair_login::Resent::StartAgain(ended)) = sent {
+                return Ok(Resumed::StartAgain(ended));
+            }
+            output.resumed()?;
+            if let Err(error) = sent {
+                return Err(match error {
+                    pair_login::PairError::AlreadyOnAccount => {
+                        already_on_account(&signer, &paths.machine)
+                    }
+                    error => error.into(),
+                });
+            }
         }
     } else {
-        output.resumed(false)?;
+        output.resumed()?;
     }
     state
         .wait_for_join(client, &signer, &paths.enrollment, output, join)
         .await?;
-    Ok(Some(state.account))
+    Ok(Resumed::Finished(state.account))
+}
+
+/// The service gives a computer that proves the same keys its own request back, so this
+/// refusal means that the vault key can't be used again: a key that was active once stays
+/// refused, even after the computer is removed. So the next sign-in must use a new key, or removing the old
+/// entry, as this error asks, would change nothing. Failing to prepare the key only
+/// means that the next run meets the same refusal and tries again.
+fn already_on_account(signer: &VaultSigner, path: &std::path::Path) -> AppError {
+    let _ = use_next_key(signer, path);
+    pair_login::PairError::AlreadyOnAccount.into()
+}
+
+/// Creates the vault key after `current`, if needed, and records it as this computer's
+/// key for the next sign-in. The current key stays in the vault. Without saved machine
+/// state there is nothing to record: a sign-in then uses the newest key in the vault.
+fn use_next_key(current: &VaultSigner, path: &std::path::Path) -> Result<(), AppError> {
+    let next = current.next_machine()?;
+    let public = next.ensure_key()?;
+    let mut state = match Machine::load(path) {
+        Err(machine::Error::NotEnrolled) => return Ok(()),
+        loaded => loaded?,
+    };
+    state.public_key_hex = public;
+    state.vault_key_id = Some(next.credential_id().into());
+    state.key_id = None;
+    state.enrollment_jti = None;
+    state.save(path)?;
+    Ok(())
 }
 
 async fn wait_for_approval(
@@ -961,9 +1063,12 @@ fn next_machine_signer(
     signer: &VaultSigner,
     output: &login_output::Output,
 ) -> Result<VaultSigner, AppError> {
-    use cortexkit_account_cli::machine_signer::MachineSigner;
-    output.human_line(format_args!("The old machine key is retired. To remove its vault record yourself: ck auth remove --id {}", signer.credential_id()));
+    retired_key_line(output, signer.credential_id());
     Ok(signer.next_machine()?)
+}
+
+fn retired_key_line(output: &login_output::Output, id: &str) {
+    output.human_line(format_args!("The old machine key is retired. To remove its vault record yourself: ck auth remove --id {id}"));
 }
 
 fn choose_method(value: Option<LoginMethod>, label: &str) -> Result<LoginMethod, AppError> {
@@ -1047,6 +1152,8 @@ enum AppError {
     Devices(#[from] cortexkit_account_cli::devices::DevicesError),
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
+    #[error("This computer's key is on the account already, for example from an earlier `ck account login --pair`. Run `ck account login --pair` to finish that join, or to start over if the computer was removed since.")]
+    KeyOnAccount,
     #[error("No sign-in option was chosen, so no new sign-in was started. Run `ck account login` again to choose one.")]
     LoginNotChosen,
     #[error("account linking requires an interactive terminal")]

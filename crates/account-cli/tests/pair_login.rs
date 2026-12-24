@@ -27,7 +27,7 @@ use cortexkit_account_cli::{
     enrollment_state,
     machine::{self, hex, Completed, Error, Machine, Paths},
     machine_signer::{MachineSigner, Signature},
-    pair_login::{self, SignedIn, Staged},
+    pair_login::{self, Resent, SignedIn, Staged},
 };
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
@@ -572,18 +572,20 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
     );
     let client = AccountClient::new(&server.base).unwrap();
     let rendezvous = pair_login::Rendezvous::new(&server.base).unwrap();
-    let mut future = saved.clone();
-    future.saved_at_ms = machine::now_ms() + 60_000;
-    assert!(matches!(
-        pair_login::send_registration(&client, &rendezvous, &future, &run.paths, &run.registration)
-            .await,
-        Err(pair_login::PairError::RegistrationTime)
-    ));
-    let pending =
-        pair_login::send_registration(&client, &rendezvous, &saved, &run.paths, &run.registration)
-            .await
-            .unwrap();
+    let Resent::Registered(pending) = pair_login::send_registration(
+        &client,
+        &rendezvous,
+        &join,
+        &saved,
+        &run.paths,
+        &run.registration,
+    )
+    .await
+    .unwrap() else {
+        panic!("the service answered the repeat with the stored registration");
+    };
     server.finish();
+    assert_eq!(join.cancels.get(), 0);
     assert_eq!(
         pending.device_id,
         replay.registered()["enrollment"]["enrollment_id"]
@@ -591,6 +593,50 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
     assert!(enrollment_state::load_registration(&run.registration)
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
+    let replay = Replay {
+        flow: flow(),
+        mode: "off",
+    };
+    let server = Recorded::new(vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+    ]);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    register(&replay, &server.base, &join, &run)
+        .await
+        .err()
+        .unwrap();
+    server.finish();
+    let now = machine::now_ms();
+    let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
+    for (saved_at_ms, dropped) in [
+        (now, false),
+        (now - day + 60_000, false),
+        (now - day, true),
+        (now + 60_000, true),
+    ] {
+        let mut saved = enrollment_state::load_registration(&run.registration)
+            .unwrap()
+            .unwrap();
+        saved.saved_at_ms = saved_at_ms;
+        let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
+        join.cancels.set(0);
+        assert_eq!(
+            pair_login::drop_if_too_late(&join, &saved, &run.registration).unwrap(),
+            dropped
+        );
+        assert_eq!(join.cancels.get(), usize::from(dropped));
+        let kept = enrollment_state::load_registration(&run.registration).unwrap();
+        assert_eq!(kept.is_none(), dropped);
+        // Put a dropped one back, so that every case starts with a saved registration.
+        enrollment_state::save_registration(&run.registration, saved).unwrap();
+    }
 }
 
 #[tokio::test]

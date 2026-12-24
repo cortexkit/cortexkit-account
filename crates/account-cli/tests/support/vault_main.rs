@@ -40,6 +40,16 @@ fn append(path: &Path, line: &str) {
     .unwrap();
 }
 
+/// The key a fixture configured for this vault id, else the one it configured for all ids.
+fn signing_key(config: &Value, id: &str) -> SigningKey {
+    let seed = config["seeds"][id]
+        .as_str()
+        .or(config["seed"].as_str())
+        .map(|seed| unhex(seed, 32).unwrap().try_into().unwrap())
+        .unwrap_or(SEED);
+    SigningKey::from_bytes(&seed)
+}
+
 fn sign(root: &Path, config: &Value, args: &[String]) {
     assert_eq!(args[0], "sign");
     assert_eq!(args.len(), 5);
@@ -47,7 +57,7 @@ fn sign(root: &Path, config: &Value, args: &[String]) {
     assert_eq!(&args[3..], ["--payload-file", "-"]);
     if config["mode"] == "publisher" {
         assert_eq!(args[2], config["credential_id"].as_str().unwrap());
-    } else if config["mode"] == "machine" {
+    } else if config["mode"] == "machine" || config["mode"] == "pair-login" {
         assert!(args[2].starts_with("signing:ck-account-"));
     } else {
         assert_eq!(args[2], "signing:ck-account-machine:1");
@@ -72,11 +82,7 @@ fn sign(root: &Path, config: &Value, args: &[String]) {
     if let Some(reply) = config["stdout"].as_str() {
         print!("{reply}");
     } else if config["refuse"] != true {
-        let seed = config["seed"]
-            .as_str()
-            .map(|seed| unhex(seed, 32).unwrap().try_into().unwrap())
-            .unwrap_or(SEED);
-        let key = SigningKey::from_bytes(&seed);
+        let key = signing_key(config, &args[2]);
         println!(
             "{}",
             json!({
@@ -218,11 +224,12 @@ fn machine(root: &Path, config: &Value, args: &[String]) {
                     "--selector-kind",
                     "exact",
                     "--selector",
-                    "signing:ck-account-machine:1",
+                    &args[6],
                     "--operation",
                     "read"
                 ]
             );
+            cortexkit_account_cli::machine_signer::machine_key_number(&args[6]).unwrap();
         }
         "grants" if config["mode"] == "publisher" => {
             assert_eq!(args.len(), 1);
@@ -252,7 +259,7 @@ fn machine(root: &Path, config: &Value, args: &[String]) {
             } else {
                 assert!(args[2].starts_with("signing:ck-account-step-up:"));
             }
-            let key = SigningKey::from_bytes(&SEED);
+            let key = signing_key(config, &args[2]);
             println!(
                 "public_key_hex {}\nkey_id 21fe31dfa154a261",
                 hex(key.verifying_key().as_bytes())
