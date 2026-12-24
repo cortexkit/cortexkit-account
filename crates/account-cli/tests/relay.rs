@@ -3121,6 +3121,7 @@ mod connect_json_stream {
         command
     }
 
+    #[derive(Debug)]
     struct RunResult {
         code: Option<i32>,
         stdout: String,
@@ -3128,7 +3129,7 @@ mod connect_json_stream {
         lines: Vec<Value>,
     }
 
-    fn run_command(command: &mut Command) -> RunResult {
+    fn run_command(mut command: Command) -> RunResult {
         let output = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3710,7 +3711,7 @@ mod connect_json_stream {
             thread::sleep(Duration::from_millis(150));
             assert!(unsafe { libc::kill(stream.child.id() as i32, signal) } == 0);
             let deadline = Instant::now() + Duration::from_secs(15);
-            let status = loop {
+            let exit_status = loop {
                 if let Some(status) = stream.child.try_wait().unwrap() {
                     break status;
                 }
@@ -3720,7 +3721,11 @@ mod connect_json_stream {
                 );
                 thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(status.signal(), Some(signal), "default signal behavior");
+            assert_eq!(
+                exit_status.signal(),
+                Some(signal),
+                "default signal behavior"
+            );
             assert_eq!(
                 cli_relay_journal(&state_home)["sources"]["github"]["attempt"]["attempt_id"],
                 "attempt_1"
