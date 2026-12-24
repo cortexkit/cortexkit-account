@@ -40,12 +40,13 @@ const RETRY_WAITS: [Duration; 3] = [
 /// The refusals of the route that this version knows. Each is shown under the service's
 /// own code; every other code is shown as `service_refused`. `account_deleted` and
 /// `account_deletion_pending` are missing because every route reports them the same way.
-pub const KNOWN_REFUSALS: [&str; 17] = [
+/// `key_retired` and `enrolled_elsewhere` are missing because the service says them only at
+/// the registration that follows, after the key has signed.
+pub const KNOWN_REFUSALS: [&str; 15] = [
     "account_not_active",
     "approval_unavailable",
     "auth_failed",
     "authentication_unavailable",
-    "enrolled_elsewhere",
     "enrollment_conflict",
     ENROLLMENT_COOLDOWN,
     "fresh_login_required",
@@ -53,7 +54,6 @@ pub const KNOWN_REFUSALS: [&str; 17] = [
     "invalid_request",
     "key_already_enrolled",
     "key_limit",
-    "key_retired",
     "label_invalid",
     "rate_limited",
     "sequence_exhausted",

@@ -97,9 +97,9 @@ for the same account. --method then chooses the method; GitHub is the default.
 A computer that is in the account already, or waits for approval there, behaves as without the flag.
 More refusal codes: invalid_sign_in_input (the line is missing or not as above), account_mismatch
 (the token is another account's), and these codes of the account service as they are:
-account_not_active, approval_unavailable, auth_failed, authentication_unavailable, enrolled_elsewhere,
+account_not_active, approval_unavailable, auth_failed, authentication_unavailable,
 enrollment_conflict, enrollment_cooldown, fresh_login_required, invalid_label, invalid_request,
-key_already_enrolled, key_limit, key_retired, label_invalid, rate_limited, sequence_exhausted,
+key_already_enrolled, key_limit, label_invalid, rate_limited, sequence_exhausted,
 signin_context_required. A code this version doesn't know is service_refused, with the code in message.";
 
 pub struct Output {
@@ -298,9 +298,6 @@ fn refusal_code(error: &AppError) -> &'static str {
             known_refusal(error).unwrap_or_else(|| client_code(error))
         }
         AppError::KeyTaken { code, .. } => code.unwrap_or("service_refused"),
-        AppError::KeyRetired(error) if matches!(**error, AppError::FirstComputer(_)) => {
-            refusal_code(error)
-        }
         AppError::KeyRetired(_) => "service_refused",
         _ => "login_failed",
     }

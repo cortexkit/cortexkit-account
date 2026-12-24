@@ -6,6 +6,7 @@ use super::start_again::{
     SECOND_KEY_ID,
 };
 use super::*;
+use cortexkit_account_cli::device_transcript::PairApprovalFingerprint;
 use std::path::Path;
 
 const OTHER_ACCOUNT: &str = "01K00000000000000000000F99";
@@ -182,35 +183,78 @@ fn the_browser_sign_in_must_be_for_the_apps_account() {
     );
 }
 
+/// The recorded exchange as it would be with the vault key of `seed`. The tokens keep their
+/// old seals, which only the service checks.
+fn flow_with_key(seed: [u8; 32]) -> Value {
+    let replay = PairReplay::new().replay;
+    let device = &replay.computer()["device"];
+    let old = s(device, "machine_ed25519_hex");
+    let new = hex(SigningKey::from_bytes(&seed).verifying_key().as_bytes());
+    let pair_fingerprint = |key: &str| {
+        PairApprovalFingerprint::from_public_keys_hex(
+            key,
+            s(device, "x25519_hex"),
+            s(device, "ed25519_hex"),
+        )
+        .unwrap()
+        .to_hex()
+    };
+    let text = replay
+        .flow
+        .to_string()
+        .replace(old, &new)
+        .replace(&pair_fingerprint(old), &pair_fingerprint(&new));
+    let mut flow: Value = serde_json::from_str(&text).unwrap();
+    let case = flow["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["name"] == "enforced: pair challenge")
+        .unwrap();
+    let mut request = body(case, "request");
+    for member in ["enrollment_authorization", "attestation"] {
+        let mut parts: Vec<_> = s(&request, member).split('.').map(str::to_owned).collect();
+        let payload = String::from_utf8(URL_SAFE_NO_PAD.decode(&parts[1]).unwrap()).unwrap();
+        let changed = payload.replace(
+            &machine::fingerprint(old).unwrap(),
+            &machine::fingerprint(&new).unwrap(),
+        );
+        assert_ne!(payload, changed);
+        parts[1] = URL_SAFE_NO_PAD.encode(changed);
+        request[member] = json!(parts.join("."));
+    }
+    case["request"]["body"] = json!(request.to_string());
+    flow
+}
+
+/// The service says that a key is retired only at the registration, after the key has
+/// signed. `first_step` checks that both requests carry the same sign-in.
 #[test]
 fn a_retired_key_is_replaced_and_the_new_one_joins_with_the_same_sign_in() {
     let mut replay = signed_in(with_two_keys(SECOND_KEY_ID));
     replay.active = true;
-    let server = StandIn::new(
-        [
-            vec![
-                Step::new("POST", "/v1/machine/enroll/first", Value::Null)
-                    .refusal(409, "key_retired"),
-                replay.first_step(),
-            ],
-            join_steps(&replay),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    );
-    let mut first_material = replay.material(&server.base);
-    first_material["input"]["machine_key_id"] = json!(MACHINE_KEY_ID);
-    let mut script = vec![first_material, cancel(), replay.material(&server.base)];
+    // `with_two_keys` gives the first key this seed.
+    let mut retired = PairReplay::new();
+    retired.replay.flow = flow_with_key([0x42; 32]);
+    let mut steps = vec![
+        retired.first_step(),
+        retired.challenge_step(retired.challenge()),
+        Step::new("POST", "/v1/device/pair", Value::Null).refusal(409, "key_retired"),
+        replay.first_step(),
+    ];
+    steps.extend(join_steps(&replay));
+    let server = StandIn::new(steps);
+    let mut script = vec![
+        retired.material(&server.base),
+        retired.proofs(),
+        cancel(),
+        replay.material(&server.base),
+    ];
     script.extend(joined_script(&replay));
     replay
         .stream(replay.command(&server.base, script, None))
         .finish(recorded("retired-key.jsonl", &server.base), 0);
     replay.finish_script();
-    let requests = server.requests();
-    let (old, new) = (requests[0].body(), requests[1].body());
-    assert_ne!(old["ed25519_pubkey_hex"], new["ed25519_pubkey_hex"]);
-    assert_eq!(old["signin_context"], new["signin_context"]);
     server.finish();
     assert_joined(&replay);
     assert_nothing_stored(&replay);
