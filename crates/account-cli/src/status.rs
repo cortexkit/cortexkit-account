@@ -333,12 +333,14 @@ fn service_failure(local: Report, error: ClientError) -> Report {
             }
         }
         ClientError::Transport(error) => {
-            let reason = if error.is_timeout() {
-                "request timed out"
+            let reason = if let Some(host) = crate::client::untrusted_certificate_host(&error) {
+                format!("This computer doesn't trust the certificate of {host}.")
+            } else if error.is_timeout() {
+                "request timed out".into()
             } else {
-                "connection failed"
+                "connection failed".into()
             };
-            local.failure("unreachable", reason.into(), false)
+            local.failure("unreachable", reason, false)
         }
         ClientError::MalformedResponse(_) => {
             local.failure("invalid_response", "malformed JSON response".into(), true)
