@@ -407,9 +407,9 @@ async fn cli_client_hello_alpn_and_key_exchange_groups_are_unchanged() {
         groups,
         [
             NamedGroup::X25519MLKEM768,
-            NamedGroup::SECP384R1,
+            NamedGroup::secp384r1,
             NamedGroup::X25519,
-            NamedGroup::SECP256R1,
+            NamedGroup::secp256r1,
         ]
     );
     assert_eq!(alpn, vec![b"http/1.1".to_vec()]);
