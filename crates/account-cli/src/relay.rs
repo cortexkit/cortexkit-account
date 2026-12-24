@@ -315,14 +315,11 @@ pub enum Progress {
     Message {
         message: String,
     },
-    /// A newly created GitHub authorization URL. Sensitive: callers that stream JSON
-    /// show it once and never log it; text callers ignore it because `Message` lines
-    /// and `open_browser` already present the link.
-    Link {
-        url: String,
-    },
     /// Waiting for GitHub. `reason` is a validated, changed pending-attempt reason
     /// (the person came back without finishing), never an arbitrary string.
+    /// The authorization URL is never a `Progress` member: it goes only to
+    /// `Config::open_browser` (which `--json` replaces with the `link` event writer),
+    /// so serializing progress events can never leak the URL into logs.
     Waiting {
         reason: Option<String>,
     },
@@ -1149,23 +1146,16 @@ impl Relay {
                 if crate::display::contains_secret(&new.attempt_id, &[&jwt.0]) {
                     return Err(Error::InvalidResponse);
                 }
-                let url = crate::oauth::authorization_url(
-                    &new.authorize_url,
-                    crate::oauth::Provider::RelayGithub,
-                    &self.client,
-                    None,
-                    &[jwt.0.as_str()],
-                )
                 .ok_or(Error::UnsafeUrl)?;
+                if crate::display::contains_secret(url.as_str(), &[jwt.0.as_str()]) {
+                    return Err(Error::UnsafeUrl);
+                }
                 let saved = SavedAttempt {
                     attempt_id: new.attempt_id,
                     expires_at: new.expires_at,
                 };
                 state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
                 self.save(state)?;
-                progress(Progress::Link {
-                    url: url.as_str().to_owned(),
-                });
                 (self.config.open_browser)(&url);
                 say(
                     progress,

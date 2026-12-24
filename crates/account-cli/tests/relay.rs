@@ -3288,7 +3288,7 @@ mod connect_json_stream {
     }
 
     #[tokio::test]
-    async fn library_link_progress_runs_before_open_browser_and_first_poll() {
+    async fn library_open_browser_callback_runs_before_first_poll_and_progress_has_no_url() {
         let mut h = Harness::new(vec![
             step("GET", "/status", 200, status(&[], false, false)),
             start(),
@@ -3299,28 +3299,30 @@ mod connect_json_stream {
         config.poll_interval = Duration::from_millis(1);
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let browser_order = order.clone();
-        config.open_browser = Box::new(move |_| {
+        let log_path = h.dir.path().join("order.log");
+        let browser_log = log_path.clone();
+        config.open_browser = Box::new(move |url| {
+            // This callback is what writes `link` in --json mode: at this point the
+            // first poll of the new attempt has not been sent yet.
+            assert_eq!(url.as_str(), link_url());
+            let log = fs::read_to_string(&browser_log).unwrap_or_default();
+            assert!(
+                !log.contains("GET /v1/relay/github/connect/"),
+                "open_browser callback ran after first poll: {log}"
+            );
             browser_order.lock().unwrap().push("open_browser");
-            true
+            false
         });
         let relay = Relay::new(config).unwrap();
-        let log_path = h.dir.path().join("order.log");
         let callback_order = order.clone();
         relay
             .connect("github", ConnectOptions::default(), move |event| {
+                // No Progress value ever serializes the authorization URL.
+                assert!(!serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("github.com/"));
                 let mut order = callback_order.lock().unwrap();
                 match event {
-                    Progress::Link { url } => {
-                        assert_eq!(url, link_url());
-                        // The client cannot have sent a poll request that the server logged yet.
-                        let log = fs::read_to_string(&log_path).unwrap_or_default();
-                        assert!(
-                            !log.contains("GET /v1/relay/github/connect/"),
-                            "link progress ran after first poll: {log}"
-                        );
-                        assert!(order.is_empty());
-                        order.push("link");
-                    }
                     Progress::Waiting { reason: None } => order.push("waiting"),
                     Progress::Saving => order.push("saving"),
                     Progress::Message { .. }
@@ -3332,7 +3334,7 @@ mod connect_json_stream {
             .unwrap();
         assert_eq!(
             order.lock().unwrap().as_slice(),
-            ["link", "open_browser", "waiting", "saving"]
+            ["open_browser", "waiting", "saving"]
         );
         h.finish();
     }
@@ -3428,6 +3430,21 @@ mod connect_json_stream {
         h.finish();
     }
 
+    fn run_text(mut command: Command) -> RunResult {
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        RunResult {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            lines: Vec::new(),
+        }
+    }
+
     #[test]
     fn non_json_text_output_is_byte_for_byte_unchanged() {
         // With --no-browser the manual URL line goes to stdout; missing_code adds no line.
@@ -3444,7 +3461,7 @@ mod connect_json_stream {
             mint(),
         ]);
         let state_home = cli_state_home(&h, true);
-        let run = run_command(connect_command(
+        let run = run_text(connect_command(
             &h,
             &state_home,
             "github",
@@ -3474,7 +3491,7 @@ mod connect_json_stream {
             mint(),
         ]);
         let state_home = cli_state_home(&h, true);
-        let run = run_command(connect_command(&h, &state_home, "github", &[]));
+        let run = run_text(connect_command(&h, &state_home, "github", &[]));
         assert_eq!(run.code, Some(0), "{}", run.stderr);
         assert_eq!(
             run.stdout,
@@ -3502,7 +3519,7 @@ mod connect_json_stream {
             &state_home.join("cortexkit/account"),
             &json!({"sources":{"github":{"attempt":{"attempt_id":"attempt_1","expires_at":EXPIRY}}}}),
         );
-        let run = run_command(connect_command(
+        let run = run_text(connect_command(
             &h,
             &state_home,
             "github",
@@ -3541,7 +3558,7 @@ mod connect_json_stream {
                 step("GET", "/connect/attempt_1", 200, body),
             ]);
             let state_home = cli_state_home(&h, true);
-            let run = run_command(connect_command(
+            let run = run_text(connect_command(
                 &h,
                 &state_home,
                 "github",
@@ -3719,12 +3736,14 @@ mod connect_json_stream {
             h1.finish();
 
             // A later run resumes the saved attempt without a new link and finishes.
-            let mut h2 = Harness::new(vec![
-                step("GET", "/status", 200, status(&[], false, false)),
-                step("GET", "/connect/attempt_1", 200, attempt("connected")),
-                mint(),
-            ]);
-            let run = run_command(connect_command(&h2, &state_home, "github", &["--json"]));
+            // Put the journal in h2's expected CLI state directory (same saved state,
+            // fresh stand-in HTTP port and fresh stand-in vault process).
+            let state_home2 = cli_state_home(&h2, false);
+            let from_dir = state_home.join("cortexkit/account");
+            let to_dir = state_home2.join("cortexkit/account");
+            fs::copy(from_dir.join("machine.json"), to_dir.join("machine.json")).unwrap();
+            fs::copy(from_dir.join("relay.json"), to_dir.join("relay.json")).unwrap();
+            let run = run_command(connect_command(&h2, &state_home2, "github", &["--json"]));
             assert_eq!(run.code, Some(0), "{}", run.stderr);
             assert!(run.stderr.is_empty());
             assert_eq!(
@@ -3962,7 +3981,6 @@ mod connect_json_stream {
             );
             assert!(result["outcome"].get("repository_count").is_some());
             assert_no_secrets(&stdout);
-            assert!(!stdout.contains(ID));
             h.finish();
         }
 

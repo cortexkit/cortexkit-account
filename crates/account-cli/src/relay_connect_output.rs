@@ -108,13 +108,18 @@ pub async fn connect_json(
         config.base_url = base_url.into();
         config.account_base_url = account_base_url.into();
         // The caller opens the link from `link`; never launch a browser here.
-        config.open_browser = Box::new(|_| false);
+        // `link` is written and flushed before `open_browser` returns and before
+        // the first poll or the `waiting` progress event.
+        config.open_browser = Box::new(|url: &reqwest::Url| {
+            let value = json!({"event": "link", "url": url.as_str(), "sensitive": true});
+            if write_event(&value).is_err() {
+                std::process::exit(1);
+            }
+            false
+        });
         let relay = Relay::new(config)?;
         let progress = |event: Progress| {
             let value = match event {
-                Progress::Link { url } => {
-                    Some(json!({"event": "link", "url": url, "sensitive": true}))
-                }
                 Progress::Waiting { reason: None } => {
                     Some(json!({"event": "waiting", "for": "github"}))
                 }

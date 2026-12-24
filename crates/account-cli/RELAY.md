@@ -70,13 +70,15 @@ setup without a new browser attempt. A provisioned connection reuses its
 credential and exact Plexus read grant. `--add-repositories` authorizes again
 without minting. A rerun after an interrupted connect resumes the saved attempt
 and says so. Finish in the original browser tab or use `--restart` to start a new
-attempt. Authorization URLs are never saved in `relay.json`. In addition to human
-`Progress::Message` lines, the library emits typed `Progress` milestones (`Link`,
-`Waiting`, `Resumed`, `Saving`) for stream callers; the text CLI ignores them, so
-without `--json` text output is unchanged. If a browser does not open in text mode,
-the CLI prints the link once to stdout. With `connect --json` the program never
-opens a browser and never writes the URL to stderr: it emits the `link` event on
-stdout instead. Never log that link.
+attempt. Authorization URLs are never saved in `relay.json`, and never appear in
+`Progress` events either, so serializing `Progress` values cannot leak the link.
+In addition to human `Progress::Message` lines, the library emits typed `Progress`
+milestones (`Waiting`, `Resumed`, `Saving`) for stream callers; the text CLI ignores
+them, so without `--json` text output is unchanged. If a browser does not open in
+text mode, the CLI prints the link once to stdout. With `connect --json` the
+program never opens a browser and never writes the URL to stderr: its
+`Config::open_browser` callback emits the `link` event on stdout instead (before
+`waiting` and before the first poll). Never log that link.
 `--rotate` replaces the vault payload before revoking the old
 recorded id. Local state journals owned ids before calling ck-auth so failed
 cleanup can be retried by disconnect; the current id changes only after put
