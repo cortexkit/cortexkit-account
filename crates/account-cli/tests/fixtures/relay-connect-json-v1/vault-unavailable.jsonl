@@ -1,0 +1,4 @@
+{"event":"link","sensitive":true,"url":"https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=one-use"}
+{"event":"waiting","for":"github"}
+{"event":"saving"}
+{"code":"vault_error","event":"refused","message":"ck-auth could not complete the vault operation."}

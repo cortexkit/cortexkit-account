@@ -1,0 +1,76 @@
+# What `ck account relay connect github --json` prints
+
+For apps that show GitHub connection to a person, such as the Alfonso desktop app.
+Each `.jsonl` file is the exact stdout of one run of the real `ck-account` binary,
+one JSON object per line, flushed as soon as it is written. The tests
+`connect_json_stream::recorded_samples_match_real_cli_runs` and
+`connect_json_stream::recorded_samples_sha256sums_cover_readme_and_every_jsonl` in
+`tests/relay.rs` run the real program against a local stand-in service and a stand-in
+vault, compare every byte of stdout with these files, and check `SHA256SUMS` (which
+pins `README.md` and all ten `.jsonl` files).
+
+Every name, login, URL state, installation and token here is synthetic test data. The
+GitHub URL is a test authorization link whose `state` is `one-use`, and the account and
+GitHub logins are `example-org` and `example-user`. No real credential, account token,
+relay credential or machine key appears in any file, and a test asserts that none of
+the stand-in's secrets appear in any line.
+
+Rules the files show:
+
+- `link` (`url`, `sensitive: true`) comes before `waiting` and before the first poll.
+  The program never opens a browser and never prints this URL to stderr with `--json`;
+  the app opens it. Never log a `link` line.
+- `waiting` has `for: "github"`. When a `pending` poll reports a `reason` of 1 to 64
+  lowercase letters or underscores that wasn't the previous poll's reason, `waiting`
+  also carries that `reason`. A person who cancels on GitHub stays `pending` with
+  `reason: "missing_code"`: they came back without finishing and can open the same
+  `link` URL again.
+- `resumed` means an earlier saved attempt is being picked up, followed by `waiting`.
+  There is no `link` for a resumed attempt because the program does not keep its URL:
+  offer to start again with `ck account relay connect github --restart`. (If the
+  service no longer knows the saved attempt, a fresh attempt starts in the same run and
+  then emits `link` and `waiting`.)
+- `saving` means GitHub is done and the relay credential is being stored in the vault.
+  It is absent when no mint/store runs (`already-connected.jsonl`, and
+  `added-repositories.jsonl` where `--add-repositories` reuses the vault credential).
+- The last line is `done` or `refused`. `done` carries `state` (`connected` or
+  `already_connected`), `installations` (each with `account_login`, `installation_id`,
+  `repository_count`, and `binding_gen` when the service reports one), and
+  `repositories` (the total repository count across those installations, the same
+  number `relay status --json` reports as `outcome.repository_count`).
+- `refused` carries `code` and `message`, and the process exits with its usual code (1
+  except `account_deleted` = 5 and `account_deletion_pending` = 6). `message` contains
+  `\n` where the terminal prints a new line. `account_login_required` means this
+  computer is not signed in: offer `ck account login`.
+
+Files:
+
+- `new-connection.jsonl`: fresh GitHub authorization, one pending poll, then connected
+  and saved. `link`, `waiting`, `saving`, `done` (`connected`).
+- `already-connected.jsonl`: a live vault credential and grant are already present, so
+  nothing is opened or stored. Only `done` with `state: "already_connected"`.
+- `resumed.jsonl`: an earlier attempt saved in `relay.json` is resumed without a new
+  `link`. `resumed`, `waiting`, `saving`, `done` (`connected`).
+- `added-repositories.jsonl`: `--add-repositories` on a connected machine links a second
+  installation (`example-user`) alongside `example-org` without minting a new
+  credential. `link`, `waiting`, `done` (`connected`, `repositories` 5, no `saving`).
+- `cancelled-then-connected.jsonl`: after `link` and the first `waiting`, the person
+  cancels on GitHub; a poll reports `pending` with `missing_code`, so a `waiting` line
+  with `reason: "missing_code"` is written once (the repeated `missing_code` poll after
+  it writes nothing), and when the person finishes through the same link the run ends
+  with `saving` and `done`.
+- `expired.jsonl`: the attempt expired before it was finished. `link`, `waiting`,
+  `refused` with code `expired`; exit code 1.
+- `not-signed-in.jsonl`: this computer has no enrolled machine key. The single line is
+  `refused` with code `account_login_required`; exit code 1.
+- `vault-unavailable.jsonl`: GitHub authorized, but storing the credential in the vault
+  failed (the stand-in vault also prints the secret to its own output, which the program
+  suppresses). `link`, `waiting`, `saving`, `refused` with code `vault_error`; exit 1.
+- `installation-not-authorized.jsonl`: `state: "refused"` with reason
+  `installation_not_authorized` — the person signed in to GitHub, but their GitHub
+  account does not own/manage that GitHub organization. `link`, `waiting`, `refused`
+  with code `installation_not_authorized`; exit code 1.
+- `github-not-linked.jsonl`: `POST /connect` answers HTTP 409 `github_not_linked` (a
+  different GitHub login than the one linked to the CortexKit account). It is refused
+  before any authorization URL exists, so the run is a single `refused` line with code
+  `github_not_linked`; exit code 1.
