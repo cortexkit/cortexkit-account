@@ -6,7 +6,8 @@
 //! spent exactly once:
 //! 1. Connected Devices stages its keys before the browser opens, so a stopped
 //!    Connected Devices fails before the person signs in.
-//! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start.
+//! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start. With
+//!    `--signed-in`, `first_computer.rs` gets the same credentials without a browser.
 //! 3. Rendezvous issues a challenge; this computer checks that its fingerprint and
 //!    metadata hash match what it sent, signs it with the vault key, and Connected
 //!    Devices signs it with its own keys.
@@ -154,8 +155,8 @@ impl From<ClientError> for PairError {
     }
 }
 
-/// The `/v1/machine/complete` result plus the start's flow id, for the steps that run
-/// after the sign-in.
+/// The credentials of a finished sign-in, in the browser or in the app, plus its flow
+/// id, for the steps that run after the sign-in.
 pub struct SignedIn<'a> {
     pub flow_id: &'a str,
     pub completed: ConfirmedEnrollment,
@@ -179,12 +180,11 @@ pub async fn register(
 ) -> Result<Pending, PairError> {
     let SignedIn { flow_id, completed } = signed_in;
     let ConfirmedEnrollment {
-        identity,
+        account,
+        method,
         credentials: completed,
     } = completed;
     let claims = machine::enrollment_claims(&completed.attestation)?;
-    let method = identity.method().as_str();
-    let account = identity.account;
     if claims.purpose != "machine_enroll"
         || claims.flow != flow_id
         || claims.key_fingerprint != machine::fingerprint(public)?
@@ -211,7 +211,7 @@ pub async fn register(
         label: label.into(),
         vault_key_id: Some(signer.credential_id().into()),
         enrollment_jti: None,
-        signin_method: Some(method.into()),
+        signin_method: method.map(|method| method.as_str().into()),
     };
 
     let material = &staged.material;
@@ -360,7 +360,9 @@ pub async fn send_registration(
     drop_registration(join, registration, registration_path)?;
     // A name that an older version saved in another form is sent in the accepted form by
     // the new sign-in.
-    if auth_failed(&error) || label_invalid(&error) {
+    // An app's sign-in can add only the account's first computer, so a request that lost
+    // that place needs a sign-in in the browser, and the same key still works there.
+    if auth_failed(&error) || label_invalid(&error) || not_first_computer(&error) {
         Ok(Resent::StartAgain(Ended::NotReceived))
     } else if conflict_code(&error) == Some("enrollment_cancelled") {
         Ok(Resent::StartAgain(Ended::Cancelled))
@@ -470,6 +472,7 @@ fn definitive_refusal(error: &ClientError) -> bool {
         || key_retired(error)
         || key_taken(error)
         || label_invalid(error)
+        || not_first_computer(error)
 }
 
 fn auth_failed(error: &ClientError) -> bool {
@@ -489,6 +492,11 @@ pub fn key_taken(error: &ClientError) -> bool {
 /// The vault key was removed from an account and is active in none.
 pub fn key_retired(error: &ClientError) -> bool {
     conflict_code(error) == Some("key_retired")
+}
+
+/// The account has or had a computer, so an app's sign-in can't add this one.
+pub fn not_first_computer(error: &ClientError) -> bool {
+    conflict_code(error) == Some("not_first_computer")
 }
 
 fn label_invalid(error: &ClientError) -> bool {
@@ -632,6 +640,10 @@ fn check_authorization(
     #[serde(deny_unknown_fields)]
     struct Authorization {
         pair: bool,
+        /// Marks an authorization that an app's sign-in got for the account's first
+        /// computer. The service checks that rule again at the registration.
+        #[serde(rename = "first")]
+        _first: Option<bool>,
         account: String,
         flow_id: String,
         jti: String,
@@ -660,6 +672,26 @@ fn check_authorization(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_authorization_for_the_first_computer_is_bound_like_any_other() {
+        let public = "11".repeat(32);
+        let mut payload = serde_json::json!({"account": "a", "flow_id": "f", "jti": "j",
+            "key_fingerprint": machine::fingerprint(&public).unwrap(), "pair": true});
+        for (member, value) in [("first", true), ("later", true)] {
+            payload[member] = value.into();
+            let token = format!(
+                "ckma1.{}.seal",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    payload.to_string()
+                )
+            );
+            let checked = |account| check_authorization(&token, account, "f", "j", &public);
+            assert_eq!(checked("a").is_ok(), member == "first");
+            assert!(checked("b").is_err());
+        }
+    }
 
     #[test]
     fn pair_registration_rejects_duplicate_nested_members_before_binding() {

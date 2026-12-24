@@ -9,6 +9,7 @@ pub mod device_transcript;
 pub mod devices;
 pub mod display;
 pub mod enrollment_state;
+pub mod first_computer;
 pub mod flow;
 mod helper;
 mod helper_io;

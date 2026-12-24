@@ -23,6 +23,7 @@ use cortexkit_account_cli::{
     connected_devices::{ConnectedDevices, JoinSteps},
     deletion::{self, DeletionError, TerminalRefusal},
     devices::Devices,
+    first_computer::{known_refusal, AppSignIn, FirstError, InputError},
     flow::{
         authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
     },
@@ -136,6 +137,10 @@ enum Command {
         /// With --pair, stream JSON lines without prompting or opening a browser.
         #[arg(long, requires = "pair")]
         json: bool,
+        /// With --pair --json, for an app that has just signed the person in: read that
+        /// sign-in from stdin and add this computer with it, if it is the account's first.
+        #[arg(long, requires_all = ["pair", "json"], conflicts_with = "account")]
+        signed_in: bool,
     },
     #[command(about = publisher_cli::SUMMARY, long_about = publisher_cli::HELP)]
     PublisherKey(publisher_cli::Command),
@@ -298,6 +303,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             account,
             pair,
             json,
+            signed_in,
         }) => {
             let output = login_output::Output::new(json);
             let options = LoginOptions {
@@ -306,6 +312,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 no_browser: cli.no_browser,
                 expected_account: account.as_deref(),
                 pair,
+                signed_in,
                 output: &output,
             };
             let result = async {
@@ -522,6 +529,7 @@ struct LoginOptions<'a> {
     no_browser: bool,
     expected_account: Option<&'a str>,
     pair: bool,
+    signed_in: bool,
     output: &'a login_output::Output,
 }
 
@@ -534,6 +542,7 @@ async fn login(
         no_browser,
         expected_account,
         pair,
+        signed_in,
         output,
     }: LoginOptions<'_>,
 ) -> Result<String, AppError> {
@@ -544,6 +553,9 @@ async fn login(
     if method.is_some_and(|method| !login_choice::enrolls_computers(method)) {
         return Err(Refusal::UnsupportedMethod.into());
     }
+    let mut app_sign_in = signed_in.then(AppSignIn::from_stdin).transpose()?;
+    let app_account = app_sign_in.as_ref().map(|s| s.account().to_owned());
+    let expected_account = app_account.as_deref().or(expected_account);
     // The account and the approving devices show this computer by its own name, so the
     // person never types one. A name the account cannot store refuses before any
     // sign-in starts, and is not echoed, because it may hold terminal controls.
@@ -727,38 +739,44 @@ async fn login(
                 // Until the registration may have reached the account, a failure leaves nothing
                 // there, so Connected Devices drops the keys it staged for this attempt.
                 let signed_up = async {
-                    let handoff = if output.is_json() {
-                        Handoff::loopback()?
+                    let (flow_id, completed) = if let Some(sign_in) = &app_sign_in {
+                        let completed = sign_in.join(client, &public, label).await?;
+                        (completed.flow_id()?, completed)
                     } else {
-                        Handoff::new(paste)?
-                    };
-                    let mut body = json!({
-                        "method": method.as_str(),
-                        "ed25519_pubkey_hex": public,
-                        "label": label,
-                        "replaces": null,
-                        "platform": machine::build_platform(),
-                        "pair": true,
-                    });
-                    handoff.fields(&mut body);
-                    let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-                    let code = output
-                        .receive(handoff, client, &start, no_browser, ask_before_opening)
+                        let handoff = if output.is_json() {
+                            Handoff::loopback()?
+                        } else {
+                            Handoff::new(paste)?
+                        };
+                        let mut body = json!({
+                            "method": method.as_str(),
+                            "ed25519_pubkey_hex": public,
+                            "label": label,
+                            "replaces": null,
+                            "platform": machine::build_platform(),
+                            "pair": true,
+                        });
+                        handoff.fields(&mut body);
+                        let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+                        let code = output
+                            .receive(handoff, client, &start, no_browser, ask_before_opening)
+                            .await?;
+                        let completed = machine::complete_enrollment(
+                            client,
+                            &signer,
+                            &public,
+                            &start.flow_id,
+                            &code,
+                            &machine_identity::Confirmation {
+                                confirmer: output,
+                                expected_account,
+                                previous_account: previous_account.as_deref(),
+                                expected_method: Some(method),
+                            },
+                        )
                         .await?;
-                    let completed = machine::complete_enrollment(
-                        client,
-                        &signer,
-                        &public,
-                        &start.flow_id,
-                        &code,
-                        &machine_identity::Confirmation {
-                            confirmer: output,
-                            expected_account,
-                            previous_account: previous_account.as_deref(),
-                            expected_method: Some(method),
-                        },
-                    )
-                    .await?;
+                        (start.flow_id, completed)
+                    };
                     pair_login::register(
                         client,
                         &rendezvous,
@@ -768,7 +786,7 @@ async fn login(
                         label,
                         &staged,
                         pair_login::SignedIn {
-                            flow_id: &start.flow_id,
+                            flow_id: &flow_id,
                             completed,
                         },
                         &paths,
@@ -789,6 +807,8 @@ async fn login(
                         error => error,
                     });
                 }
+                // The wait for approval can take days, so the app's sign-in is dropped first.
+                app_sign_in = None;
                 let mut state = Machine::load(&path)?;
                 state
                     .wait_for_join(client, &signer, &enrollment_path, output, &join)
@@ -848,11 +868,22 @@ async fn login(
         }
         .await;
         match result {
-            // A sign-in is bound to its key, so the new key needs a sign-in of its own.
+            // Either answer to the app's sign-in can say this: the one to its first request,
+            // or the one to the registration, if another computer was faster in between.
+            // The browser way then goes on with the same key.
+            Err(error)
+                if app_sign_in.is_some()
+                    && refusal_of(&error).is_some_and(pair_login::not_first_computer) =>
+            {
+                app_sign_in = None;
+            }
+            // A browser sign-in is bound to its key, so the new key needs one of its own.
+            // The app's sign-in is not, and serves the new key too if it lives long enough.
             Err(AppError::KeyRetired(_)) if !got_new_key => {
                 output.human_line(format_args!("{NEW_KEY}"));
                 signer = signer.next_machine()?;
                 got_new_key = true;
+                app_sign_in = app_sign_in.filter(AppSignIn::lasts_for_another_key);
             }
             result => return result,
         }
@@ -865,6 +896,7 @@ const NEW_KEY: &str = "This computer gets a new key, so please sign in once more
 fn refusal_of(error: &AppError) -> Option<&ClientError> {
     match error {
         AppError::Client(refusal)
+        | AppError::FirstComputer(refusal)
         | AppError::Machine(machine::Error::Client(refusal))
         | AppError::Pair(pair_login::PairError::Machine(machine::Error::Client(refusal))) => {
             Some(refusal)
@@ -989,7 +1021,11 @@ fn replace_refused_key(
 ) -> AppError {
     let refusal = refusal_of(&error);
     let error = if refusal.is_some_and(pair_login::key_taken) {
-        AppError::KeyTaken { pair }
+        let code = match &error {
+            AppError::FirstComputer(refusal) => known_refusal(refusal),
+            _ => None,
+        };
+        AppError::KeyTaken { pair, code }
     } else if refusal.is_some_and(pair_login::key_retired) {
         AppError::KeyRetired(Box::new(error))
     } else if matches!(
@@ -1198,7 +1234,16 @@ enum AppError {
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
     #[error("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `ck account login{}` again.", if *.pair { " --pair" } else { "" })]
-    KeyTaken { pair: bool },
+    KeyTaken {
+        pair: bool,
+        /// The service's own code, where the stream shows that one.
+        code: Option<&'static str>,
+    },
+    #[error(transparent)]
+    SignInInput(#[from] InputError),
+    /// A refusal of an app's sign-in, whose code the stream shows as the service sent it.
+    #[error(transparent)]
+    FirstComputer(ClientError),
     #[error("{0}")]
     KeyRetired(Box<AppError>),
     #[error("No sign-in option was chosen, so no new sign-in was started. Run `ck account login` again to choose one.")]
@@ -1209,6 +1254,15 @@ enum AppError {
     LinkNotConfirmed,
     #[error("{0}")]
     Usage(String),
+}
+
+impl From<FirstError> for AppError {
+    fn from(error: FirstError) -> Self {
+        match error {
+            FirstError::Service(error) => Self::FirstComputer(error),
+            FirstError::Reply(error) => Self::Machine(error),
+        }
+    }
 }
 
 #[cfg(test)]
