@@ -184,7 +184,7 @@ fn the_browser_sign_in_must_be_for_the_apps_account() {
 }
 
 /// The recorded exchange as it would be with the vault key of `seed`. The tokens keep their
-/// old seals, which only the service checks.
+/// old signatures, which only the service checks.
 fn flow_with_key(seed: [u8; 32]) -> Value {
     let replay = PairReplay::new().replay;
     let device = &replay.computer()["device"];
