@@ -313,13 +313,13 @@ impl AccountClient {
         limit: usize,
     ) -> Result<(T, usize), ClientError> {
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
         // The shared rate limit may clear after the advertised wait. Never echo the URL.
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok());
             eprintln!(
                 "ck account: the account service answered 429; {}",
                 match retry_after {
@@ -336,7 +336,7 @@ impl AccountClient {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            return Err(api_error(status, &bytes));
+            return Err(api_error(status, &bytes, retry_after));
         }
         serde_json::from_slice(&bytes)
             .map(|value| (value, bytes.len()))
@@ -378,12 +378,31 @@ impl RawReply {
     }
 }
 
-fn api_error(status: StatusCode, bytes: &[u8]) -> ClientError {
+fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
     if let Some(terminal) = deletion::terminal_reply(status, bytes) {
         return ClientError::Terminal(terminal);
     }
     let code = refusal_code(bytes);
+    if status == StatusCode::TOO_MANY_REQUESTS && code == "enrollment_cooldown" {
+        #[derive(Deserialize)]
+        struct Wait {
+            retry_after_s: u64,
+        }
+        let wait = serde_json::from_slice::<Wait>(bytes).map(|wait| wait.retry_after_s);
+        return ClientError::EnrollmentCooldown(wait.ok().or(retry_after));
+    }
     ClientError::Api { status, code }
+}
+
+/// When a cancelled computer may ask again. Rounded up, so that a person who waits that
+/// long is never early.
+fn cooldown_end(seconds: Option<u64>) -> String {
+    let (count, unit) = match seconds {
+        None => return "24 hours after that".into(),
+        Some(seconds) if seconds <= 90 * 60 => (seconds.div_ceil(60).max(1), "minute"),
+        Some(seconds) => (seconds.div_ceil(60 * 60), "hour"),
+    };
+    format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 fn refusal_code(bytes: &[u8]) -> String {
@@ -445,6 +464,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
         "replacement_conflict" => "The computer replacement conflicts with another request.",
         "revocation_fence" => "The installation changed during sign-in.",
+        "security_email_unavailable" => "CortexKit has no confirmed email address for one of the two accounts, so it can't send the warning that this step needs. Sign in to that account with an email code once, then try again.",
         "sequence_exhausted" => "The requested sequence is exhausted.",
         "signature_invalid" => "The service refused the request's signature.",
         "step_up_required" => "Fresh sign-in confirmation is required.",
@@ -671,6 +691,8 @@ pub enum ClientError {
     MalformedSigninContext,
     #[error("account service refused the request ({status}). {}", refusal_diagnostic(.code))]
     Api { status: StatusCode, code: String },
+    #[error("An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
+    EnrollmentCooldown(Option<u64>),
     #[error("account-service request failed: {}", if .0.is_timeout() { "request timed out" } else { "connection or request error" })]
     Transport(reqwest::Error),
     #[error("invalid credential for account-service request")]
@@ -699,7 +721,7 @@ mod tests {
             br#"{"error":"secret.account.jwt"}"#.as_slice(),
             br#"{"error":"machine_revoked","error":"auth_failed"}"#,
         ] {
-            let error = api_error(StatusCode::FORBIDDEN, body);
+            let error = api_error(StatusCode::FORBIDDEN, body, None);
             assert!(matches!(&error, ClientError::Api { code, .. } if code == "http_error"));
             assert!(!error.to_string().contains("secret.account.jwt"));
         }
@@ -707,7 +729,7 @@ mod tests {
             br#"{"error":"machine_revoked"}"#.as_slice(),
             br#"{"error":"machine_revoked","extra":"secret.account.jwt"}"#,
         ] {
-            let text = api_error(StatusCode::FORBIDDEN, body).to_string();
+            let text = api_error(StatusCode::FORBIDDEN, body, None).to_string();
             assert!(text.contains("The computer was revoked."));
             assert!(!text.contains("secret.account.jwt"));
         }
@@ -771,7 +793,11 @@ mod tests {
 
     #[test]
     fn a_new_refusal_code_is_shown_but_never_other_text() {
-        let error = api_error(StatusCode::FORBIDDEN, br#"{"error":"later_reason_2"}"#);
+        let error = api_error(
+            StatusCode::FORBIDDEN,
+            br#"{"error":"later_reason_2"}"#,
+            None,
+        );
         assert!(error
             .to_string()
             .ends_with("This version of ck account doesn't know the reason. [later_reason_2]"));
@@ -787,6 +813,28 @@ mod tests {
             assert!(!is_printable_code(code), "{}", code.escape_debug());
         }
         assert!(is_printable_code(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn a_cooldown_says_when_it_ends() {
+        let text = |body: &[u8], header| {
+            api_error(StatusCode::TOO_MANY_REQUESTS, body, header).to_string()
+        };
+        for (seconds, end) in [
+            (0, "in 1 minute."),
+            (61, "in 2 minutes."),
+            (5401, "in 2 hours."),
+            (86_400, "in 24 hours."),
+        ] {
+            let body = format!(r#"{{"error":"enrollment_cooldown","retry_after_s":{seconds}}}"#);
+            assert!(text(body.as_bytes(), None).contains(end), "{seconds}");
+        }
+        let bare = br#"{"error":"enrollment_cooldown"}"#;
+        assert!(text(bare, Some(3600)).contains("in 60 minutes."));
+        assert!(text(bare, None).contains("24 hours after that."));
+        assert!(
+            !text(br#"{"error":"rate_limited","retry_after_s":60}"#, None).contains("cancelled")
+        );
     }
 
     #[test]

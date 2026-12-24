@@ -771,6 +771,19 @@ fn link_surfaces_deletion_refusals_without_persisting_a_session() {
 
 #[cfg(feature = "test-seam")]
 #[test]
+fn link_says_how_to_confirm_an_email_address_when_an_account_has_none() {
+    let (output, path, _temp) = run_link_with_status(
+        "409 Conflict",
+        json!({"error": "security_email_unavailable"}).to_string(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("CortexKit has no confirmed email address for one of the two accounts, so it can't send the warning that this step needs. Sign in to that account with an email code once, then try again."), "{stderr}");
+    assert!(!path.exists());
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
 fn full_link_cli_uses_all_three_sender_proofs_and_persists_only_final_jwt() {
     let reply = String::from(
         r#"{"status":"committed","operation_id":"link-operation-jti","account_id":"01PRIMARY","absorbed_account_id":"01SECONDARY","primary_method":"email","secondary_method":"google","account_jwt":"final.account.jwt"}"#,

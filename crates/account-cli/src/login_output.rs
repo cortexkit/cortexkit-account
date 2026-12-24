@@ -309,7 +309,7 @@ fn client_code(error: &ClientError) -> &'static str {
         ClientError::MalformedResponse(_) => "malformed_response",
         ClientError::InvalidCredential => "malformed_response",
         ClientError::MalformedSigninContext => "malformed_signin_context",
-        ClientError::Api { .. } => "service_refused",
+        ClientError::Api { .. } | ClientError::EnrollmentCooldown(_) => "service_refused",
         ClientError::Transport(_) => "transport_error",
     }
 }
