@@ -312,7 +312,24 @@ pub struct ConnectOptions {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Progress {
-    Message { message: String },
+    Message {
+        message: String,
+    },
+    /// A newly created GitHub authorization URL. Sensitive: callers that stream JSON
+    /// show it once and never log it; text callers ignore it because `Message` lines
+    /// and `open_browser` already present the link.
+    Link {
+        url: String,
+    },
+    /// Waiting for GitHub. `reason` is a validated, changed pending-attempt reason
+    /// (the person came back without finishing), never an arbitrary string.
+    Waiting {
+        reason: Option<String>,
+    },
+    /// A saved attempt from an earlier run is being resumed without a new link.
+    Resumed,
+    /// Minting and storing this machine's relay credential in the vault is starting.
+    Saving,
 }
 
 fn say(progress: &mut impl FnMut(Progress), message: &str) {
@@ -339,6 +356,14 @@ impl Config {
             .parent()
             .ok_or(Error::State)?
             .join("relay.json");
+        #[cfg(feature = "test-seam")]
+        let poll_interval = std::env::var("CK_ACCOUNT_TEST_RELAY_POLL_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(2));
+        #[cfg(not(feature = "test-seam"))]
+        let poll_interval = Duration::from_secs(2);
         Ok(Self {
             base_url: crate::client::RELAY_ORIGIN.into(),
             account_base_url: crate::client::ACCOUNT_ORIGIN.into(),
@@ -346,7 +371,7 @@ impl Config {
             state_path,
             #[cfg(feature = "test-seam")]
             auth_bin: None,
-            poll_interval: Duration::from_secs(2),
+            poll_interval,
             poll_timeout: Duration::from_secs(15 * 60),
             open_browser: Box::new(crate::flow::try_open_browser),
         })
@@ -411,6 +436,8 @@ pub struct StatusOutcome {
     pub plexus_grant: bool,
     pub installation_count: usize,
     pub repository_count: u64,
+    /// GitHub App installations the relay reports for the account, with repository counts.
+    pub installations: Vec<Installation>,
     pub consumer: Consumer,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plexus: Option<crate::plexus_relay::Status>,
@@ -505,6 +532,11 @@ impl StatusOutcome {
 pub struct DisconnectOutcome {
     pub source: String,
     pub message: String,
+    /// This computer's relay connection state after disconnecting: `not_connected`.
+    pub state: StatusState,
+    /// The GitHub installations that still exist on GitHub; this computer no longer
+    /// receives their events. Disconnect never uninstalls GitHub Apps.
+    pub installations: Vec<Installation>,
 }
 
 struct StateLock {
@@ -808,6 +840,13 @@ impl Relay {
                 .map(|i| i.repository_count)
                 .try_fold(0_u64, u64::checked_add)
                 .ok_or(Error::InvalidResponse)?,
+            installations: {
+                let mut installations = remote.installations.clone();
+                for installation in &mut installations {
+                    installation.account_login = wire::display_text(&installation.account_login);
+                }
+                installations
+            },
             consumer: remote.consumer.sanitized(),
             plexus: None,
         };
@@ -1031,6 +1070,7 @@ impl Relay {
                 &mut progress,
                 "Saving this machine's relay credential in the vault...",
             );
+            progress(Progress::Saving);
             self.mint_store(
                 source,
                 &jwt,
@@ -1087,9 +1127,12 @@ impl Relay {
                     "Waiting for GitHub. If the original browser tab is closed, press Ctrl-C and run `ck account relay connect {source} --restart`."
                 ),
             );
+            progress(Progress::Resumed);
+            progress(Progress::Waiting { reason: None });
         }
         let started = Instant::now();
         let mut restarted = false;
+        let mut last_pending_reason: Option<String> = None;
         loop {
             if attempt.is_none() {
                 say(progress, "Connect GitHub: opening GitHub authorization...");
@@ -1120,11 +1163,15 @@ impl Relay {
                 };
                 state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
                 self.save(state)?;
+                progress(Progress::Link {
+                    url: url.as_str().to_owned(),
+                });
                 (self.config.open_browser)(&url);
                 say(
                     progress,
                     "Waiting for you to finish in your browser. Press Ctrl-C to stop.",
                 );
+                progress(Progress::Waiting { reason: None });
                 attempt = Some(saved);
             }
             let active = attempt.as_ref().ok_or(Error::InvalidResponse)?;
@@ -1188,6 +1235,20 @@ impl Relay {
                     });
                 }
                 AttemptState::Pending => {
+                    // A cancel on GitHub leaves the attempt pending with a reason. Tell a
+                    // streaming caller once per new reason so it can offer the same link again.
+                    if let Some(reason) = result
+                        .reason
+                        .as_deref()
+                        .filter(|reason| is_pending_reason(reason))
+                    {
+                        if last_pending_reason.as_deref() != Some(reason) {
+                            progress(Progress::Waiting {
+                                reason: Some(reason.to_owned()),
+                            });
+                        }
+                    }
+                    last_pending_reason = result.reason.clone();
                     let remaining = Duration::from_millis(
                         settle_deadline(result.expires_at.millis().min(active.expires_at.millis()))
                             .saturating_sub(now_millis()),
@@ -1486,9 +1547,15 @@ impl Relay {
             Source::Github => "Disconnected. The GitHub App is still installed in your GitHub settings; uninstall it there if you no longer want it.",
             Source::GithubApps => "Disconnected GitHub Apps from this machine.",
         };
+        let mut installations = remote.installations.clone();
+        for installation in &mut installations {
+            installation.account_login = wire::display_text(&installation.account_login);
+        }
         Ok(DisconnectOutcome {
             source: source_name.into(),
             message: message.into(),
+            state: StatusState::NotConnected,
+            installations,
         })
     }
 }
@@ -1559,6 +1626,111 @@ const ATTEMPT_SETTLE_GRACE_MS: u64 = 2 * 60 * 1000;
 #[cfg(unix)]
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// A pending reason may be echoed into a JSON line only when it is a short,
+/// lowercase snake-case token, never free text that could carry a secret or link.
+fn is_pending_reason(reason: &str) -> bool {
+    (1..=64).contains(&reason.len())
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+}
+
+/// Stable `refused` codes for `ck account relay connect <source> --json`, listed in
+/// `relay connect --help` and pinned by tests. Codes outside this list are never returned.
+pub const CONNECT_REFUSAL_CODES: [&str; 37] = [
+    "account_deleted",
+    "account_deletion_pending",
+    "account_inactive",
+    "account_login_required",
+    "account_status_unavailable",
+    "account_unavailable",
+    "add_repositories_unsupported",
+    "attempt_not_found",
+    "auth_unavailable",
+    "binding_pending",
+    "busy",
+    "cleanup_unconfirmed",
+    "consent_unavailable",
+    "credential_configuration",
+    "credential_limit",
+    "credential_unconfirmed",
+    "exchange_disabled",
+    "expired",
+    "github_not_linked",
+    "github_unavailable",
+    "helper_error",
+    "installation_not_authorized",
+    "invalid_response",
+    "machine_error",
+    "mint_unconfirmed",
+    "missing_credentials",
+    "relay_refused",
+    "relay_security_unavailable",
+    "resume_login",
+    "state_error",
+    "timed_out",
+    "transport_error",
+    "unauthorized",
+    "unknown_source",
+    "unsafe_url",
+    "unsupported_source",
+    "vault_error",
+];
+
+fn connect_reason_code(reason: &str) -> &'static str {
+    match reason {
+        "github_not_linked" => "github_not_linked",
+        "github_unavailable" => "github_unavailable",
+        "binding_pending" => "binding_pending",
+        "exchange_disabled" => "exchange_disabled",
+        "relay_security_unavailable" => "relay_security_unavailable",
+        "unknown_source" => "unknown_source",
+        "credential_limit" => "credential_limit",
+        "account_inactive" => "account_inactive",
+        "account_unavailable" => "account_unavailable",
+        "account_status_unavailable" => "account_status_unavailable",
+        "consent_unavailable" => "consent_unavailable",
+        "credential_configuration" => "credential_configuration",
+        "attempt_not_found" => "attempt_not_found",
+        "expired" => "expired",
+        "installation_not_authorized" => "installation_not_authorized",
+        "credential_unconfirmed" => "credential_unconfirmed",
+        "mint_unconfirmed" => "mint_unconfirmed",
+        _ => "relay_refused",
+    }
+}
+
+/// The stable refusal code for `relay connect <source> --json`. An unrecognized
+/// `reason` from a refusal maps to `relay_refused`, never to service-supplied text.
+pub fn connect_refusal_code(error: &Error) -> &'static str {
+    match error {
+        Error::AccountDeleted => "account_deleted",
+        Error::AccountDeletionPending => "account_deletion_pending",
+        Error::NoSession => "account_login_required",
+        Error::Unauthorized => "unauthorized",
+        Error::Machine { .. } => "machine_error",
+        Error::Refused { reason, .. }
+        | Error::Retryable { reason, .. }
+        | Error::AttemptEnded { reason, .. } => connect_reason_code(reason),
+        Error::Transport => "transport_error",
+        Error::InvalidResponse => "invalid_response",
+        Error::MissingCredentials => "missing_credentials",
+        Error::AddRepositoriesUnsupported => "add_repositories_unsupported",
+        Error::State => "state_error",
+        #[cfg(windows)]
+        Error::LocalAppDataUnavailable => "state_error",
+        Error::AuthUnavailable => "auth_unavailable",
+        Error::Helper { .. } => "helper_error",
+        Error::Vault { .. } | Error::Payload => "vault_error",
+        Error::UnsafeUrl => "unsafe_url",
+        Error::Cleanup { .. } | Error::GithubAppsCleanup { .. } => "cleanup_unconfirmed",
+        Error::Busy => "busy",
+        Error::ResumeLogin => "resume_login",
+        Error::TimedOut => "timed_out",
+        Error::Unsupported { .. } => "unsupported_source",
+    }
+}
+
 fn settle_deadline(expires_at_ms: u64) -> u64 {
     expires_at_ms.saturating_add(ATTEMPT_SETTLE_GRACE_MS)
 }
@@ -1595,6 +1767,12 @@ mod plexus_status_tests {
             plexus_grant: true,
             installation_count: 1,
             repository_count: 3,
+            installations: vec![Installation {
+                installation_id: 1,
+                account_login: "example-org".into(),
+                repository_count: 3,
+                binding_gen: None,
+            }],
             consumer: serde_json::from_value(json!({
                 "connected": consumer_connected, "connected_at": null, "last_close": null
             }))
@@ -1639,6 +1817,113 @@ mod plexus_status_tests {
         let value = serde_json::to_value(status).unwrap();
         assert_eq!(value["plexus"]["availability"], "unavailable");
         assert_eq!(value["plexus"]["reason"], "bus_unreachable");
+    }
+}
+
+#[cfg(test)]
+mod connect_refusal_code_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn refusal_codes_cover_every_error_variant_and_nothing_outside_the_list() {
+        assert_eq!(CONNECT_REFUSAL_CODES.len(), 37);
+        assert!(CONNECT_REFUSAL_CODES
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+        let listed: BTreeSet<&'static str> = CONNECT_REFUSAL_CODES.into_iter().collect();
+
+        let mut errors = vec![
+            Error::AccountDeleted,
+            Error::AccountDeletionPending,
+            Error::NoSession,
+            Error::Unauthorized,
+            Error::Machine {
+                message: "machine".into(),
+            },
+            Error::Transport,
+            Error::InvalidResponse,
+            Error::MissingCredentials,
+            Error::AddRepositoriesUnsupported,
+            Error::State,
+            Error::AuthUnavailable,
+            Error::Helper {
+                message: crate::helper::Error::Layout(PathBuf::from("/tmp/not-bin")),
+            },
+            Error::Vault {
+                message: "vault".into(),
+            },
+            Error::Payload,
+            Error::UnsafeUrl,
+            Error::Cleanup {
+                message: "cleanup".into(),
+            },
+            Error::GithubAppsCleanup {
+                message: "cleanup".into(),
+            },
+            Error::Busy,
+            Error::ResumeLogin,
+            Error::TimedOut,
+            Error::Unsupported {
+                source_name: "other".into(),
+            },
+        ];
+        #[cfg(windows)]
+        errors.push(Error::LocalAppDataUnavailable);
+
+        let reasons = [
+            "github_not_linked",
+            "github_unavailable",
+            "binding_pending",
+            "exchange_disabled",
+            "relay_security_unavailable",
+            "unknown_source",
+            "credential_limit",
+            "account_inactive",
+            "account_unavailable",
+            "account_status_unavailable",
+            "consent_unavailable",
+            "credential_configuration",
+            "attempt_not_found",
+            "expired",
+            "installation_not_authorized",
+            "credential_unconfirmed",
+            "mint_unconfirmed",
+        ];
+        for reason in reasons {
+            let reason = reason.to_owned();
+            errors.push(Error::Refused {
+                reason: reason.clone(),
+                message: "m".into(),
+            });
+            errors.push(Error::Retryable {
+                reason: reason.clone(),
+                message: "m".into(),
+            });
+            errors.push(Error::AttemptEnded {
+                reason,
+                message: "m".into(),
+            });
+        }
+
+        let mut produced = BTreeSet::new();
+        for error in &errors {
+            let code = connect_refusal_code(error);
+            assert!(listed.contains(code), "unlisted code {code} from {error:?}");
+            produced.insert(code);
+        }
+        assert_eq!(
+            produced, listed,
+            "every listed code is produced by a variant"
+        );
+
+        for unknown in ["access_denied", "future_reason", "ckwr_secret", ""] {
+            let error = Error::AttemptEnded {
+                reason: unknown.into(),
+                message: "m".into(),
+            };
+            assert_eq!(connect_refusal_code(&error), "relay_refused");
+        }
     }
 }
 

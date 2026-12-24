@@ -6,6 +6,21 @@ use cortexkit_account_cli::{
     relay::{self, Config, ConnectOptions, Progress, Relay},
 };
 
+use crate::relay_connect_output;
+
+const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach this machine";
+const STATUS_HELP: &str = "Show whether events from a relay source can reach this machine.
+
+--json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code.
+In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (needs_attention means part of the connection needs attention). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
+
+const DISCONNECT_SUMMARY: &str =
+    "Disconnect a relay event source from this machine without uninstalling any GitHub Apps";
+const DISCONNECT_HELP: &str = "Disconnect a relay event source from this machine without uninstalling any GitHub Apps.
+
+--json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code.
+After a successful disconnect, outcome.state is not_connected: this computer no longer receives events. outcome.installations is the GitHub installations that still exist on GitHub; this computer no longer receives their events. Each entry has installation_id, account_login, repository_count, and binding_gen if present.";
+
 #[derive(Subcommand)]
 pub enum Command {
     /// Unbind an installation for every machine on the account. Requires fresh human approval; incoming unbound events drop, not pause.
@@ -18,7 +33,7 @@ pub enum Command {
         #[arg(long, value_enum)]
         method: Option<LoginMethod>,
     },
-    /// Connect a relay event source to this machine.
+    #[command(about = relay_connect_output::CONNECT_SUMMARY, long_about = relay_connect_output::CONNECT_HELP)]
     Connect {
         /// Event source: github or github-apps.
         source: String,
@@ -31,24 +46,24 @@ pub enum Command {
         /// Abandon an unfinished GitHub authorization and start a new one (github only).
         #[arg(long)]
         restart: bool,
-        /// Emit a machine-readable outcome instead of progress lines.
+        /// Stream one flushed JSON object per line (link, waiting, resumed, saving, done/refused) without opening a browser.
         #[arg(long)]
         json: bool,
     },
-    /// Show whether events from a relay source can reach this machine.
+    #[command(about = STATUS_SUMMARY, long_about = STATUS_HELP)]
     Status {
         /// Event source: github or github-apps.
         #[arg(default_value = "github")]
         source: String,
-        /// Emit a machine-readable outcome instead of progress lines.
+        /// Emit one JSON object with outcome.state and outcome.installations.
         #[arg(long)]
         json: bool,
     },
-    /// Disconnect a relay event source from this machine without uninstalling any GitHub Apps.
+    #[command(about = DISCONNECT_SUMMARY, long_about = DISCONNECT_HELP)]
     Disconnect {
         /// Event source: github or github-apps.
         source: String,
-        /// Emit a machine-readable outcome instead of progress lines.
+        /// Emit one JSON object with outcome.state and outcome.installations.
         #[arg(long)]
         json: bool,
     },
@@ -59,7 +74,25 @@ pub async fn run(
     base_url: &str,
     account_base_url: &str,
     no_browser: bool,
-) -> Result<(), relay::Error> {
+) -> Result<i32, relay::Error> {
+    if let Command::Connect {
+        source,
+        rotate,
+        add_repositories,
+        restart,
+        json: true,
+    } = &command
+    {
+        return Ok(relay_connect_output::connect_json(
+            source,
+            *rotate,
+            *add_repositories,
+            *restart,
+            base_url,
+            account_base_url,
+        )
+        .await);
+    }
     let json = match &command {
         Command::Unbind { .. } => false,
         Command::Connect { json, .. }
@@ -68,14 +101,12 @@ pub async fn run(
     };
     let mut events = Vec::new();
     let mut progress = |event: Progress| {
-        if !json {
-            match &event {
-                Progress::Message { message } => {
-                    println!("{message}")
-                }
+        if let Progress::Message { message } = &event {
+            if !json {
+                println!("{message}");
             }
+            events.push(event);
         }
-        events.push(event);
     };
     let result = async {
         let mut config = Config::from_env()?;
@@ -153,7 +184,7 @@ pub async fn run(
                     serde_json::json!({"ok":true,"outcome":outcome,"progress":events})
                 );
             }
-            Ok(())
+            Ok(0)
         }
         Err(error) => {
             if json {
