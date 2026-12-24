@@ -1,21 +1,25 @@
-# What `ck account relay connect github --json` prints
+# What `ck account relay connect --json` (and status/disconnect `--json`) print
 
 For apps that show GitHub connection to a person, such as the Alfonso desktop app.
 Each `.jsonl` file is the exact stdout of one run of the real `ck-account` binary,
-one JSON object per line, flushed as soon as it is written. The tests
-`connect_json_stream::recorded_samples_match_real_cli_runs` and
-`connect_json_stream::recorded_samples_sha256sums_cover_readme_and_every_jsonl` in
-`tests/relay.rs` run the real program against a local stand-in service and a stand-in
-vault, compare every byte of stdout with these files, and check `SHA256SUMS` (which
-pins `README.md` and all ten `.jsonl` files).
+one JSON object per line, flushed as soon as it is written. Each `.json` file is the
+exact stdout of one real `relay status --json` or `relay disconnect --json` run:
+the single JSON object those commands keep (one line with a trailing newline).
+The test `connect_json_stream::recorded_samples_match_real_cli_runs` in `tests/relay.rs`
+runs the real program against a local stand-in service and a stand-in vault and
+compares every byte of stdout with these files; the test
+`connect_json_stream::recorded_samples_sha256sums_cover_readme_and_every_jsonl`
+checks `SHA256SUMS` (which pins `README.md` and all fifteen sample files).
 
 Every name, login, URL state, installation and token here is synthetic test data. The
-GitHub URL is a test authorization link whose `state` is `one-use`, and the account and
-GitHub logins are `example-org` and `example-user`. No real credential, account token,
-relay credential or machine key appears in any file, and a test asserts that none of
-the stand-in's secrets appear in any line.
+GitHub URL is a test authorization link whose `state` is `one-use` (or `two-use` for
+the new attempt in `restarted.jsonl`), and the GitHub logins are `example-org` and
+`example-user`. No real credential, account token, relay credential or machine key
+appears in any file, and tests assert that none of the stand-in's secrets appear in
+any recorded line. Public credential ids reported by `relay status` (for example in
+`outcome.live_credential_ids`) are identifiers, not bearer secrets.
 
-Rules the files show:
+Rules the `.jsonl` files show:
 
 - `link` (`url`, `sensitive: true`) comes before `waiting` and before the first poll.
   The program never opens a browser and never prints this URL to stderr with `--json`;
@@ -74,3 +78,35 @@ Files:
   different GitHub login than the one linked to the CortexKit account). It is refused
   before any authorization URL exists, so the run is a single `refused` line with code
   `github_not_linked`; exit code 1.
+- `restarted.jsonl`: `ck account relay connect github --restart --json` while an
+  unfinished attempt (`old_attempt`) is saved in `relay.json`. `--restart` abandons the
+  saved attempt and starts a new one on the service: there is NO `resumed` line and a
+  new `link` IS written (here with the new `state=two-use` URL). The lines are `link`,
+  `waiting`, `saving`, `done` (`connected`); exit code 0.
+
+The `.json` single-object replies (`{ok: true, outcome, progress}` on success,
+`{ok: false, error, message, progress}` on failure):
+
+- `status-not-connected.json`: `relay status github --json` when this computer has no
+  connection. `outcome.state` is `"not_connected"`, `outcome.installations` is `[]`;
+  `ok` is `true`, exit code 0, stderr empty. Existing members (`credential_recorded`,
+  `installation_count`, `repository_count`, etc.) are all still present.
+- `status-connected.json`: `relay status github --json` when connected, with TWO
+  GitHub installations (`example-org` id 123 with 3 repositories and `example-user`
+  id 124 with 2 repositories). `outcome.state` is `"connected"`,
+  `outcome.installations` lists both installations, `installation_count` is 2 and
+  `repository_count` is 5; `ok` is `true`, exit code 0, stderr empty. (`plexus` is
+  `availability: "unavailable"` in this offline run because no local Plexus bus is
+  connected, and `outcome.state` is still `connected` because the relay credential,
+  grant and installations are all in place.)
+- `status-no-answer.json`: `relay status github --json` when the relay service cannot
+  be reached (connection drops without an answer). `stdout` is one object with `ok`
+  `false`, `error` `{"error":"transport"}` and `message` `"Could not reach the webhook
+  relay. Please try again."`; exit code 1. Unlike connect, status `--json` also writes
+  `ck account: Could not reach the webhook relay. Please try again.` to stderr on
+  failure; that stderr line is not in the `.json` file.
+- `disconnected.json`: `relay disconnect github --json` after disconnecting. `ok` is
+  `true`, `outcome.state` is `"not_connected"`, `outcome.message` is the usual
+  disconnect sentence, and `outcome.installations` lists the GitHub installations that
+  still exist on GitHub (`example-org` here) — this computer no longer receives their
+  events. Exit code 0, stderr empty.

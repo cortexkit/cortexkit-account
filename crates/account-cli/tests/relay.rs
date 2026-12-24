@@ -4084,6 +4084,14 @@ mod connect_json_stream {
         not_authorized_poll["reason"] = json!("installation_not_authorized");
         not_authorized_poll["message"] = json!("Installation is not authorized.");
         let journal_live = Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}}));
+        let restart_url = "https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=two-use";
+        let mut restart_start = start();
+        restart_start.body["authorize_url"] = json!(restart_url);
+        let restart_link = json!({
+            "event": "link",
+            "url": reqwest::Url::parse(restart_url).unwrap().as_str(),
+            "sensitive": true
+        });
 
         vec![
             (
@@ -4294,6 +4302,30 @@ mod connect_json_stream {
                     )],
                 },
             ),
+            (
+                "restarted.jsonl",
+                SamplePlan {
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[], false, false)),
+                        restart_start,
+                        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+                        mint(),
+                    ],
+                    extra_args: vec!["--restart", "--json"],
+                    signed_in: true,
+                    journal: Some(
+                        json!({"sources":{"github":{"attempt":{"attempt_id":"old_attempt","expires_at":EXPIRY}}}}),
+                    ),
+                    vault: None,
+                    exit: 0,
+                    events: vec![
+                        restart_link,
+                        waiting_event(),
+                        saving_event(),
+                        done_event("connected", one_installation(), 3),
+                    ],
+                },
+            ),
         ]
     }
 
@@ -4329,9 +4361,17 @@ mod connect_json_stream {
         let dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1");
         let plans = sample_plans();
-        assert_eq!(plans.len(), 10);
+        assert_eq!(plans.len(), 11);
         for (file, plan) in &plans {
             let stdout = run_sample(plan);
+            if *file == "restarted.jsonl" {
+                let values: Vec<Value> = stdout
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(values.iter().any(|v| v["event"] == "link"));
+                assert!(!values.iter().any(|v| v["event"] == "resumed"));
+            }
             let last = plan.events.last().unwrap();
             assert!(
                 matches!(last["event"].as_str(), Some("done" | "refused")),
@@ -4343,13 +4383,168 @@ mod connect_json_stream {
                     "{file}: terminal event appeared before the last line"
                 );
             }
+            write_or_compare(&dir, file, &stdout);
+        }
+
+        let json_plans = single_object_samples();
+        assert_eq!(json_plans.len(), 4);
+        for (file, plan) in &json_plans {
+            let stdout = run_single_object_sample(plan);
+            write_or_compare(&dir, file, &stdout);
+        }
+    }
+
+    fn write_or_compare(dir: &Path, file: &str, actual: &str) {
+        if std::env::var_os("CK_UPDATE_RELAY_SAMPLES").is_some() {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), actual.as_bytes()).unwrap();
+        } else {
             let expected = fs::read_to_string(dir.join(file))
                 .unwrap_or_else(|error| panic!("missing sample {file}: {error}"));
             assert_eq!(
-                stdout, expected,
+                actual, expected,
                 "sample {file} does not match recorded bytes"
             );
         }
+    }
+
+    struct SingleObjectPlan {
+        verb: &'static str,
+        steps: Vec<Step>,
+        vault: (bool, bool, bool),
+        journal: Option<Value>,
+        exit: i32,
+    }
+
+    fn single_object_samples() -> Vec<(&'static str, SingleObjectPlan)> {
+        let mut two_status = status(&[ID], true, true);
+        two_status["installations"] = json!([
+            {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+            {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+        ]);
+        vec![
+            (
+                "status-not-connected.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 200, status(&[], false, false))],
+                    vault: (false, false, false),
+                    journal: None,
+                    exit: 0,
+                },
+            ),
+            (
+                "status-connected.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 200, two_status)],
+                    vault: (true, true, false),
+                    journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
+                    exit: 0,
+                },
+            ),
+            (
+                "status-no-answer.json",
+                SingleObjectPlan {
+                    verb: "status",
+                    steps: vec![step("GET", "/status", 0, json!({}))],
+                    vault: (false, false, false),
+                    journal: None,
+                    exit: 1,
+                },
+            ),
+            (
+                "disconnected.json",
+                SingleObjectPlan {
+                    verb: "disconnect",
+                    steps: vec![
+                        step("GET", "/status", 200, status(&[ID], true, false)),
+                        revoke(ID),
+                    ],
+                    vault: (true, true, false),
+                    journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
+                    exit: 0,
+                },
+            ),
+        ]
+    }
+
+    fn run_single_object_sample(plan: &SingleObjectPlan) -> String {
+        let mut h = Harness::new(plan.steps.clone());
+        h.vault(plan.vault.0, plan.vault.1, plan.vault.2);
+        let state_home = cli_state_home(&h, true);
+        if let Some(journal) = &plan.journal {
+            write_journal(&state_home.join("cortexkit/account"), journal);
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args([
+                "--relay-base-url",
+                &h.base,
+                "--base-url",
+                &h.base,
+                "relay",
+                plan.verb,
+                "github",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .env(platform::STATE_ENV, &state_home)
+            .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+            .env(
+                "SUBC_CONNECTION_FILE",
+                h.dir.path().join("absent.connection"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(plan.exit), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stdout.bytes().filter(|b| *b == b'\n').count(),
+            1,
+            "single JSON object on one line: {stdout}"
+        );
+        assert!(stdout.ends_with('\n'));
+        let value: Value = serde_json::from_str(stdout.trim_end()).unwrap();
+        match (plan.verb, plan.exit) {
+            ("status", 0) => {
+                assert!(stderr.is_empty());
+                assert_eq!(value["ok"], true);
+                let expected_installations = if value["outcome"]["state"] == "connected" {
+                    json!([
+                        {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
+                        {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
+                    ])
+                } else {
+                    json!([])
+                };
+                assert_eq!(value["outcome"]["installations"], expected_installations);
+            }
+            ("status", _) => {
+                assert_eq!(value["ok"], false);
+                assert_eq!(value["error"]["error"], "transport");
+                assert_eq!(
+                    value["message"],
+                    "Could not reach the webhook relay. Please try again."
+                );
+                assert_eq!(
+                    stderr,
+                    "ck account: Could not reach the webhook relay. Please try again.\n"
+                );
+            }
+            ("disconnect", 0) => {
+                assert!(stderr.is_empty());
+                assert_eq!(value["ok"], true);
+                assert_eq!(value["outcome"]["state"], "not_connected");
+                assert_eq!(value["outcome"]["installations"], one_installation());
+            }
+            other => panic!("unexpected plan {other:?}"),
+        }
+        assert_no_secrets(&stdout);
+        assert_no_secrets(&stderr);
+        h.assert_private(&stdout);
+        h.finish();
+        stdout
     }
 
     #[test]
@@ -4372,6 +4567,9 @@ mod connect_json_stream {
             .into_iter()
             .map(|(file, _)| file.to_owned())
             .collect();
+        for (file, _) in single_object_samples() {
+            expected.insert(file.to_owned());
+        }
         expected.insert("README.md".to_owned());
         assert_eq!(pinned, expected, "SHA256SUMS file list mismatch");
 
@@ -4389,6 +4587,14 @@ mod connect_json_stream {
             assert!(!text.contains("ckwr_"));
             assert!(!text.contains("worker.account.jwt"));
             assert!(!text.contains("test.permit"));
+        }
+        for (file, _) in single_object_samples() {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert_eq!(text.lines().count(), 1, "{file} is one line");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert!(value.get("ok").is_some(), "{file} has an ok member");
+            assert!(!text.contains("ckwr_"));
+            assert!(!text.contains("worker.account.jwt"));
         }
     }
 }

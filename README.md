@@ -35,6 +35,12 @@ installation, after checking their ownership and permissions, and never searches
 
 Run `ck-account --help` for all commands and options.
 
+For apps that drive GitHub connection, `ck account relay connect github --json`
+streams one flushed JSON object per line (`link` with `sensitive: true` for the app
+to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without opening a
+browser itself; never log the `link` URL. `relay status` and `relay disconnect`
+with `--json` print one object whose `outcome` carries `state` and `installations`.
+
 For fresh sign-in, choose a method from your account or give `--method` with `github`,
 `google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
