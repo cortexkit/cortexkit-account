@@ -1,0 +1,554 @@
+//! What `devices list` shows, folds, leaves out and acknowledges. The requests, removals,
+//! merges and deletions start from recorded service replies; the tests change their names,
+//! states and times.
+
+use super::*;
+use cortexkit_account_cli::notice::local_time;
+
+const NOW: u64 = 1_800_000_000_000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// The id the service would give something it makes at `ms`: the time, then `n`.
+fn id_at(ms: u64, n: u8) -> String {
+    const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let time: String = (0..10)
+        .rev()
+        .map(|place| DIGITS[(ms >> (5 * place)) as usize & 31] as char)
+        .collect();
+    format!("{time}{n:016}")
+}
+
+fn set_times(view: &mut Value, requested: u64, due_field: &str) {
+    view["created_at_ms"] = json!(requested.to_string());
+    view[due_field] = json!((requested + 2 * DAY).to_string());
+}
+
+fn request(n: u8, name: &str, state: &str, requested: u64) -> Value {
+    let flow: Value = serde_json::from_str(include_str!(
+        "../fixtures/device-approval-pair/pair-flow.json"
+    ))
+    .unwrap();
+    let mut view = flow["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|case| serde_json::from_str::<Value>(case["reply"]["body"].as_str()?).ok())
+        .find(|body| body["enrollment"]["state"] == "pending")
+        .unwrap()["enrollment"]
+        .clone();
+    view["enrollment_id"] = json!(id_at(requested, n));
+    view["account"] = json!(ACCOUNT);
+    view["device_name"] = json!(name);
+    view["state"] = json!(state);
+    view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
+    set_times(&mut view, requested, "activate_after_ms");
+    view
+}
+
+fn removal(n: u8, name: &str, state: &str, requested: u64) -> Value {
+    let mut view = reply_removal(&reply_vector("D", Some("authorize")), state);
+    view["removal_id"] = json!(id_at(requested, n));
+    view["device_name"] = json!(name);
+    view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
+    view["external_cleanup_pending"] = json!(false);
+    set_times(&mut view, requested, "execute_after_ms");
+    view
+}
+
+fn merge(n: u8, state: &str, requested: u64) -> Value {
+    let replies: Vec<Value> = serde_json::from_str(include_str!(
+        "../fixtures/device-approval-server/merge-list-replies.json"
+    ))
+    .unwrap();
+    let two = replies.iter().find(|r| r["case"] == "two-item").unwrap();
+    let body: Value = serde_json::from_str(two["reply_bytes"].as_str().unwrap()).unwrap();
+    // In the recorded pending merge, this account is the one that stays.
+    let mut view = body["merges"][1].clone();
+    view["merge_id"] = json!(id_at(requested, n));
+    view["state"] = json!(state);
+    view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
+    set_times(&mut view, requested, "execute_after_ms");
+    view
+}
+
+fn deletion(n: u8, state: &str, reason: Option<&str>, requested: u64) -> Value {
+    let recorded: Value =
+        serde_json::from_str(include_str!("../fixtures/account-deletion-v1/account.json")).unwrap();
+    let inbox = recorded["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "computer-inbox-opt-in")
+        .unwrap();
+    let body: Value = serde_json::from_str(inbox["reply"]["body"].as_str().unwrap()).unwrap();
+    let mut view = body["notices"][1]["deletion"].clone();
+    view["deletion_id"] = json!(id_at(requested, n));
+    view["state"] = json!(state);
+    view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
+    view["cancel_reason"] = json!(reason);
+    set_times(&mut view, requested, "execute_after_ms");
+    view
+}
+
+/// The notice of `view`, made by the service at `ms`.
+fn told(n: u8, view: &Value, ms: u64) -> Value {
+    let (kind, member, id) = [
+        ("device-approval-v1", "enrollment", "enrollment_id"),
+        ("device-removal-v1", "removal", "removal_id"),
+        ("device-merge-v1", "merge", "merge_id"),
+        ("account-deletion-v1", "deletion", "deletion_id"),
+    ]
+    .into_iter()
+    .find(|(_, _, id)| view.get(id).is_some())
+    .unwrap();
+    let mut notice = json!({
+        "notice_id": id_at(ms, n), "server_seq": n.to_string(), "kind": kind,
+        "operation_id": view[id], "state_version": view["state_version"],
+    });
+    if member != "deletion" {
+        for empty in ["enrollment", "removal", "merge"] {
+            notice[empty] = Value::Null;
+        }
+    }
+    notice[member] = view.clone();
+    notice
+}
+
+#[derive(Default)]
+struct Inbox {
+    requests: Vec<Value>,
+    removals: Vec<Value>,
+    merges: Vec<Value>,
+    notices: Vec<Value>,
+    computers: Vec<Value>,
+}
+
+impl Inbox {
+    /// The page, after checking that the command acknowledged exactly the notices with these
+    /// numbers, in this order. The stand-in refuses every other request.
+    async fn list(&self, all: bool, acknowledged: &[u8]) -> String {
+        let _home = StateHome::with_machine();
+        let mut steps = token_steps();
+        steps.extend([
+            Step::new(
+                "GET",
+                "/v1/machine/approvals",
+                json!({"enrollments": self.requests, "cursor": null}),
+            ),
+            Step::new(
+                "GET",
+                "/v1/machine/removals",
+                json!({"removals": self.removals, "cursor": null}),
+            ),
+            Step::new(
+                "GET",
+                "/v1/machine/notices?accept=account-deletion-v1",
+                json!({"notices": self.notices, "cursor": null}),
+            ),
+            Step::new(
+                "GET",
+                "/v1/machine/merges",
+                json!({"merges": self.merges, "cursor": null}),
+            ),
+            keys_step(json!(self.computers)),
+        ]);
+        for seq in acknowledged {
+            let seq = seq.to_string();
+            let notice = self
+                .notices
+                .iter()
+                .find(|notice| notice["server_seq"] == seq.as_str())
+                .unwrap();
+            let id = notice["notice_id"].as_str().unwrap();
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/notices/{id}/ack"),
+                json!({"acknowledged": true, "notice_id": id, "server_seq": seq}),
+            ));
+        }
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let terminal = Scripted::new(&[]);
+        assert_eq!(terminal.now_ms(), NOW);
+        devices(&server, &client)
+            .list(&terminal, all)
+            .await
+            .unwrap();
+        server.finish();
+        let shown = terminal.shown.lock().unwrap().clone();
+        shown
+    }
+}
+
+fn lines_with(text: &str, part: &str) -> usize {
+    text.lines().filter(|line| line.contains(part)).count()
+}
+
+#[tokio::test]
+async fn the_computers_come_first_and_this_computer_leads_them() {
+    let text = Inbox {
+        requests: vec![request(1, "Kitchen laptop", "pending", NOW - DAY)],
+        computers: vec![
+            live_key(OTHER_KEY_ID, "Studio", None),
+            live_key(KEY_ID, "Here", None),
+        ],
+        ..Inbox::default()
+    }
+    .list(false, &[])
+    .await;
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines[0], "Computers in your account:", "{text}");
+    assert!(lines[1].contains("Here ("), "{text}");
+    assert!(lines[1].contains("(this computer)"), "{text}");
+    assert!(lines[2].contains("Studio ("), "{text}");
+    assert_eq!(lines[3], "", "{text}");
+    assert_eq!(lines[4], "Waiting or in progress:", "{text}");
+}
+
+/// Something that can still change who has access is shown in full, however old it is, and
+/// whether a list or only a notice mentions it.
+#[tokio::test]
+async fn age_never_hides_what_is_waiting_or_in_progress() {
+    let long_ago = NOW - 400 * DAY;
+    let mut failed = request(2, "Failed laptop", "active", long_ago);
+    failed["projection_failure"] = json!("enroll_limit");
+    let told_request = request(3, "Told laptop", "pending", long_ago);
+    let told_removal = removal(4, "Told server", "pending", long_ago);
+    let told_merge = merge(5, "pending", long_ago);
+    let told_deletion = deletion(6, "pending", None, long_ago);
+    let not_done = deletion(7, "cancelled", Some("org_admin_required"), long_ago);
+    let mut half_removed = removal(8, "Half removed", "removed", long_ago);
+    half_removed["external_cleanup_pending"] = json!(true);
+    let inbox = Inbox {
+        requests: vec![request(1, "Listed laptop", "pending", long_ago), failed],
+        removals: vec![
+            removal(1, "Listed server", "pending", long_ago),
+            removal(2, "Leaving server", "retiring", long_ago),
+            half_removed,
+        ],
+        merges: vec![merge(1, "closing", long_ago)],
+        notices: vec![
+            told(3, &told_request, long_ago),
+            told(4, &told_removal, long_ago),
+            told(5, &told_merge, long_ago),
+            told(6, &told_deletion, long_ago),
+            told(7, &not_done, long_ago),
+        ],
+        ..Inbox::default()
+    };
+    let text = inbox.list(false, &[3, 4, 5]).await;
+    for part in [
+        "It calls itself \"Listed laptop\".",
+        "was let into your account, but could not be added. It calls itself \"Failed laptop\".",
+        "because your account is at its device limit.",
+        "It calls itself \"Told laptop\".",
+        "The computer \"Listed server\" is going to be removed from your account.",
+        "The computer \"Told server\" is going to be removed from your account.",
+        "The computer \"Leaving server\" is being removed from your account.",
+        "Another account is going to be merged into yours.",
+        "Another account is being merged into yours.",
+        "Account deletion is pending",
+        "To cancel, run `ck account delete --cancel`.",
+        "because you are the only admin of an organization",
+        "The computer \"Half removed\" was removed. Other services are still being told.",
+    ] {
+        assert_eq!(lines_with(&text, part), 1, "{part}: {text}");
+    }
+    for view in [&inbox.requests[0], &told_request] {
+        let id = view["enrollment_id"].as_str().unwrap();
+        for command in ["approve", "cancel"] {
+            let command = format!("ck account devices {command} {id}");
+            assert_eq!(lines_with(&text, &command), 1, "{text}");
+        }
+    }
+    for view in [&inbox.removals[0], &told_removal] {
+        let id = view["removal_id"].as_str().unwrap();
+        let command = format!("ck account devices removal-cancel {id}");
+        assert_eq!(lines_with(&text, &command), 1, "{text}");
+    }
+    assert!(!text.contains("older entr"), "{text}");
+}
+
+/// Only a removal that is still pending may say that it can be cancelled.
+#[tokio::test]
+async fn each_state_has_one_sentence_that_is_true_in_it() {
+    let requested = NOW - DAY;
+    let on = local_time(requested);
+    let due = local_time(requested + 2 * DAY);
+    let mut rotated = removal(9, "Phone", "rotated", requested);
+    rotated["kind"] = json!("rotate-token");
+    // Only a Connected Devices target can get a new access key. Its views come with another
+    // key, so this one borrows the keys of the recorded pair.
+    let device = request(9, "Phone", "pending", requested);
+    let (x25519, ed25519) = (
+        device["x25519_pubkey_hex"].as_str().unwrap(),
+        device["ed25519_pubkey_hex"].as_str().unwrap(),
+    );
+    rotated["target_roster"] = json!("rendezvous");
+    rotated["target_device_id"] = json!(x25519);
+    rotated["x25519_pubkey_hex"] = json!(x25519);
+    rotated["ed25519_pubkey_hex"] = json!(ed25519);
+    rotated["target_approval_fingerprint"] =
+        rendezvous_enrollment(x25519, ed25519)["fingerprint"].clone();
+    let rotation = |state: &str| {
+        let mut view = rotated.clone();
+        view["state"] = json!(state);
+        view
+    };
+    let mut fenced = removal(1, "Old", "retiring", requested);
+    fenced["owner_fenced"] = json!(true);
+    let mut unfenced = fenced.clone();
+    unfenced["owner_fenced"] = json!(false);
+    for (view, sentence) in [
+        (request(1, "Old", "pending", requested), format!("It joins by itself at {due} unless cancelled.")),
+        (request(1, "Old", "active", requested), format!("The computer \"Old\" joined your account. Requested on {on}.")),
+        (request(1, "Old", "cancelled", requested), format!("The request of the computer \"Old\" to join your account was cancelled. Requested on {on}.")),
+        (removal(1, "Old", "pending", requested), format!("It loses access at {due} unless cancelled.")),
+        (fenced, "It has lost access. The rest is being cleaned up, so this can no longer be cancelled.".into()),
+        (unfenced, "This has started and can no longer be cancelled.".into()),
+        (removal(1, "Old", "removed", requested), format!("The computer \"Old\" was removed. Requested on {on}.")),
+        (removal(1, "Old", "cancelled", requested), format!("The removal of the computer \"Old\" was cancelled. Requested on {on}.")),
+        (removal(1, "Old", "superseded", requested), format!("The removal of the computer \"Old\" was overtaken by a newer change. Requested on {on}.")),
+        (rotation("pending"), format!("The old key stops working at {due} unless cancelled.")),
+        (rotation("retiring"), "This has started and can no longer be cancelled.".into()),
+        (rotation("rotated"), format!("The access key of the device \"Phone\" was replaced. Requested on {on}.")),
+        (rotation("cancelled"), format!("The replacement of the access key of the device \"Phone\" was cancelled. Requested on {on}.")),
+        (merge(1, "pending", requested), format!("It happens at {due} unless cancelled.")),
+        (merge(1, "closing", requested), "This has started and can no longer be cancelled.".into()),
+        (merge(1, "merged", requested), format!("Another account was merged into yours. Requested on {on}.")),
+        (merge(1, "cancelled", requested), format!("A merge of another account into yours was cancelled. Requested on {on}.")),
+        (deletion(1, "pending", None, requested), format!("Account deletion is pending (not before {due}).")),
+        (deletion(1, "cancelled", Some("requested"), requested), format!("A deletion requested on {on} was cancelled. Nothing is pending.")),
+    ] {
+        let state = view["state"].as_str().unwrap().to_owned();
+        let is_deletion = view.get("deletion_id").is_some();
+        let text = Inbox {
+            notices: vec![told(1, &view, requested)],
+            ..Inbox::default()
+        }
+        .list(false, if is_deletion { &[] } else { &[1] })
+        .await;
+        assert_eq!(lines_with(&text, &sentence), 1, "{state}: {text}");
+        assert_eq!(
+            text.contains("unless cancelled"),
+            state == "pending" && !is_deletion,
+            "{state}: {text}"
+        );
+        assert_eq!(
+            text.contains("Nothing is waiting for approval, removal or linking."),
+            !matches!(state.as_str(), "pending" | "retiring" | "closing"),
+            "{state}: {text}"
+        );
+    }
+}
+
+/// A finished removal is one line for seven days. The service reports no end time, so the
+/// planned time and the time in the newest notice's id count, whichever is later.
+#[tokio::test]
+async fn a_finished_removal_is_one_line_for_seven_days() {
+    let planned = |days: u64| NOW - days * DAY - 2 * DAY;
+    let held = removal(4, "Held", "cancelled", NOW - 60 * DAY);
+    let skewed = removal(5, "Skewed", "removed", NOW - 60 * DAY);
+    let inbox = Inbox {
+        removals: vec![
+            removal(1, "Six days", "removed", planned(6)),
+            removal(2, "Seven days", "cancelled", planned(7)),
+            removal(3, "Eight days", "removed", planned(8)),
+            held.clone(),
+            skewed.clone(),
+        ],
+        notices: vec![
+            // Cancelled yesterday, after the service had held it back for weeks.
+            told(1, &held, NOW - DAY),
+            // An id from the future says nothing about the end.
+            told(2, &skewed, NOW + DAY),
+        ],
+        ..Inbox::default()
+    };
+    let text = inbox.list(false, &[1]).await;
+    for name in ["Six days", "Seven days", "Held"] {
+        assert_eq!(lines_with(&text, name), 1, "{name}: {text}");
+    }
+    for name in ["Eight days", "Skewed"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    assert!(!text.contains("unless cancelled"), "{text}");
+    assert!(!text.contains("removal-cancel"), "{text}");
+    // One removal without a notice, and one with a notice, which counts by itself.
+    assert!(
+        text.ends_with(
+            "\n3 older entries are not shown. To see them, run: ck account devices list --all\n"
+        ),
+        "{text}"
+    );
+}
+
+/// A start and an end are one line. Both notices count as shown, in either order.
+#[tokio::test]
+async fn the_notices_of_one_request_are_one_line_with_its_end() {
+    let joined = |state| request(1, "Kitchen laptop", state, NOW - DAY);
+    let refused = |state| request(2, "Unknown laptop", state, NOW - DAY);
+    let text = Inbox {
+        notices: vec![
+            told(1, &joined("pending"), NOW - DAY),
+            told(2, &refused("cancelled"), NOW - DAY),
+            told(3, &joined("active"), NOW - DAY),
+            told(4, &refused("pending"), NOW - DAY),
+        ],
+        ..Inbox::default()
+    }
+    .list(false, &[1, 3, 2, 4])
+    .await;
+    assert_eq!(lines_with(&text, "Kitchen laptop"), 1, "{text}");
+    assert_eq!(lines_with(&text, "Unknown laptop"), 1, "{text}");
+    assert!(text.contains("\"Kitchen laptop\" joined your account."));
+    assert!(text.contains("\"Unknown laptop\" to join your account was cancelled."));
+}
+
+/// The stand-in refuses an acknowledgement that no step expects.
+#[tokio::test]
+async fn a_left_out_notice_is_not_acknowledged_until_all_shows_it() {
+    let old = |state| request(1, "Old laptop", state, NOW - 40 * DAY);
+    let recent = request(2, "New laptop", "active", NOW - 20 * DAY);
+    let inbox = Inbox {
+        notices: vec![
+            told(1, &old("pending"), NOW - 40 * DAY),
+            told(2, &old("active"), NOW - 39 * DAY),
+            told(3, &recent, NOW - 20 * DAY),
+        ],
+        ..Inbox::default()
+    };
+    let text = inbox.list(false, &[3]).await;
+    assert!(!text.contains("Old laptop"), "{text}");
+    assert!(text.contains("New laptop"), "{text}");
+    assert_eq!(
+        lines_with(&text, "2 older entries are not shown."),
+        1,
+        "{text}"
+    );
+
+    let text = inbox.list(true, &[1, 2, 3]).await;
+    let asked = text.find("\"Old laptop\" asked to join").unwrap();
+    let joined = text.find("\"Old laptop\" joined your account").unwrap();
+    assert!(asked < joined, "{text}");
+    assert!(!text.contains("not shown"), "{text}");
+}
+
+#[tokio::test]
+async fn unreadable_notices_are_one_line_and_single_with_all() {
+    let unknown =
+        |n: u8| json!({"notice_id": id_at(NOW, n), "kind": format!("later-{n}"), "extra": true});
+    let inbox = Inbox {
+        notices: vec![unknown(1), unknown(2), unknown(3)],
+        ..Inbox::default()
+    };
+    let text = inbox.list(false, &[]).await;
+    assert_eq!(
+        lines_with(
+            &text,
+            "3 notices can't be read by this version. Update CortexKit to read them."
+        ),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("later-"), "{text}");
+    let text = inbox.list(true, &[]).await;
+    assert_eq!(
+        lines_with(&text, "A notice this version cannot read (later-"),
+        3,
+        "{text}"
+    );
+}
+
+/// The whole page of an account that has seen many joins and removals.
+#[tokio::test]
+async fn the_page_of_a_busy_account_is_short_and_complete_with_all() {
+    let hours = |n: u64| n * DAY / 24;
+    let key = |id, label, days: u64, used: u64| {
+        let mut key = live_key(id, label, Some(NOW - hours(used)));
+        key["created_at_ms"] = json!(NOW - days * DAY);
+        key
+    };
+    let waiting = request(1, "Kitchen laptop", "pending", NOW - hours(3));
+    let leaving = removal(2, "Build server", "pending", NOW - hours(5));
+    let sold = removal(3, "Old laptop", "removed", NOW - 4 * DAY);
+    let kept = removal(4, "Studio PC", "cancelled", NOW - 5 * DAY);
+    let mut notices = Vec::new();
+    for (n, name, end) in [
+        (1, "Travel laptop", "active"),
+        (2, "Test machine 1", "active"),
+        (3, "Test machine 2", "cancelled"),
+        (4, "Test machine 3", "active"),
+        (5, "Test machine 4", "cancelled"),
+    ] {
+        let at = NOW - (100 - u64::from(n) * 10) * DAY;
+        let start = request(10 + n, name, "pending", at);
+        let end = request(10 + n, name, end, at);
+        notices.push(told(2 * n - 1, &start, at));
+        notices.push(told(2 * n, &end, at + hours(1)));
+    }
+    let other = id_at(NOW, 77);
+    let inbox = Inbox {
+        requests: vec![waiting.clone()],
+        removals: vec![sold, kept, leaving.clone()],
+        merges: vec![],
+        notices,
+        computers: vec![
+            key(OTHER_KEY_ID, "Studio PC", 60, 30),
+            key(&other, "Build server", 50, 9),
+            key(KEY_ID, "Office Mac", 90, 0),
+        ],
+    };
+    let computers = |id: &str, name: &str, own: &str, days: u64, used: u64| {
+        format!(
+            "  {name} ({id}){own} — added {}; last used {}\n",
+            local_time(NOW - days * DAY),
+            local_time(NOW - hours(used))
+        )
+    };
+    let top = format!(
+        r#"Computers in your account:
+{}{}{}
+Waiting or in progress:
+  A computer wants to join your account. It calls itself "Kitchen laptop".
+    System: macOS. Sign-in: GitHub. Requested on {}.
+    It joins by itself at {} unless cancelled.
+    If you know it, run this and type the code from its screen: ck account devices approve {}
+    If you don't know it, cancel it: ck account devices cancel {}
+
+  The computer "Build server" is going to be removed from your account.
+    Requested on {}.
+    It loses access at {} unless cancelled.
+    To keep it, run: ck account devices removal-cancel {}
+"#,
+        computers(KEY_ID, "Office Mac", " (this computer)", 90, 0),
+        computers(OTHER_KEY_ID, "Studio PC", "", 60, 30),
+        computers(&other, "Build server", "", 50, 9),
+        local_time(NOW - hours(3)),
+        local_time(NOW - hours(3) + 2 * DAY),
+        waiting["enrollment_id"].as_str().unwrap(),
+        waiting["enrollment_id"].as_str().unwrap(),
+        local_time(NOW - hours(5)),
+        local_time(NOW - hours(5) + 2 * DAY),
+        leaving["removal_id"].as_str().unwrap(),
+    );
+    let removals = format!(
+        "  The computer \"Old laptop\" was removed. Requested on {}.\n  The removal of the computer \"Studio PC\" was cancelled. Requested on {}.\n",
+        local_time(NOW - 4 * DAY),
+        local_time(NOW - 5 * DAY)
+    );
+    let short = inbox.list(false, &[]).await;
+    println!("{short}");
+    assert_eq!(
+        short,
+        format!(
+            "{top}\nRecent changes:\n{removals}\n10 older entries are not shown. To see them, run: ck account devices list --all\n"
+        )
+    );
+
+    let all = inbox.list(true, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).await;
+    println!("{all}");
+    let (start, notices) = all.split_once("\nAll notices, oldest first:\n").unwrap();
+    assert_eq!(start, format!("{top}\nFinished removals:\n{removals}"));
+    assert_eq!(notices.lines().count(), 10, "{all}");
+}

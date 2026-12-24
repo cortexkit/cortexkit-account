@@ -3,6 +3,7 @@ mod browser;
 pub mod client;
 pub mod connected_devices;
 pub mod deletion;
+mod device_list;
 pub mod device_scalar;
 pub mod device_transcript;
 pub mod devices;

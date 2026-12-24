@@ -5,6 +5,8 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(any(unix, all(windows, feature = "test-seam")))]
 
+#[path = "device_approval/list.rs"]
+mod list;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -54,6 +56,7 @@ struct Scripted {
     answers: Mutex<Vec<String>>,
     waited: Mutex<Vec<u64>>,
     now: Cell<u64>,
+    shown: Mutex<String>,
 }
 
 impl Scripted {
@@ -62,6 +65,7 @@ impl Scripted {
             answers: Mutex::new(answers.iter().map(|a| (*a).to_owned()).collect()),
             waited: Mutex::new(Vec::new()),
             now: Cell::new(1_800_000_000_000),
+            shown: Mutex::new(String::new()),
         }
     }
 
@@ -81,6 +85,10 @@ impl Terminal for Scripted {
 
     fn now_ms(&self) -> u64 {
         self.now.get()
+    }
+
+    fn show(&self, text: &str) {
+        self.shown.lock().unwrap().push_str(text);
     }
 
     async fn wait(&self, seconds: u64) {
@@ -555,6 +563,9 @@ async fn list_acks_every_notice_with_its_own_family_body() {
         "/v1/machine/merges",
         json!({"merges": [merge], "cursor": null}),
     ));
+    // Notices are acknowledged only once the page with them is on the screen, and that page
+    // starts with the computers.
+    steps.push(keys_step(json!([])));
     let ack = json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"});
     steps.push(
         Step::new(
@@ -605,11 +616,10 @@ async fn list_acks_every_notice_with_its_own_family_body() {
             assert_eq!(request.body()["kind"], "device-merge-v1");
         }),
     );
-    steps.push(keys_step(json!([])));
     let server = StandIn::new(steps);
     let client = server.client();
     devices(&server, &client)
-        .list(&Scripted::new(&[]))
+        .list(&Scripted::new(&[]), false)
         .await
         .unwrap();
     server.finish();
@@ -664,18 +674,21 @@ fn devices_list_shows_held_links_even_when_the_notice_inbox_is_empty() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("Held account merge:"), "{text}");
-    assert!(text.contains(MERGE_ID), "{text}");
-    assert!(text.contains(ACCOUNT), "{text}");
-    assert!(text.contains("01GRZ3NDEKTSV4RRFFQ69G5FAV"), "{text}");
-    assert!(text.contains("State: pending"), "{text}");
-    assert!(text.contains("No notices."), "{text}");
+    assert!(
+        text.contains("Another account is going to be merged into yours."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("run: ck account link cancel {MERGE_ID}\n")),
+        "{text}"
+    );
+    assert!(text.contains("No recent changes."), "{text}");
     assert!(text.contains("Could not read the computer list."), "{text}");
     server.finish();
 }
 
 #[test]
-fn devices_list_ends_with_the_live_computers_and_sanitizes_their_names() {
+fn devices_list_starts_with_the_live_computers_and_sanitizes_their_names() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.extend(reply_roster(vec![], vec![]));
@@ -702,12 +715,16 @@ fn devices_list_ends_with_the_live_computers_and_sanitizes_their_names() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
-    let (requests, computers) = text.split_once("Computers in your account:\n").unwrap();
+    let (computers, requests) = text
+        .strip_prefix("Computers in your account:\n")
+        .unwrap()
+        .split_once("\n\n")
+        .unwrap();
     assert!(
         requests.contains("Nothing is waiting for approval, removal or linking."),
         "{text}"
     );
-    assert!(requests.contains("No notices."), "{text}");
+    assert!(requests.contains("No recent changes."), "{text}");
     let lines: Vec<_> = computers.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
     assert!(
@@ -763,13 +780,13 @@ fn devices_list_stops_reading_notices_at_the_first_empty_page() {
             "/v1/machine/merges",
             json!({"merges": [], "cursor": null}),
         ),
+        keys_step(json!([])),
         Step::new(
             "POST",
             format!("/v1/machine/notices/{NOTICE_ID}/ack"),
             json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"}),
         ),
     ]);
-    steps.push(keys_step(json!([])));
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
@@ -812,12 +829,12 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         })).expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
         Step::new("GET", "/v1/machine/notices?cursor=seq-7", json!({"notices":[], "cursor":"seq-7"})),
         Step::new("GET", "/v1/machine/merges", json!({"merges":[], "cursor":null})),
+        keys_step(json!([])),
         Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), json!({
             "acknowledged":true, "notice_id":NOTICE_ID, "server_seq":"7"
         })).expect(|request| assert_eq!(request.body(), &json!({
             "server_seq":"7", "kind":"device-approval-v1", "operation_id":ENROLLMENT_ID, "state_version":"1"
         }))),
-        keys_step(json!([])),
     ]);
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
@@ -831,7 +848,7 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
     );
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
-        text.contains(&format!("Device request {ENROLLMENT_ID}")),
+        text.contains(&format!("ck account devices approve {ENROLLMENT_ID}\n")),
         "{text}"
     );
     assert_eq!(server.requests().len(), 10);
@@ -988,7 +1005,7 @@ async fn a_notice_whose_view_names_another_operation_is_never_acknowledged() {
     let server = StandIn::new(steps);
     let client = server.client();
     devices(&server, &client)
-        .list(&Scripted::new(&[]))
+        .list(&Scripted::new(&[]), false)
         .await
         .unwrap();
     server.finish();
@@ -1012,7 +1029,7 @@ async fn device_pending_on_the_exchange_shows_the_waiting_computer_not_an_auth_f
     .status(403)]);
     let client = server.client();
     let error = devices(&server, &client)
-        .list(&Scripted::new(&[]))
+        .list(&Scripted::new(&[]), false)
         .await
         .unwrap_err();
     let text = pending_notice(&error).expect("a pending refusal has its own sentence");
@@ -2571,6 +2588,7 @@ fn reply_rejected_notices_escape_both_untrusted_fields() {
                 "--no-browser",
                 "devices",
                 "list",
+                "--all",
             ])
             .output()
             .unwrap();

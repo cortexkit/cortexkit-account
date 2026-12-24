@@ -21,6 +21,7 @@ use crate::{
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, RawReply},
+    device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
     display, enrollment_state,
@@ -30,7 +31,7 @@ use crate::{
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
         hold_sentence, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
-        MachineNotice, MergeView, NoticeView, RemovalView,
+        MergeView, RemovalView,
     },
     status::{self, MachineKey},
 };
@@ -41,6 +42,10 @@ pub trait Terminal {
     fn prompt(&self, label: &str) -> Result<String, DevicesError>;
     /// The current time in Unix milliseconds.
     fn now_ms(&self) -> u64;
+    /// Shows finished text that ends with a line break.
+    fn show(&self, text: &str) {
+        print!("{text}");
+    }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
     /// Whether a person is attending this terminal. A retyped code is only meaningful
@@ -506,7 +511,9 @@ pub struct Devices<'a> {
 }
 
 impl Devices<'_> {
-    pub async fn list(&self, terminal: &impl Terminal) -> Result<(), DevicesError> {
+    /// Shows the computers of the account, what is waiting and what ended recently. `all`
+    /// also shows what ended long ago.
+    pub async fn list(&self, terminal: &impl Terminal, all: bool) -> Result<(), DevicesError> {
         let mut session = Session::load()?;
         match session.reconcile(self.client, terminal).await? {
             Collected::Now => println!("This computer was approved and is now enrolled."),
@@ -522,96 +529,33 @@ impl Devices<'_> {
             .merges(self.client)
             .await
             .map_err(DevicesError::Approval)?;
-        println!("Devices for account {}:", session.machine.account);
-        let mut shown = 0;
-        for view in enrollments.iter().filter(|v| v.state == "pending") {
-            show_card(view, "  Waiting for approval");
-            shown += 1;
-        }
-        for view in &removals {
-            show_removal(view, removal_is_local(view, &session.machine));
-            shown += 1;
-        }
-        for view in &merges {
-            show_merge(view);
-            shown += 1;
-        }
-        if shown == 0 {
-            println!("  Nothing is waiting for approval, removal or linking.");
-        }
-
-        println!();
-        println!("This computer's notices:");
-        if notices.is_empty() {
-            println!("  No notices.");
-        }
-        let deletions: Vec<_> = notices
-            .iter()
-            .filter_map(|notice| match notice {
-                InboxNotice::Deletion(notice) if notice.valid() => Some(&notice.deletion),
-                _ => None,
-            })
-            .collect();
-        for notice in &notices {
-            match notice {
-                InboxNotice::Deletion(notice) if notice.valid() => {
-                    println!(
-                        "  Notice {} (sequence {}):",
-                        notice.notice_id, notice.server_seq
-                    );
-                    let lines = if deletions
-                        .iter()
-                        .any(|other| notice.deletion.ended_by(other))
-                    {
-                        notice.deletion.ended_lines()
-                    } else {
-                        notice.deletion.lines()
-                    };
-                    for line in lines {
-                        println!("    {line}");
-                    }
-                    // This notice is delivered when it enters the inbox; no receipt is required.
-                }
-                InboxNotice::Deletion(notice) => {
-                    unreadable_notice(notice.kind(), &notice.notice_id)
-                }
-                InboxNotice::Unknown(notice) => unreadable_notice(&notice.kind, &notice.notice_id),
-                InboxNotice::Machine(notice) => match notice.check() {
-                    Ok(view) => {
-                        show_notice(&view, notice);
-                        principal
-                            .ack(self.client, notice)
-                            .await
-                            .map_err(DevicesError::Approval)?;
-                    }
-                    Err(_) => unreadable_notice(&notice.kind, &notice.notice_id),
-                },
-            }
-        }
-        println!();
-        println!("Computers in your account:");
-        match status::read_keys(self.client, &principal.jwt).await {
-            Ok(keys) => {
-                let mut live = live_keys(&keys.keys, &principal.jwt).peekable();
-                if live.peek().is_none() {
-                    println!("  No computers to show.");
-                }
-                for key in live {
-                    let name = display::label(&key.label, 64, &[&principal.jwt]);
-                    let own = if session.machine.key_id.as_deref() == Some(&key.key_id) {
-                        " (this computer)"
-                    } else {
-                        ""
-                    };
-                    let added = local_time(key.created_at_ms);
-                    let used = key.last_used_at_ms.map_or_else(
-                        || "never used".to_owned(),
-                        |ms| format!("last used {}", local_time(ms)),
-                    );
-                    println!("  {name} ({}){own} — added {added}; {used}", key.key_id);
-                }
-            }
-            Err(_) => println!("  Could not read the computer list."),
+        let own_key = session.machine.key_id.as_deref();
+        let computers = match status::read_keys(self.client, &principal.jwt).await {
+            Ok(keys) => computer_lines(&keys.keys, own_key, &principal.jwt),
+            Err(_) => vec!["Could not read the computer list.".into()],
+        };
+        let page = device_list::page(
+            &Report {
+                enrollments: &enrollments,
+                removals: &removals,
+                merges: &merges,
+                notices: &notices,
+                machine: &session.machine,
+                jwt: &principal.jwt,
+                now_ms: terminal.now_ms(),
+                all,
+            },
+            &computers,
+        );
+        terminal.show(&page.text);
+        // A notice that the page left out stays unacknowledged, because the person has not
+        // seen it. The service can hold back a waiting operation while its notices haven't
+        // reached every device, but whatever isn't over is always on the page.
+        for notice in page.shown {
+            principal
+                .ack(self.client, notice)
+                .await
+                .map_err(DevicesError::Approval)?;
         }
         Ok(())
     }
@@ -819,11 +763,11 @@ impl Devices<'_> {
         }
         match DeleteReply::decode(&reply.body).map_err(DevicesError::Approval)? {
             DeleteReply::Pending(removal) => {
-                show_removal(&removal, false);
+                show_removal(&removal, &session.machine);
                 println!("The removal is pending. It has not happened yet.");
             }
             DeleteReply::Retiring(removal) => {
-                show_removal(&removal, false);
+                show_removal(&removal, &session.machine);
                 let name = name.or_else(|| {
                     (removal.account == session.machine.account
                         && removal.target_roster == "machine"
@@ -897,7 +841,7 @@ impl Devices<'_> {
             )
             .await
             .map_err(operation_reply_error)?;
-        show_removal(&removal, true);
+        show_removal(&removal, &session.machine);
         println!("This computer's key is retired once the removal shows it is removed.");
         Ok(())
     }
@@ -913,7 +857,7 @@ impl Devices<'_> {
         if view.state != "pending" {
             return Err(approval_refusal("removal_already_decided"));
         }
-        show_removal(view, removal_is_local(view, &session.machine));
+        show_removal(view, &session.machine);
         let challenge = principal
             .challenge_removal(self.client, RemovalAction::Cancel, view)
             .await
@@ -929,7 +873,7 @@ impl Devices<'_> {
             )
             .await
             .map_err(operation_reply_error)?;
-        show_removal(&cancelled, removal_is_local(&cancelled, &session.machine));
+        show_removal(&cancelled, &session.machine);
         println!("The removal was cancelled, so the device keeps its access.");
         Ok(())
     }
@@ -954,7 +898,7 @@ impl Devices<'_> {
             .merge(self.client, merge_id)
             .await
             .map_err(DevicesError::Approval)?;
-        show_merge(&view);
+        show_merge(&view, &session.machine);
         if view.state != "pending" {
             return Err(approval_refusal("merge_already_committed"));
         }
@@ -967,7 +911,7 @@ impl Devices<'_> {
             .sign_merge(self.client, &session.signer, &challenge)
             .await
             .map_err(operation_reply_error)?;
-        show_merge(&cancelled);
+        show_merge(&cancelled, &session.machine);
         println!("The merge was vetoed, so the two accounts stay separate.");
         Ok(())
     }
@@ -982,6 +926,28 @@ fn live_keys<'a: 'j, 'j>(
             && validate_ulid("key_id", &key.key_id).is_ok()
             && !display::contains_secret(&key.key_id, &[jwt])
     })
+}
+
+/// One line for each computer that can still use the account, this computer first.
+fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<String> {
+    let is_own = |key: &MachineKey| own_key == Some(&key.key_id);
+    let mut live: Vec<_> = live_keys(keys, jwt).collect();
+    live.sort_by_key(|key| !is_own(key));
+    if live.is_empty() {
+        return vec!["No computers to show.".into()];
+    }
+    live.into_iter()
+        .map(|key| {
+            let name = display::label(&key.label, 64, &[jwt]);
+            let own = if is_own(key) { " (this computer)" } else { "" };
+            let added = local_time(key.created_at_ms);
+            let used = key.last_used_at_ms.map_or_else(
+                || "never used".to_owned(),
+                |ms| format!("last used {}", local_time(ms)),
+            );
+            format!("{name} ({}){own} — added {added}; {used}", key.key_id)
+        })
+        .collect()
 }
 
 fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
@@ -1125,109 +1091,19 @@ fn check_merge_challenge(challenge: &MergeChallenge, view: &MergeView) -> Result
     }
 }
 
-fn show_card(view: &EnrollmentView, heading: &str) {
+fn show_removal(view: &RemovalView, machine: &Machine) {
+    show_lines(&Words::for_machine(machine).removal(view));
+}
+
+fn show_merge(view: &MergeView, machine: &Machine) {
+    show_lines(&Words::for_machine(machine).merge(view));
+}
+
+fn show_lines(lines: &[String]) {
     println!();
-    print_enrollment(view, heading);
-}
-
-fn removal_is_local(view: &RemovalView, machine: &Machine) -> bool {
-    view.target_roster == "machine" && machine.key_id.as_deref() == Some(&view.target_device_id)
-}
-
-fn show_removal(view: &RemovalView, is_local: bool) {
-    println!();
-    match view.kind.as_str() {
-        "rotate-token" => println!("Token rotation for a device:"),
-        _ => println!("Device removal:"),
+    for line in lines {
+        println!("{line}");
     }
-    if let Ok(target) = view.target() {
-        println!("  Code: {}", target.code);
-    }
-    println!("  Removal: {}", view.removal_id);
-    println!(
-        "  Target: {} ({})",
-        view.target_device_id, view.target_roster
-    );
-    println!(
-        "  It removes access at {} unless cancelled.",
-        time_or_raw(&view.execute_after_ms)
-    );
-    if let Some(hold) = &view.automatic_hold {
-        println!("  {}", hold_sentence(hold));
-    }
-    println!(
-        "  State: {}{}{}",
-        view.state,
-        match (view.owner_fenced, is_local) {
-            (true, true) => ", this computer's authority is already retired",
-            (true, false) => ", the other computer's authority is already retired",
-            (false, _) => "",
-        },
-        if view.external_cleanup_pending {
-            ", cleanup of other services is still pending"
-        } else {
-            ""
-        }
-    );
-    if view.state != "removed" && view.state != "rotated" {
-        println!("  This device is not removed yet.");
-    }
-}
-
-fn time_or_raw(ms: &str) -> String {
-    crate::device_scalar::decimal_value("time", ms)
-        .map(local_time)
-        .unwrap_or_else(|_| ms.to_owned())
-}
-
-fn show_merge(view: &MergeView) {
-    println!();
-    println!("Held account merge:");
-    println!("  Merge: {}", view.merge_id);
-    println!("  Primary account: {}", view.primary_account);
-    println!("  Secondary account: {}", view.secondary_account);
-    println!(
-        "  It finishes at {} unless cancelled.",
-        time_or_raw(&view.execute_after_ms)
-    );
-    if let Some(hold) = &view.automatic_hold {
-        println!("  {}", hold_sentence(hold));
-    }
-    println!("  State: {}", view.state);
-}
-
-fn show_notice(view: &NoticeView, notice: &MachineNotice) {
-    println!(
-        "  Notice {} (sequence {}):",
-        notice.notice_id, notice.server_seq
-    );
-    match view {
-        NoticeView::Enrollment(enrollment) => {
-            println!(
-                "    Device request {} for {} is {}.",
-                enrollment.enrollment_id,
-                bounded_name(&enrollment.device_name),
-                enrollment.state
-            );
-        }
-        NoticeView::Removal(removal) => {
-            println!(
-                "    Removal {} of {} is {}.",
-                removal.removal_id, removal.target_device_id, removal.state
-            );
-        }
-        NoticeView::Merge(merge) => {
-            println!("    Account merge {} is {}.", merge.merge_id, merge.state);
-        }
-    }
-}
-
-fn unreadable_notice(kind: &str, id: &str) {
-    println!(
-        "  A notice this version cannot read ({}, {}).",
-        bounded_name(kind),
-        bounded_name(id)
-    );
 }
 
 /// The state folder used by tests and by the CLI, exposed so an integration test can

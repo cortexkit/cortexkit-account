@@ -24,7 +24,7 @@ installation, after checking their ownership and permissions, and never searches
 | --- | --- |
 | `ck-account login` | Sign in and enroll this computer. |
 | `ck-account status` | Show the signed-in account and this computer. |
-| `ck-account devices list` | Show waiting requests, this computer's notices and the computers in your account. |
+| `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. |
 | `ck-account rename <name>` | Rename this computer. |
 | `ck-account link` | Merge a second account into your main account. |
