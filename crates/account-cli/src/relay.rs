@@ -1158,6 +1158,10 @@ impl Relay {
                     &[jwt.0.as_str()],
                 )
                 .ok_or(Error::UnsafeUrl)?;
+                // The link is shown to the person, so it mustn't carry a relay secret either.
+                if crate::display::contains_secret(url.as_str(), &[jwt.0.as_str()]) {
+                    return Err(Error::UnsafeUrl);
+                }
                 let saved = SavedAttempt {
                     attempt_id: new.attempt_id,
                     expires_at: new.expires_at,
