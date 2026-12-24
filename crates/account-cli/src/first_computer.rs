@@ -256,12 +256,10 @@ impl AppSignIn {
                     if status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
                 {
                     let delay = Duration::from_secs(seconds);
-                    // A repeat that would reach the service with too little of the
-                    // sign-in left is not sent at all.
-                    if time_left(self.age().saturating_add(delay)) < LEAST_TIME_FOR_ANOTHER_KEY {
-                        return Err(FirstError::Service(error));
+                    match retry_after_delay(self.age(), delay) {
+                        Some(delay) => delay,
+                        None => return Err(FirstError::Service(error)),
                     }
-                    delay
                 }
                 _ => {
                     let fixed = RETRY_WAITS[retries];
@@ -293,6 +291,14 @@ pub enum FirstError {
 
 fn time_left(age: Duration) -> Duration {
     SIGN_IN_LIFETIME.saturating_sub(age)
+}
+
+/// How long to wait before repeating a 503 that carried `Retry-After`, or `None` to end
+/// with the refusal instead: a repeat is only worth sending when at least 30 seconds of
+/// the sign-in are still left after the wait.
+fn retry_after_delay(age: Duration, retry_after: Duration) -> Option<Duration> {
+    (time_left(age.saturating_add(retry_after)) >= LEAST_TIME_FOR_ANOTHER_KEY)
+        .then_some(retry_after)
 }
 
 fn may_be_lost(error: &ClientError) -> bool {
@@ -436,6 +442,17 @@ mod tests {
         assert!(left(270));
         assert!(!left(271));
         assert!(!left(3600));
+    }
+
+    #[test]
+    fn a_retry_after_wait_needs_30_seconds_left_after_it() {
+        let secs = Duration::from_secs;
+        assert_eq!(retry_after_delay(secs(0), secs(270)), Some(secs(270)));
+        assert_eq!(retry_after_delay(secs(0), secs(271)), None);
+        assert_eq!(retry_after_delay(secs(240), secs(30)), Some(secs(30)));
+        assert_eq!(retry_after_delay(secs(240), secs(31)), None);
+        assert_eq!(retry_after_delay(secs(275), secs(1)), None);
+        assert_eq!(retry_after_delay(secs(3600), secs(1)), None);
     }
 
     #[test]

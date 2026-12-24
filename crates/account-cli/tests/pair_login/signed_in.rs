@@ -1335,7 +1335,7 @@ async fn in_process_refusals_from_service_keep_codes_and_request_shape() {
             .get("sub")
             .and_then(Value::as_str)
             .or_else(|| claims.get("account_id").and_then(Value::as_str));
-        let recorded_body = body(req, "request");
+        let recorded_body = body(case, "request");
         let line = json!({
             "account": account,
             "account_jwt": token,
@@ -1740,13 +1740,14 @@ async fn a_503_retry_after_needs_30_seconds_left_after_the_wait() {
     let public = s(&body(asked, "request"), "ed25519_pubkey_hex").to_owned();
     let label = s(&body(asked, "request"), "label").to_owned();
 
-    // (age of sign-in, Retry-After seconds, whether the repeat may be sent)
+    // (age of sign-in, Retry-After seconds, whether the repeat may be sent); the cases
+    // leave 2 seconds of margin so milliseconds since reading stdin never decide them.
     for (age_secs, retry_secs, repeats) in [
-        (0, 270, true),   // exactly 30 s left after waiting 270 s
-        (0, 271, false),  // 29 s left
-        (240, 30, true),  // 60 s left, 30 s after waiting
-        (240, 31, false), // 29 s left
-        (275, 1, false),  // already less than 30 s left before any wait
+        (0, 268, true),   // about 32 s left after waiting
+        (0, 272, false),  // about 28 s left
+        (240, 28, true),  // about 32 s left
+        (240, 32, false), // about 28 s left
+        (275, 2, false),  // already less than 30 s left before any wait
     ] {
         let mut steps = vec![first_route()
             .refusal(503, "account_check_unavailable")
