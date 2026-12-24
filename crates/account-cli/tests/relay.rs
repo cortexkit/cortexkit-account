@@ -4395,19 +4395,13 @@ mod connect_json_stream {
     }
 
     fn write_or_compare(dir: &Path, file: &str, actual: &str) {
-        if std::env::var_os("CK_UPDATE_RELAY_SAMPLES").is_some() {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join(file), actual.as_bytes()).unwrap();
-        } else {
-            let expected = fs::read_to_string(dir.join(file))
-                .unwrap_or_else(|error| panic!("missing sample {file}: {error}"));
-            assert_eq!(
-                actual, expected,
-                "sample {file} does not match recorded bytes"
-            );
-        }
+        let expected = fs::read_to_string(dir.join(file))
+            .unwrap_or_else(|error| panic!("missing sample {file}: {error}"));
+        assert_eq!(
+            actual, expected,
+            "sample {file} does not match recorded bytes"
+        );
     }
-
     struct SingleObjectPlan {
         verb: &'static str,
         steps: Vec<Step>,
