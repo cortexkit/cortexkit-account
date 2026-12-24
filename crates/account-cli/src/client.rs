@@ -407,9 +407,9 @@ pub(crate) fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u6
 /// when the server sent one, and otherwise the general sentence for the code.
 fn rate_limited_text(seconds: Option<u64>) -> String {
     match seconds {
-        Some(seconds) => format!(
-            "The service is receiving too many requests. Wait {seconds} seconds (Retry-After), then try again."
-        ),
+        Some(seconds) => {
+            format!("The service is receiving too many requests. Try again in {seconds} seconds.")
+        }
         None => refusal_text("rate_limited")
             .expect("rate_limited has a sentence")
             .to_owned(),
@@ -438,13 +438,13 @@ fn refusal_code(bytes: &[u8]) -> String {
 pub fn refusal_text(code: &str) -> Option<&'static str> {
     Some(match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "The account could not be checked right now. Try again in a minute."
         }
         "account_not_active" => "The account is inactive.",
         "activation_pending" => "Activation is pending.",
         "apple_receipt_expired" => "Apple sign-in confirmation expired.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "Approval is temporarily unavailable. Try again in a minute."
         }
         "attestation_expired" => "Sign-in confirmation expired.",
         "attestation_spent" => "Sign-in confirmation was already used.",
@@ -469,12 +469,12 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "enrollment_method_unsupported" => "This sign-in method is not enabled for enrollment.",
         "enrollment_not_found" => "The enrollment was not found.",
         "exchange_disabled" => {
-            "Credential issuance is disabled. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "The account service signs nobody in at the moment. Try again later."
         }
         "fresh_login_required" => "Sign in again to continue.",
         "invalid_code" => "The confirmation code was refused.",
         "invalid_label" | "label_invalid" => "The computer name was refused.",
-        "invalid_platform" => "This computer's system (platform) is not one of macos, linux or windows.",
+        "invalid_platform" => "The account service doesn't know this computer's operating system.",
         "invalid_request" => "The request was invalid.",
         "issuance_expired" => "Credential issuance expired.",
         "key_already_enrolled" => "The computer key is already enrolled.",
@@ -493,7 +493,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "provider_denied" => "The sign-in provider denied the request.",
         "provider_error" => "The sign-in provider could not complete the request.",
         "rate_limited" => {
-            "The service is receiving too many requests. Wait for the delay the server reports (Retry-After), then try again."
+            "The service is receiving too many requests. Try again in a few minutes."
         }
         "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
         "replacement_conflict" => "The computer replacement conflicts with another request.",

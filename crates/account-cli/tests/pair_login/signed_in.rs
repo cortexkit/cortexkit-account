@@ -329,7 +329,7 @@ fn a_reply_that_stays_lost_ends_the_run_after_three_repeats() {
     refused_first(
         (0..4).map(|_| unavailable()).collect(),
         "approval_unavailable",
-        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again after the delay the service gives (Retry-After), while the sign-in is fresh. [approval_unavailable]",
+        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again in a minute. [approval_unavailable]",
         1,
     );
 }
@@ -1398,24 +1398,24 @@ async fn in_process_refusals_from_service_keep_codes_and_request_shape() {
 fn table_sentence(code: &str) -> &'static str {
     match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "The account could not be checked right now. Try again in a minute."
         }
         "account_not_active" => "The account is inactive.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "Approval is temporarily unavailable. Try again in a minute."
         }
         "auth_failed" => "Authentication failed.",
         "exchange_disabled" => {
-            "Credential issuance is disabled. Try again after the delay the service gives (Retry-After), while the sign-in is fresh."
+            "The account service signs nobody in at the moment. Try again later."
         }
-        "invalid_platform" => "This computer's system (platform) is not one of macos, linux or windows.",
+        "invalid_platform" => "The account service doesn't know this computer's operating system.",
         "invalid_request" => "The request was invalid.",
         "label_invalid" => "The computer name was refused.",
         "not_first_computer" => {
             "The account has or had a computer already, so this one needs a sign-in in the browser."
         }
         "rate_limited" => {
-            "The service is receiving too many requests. Wait for the delay the server reports (Retry-After), then try again."
+            "The service is receiving too many requests. Try again in a few minutes."
         }
         "sequence_exhausted" => {
             "An internal counter of the account is used up, and only we can repair it. Write to help@cortexkit.io."
@@ -1625,12 +1625,13 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
             "account_deleted" => (deletion::DELETED_MESSAGE.to_owned(), 5),
             "account_deletion_pending" => (deletion::PENDING_MESSAGE.to_owned(), 6),
             "rate_limited" => (
-                "The service is receiving too many requests. Wait 37 seconds (Retry-After), then try again."
-                    .to_owned(),
+                "The service is receiving too many requests. Try again in 37 seconds.".to_owned(),
                 1,
             ),
             _ => {
-                let status_text = reqwest::StatusCode::from_u16(http_status).unwrap().to_string();
+                let status_text = reqwest::StatusCode::from_u16(http_status)
+                    .unwrap()
+                    .to_string();
                 assert_eq!(refusal_text(code), Some(table_sentence(code)), "{code}");
                 (
                     format!(
@@ -1667,7 +1668,7 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
             .refusal(429, "rate_limited")
             .header("Retry-After", "37")],
         "rate_limited",
-        "The service is receiving too many requests. Wait 37 seconds (Retry-After), then try again.",
+        "The service is receiving too many requests. Try again in 37 seconds.",
         1,
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));
