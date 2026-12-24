@@ -3009,7 +3009,7 @@ mod connect_json_stream {
         collections::BTreeSet,
         io::{BufRead, BufReader, Read},
         path::Path,
-        process::{Child, ExitStatus, Stdio},
+        process::{Child, Stdio},
         sync::mpsc,
     };
 
@@ -3267,20 +3267,6 @@ mod connect_json_stream {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-        }
-    }
-
-    fn wait_child_status(child: &mut Child) -> ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                panic!("child did not exit in time");
-            }
-            thread::sleep(Duration::from_millis(20));
         }
     }
 
