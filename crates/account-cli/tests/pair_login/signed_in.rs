@@ -6,6 +6,7 @@ use super::start_again::{
     assert_joined, join_steps, refused_join, resumed, vault_keys, with_two_keys, SECOND_KEY_ID,
 };
 use super::*;
+use crate::VectorSigner;
 use cortexkit_account_cli::{
     client::{refusal_text, ClientError},
     connected_devices::{Material, Proofs},
@@ -995,7 +996,7 @@ async fn flow_old_key_replaces_key_at_key_retired_with_the_same_sign_in() {
     let recorded_context = s(&body(first_route_old, "request"), "signin_context").to_owned();
     for index in [0, 3] {
         assert_eq!(
-            s(&requests[index].body(), "signin_context"),
+            s(requests[index].body(), "signin_context"),
             recorded_context.as_str(),
             "request {index} signin_context"
         );
@@ -1003,11 +1004,11 @@ async fn flow_old_key_replaces_key_at_key_retired_with_the_same_sign_in() {
     assert_eq!(requests[0].bearer(), requests[3].bearer());
     assert_ne!(requests[0].raw_body, requests[3].raw_body);
     assert_eq!(
-        s(&requests[0].body(), "ed25519_pubkey_hex"),
+        s(requests[0].body(), "ed25519_pubkey_hex"),
         old_public.as_str()
     );
     assert_eq!(
-        s(&requests[3].body(), "ed25519_pubkey_hex"),
+        s(requests[3].body(), "ed25519_pubkey_hex"),
         new_public.as_str()
     );
     verify_recorded_machine_sig(old_challenge, old_pair, label);
@@ -1200,16 +1201,16 @@ fn binary_replays_old_key_key_retired_then_new_key_with_same_sign_in() {
         "asked the route, then once more for the new key"
     );
     assert_eq!(
-        s(&to_route[0].body(), "signin_context"),
-        s(&to_route[1].body(), "signin_context")
+        s(to_route[0].body(), "signin_context"),
+        s(to_route[1].body(), "signin_context")
     );
     assert_eq!(to_route[0].bearer(), to_route[1].bearer());
     assert_eq!(
-        s(&to_route[0].body(), "ed25519_pubkey_hex"),
+        s(to_route[0].body(), "ed25519_pubkey_hex"),
         old_public.as_str()
     );
     assert_eq!(
-        s(&to_route[1].body(), "ed25519_pubkey_hex"),
+        s(to_route[1].body(), "ed25519_pubkey_hex"),
         new_public.as_str()
     );
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
