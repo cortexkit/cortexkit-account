@@ -143,6 +143,10 @@ fn helper_refusal(code: &str) -> (&str, &'static str) {
         "write_failed" => ("write_failed", "Could not save the name"),
         "vault_unavailable" => ("vault_unavailable", "The vault is not available."),
         "already_joined" => (code, "This computer has already joined an account."),
+        "already_active" => (
+            code,
+            "This computer is in your account already, so this join can't be stopped.",
+        ),
         "already_waiting" => (code, "Another request of this computer is still waiting."),
         "no_machine_key" => (code, "The vault has no account key for this computer."),
         "ended" => (code, "The request has ended. Start a new sign-in."),
