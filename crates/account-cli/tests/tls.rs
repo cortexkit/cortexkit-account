@@ -494,3 +494,48 @@ async fn non_certificate_connection_failure_keeps_its_message() {
     );
     assert!(!stderr.contains("doesn't trust"), "{stderr}");
 }
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn requests_go_through_the_proxy_of_the_computer() {
+    use std::io::{BufRead, Write};
+
+    // Refuse the connection, and keep the first line of the request.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let asked = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        stream
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .unwrap();
+        line
+    });
+    let dir = platform::tempdir();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", "https://account.test", "--no-browser"])
+        .args(["human-token", "--output"])
+        .arg(dir.path().join("token"))
+        .env("HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("HTTPS_PROXY", proxy)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        asked.join().unwrap(),
+        "CONNECT account.test:443 HTTP/1.1\r\n"
+    );
+    assert!(
+        stderr.contains("The proxy in this computer's network settings wants a sign-in."),
+        "{stderr}"
+    );
+}

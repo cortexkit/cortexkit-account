@@ -40,6 +40,8 @@ For fresh sign-in, choose a method from your account or give `--method` with `gi
 computers, use `ck callosum devices remove`.
 
 On networks that inspect connections, CortexKit uses the certificates your computer trusts.
+If your computer reaches the internet through a proxy, CortexKit uses it: the one in
+`HTTPS_PROXY`, or the one in the macOS or Windows network settings.
 
 ## Security
 

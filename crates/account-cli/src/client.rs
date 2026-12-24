@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_tls::Fault;
 use std::time::Duration;
 
 use reqwest::{header::HeaderValue, StatusCode, Url};
@@ -84,7 +85,8 @@ impl AccountClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .user_agent("ck-account/0.1")
-            .use_preconfigured_tls(tls);
+            .use_preconfigured_tls(tls)
+            .proxy(computer_proxy());
         #[cfg(feature = "test-seam")]
         let builder = if loopback_http {
             builder.no_proxy()
@@ -761,9 +763,42 @@ pub(crate) fn untrusted_certificate_host(error: &reqwest::Error) -> Option<&str>
     }
 }
 
+/// The proxy that a connection has to go through on this computer, looked up again for each
+/// new one: from the variables first, then from the macOS or Windows settings. A proxy that
+/// doesn't answer is an error, never a reason to go around it.
+fn computer_proxy() -> reqwest::Proxy {
+    reqwest::Proxy::custom(|url| {
+        let proxy = cortexkit_tls::proxy::for_target(
+            url.scheme(),
+            url.host_str()?,
+            url.port_or_known_default()?,
+        )?;
+        Some(proxy.url())
+    })
+}
+
+/// What to tell a person whose proxy is the reason for a failure.
+pub(crate) fn proxy_fault_text(error: &reqwest::Error) -> Option<&'static str> {
+    match cortexkit_tls::fault(error) {
+        Fault::ProxyUnreachable => {
+            Some("The proxy in this computer's network settings doesn't answer.")
+        }
+        Fault::ProxyRefused => Some(
+            "The proxy in this computer's network settings doesn't connect to CortexKit's service.",
+        ),
+        Fault::ProxyWantsSignIn => {
+            Some("The proxy in this computer's network settings wants a sign-in.")
+        }
+        _ => None,
+    }
+}
+
 fn transport_error_text(error: &reqwest::Error) -> String {
     if let Some(host) = untrusted_certificate_host(error) {
         return format!("This computer doesn't trust the certificate of {host}.");
+    }
+    if let Some(text) = proxy_fault_text(error) {
+        return text.into();
     }
     format!(
         "account-service request failed: {}",

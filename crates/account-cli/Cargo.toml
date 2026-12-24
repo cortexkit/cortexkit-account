@@ -28,10 +28,10 @@ required-features = ["test-seam"]
 [dependencies]
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
-cortexkit-tls = "0.1.0"
+cortexkit-tls = "0.1.1"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
