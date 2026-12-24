@@ -728,47 +728,64 @@ fn status_stops_on_account_deleted_at_every_account_service_boundary() {
 }
 
 #[test]
-fn recorded_opt_in_inbox_displays_both_deletion_notices() {
+fn recorded_opt_in_inbox_shows_a_cancelled_deletion_once_and_both_notices_with_all() {
     let home = Home::enrolled(&[DELETED_KEY]);
     let page = sample("computer-inbox-opt-in");
     let metadata: Value = serde_json::from_str(&page.reply.body).unwrap();
     let cursor = metadata["cursor"].as_str().unwrap();
-    let mut steps = exchange_steps();
-    steps.extend([
-        Step::new(
-            "GET",
-            "/v1/machine/approvals",
-            json!({"enrollments":[], "cursor":null}),
-        ),
-        Step::new(
-            "GET",
-            "/v1/machine/removals",
-            json!({"removals":[], "cursor":null}),
-        ),
-        page.step().expect(|r| assert_eq!(r.bearer(), Some(WORKER))),
-        Step::new(
-            "GET",
-            format!("{}&cursor={cursor}", page.request.path),
-            json!({"notices":[], "cursor":cursor}),
-        ),
-        Step::new(
-            "GET",
-            "/v1/machine/merges",
-            json!({"merges":[], "cursor":null}),
-        ),
-        Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
-    ]);
-    let server = StandIn::new(steps);
-    let out = home.run(&server, &["devices", "list"], false, "");
-    assert_exit(&out, 0);
-    assert_line(&out, "Notice 01VPE31M48D8SCQ0ER3R95JJW9 (sequence 2)");
-    // The request stays in the inbox beside its cancellation, and must not alarm anybody.
-    assert_line(&out, "and has been cancelled since.");
-    assert!(!text(&out).contains("deletion is pending"));
-    assert_line(&out, "Notice 01VPE31M4867GRWTM3CG8PJ9CZ (sequence 3)");
-    assert_line(&out, "was cancelled. Nothing is pending.");
-    assert_eq!(server.requests().len(), 8);
-    server.finish();
+    for all in [false, true] {
+        let mut steps = exchange_steps();
+        steps.extend([
+            Step::new(
+                "GET",
+                "/v1/machine/approvals",
+                json!({"enrollments":[], "cursor":null}),
+            ),
+            Step::new(
+                "GET",
+                "/v1/machine/removals",
+                json!({"removals":[], "cursor":null}),
+            ),
+            page.step().expect(|r| assert_eq!(r.bearer(), Some(WORKER))),
+            Step::new(
+                "GET",
+                format!("{}&cursor={cursor}", page.request.path),
+                json!({"notices":[], "cursor":cursor}),
+            ),
+            Step::new(
+                "GET",
+                "/v1/machine/merges",
+                json!({"merges":[], "cursor":null}),
+            ),
+            Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
+        ]);
+        let server = StandIn::new(steps);
+        let out = home.run(
+            &server,
+            if all {
+                &["devices", "list", "--all"]
+            } else {
+                &["devices", "list"]
+            },
+            false,
+            "",
+        );
+        assert_exit(&out, 0);
+        assert!(!text(&out).contains("deletion is pending"));
+        assert_eq!(
+            text(&out)
+                .matches("was cancelled. Nothing is pending.")
+                .count(),
+            1
+        );
+        // Beside its cancellation, the request must not alarm anybody.
+        assert_eq!(
+            text(&out).matches("has been cancelled since.").count(),
+            usize::from(all)
+        );
+        assert_eq!(server.requests().len(), 8);
+        server.finish();
+    }
 }
 
 #[test]
@@ -833,10 +850,14 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
             .count(),
         1
     );
-    assert_eq!(text(&out).matches("has been cancelled since.").count(), 1);
+    // The first request and its cancellation are one line, which tells the end.
+    assert!(!text(&out).contains("has been cancelled since."));
     assert_line(&out, "time moves once the last hold clears");
     assert_line(&out, "cancelled because you are the only admin");
-    assert_line(&out, "A notice this version cannot read (future-notice");
+    assert_line(
+        &out,
+        "1 notice can't be read by this version. Update CortexKit to read it.",
+    );
     assert_eq!(server.requests().len(), 9);
     server.finish();
 }

@@ -49,7 +49,11 @@ webhook relay (`hooks.cortexkit.io`).
   optionally, the sealed sign-in context) to an owner-only file. It never prints the token.
   Callosum device enrollment uses it.
 - **`link`:** merges a second account into the main one.
-- **`devices list | remove`:** lists waiting requests, notices and live account keys. Remove
+- **`devices list | remove`:** lists live account keys, then requests, removals and merges
+  that are waiting or in progress, then what ended recently. A finished removal is left out
+  after 7 days, other finished things after 30; `--all` shows them. The service reports no
+  end time, so the latest of the planned time and the notice's own time counts. Only notices
+  that the list shows are acknowledged. Remove
   takes an exact name or key ID from the list, or this computer's public key. If a name is
   shared, use a key ID. Removing this computer uses its own key. Removing another computer
   requires a fresh sign-in.

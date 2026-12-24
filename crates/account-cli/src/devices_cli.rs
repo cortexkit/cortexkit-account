@@ -10,8 +10,15 @@ use cortexkit_account_cli::{
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Show waiting requests, this computer's notices and the computers in your account.
-    List,
+    /// Show the computers in your account, what is waiting, and what changed recently.
+    #[command(
+        long_about = "Show the computers in your account, then the requests, removals and account merges that are waiting or in progress, then what changed recently.\n\nFinished removals are shown for 7 days and other finished changes for 30 days."
+    )]
+    List {
+        /// Also show finished removals and notices of any age, one line for each.
+        #[arg(long)]
+        all: bool,
+    },
     /// Approve a waiting device. Takes the request's exact id and the 12-digit code.
     Approve {
         /// The enrollment id from `ck account devices list`.
@@ -52,7 +59,7 @@ pub async fn run(
     };
     let terminal = LiveTerminal;
     let result = match command {
-        Command::List => devices.list(&terminal).await,
+        Command::List { all } => devices.list(&terminal, all).await,
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
         Command::Cancel { enrollment_id } => devices.cancel(&enrollment_id).await,
         Command::Remove { device, method } => devices.remove(&device, method).await,
