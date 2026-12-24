@@ -97,10 +97,10 @@ for the same account. --method then chooses the method; GitHub is the default.
 A computer that is in the account already, or waits for approval there, behaves as without the flag.
 More refusal codes: invalid_sign_in_input (the line is missing or not as above), account_mismatch
 (the token is another account's), and these codes of the account service as they are:
-account_not_active, approval_unavailable, auth_failed, authentication_unavailable,
-enrollment_conflict, enrollment_cooldown, fresh_login_required, invalid_label, invalid_request,
-key_already_enrolled, key_limit, label_invalid, rate_limited, sequence_exhausted,
-signin_context_required. A code this version doesn't know is service_refused, with the code in message.";
+account_check_unavailable, account_not_active, approval_unavailable, auth_failed,
+exchange_disabled, invalid_platform, invalid_request, label_invalid, not_first_computer,
+rate_limited, sequence_exhausted, signin_context_required. A code this version doesn't
+know is service_refused, with the code in message.";
 
 pub struct Output {
     json: bool,
@@ -297,7 +297,7 @@ fn refusal_code(error: &AppError) -> &'static str {
         AppError::FirstComputer(error) => {
             known_refusal(error).unwrap_or_else(|| client_code(error))
         }
-        AppError::KeyTaken { code, .. } => code.unwrap_or("service_refused"),
+        AppError::KeyTaken { .. } => "service_refused",
         AppError::KeyRetired(_) => "service_refused",
         _ => "login_failed",
     }
@@ -339,7 +339,9 @@ fn client_code(error: &ClientError) -> &'static str {
         ClientError::MalformedResponse(_) => "malformed_response",
         ClientError::InvalidCredential => "malformed_response",
         ClientError::MalformedSigninContext => "malformed_signin_context",
-        ClientError::Api { .. } | ClientError::EnrollmentCooldown(_) => "service_refused",
+        ClientError::Api { .. }
+        | ClientError::EnrollmentCooldown(_)
+        | ClientError::RateLimited(_) => "service_refused",
         ClientError::Transport(_) => "transport_error",
     }
 }

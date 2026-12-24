@@ -18,7 +18,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    client::{AccountClient, ClientError},
+    client::{api_error, AccountClient, ClientError},
     machine::{self, Completed, ConfirmedEnrollment, Error},
 };
 
@@ -37,35 +37,34 @@ const RETRY_WAITS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-/// The refusals of the route that this version knows. Each is shown under the service's
+/// The refusal codes of `POST /v1/machine/enroll/first` that this version knows, as
+/// documented by the account service for that route. Each is shown under the service's
 /// own code; every other code is shown as `service_refused`. `account_deleted` and
 /// `account_deletion_pending` are missing because every route reports them the same way.
-/// `key_retired` and `enrolled_elsewhere` are missing because the service says them only at
-/// the registration that follows, after the key has signed.
-pub const KNOWN_REFUSALS: [&str; 15] = [
+/// `not_first_computer` is documented for the route, and a run handles it by going on in
+/// the browser with the same key. `key_retired` and `enrolled_elsewhere` are missing
+/// because the service says them only at the registration that follows, after the key
+/// has signed.
+pub const KNOWN_REFUSALS: [&str; 12] = [
+    "account_check_unavailable",
     "account_not_active",
     "approval_unavailable",
     "auth_failed",
-    "authentication_unavailable",
-    "enrollment_conflict",
-    ENROLLMENT_COOLDOWN,
-    "fresh_login_required",
-    "invalid_label",
+    "exchange_disabled",
+    "invalid_platform",
     "invalid_request",
-    "key_already_enrolled",
-    "key_limit",
     "label_invalid",
+    "not_first_computer",
     "rate_limited",
     "sequence_exhausted",
     "signin_context_required",
 ];
-const ENROLLMENT_COOLDOWN: &str = "enrollment_cooldown";
 
 /// The service's own code of a refusal by the route, if this version knows it.
 pub fn known_refusal(error: &ClientError) -> Option<&'static str> {
     let code = match error {
         ClientError::Api { code, .. } => code.as_str(),
-        ClientError::EnrollmentCooldown(_) => ENROLLMENT_COOLDOWN,
+        ClientError::RateLimited(_) => "rate_limited",
         _ => return None,
     };
     KNOWN_REFUSALS.into_iter().find(|known| *known == code)
@@ -87,6 +86,8 @@ pub struct AppSignIn {
     account_jwt: Zeroizing<String>,
     signin_context: Zeroizing<String>,
     read_at: Instant,
+    /// Extra age added to `read_at` by tests that need an older sign-in without waiting.
+    extra_age: Duration,
 }
 
 impl std::fmt::Debug for AppSignIn {
@@ -132,7 +133,25 @@ impl AppSignIn {
             account_jwt: line.account_jwt,
             signin_context: line.signin_context,
             read_at: Instant::now(),
+            extra_age: Duration::ZERO,
         })
+    }
+
+    /// Parses one stdin line in tests without reading the test process's stdin.
+    #[cfg(feature = "test-seam")]
+    pub fn from_line(line: &[u8]) -> Result<Self, InputError> {
+        Self::parse(line)
+    }
+
+    /// A copy of this sign-in that counts as `age` older than it was when read.
+    #[cfg(feature = "test-seam")]
+    pub fn aged(mut self, age: Duration) -> Self {
+        self.extra_age = age;
+        self
+    }
+
+    fn age(&self) -> Duration {
+        self.read_at.elapsed().saturating_add(self.extra_age)
     }
 
     pub fn account(&self) -> &str {
@@ -141,35 +160,61 @@ impl AppSignIn {
 
     /// Whether enough of the sign-in's lifetime is left to ask again with another key.
     pub fn lasts_for_another_key(&self) -> bool {
-        time_left(self.read_at.elapsed()) >= LEAST_TIME_FOR_ANOTHER_KEY
+        time_left(self.age()) >= LEAST_TIME_FOR_ANOTHER_KEY
     }
 
     /// Asks the service to let this computer join as the account's first one. A request
     /// without a usable answer is repeated unchanged, because the service answers the same
-    /// key again as long as nothing is registered.
+    /// key again as long as nothing is registered. A 503's `Retry-After` sets the wait
+    /// before the repeat, if at least 30 seconds of the sign-in remain after that wait.
     pub async fn join(
         &self,
         client: &AccountClient,
         public: &str,
         label: &str,
     ) -> Result<ConfirmedEnrollment, FirstError> {
-        #[derive(serde::Serialize)]
-        struct Request<'a> {
-            signin_context: &'a str,
-            ed25519_pubkey_hex: &'a str,
-            label: &'a str,
-            platform: &'a str,
-        }
-        let body = Request {
-            signin_context: &self.signin_context,
-            ed25519_pubkey_hex: public,
-            label,
-            platform: machine::build_platform(),
-        };
-        let mut waits = RETRY_WAITS.into_iter();
+        self.join_waiting(client, public, label, tokio::time::sleep)
+            .await
+    }
+
+    /// `join` with the wait before each repeat supplied by the caller, so a test can
+    /// check the delays without sleeping for them.
+    #[cfg(feature = "test-seam")]
+    pub async fn join_with_wait<W, F>(
+        &self,
+        client: &AccountClient,
+        public: &str,
+        label: &str,
+        wait: W,
+    ) -> Result<ConfirmedEnrollment, FirstError>
+    where
+        W: Fn(Duration) -> F,
+        F: std::future::Future<Output = ()>,
+    {
+        self.join_waiting(client, public, label, wait).await
+    }
+
+    async fn join_waiting<W, F>(
+        &self,
+        client: &AccountClient,
+        public: &str,
+        label: &str,
+        wait: W,
+    ) -> Result<ConfirmedEnrollment, FirstError>
+    where
+        W: Fn(Duration) -> F,
+        F: std::future::Future<Output = ()>,
+    {
+        let body = serde_json::json!({
+            "signin_context": self.signin_context.as_str(),
+            "ed25519_pubkey_hex": public,
+            "label": label,
+            "platform": machine::build_platform(),
+        });
+        let mut retries = 0_usize;
         let completed: Completed = loop {
             let reply = client
-                .machine_json(
+                .machine_raw(
                     reqwest::Method::POST,
                     ROUTE,
                     Some(&body),
@@ -177,16 +222,55 @@ impl AppSignIn {
                     None,
                 )
                 .await;
-            match reply {
-                Ok(completed) => break completed,
-                Err(error) if may_be_lost(&error) => match waits.next() {
-                    Some(wait) if time_left(self.read_at.elapsed()) > wait => {
-                        tokio::time::sleep(wait).await;
-                    }
-                    _ => return Err(FirstError::Service(error)),
-                },
-                Err(error) => return Err(FirstError::Service(error)),
+            let (status, retry_after, error) = match reply {
+                Ok(reply) if reply.status.is_success() => {
+                    break serde_json::from_slice::<Completed>(&reply.body)
+                        .map_err(ClientError::MalformedResponse)
+                        .map_err(FirstError::Service)?;
+                }
+                Ok(reply) => {
+                    let status = reply.status;
+                    let retry_after = reply.retry_after;
+                    (
+                        Some(status),
+                        retry_after,
+                        api_error(status, &reply.body, retry_after),
+                    )
+                }
+                Err(error) => (None, None, error),
+            };
+            let error = match (&error, status) {
+                (ClientError::Api { code, .. }, Some(status))
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && code == "rate_limited" =>
+                {
+                    ClientError::RateLimited(retry_after)
+                }
+                _ => error,
+            };
+            if !may_be_lost(&error) || retries >= RETRY_WAITS.len() {
+                return Err(FirstError::Service(error));
             }
+            let delay = match (status, retry_after) {
+                (Some(status), Some(seconds))
+                    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+                {
+                    let delay = Duration::from_secs(seconds);
+                    match retry_after_delay(self.age(), delay) {
+                        Some(delay) => delay,
+                        None => return Err(FirstError::Service(error)),
+                    }
+                }
+                _ => {
+                    let fixed = RETRY_WAITS[retries];
+                    if time_left(self.age()) <= fixed {
+                        return Err(FirstError::Service(error));
+                    }
+                    fixed
+                }
+            };
+            retries += 1;
+            wait(delay).await;
         };
         Ok(ConfirmedEnrollment::for_account(
             self.account.clone(),
@@ -207,6 +291,14 @@ pub enum FirstError {
 
 fn time_left(age: Duration) -> Duration {
     SIGN_IN_LIFETIME.saturating_sub(age)
+}
+
+/// How long to wait before repeating a 503 that carried `Retry-After`, or `None` to end
+/// with the refusal instead: a repeat is only worth sending when at least 30 seconds of
+/// the sign-in are still left after the wait.
+fn retry_after_delay(age: Duration, retry_after: Duration) -> Option<Duration> {
+    (time_left(age.saturating_add(retry_after)) >= LEAST_TIME_FOR_ANOTHER_KEY)
+        .then_some(retry_after)
 }
 
 fn may_be_lost(error: &ClientError) -> bool {
@@ -353,12 +445,59 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_after_wait_needs_30_seconds_left_after_it() {
+        let secs = Duration::from_secs;
+        assert_eq!(retry_after_delay(secs(0), secs(270)), Some(secs(270)));
+        assert_eq!(retry_after_delay(secs(0), secs(271)), None);
+        assert_eq!(retry_after_delay(secs(240), secs(30)), Some(secs(30)));
+        assert_eq!(retry_after_delay(secs(240), secs(31)), None);
+        assert_eq!(retry_after_delay(secs(275), secs(1)), None);
+        assert_eq!(retry_after_delay(secs(3600), secs(1)), None);
+    }
+
+    #[test]
     fn every_known_refusal_has_a_sentence() {
         for code in KNOWN_REFUSALS {
+            let sentence = crate::client::refusal_text(code).unwrap_or_else(|| panic!("{code}"));
             assert!(
-                code == ENROLLMENT_COOLDOWN || crate::client::refusal_text(code).is_some(),
-                "{code}"
+                !sentence.is_empty() && sentence.ends_with('.'),
+                "{code}: {sentence}"
             );
+        }
+    }
+
+    #[test]
+    fn known_refusals_are_exactly_the_contract_tables_codes_minus_account_lifecycle() {
+        // Every code the account service documents for `POST /v1/machine/enroll/first`
+        // except `account_deleted` and `account_deletion_pending`, which every route
+        // reports the same way.
+        let expected = [
+            "account_check_unavailable",
+            "account_not_active",
+            "approval_unavailable",
+            "auth_failed",
+            "exchange_disabled",
+            "invalid_platform",
+            "invalid_request",
+            "label_invalid",
+            "not_first_computer",
+            "rate_limited",
+            "sequence_exhausted",
+            "signin_context_required",
+        ];
+        assert_eq!(KNOWN_REFUSALS, expected);
+        for gone in [
+            "account_deleted",
+            "account_deletion_pending",
+            "authentication_unavailable",
+            "enrollment_conflict",
+            "enrollment_cooldown",
+            "fresh_login_required",
+            "invalid_label",
+            "key_already_enrolled",
+            "key_limit",
+        ] {
+            assert!(!KNOWN_REFUSALS.contains(&gone), "{gone}");
         }
     }
 }
