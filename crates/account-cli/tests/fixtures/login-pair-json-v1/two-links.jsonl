@@ -1,0 +1,5 @@
+{"event":"link","url":"https://account.cortexkit.io/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"link","url":"https://account.cortexkit.io/v1/machine/enroll?flow_id=01MCC5RM000000000000000F77&open_token=ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISE","comparison_phrase":"cdef-0123-4567","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"refused","code":"sign_in_timeout","message":"The sign-in wasn't finished in the browser in time. Start it again."}

@@ -635,6 +635,52 @@ fn a_second_retired_key_in_the_same_run_ends_it() {
     );
 }
 
+/// A sign-in is bound to its key, so a key that is refused only at the join needs a second
+/// link in the same run. Apps that show these lines test against the same file.
+#[test]
+fn a_key_retired_at_the_join_shows_a_second_link() {
+    const SECOND_FLOW: &str = "01MCC5RM000000000000000F77";
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let token = URL_SAFE_NO_PAD.encode([33; 32]);
+    let mut later = refused_join(&replay, 409, "key_retired");
+    later.push(
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null).reply_with(move |request| {
+            let base = format!("http://{}", request.header("host").unwrap());
+            // Nobody finishes this sign-in, so the run ends soon after it shows the link.
+            json!({"flow_id": SECOND_FLOW, "open_token": token,
+                "approval_url": approval_url(&base, SECOND_FLOW, &token),
+                "comparison_phrase": "cdef-0123-4567", "expires_at_ms": machine::now_ms() + 3_000})
+        }),
+    );
+    let fresh = Fresh::new(&replay, true, later);
+    let mut lines: Vec<Value> = include_str!("../fixtures/login-pair-json-v1/two-links.jsonl")
+        .lines()
+        .map(|line| {
+            let line = line.replace("https://account.cortexkit.io", &fresh.server.base);
+            serde_json::from_str(&line).unwrap()
+        })
+        .collect();
+    let after_the_sign_in = lines.split_off(2);
+    // `run` checks the first link and wait against these same values before it signs in.
+    assert_eq!(
+        lines,
+        [
+            json!({"event": "link", "url": approval_url(&fresh.server.base, &fresh.flow_id, &fresh.open_token),
+                "comparison_phrase": PHRASE, "sensitive": true}),
+            json!({"event": "waiting", "for": "sign_in"}),
+        ]
+    );
+    let mut second_material = replay.material(&fresh.server.base);
+    second_material["input"]["machine_key_id"] = json!(SECOND_KEY_ID);
+    fresh.run(
+        &replay,
+        vec![replay.proofs(), cancel(), second_material, cancel()],
+        Some(ACCOUNT),
+        after_the_sign_in,
+        1,
+    );
+}
+
 #[test]
 fn a_retired_key_without_pair_is_replaced_too_and_says_so_once() {
     let replay = with_two_keys(MACHINE_KEY_ID);

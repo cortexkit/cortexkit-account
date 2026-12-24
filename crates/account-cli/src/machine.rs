@@ -68,9 +68,7 @@ pub enum Error {
     Helper(#[from] crate::helper::Error),
     #[error("The vault helper could not complete machine signing.")]
     VaultProcess(#[source] crate::helper_io::RunError),
-    #[error(
-        "Machine hand-back timed out. Start a new login; loopback is never downgraded to paste."
-    )]
+    #[error("The sign-in wasn't finished in the browser in time. Start it again.")]
     Timeout,
     #[error("The server does not report the installation binding generation; unbind refused.")]
     MissingGeneration,
