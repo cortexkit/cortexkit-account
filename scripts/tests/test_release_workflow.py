@@ -16,7 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / '.github/workflows/release.yml').read_text()
 RUNNERS = {
-    'darwin-arm64': ('macos-latest', 'ARM64', 'aarch64-apple-darwin'),
+    'darwin-arm64': ('macos-15', 'ARM64', 'aarch64-apple-darwin'),
     'linux-x64': ('ubuntu-latest', 'X64', 'x86_64-unknown-linux-gnu'),
     'linux-arm64': ('ubuntu-24.04-arm', 'ARM64', 'aarch64-unknown-linux-gnu'),
     'windows-x64': ('windows-latest', 'X64', 'x86_64-pc-windows-msvc'),

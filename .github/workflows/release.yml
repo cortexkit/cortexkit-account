@@ -111,12 +111,13 @@ jobs:
           echo "sha=$checked_sha" >> "$GITHUB_OUTPUT"
 
       # Verify assets for the same platforms the matrix builds in either mode.
+      # The Mac program is built and started on macOS 15, the oldest supported version.
       - name: Define release platforms
         id: platforms
         run: |
           matrix=$(jq -c . <<'JSON'
           {"include":[
-            {"platform":"darwin-arm64","runner":"macos-latest","arch":"ARM64","host":"aarch64-apple-darwin"},
+            {"platform":"darwin-arm64","runner":"macos-15","arch":"ARM64","host":"aarch64-apple-darwin"},
             {"platform":"linux-x64","runner":"ubuntu-latest","arch":"X64","host":"x86_64-unknown-linux-gnu",
              "rust_target":"x86_64-unknown-linux-gnu",
              "zig_sha256":"02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239",
