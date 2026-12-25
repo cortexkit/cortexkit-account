@@ -150,7 +150,7 @@ pub enum PairError {
     ReplyUnconfirmed,
     #[error("This computer is on the account already, or was there before. On another device, look for it with `ck account devices list` and with `ck callosum devices list`. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is in the first list, run `ck account devices remove <name-or-key-id>`; if it is in the second, `ck callosum devices remove <device>`. Then, or if it is in neither list, sign in here again.")]
     AlreadyOnAccount,
-    #[error("This computer is still in another CortexKit account. Remove it there first.")]
+    #[error("This computer is still in another CortexKit account. On a computer of that account, look for it with `ck account devices list` and with `ck callosum devices list`, and remove it from both. Then sign in here again.")]
     EnrolledElsewhere,
     #[error("This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again.")]
     TooManyComputers,

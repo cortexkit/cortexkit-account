@@ -714,7 +714,7 @@ fn a_retired_key_without_pair_is_replaced_too_and_says_so_once() {
 /// not help and none is made.
 #[test]
 fn a_computer_that_is_still_in_another_account_stops_and_keeps_its_key() {
-    let message = "This computer is still in another CortexKit account. Remove it there first.";
+    let message = "This computer is still in another CortexKit account. On a computer of that account, look for it with `ck account devices list` and with `ck callosum devices list`, and remove it from both. Then sign in here again.";
     let replay = PairReplay::new();
     Fresh::new(
         &replay,

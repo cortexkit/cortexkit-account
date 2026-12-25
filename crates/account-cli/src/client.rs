@@ -484,7 +484,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "issuance_expired" => "Credential issuance expired.",
         "key_already_enrolled" => "The computer key is already enrolled.",
         "key_retired" => "This computer's key was removed from an account and can't be used again.",
-        "enrolled_elsewhere" => "This computer is still in another CortexKit account. Remove it there first.",
+        "enrolled_elsewhere" => "This computer is still in another CortexKit account. On a computer of that account, look for it with `ck account devices list` and with `ck callosum devices list`, and remove it from both. Then sign in here again.",
         "key_limit" | "enroll_limit" => "The account has no place left for another computer. Remove one that you no longer use, then try again.",
         "machine_action_forbidden" => "This computer is not allowed to perform the action.",
         "machine_not_found" => "The computer was not found.",
