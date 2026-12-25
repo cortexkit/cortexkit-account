@@ -189,9 +189,10 @@ fn finish_bounds_a_service_status_that_does_not_answer() {
     let server = StandIn::new(vec![replay
         .pending_poll()
         .expect(move |_| {
-            // The connection stays open until the caller has given up by itself.
+            // The connection stays open until the caller has given up. The wait is shorter
+            // than the 30 seconds of the HTTP client, which would hide a missing limit.
             stalled
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(Duration::from_secs(15))
                 .expect("the caller waits without a limit");
         })
         .disconnect()]);
