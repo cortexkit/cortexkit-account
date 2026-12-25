@@ -55,8 +55,12 @@ subc-os = "=0.1.27"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "0.1"
 subc-os = { version = "=0.1.27", features = ["test-support"] }
 
 [dev-dependencies]
 ring = "0.17"
 tempfile = "3"
+
+[build-dependencies]
+cortexkit-windows-program-info = "0.1"
