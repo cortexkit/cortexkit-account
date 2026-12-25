@@ -30,6 +30,9 @@ pub enum Command {
         enrollment_id: String,
     },
     /// Remove a computer by its exact name or key ID. Removing another computer needs a fresh sign-in.
+    ///
+    /// Removing this very computer takes only its account key. Connected Devices stays signed
+    /// in here; to remove that, too, run `ck callosum devices remove this-computer`.
     Remove {
         /// A name or key ID from `ck account devices list`, or this computer's public key.
         device: String,

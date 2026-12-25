@@ -5,7 +5,9 @@
 //! The order matters because the sign-in's authorization lives five minutes and is
 //! spent exactly once:
 //! 1. Connected Devices stages its keys before the browser opens, so a stopped
-//!    Connected Devices fails before the person signs in.
+//!    Connected Devices fails before the person signs in. If it is in an account already
+//!    and names it, there is no pair to join: `ck account login` then adds only the vault
+//!    key, and only to that account.
 //! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start. With
 //!    `--signed-in`, `first_computer.rs` gets the same credentials without a browser.
 //! 3. Rendezvous issues a challenge; this computer checks that its fingerprint and
@@ -71,7 +73,7 @@ impl Staged {
         machine_key_id: &str,
         machine_public: &str,
     ) -> Result<Self, PairError> {
-        let material = join.material(machine_key_id).map_err(PairError::Step)?;
+        let material = join.material(machine_key_id).map_err(material_refusal)?;
         validate_hex32("x25519_pubkey_hex", &material.x25519_pubkey_hex)
             .map_err(|_| PairError::Step(StepError::Invalid))?;
         validate_ed25519("ed25519_pubkey_hex", &material.ed25519_pubkey_hex)
@@ -110,12 +112,34 @@ impl Staged {
     }
 }
 
+/// Keeps `already_joined` apart from every other refusal, because only then can the vault
+/// key be all that is missing. An account id in another form counts as none.
+fn material_refusal(error: StepError) -> PairError {
+    match error {
+        StepError::Refused { code, detail, .. } if code == "already_joined" => {
+            PairError::AlreadyJoined {
+                account: detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("account_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|account| machine::ulid(account).is_ok())
+                    .map(str::to_owned),
+            }
+        }
+        error => PairError::Step(error),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
     #[error(transparent)]
     Machine(#[from] Error),
     #[error(transparent)]
     Step(StepError),
+    /// Connected Devices is in an account already, so it stages nothing. `account` is that
+    /// account, if Connected Devices named it; older versions don't.
+    #[error("Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.")]
+    AlreadyJoined { account: Option<String> },
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
@@ -124,7 +148,7 @@ pub enum PairError {
     ReplyLost,
     #[error("This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")]
     ReplyUnconfirmed,
-    #[error("This computer is on the account already, or was there before. On another device, run `ck account devices list` and look for it. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is one of your computers, run `ck account devices remove <name-or-key-id>` and `ck callosum devices remove <device>`. Then, or if it isn't listed any more, sign in here again.")]
+    #[error("This computer is on the account already, or was there before. On another device, look for it with `ck account devices list` and with `ck callosum devices list`. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is in the first list, run `ck account devices remove <name-or-key-id>`; if it is in the second, `ck callosum devices remove <device>`. Then, or if it is in neither list, sign in here again.")]
     AlreadyOnAccount,
     #[error("This computer is still in another CortexKit account. Remove it there first.")]
     EnrolledElsewhere,

@@ -146,7 +146,10 @@ fn callosum(root: &Path, args: &[String]) {
         fs::write(root.join("waited-without-a-limit"), "").unwrap();
         std::process::exit(4);
     }
-    println!("{}", step["reply"]);
+    match step["raw_reply"].as_str() {
+        Some(raw) => println!("{raw}"),
+        None => println!("{}", step["reply"]),
+    }
     std::io::stdout().flush().unwrap();
     std::process::exit(step["exit"].as_i64().unwrap() as i32);
 }

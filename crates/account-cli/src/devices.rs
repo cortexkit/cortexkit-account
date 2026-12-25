@@ -617,6 +617,10 @@ fn bounded_name(name: &str) -> String {
     crate::display::text(name, 64)
 }
 
+/// Shown before and after this computer removes itself, because each half of its sign-in
+/// leaves the account with its own key.
+const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Connected Devices stays signed in here; to remove that, too, run `ck callosum devices remove this-computer`.";
+
 pub struct Devices<'a> {
     pub client: &'a AccountClient,
     pub base_url: &'a str,
@@ -973,9 +977,10 @@ impl Devices<'_> {
             return Err(DevicesError::Approval(ApprovalError::Invalid));
         }
         println!(
-            "Remove this computer ({}) from account {}?",
-            session.machine.account, session.machine.account
+            "Removing this computer from account {}.",
+            session.machine.account
         );
+        println!("{ONLY_THE_ACCOUNT_KEY}");
         let removal = principal
             .sign_removal(
                 self.client,
@@ -988,6 +993,7 @@ impl Devices<'_> {
             .map_err(operation_reply_error)?;
         show_removal(&removal, &session.machine);
         println!("This computer's key is retired once the removal shows it is removed.");
+        println!("{ONLY_THE_ACCOUNT_KEY}");
         Ok(())
     }
 

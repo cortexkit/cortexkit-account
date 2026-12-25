@@ -2,6 +2,8 @@
 //! pipe with stdin still open. In particular, the browser redirect is sent only
 //! after the parent has seen both the link and the sign-in wait event.
 
+#[path = "account_key.rs"]
+mod account_key;
 #[path = "finish.rs"]
 mod finish;
 #[path = "interactive.rs"]
@@ -525,6 +527,14 @@ fn approval_url(base: &str, flow_id: &str, open_token: &str) -> String {
     format!("{base}/v1/machine/enroll?flow_id={flow_id}&open_token={open_token}")
 }
 
+/// What the start request of a sign-in must ask for.
+#[derive(Clone, Copy)]
+struct Asked {
+    pair: bool,
+    /// The completion code is pasted into the terminal instead of coming back by redirect.
+    paste: bool,
+}
+
 struct Fresh {
     server: StandIn,
     redirect: Arc<Mutex<Option<(u16, String)>>>,
@@ -549,7 +559,11 @@ impl Fresh {
 
     /// A sign-in without --pair, whose completion code is pasted into the terminal.
     fn build_plain(replay: &PairReplay, earlier: Vec<Step>, later: Vec<Step>) -> Self {
-        Self::build_mode(replay, earlier, true, later, ACCOUNT, false)
+        let asked = Asked {
+            pair: false,
+            paste: true,
+        };
+        Self::build_mode(replay, earlier, true, later, ACCOUNT, asked)
     }
 
     /// A sign-in that the run starts only after the `earlier_steps` were served.
@@ -560,7 +574,11 @@ impl Fresh {
         later_steps: Vec<Step>,
         account: &str,
     ) -> Self {
-        Self::build_mode(replay, earlier_steps, confirm, later_steps, account, true)
+        let asked = Asked {
+            pair: true,
+            paste: false,
+        };
+        Self::build_mode(replay, earlier_steps, confirm, later_steps, account, asked)
     }
 
     fn build_mode(
@@ -569,7 +587,7 @@ impl Fresh {
         confirm: bool,
         later_steps: Vec<Step>,
         account: &str,
-        pair: bool,
+        Asked { pair, paste }: Asked,
     ) -> Self {
         let flow_id = replay.replay.flow_id();
         let open_token = URL_SAFE_NO_PAD.encode([29; 32]);
@@ -601,6 +619,8 @@ impl Fresh {
         });
         if !pair {
             start_body.as_object_mut().unwrap().remove("pair");
+        }
+        if paste {
             start_body["handoff_mode"] = json!("paste");
         }
         let start_flow = flow_id.clone();
@@ -612,7 +632,7 @@ impl Fresh {
             Step::new("POST", "/v1/machine/enroll/start", Value::Null)
                 .expect(move |req| {
                     let mut received = req.body().clone();
-                    if !pair {
+                    if paste {
                         assert_eq!(received, start_body);
                         return;
                     }
@@ -641,7 +661,7 @@ impl Fresh {
                         "approval_url": approval_url(&base, &start_flow, &start_token),
                         "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 120_000
                     });
-                    if !pair {
+                    if paste {
                         reply["paste_user_code"] = json!("ABCD-EFGH");
                     }
                     reply

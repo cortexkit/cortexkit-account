@@ -1,0 +1,3 @@
+{"event":"link","url":"https://account.cortexkit.io/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"refused","code":"connected_devices_refused","message":"Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again."}

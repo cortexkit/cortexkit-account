@@ -54,6 +54,15 @@ webhook relay (`hooks.cortexkit.io`).
   sign-in. A temporary fault (no connection, 5xx, 429 `rate_limited`) keeps it. The new sign-in
   uses the same vault key, because the service then gives the computer its first request
   back. `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+- **`login --pair` with Connected Devices already joined:** a computer that removed itself with
+  `devices remove` has lost only its account key, because each half leaves with its own key.
+  Connected Devices then refuses `join material` with `already_joined` before the browser
+  opens. If `detail.account_id` names its account, the run adds only the vault key, as `login`
+  without `--pair` does. The sign-in must be for that account: this is checked against the
+  sealed completion challenge, before the CLI signs, registers or saves anything
+  (`machine_identity.rs`). Connected Devices' account is only compared; it never replaces
+  `--account` or the question to the person. Without a valid `account_id`, and with
+  `--signed-in`, the run stops.
 - **`login --pair --json --signed-in`:** an app that has just signed the person in, such as
   Alfonso, writes `{account, account_jwt, signin_context}` as one line to stdin. In place of
   the browser step the CLI calls `POST /v1/machine/enroll/first` (`first_computer.rs`), and

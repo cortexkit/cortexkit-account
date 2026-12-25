@@ -210,6 +210,9 @@ pub struct Confirmation<'a, C> {
     pub expected_account: Option<&'a str>,
     pub previous_account: Option<&'a str>,
     pub expected_method: Option<LoginMethod>,
+    /// The account Connected Devices on this computer is in, if only the vault key is
+    /// being added there. The sign-in must be for the same account.
+    pub connected_devices_account: Option<&'a str>,
 }
 
 impl<C: Confirmer> Confirmation<'_, C> {
@@ -227,13 +230,21 @@ impl<C: Confirmer> Confirmation<'_, C> {
                 .show(&format!("This computer was previously in account {old}."))?;
         }
         if let Some(expected) = self.expected_account {
-            if identity.matches(expected) {
-                return Ok(());
+            if !identity.matches(expected) {
+                return Err(Error::AccountMismatch {
+                    expected: escaped(expected),
+                    actual: escaped(identity.account_value()),
+                });
             }
-            return Err(Error::AccountMismatch {
-                expected: escaped(expected),
-                actual: escaped(identity.account_value()),
-            });
+        }
+        if self
+            .connected_devices_account
+            .is_some_and(|account| account != identity.account)
+        {
+            return Err(Error::ConnectedDevicesElsewhere);
+        }
+        if self.expected_account.is_some() {
+            return Ok(());
         }
         if !self.confirmer.interactive() {
             return Err(Error::NeedsAccount);

@@ -22,7 +22,7 @@ installation, after checking their ownership and permissions, and never searches
 
 | Command | What it does |
 | --- | --- |
-| `ck-account login` | Sign in and enroll this computer. |
+| `ck-account login [--pair]` | Sign in and enroll this computer. `--pair` also joins it to Connected Devices. If Connected Devices is signed in here already, `--pair` adds only the account key, to the same account. |
 | `ck-account status` | Show the signed-in account and this computer. |
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. |
@@ -44,6 +44,9 @@ with `--json` print one object whose `outcome` carries `state` and `installation
 For fresh sign-in, choose a method from your account or give `--method` with `github`,
 `google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
+
+Removing this very computer with `ck account devices remove` takes only its account key.
+Connected Devices stays signed in here until you run `ck callosum devices remove this-computer`.
 
 On networks that inspect connections, CortexKit uses the certificates your computer trusts.
 If your computer reaches the internet through a proxy, CortexKit uses it: the one in

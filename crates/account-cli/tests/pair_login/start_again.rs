@@ -14,7 +14,7 @@ const FIRST_TRY_LOST: &str =
     "The first try to join this computer didn't get through. Starting a new sign-in.";
 
 fn already_on_account() -> Value {
-    refused("service_refused", "This computer is on the account already, or was there before. On another device, run `ck account devices list` and look for it. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is one of your computers, run `ck account devices remove <name-or-key-id>` and `ck callosum devices remove <device>`. Then, or if it isn't listed any more, sign in here again.")
+    refused("service_refused", "This computer is on the account already, or was there before. On another device, look for it with `ck account devices list` and with `ck callosum devices list`. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is in the first list, run `ck account devices remove <name-or-key-id>`; if it is in the second, `ck callosum devices remove <device>`. Then, or if it is in neither list, sign in here again.")
 }
 
 pub(super) fn resumed() -> Value {

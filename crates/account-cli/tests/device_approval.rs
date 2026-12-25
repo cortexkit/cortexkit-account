@@ -1342,6 +1342,53 @@ fn run_protected_removal(
     child.wait_with_output().unwrap()
 }
 
+const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Connected Devices stays signed in here; to remove that, too, run `ck callosum devices remove this-computer`.";
+
+/// The person reads it before anything is signed, and again once the removal is on its way.
+#[test]
+fn removing_this_computer_says_twice_that_connected_devices_stays() {
+    let _home = StateHome::with_machine();
+    let mut challenge = reply_vector("D", Some("authorize"));
+    challenge["target_device_id"] = json!(KEY_ID);
+    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    for refused in [false, true] {
+        let mut steps = token_steps();
+        let asked = Step::new(
+            "POST",
+            "/v1/machine/removals/self/challenge",
+            challenge.clone(),
+        );
+        steps.push(asked);
+        let signed = Step::new(
+            "POST",
+            "/v1/machine/removals/self",
+            json!({"removal": reply_removal(&challenge, "retiring")}),
+        );
+        steps.push(if refused {
+            signed.refusal(503, "approval_unavailable")
+        } else {
+            signed
+        });
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[KEY_ID], "", false);
+        server.finish();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), !refused, "{output:?}");
+        let before =
+            format!("Removing this computer from account {ACCOUNT}.\n{ONLY_THE_ACCOUNT_KEY}\n");
+        assert!(text.starts_with(&before), "{text}");
+        let after = format!(
+            "This computer's key is retired once the removal shows it is removed.\n{ONLY_THE_ACCOUNT_KEY}\n"
+        );
+        assert_eq!(text.ends_with(&after), !refused, "{text}");
+        assert_eq!(
+            text.matches(ONLY_THE_ACCOUNT_KEY).count(),
+            if refused { 1 } else { 2 },
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
@@ -1369,6 +1416,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
         text.contains("The removal is pending. It has not happened yet."),
         "{text}"
     );
+    assert!(!text.contains(ONLY_THE_ACCOUNT_KEY), "{text}");
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
     assert_eq!(server.requests().len(), 9);

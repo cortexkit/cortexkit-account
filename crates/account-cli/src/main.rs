@@ -135,7 +135,8 @@ enum Command {
         #[arg(long)]
         account: Option<String>,
         /// Also join this computer to Connected Devices in the same sign-in, so one
-        /// approval adds both.
+        /// approval adds both. If Connected Devices is signed in here already, only the
+        /// account key is added.
         #[arg(long)]
         pair: bool,
         #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method", "resume"])]
@@ -265,7 +266,8 @@ async fn main() {
 
 /// Exit codes `ck setup` reads after `ck account login --pair`: 3 when the request
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
-/// Devices refused or ended its half), 4 when Connected Devices was unavailable before
+/// Devices refused or ended its half) or when Connected Devices is in an account already
+/// and the account key can't be added there, 4 when Connected Devices was unavailable before
 /// any sign-in started. Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
 fn exit_code(error: &AppError) -> i32 {
@@ -282,8 +284,10 @@ fn exit_code(error: &AppError) -> i32 {
         AppError::Machine(
             machine::Error::EnrollmentCancelled
             | machine::Error::JoinEnded { .. }
-            | machine::Error::JoinRefused { .. },
+            | machine::Error::JoinRefused { .. }
+            | machine::Error::ConnectedDevicesElsewhere,
         ) => 3,
+        AppError::Pair(pair_login::PairError::AlreadyJoined { .. }) => 3,
         AppError::Pair(pair_login::PairError::Step(StepError::Refused { .. })) => 3,
         AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. })) => 4,
         _ => 1,
@@ -766,14 +770,31 @@ async fn login(
         FlowError::SignInNotChosen => AppError::LoginNotChosen,
         error => error.into(),
     })?;
+    // Set once Connected Devices says that it is in an account already. The run then adds
+    // only the vault key, and only to that account.
+    let mut connected_devices_account: Option<String> = None;
     loop {
         let result: Result<String, AppError> = async {
-            if pair {
-                let public = signer.ensure_key()?;
+            let public = signer.ensure_key()?;
+            let mut staged = None;
+            if pair && connected_devices_account.is_none() {
                 signer.grant_connected_devices_read(output.is_json())?;
-                // Connected Devices stages its keys before the browser opens, so a stopped or
-                // already-joined Connected Devices fails before the person signs in.
-                let staged = pair_login::Staged::fetch(&join, signer.credential_id(), &public)?;
+                // Connected Devices stages its keys before the browser opens, so a stopped
+                // Connected Devices fails before the person signs in.
+                match pair_login::Staged::fetch(&join, signer.credential_id(), &public) {
+                    Ok(keys) => staged = Some(keys),
+                    // The app's sign-in is only for an account's first computer, so it can't
+                    // add a key to the account that Connected Devices is in.
+                    Err(pair_login::PairError::AlreadyJoined {
+                        account: Some(account),
+                    }) if !signed_in => {
+                        output.human_line(format_args!("Connected Devices is already signed in on this computer, so only its account key is added."));
+                        connected_devices_account = Some(account);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if let Some(staged) = staged {
                 let rendezvous = staged.rendezvous()?;
                 // Until the registration may have reached the account, a failure leaves nothing
                 // there, so Connected Devices drops the keys it staged for this attempt.
@@ -782,11 +803,7 @@ async fn login(
                         let completed = sign_in.join(client, &public, label).await?;
                         (completed.flow_id()?, completed)
                     } else {
-                        let handoff = if output.is_json() {
-                            Handoff::loopback()?
-                        } else {
-                            Handoff::new(paste)?
-                        };
+                        let handoff = browser_handoff(output, paste)?;
                         let mut body = json!({
                             "method": method.as_str(),
                             "ed25519_pubkey_hex": public,
@@ -811,6 +828,7 @@ async fn login(
                                 expected_account,
                                 previous_account: previous_account.as_deref(),
                                 expected_method: Some(method),
+                                connected_devices_account: None,
                             },
                         )
                         .await?;
@@ -852,11 +870,13 @@ async fn login(
                 state
                     .wait_for_join(client, &signer, &enrollment_path, output, &join)
                     .await?;
+                if previous_account.as_deref() == Some(state.account.as_str()) {
+                    output.human_line(format_args!("{BACK_IN_THE_ACCOUNT}"));
+                }
                 Ok(state.account)
             } else {
-                let public = signer.ensure_key()?;
                 let outcome = async {
-                    let handoff = Handoff::new(paste)?;
+                    let handoff = browser_handoff(output, paste)?;
                     let mut body = json!({
                         "method": method.as_str(),
                         "ed25519_pubkey_hex": public,
@@ -866,8 +886,8 @@ async fn login(
                     });
                     handoff.fields(&mut body);
                     let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
-                    let code = handoff
-                        .receive_after(client, &start, no_browser, ask_before_opening)
+                    let code = output
+                        .receive(handoff, client, &start, no_browser, ask_before_opening)
                         .await?;
                     let outcome = machine::enroll(
                         client,
@@ -878,10 +898,11 @@ async fn login(
                         &code,
                         &paths,
                         &machine_identity::Confirmation {
-                            confirmer: &machine_identity::LiveConfirmer,
+                            confirmer: output,
                             expected_account,
                             previous_account: previous_account.as_deref(),
                             expected_method: Some(method),
+                            connected_devices_account: connected_devices_account.as_deref(),
                         },
                     )
                     .await?;
@@ -891,11 +912,11 @@ async fn login(
                 .map_err(|error| replace_refused_key(error, &signer, &path, pair))?;
                 match outcome {
                     machine::EnrollmentOutcome::Active(state) => {
-                        println!(
+                        output.human_line(format_args!(
                             "Machine enrolled for account {}. \
                      Ordinary commands will not ask you to log in again.",
                             state.account
-                        );
+                        ));
                         Ok(state.account)
                     }
                     machine::EnrollmentOutcome::Pending(pending) => {
@@ -926,6 +947,19 @@ async fn login(
             }
             result => return result,
         }
+    }
+}
+
+/// A computer that was removed from the account has to be paired anew with the others.
+const BACK_IN_THE_ACCOUNT: &str = "This computer is back in your account. Pair it again with your other computers: `ck callosum pair --computer <name>`, or on the Devices page of Alfonso.";
+
+/// How the browser hands back the completion code. An app that reads JSON lines can't
+/// paste one.
+fn browser_handoff(output: &login_output::Output, paste: bool) -> Result<Handoff, machine::Error> {
+    if output.is_json() {
+        Handoff::loopback()
+    } else {
+        Handoff::new(paste)
     }
 }
 

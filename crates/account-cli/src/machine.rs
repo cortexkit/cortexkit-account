@@ -55,6 +55,8 @@ pub enum Error {
         "Account mismatch: expected {}, but the sign-in used {}; refusing to sign.", crate::display::text(.expected, 254), crate::display::text(.actual, 254)
     )]
     AccountMismatch { expected: String, actual: String },
+    #[error("Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again.")]
+    ConnectedDevicesElsewhere,
     #[error("Saved enrollment cannot verify that --account names this account. Use the account ID with --account to resume or confirm the existing enrollment.")]
     UnprovenAccount,
     #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
@@ -1260,9 +1262,9 @@ where
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             code,
         })) if code == "approval_unavailable" => {
-            println!(
+            confirmation.confirmer.show(&format!(
                 "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
-            );
+            ))?;
             wait(Duration::from_secs(RETRY_SECONDS)).await;
             post_keys(client, &body, Some(&completed.authorization)).await?
         }

@@ -208,7 +208,7 @@ impl Report {
 
     fn removed(mut self, code: &str) -> Self {
         let message = format!(
-            "This computer was removed from account {}. Run `ck account login` to add it again.",
+            "This computer's account key was removed from account {}. Run `ck account login` to add it again.",
             self.account_id.as_deref().unwrap_or("unknown")
         );
         if let Some(computer) = &mut self.computer {

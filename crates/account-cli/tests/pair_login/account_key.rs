@@ -1,0 +1,526 @@
+//! `ck account login --pair` on a computer whose Connected Devices is in an account
+//! already, so that only the account key can be missing. The runs that apps test against
+//! are recorded in `fixtures/login-pair-account-key-v1`.
+
+use super::start_again::{join_steps, vault_keys, with_two_keys, SECOND_KEY_ID};
+use super::*;
+use crate::support::standin;
+use sha2::{Digest, Sha256};
+use std::{path::Path, process::Output};
+
+/// The refusal as Connected Devices sends it, byte for byte. The account is made up.
+const REFUSAL: &str = r#"{"error":{"code":"fed_join_refused","message":"this computer has already joined an account","detail":{"account_id":"01MAMKB8F6N8PXEQ1VVQQ8JTQS","reason":"already_joined"}}}"#;
+const REFUSAL_ACCOUNT: &str = "01MAMKB8F6N8PXEQ1VVQQ8JTQS";
+const START: &str = "/v1/machine/enroll/start";
+const KEYS: &str = "/v1/machine/keys";
+const NEW_KEY_ID: &str = "01BX5ZZKBKACTAV9WEVGEMMVS1";
+const ONLY_ITS_KEY: &str =
+    "Connected Devices is already signed in on this computer, so only its account key is added.";
+const BACK: &str = "This computer is back in your account. Pair it again with your other computers: `ck callosum pair --computer <name>`, or on the Devices page of Alfonso.";
+const ELSEWHERE: &str = "Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again.";
+const NO_ACCOUNT_NAMED: &str = "Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.";
+
+const REDIRECT: Asked = Asked {
+    pair: false,
+    paste: false,
+};
+const PASTE: Asked = Asked {
+    pair: false,
+    paste: true,
+};
+
+fn material_step(replay: &PairReplay, exit: i32, reply: &str) -> Value {
+    json!({"step": "material", "input": {"machine_key_id": replay.key_id},
+        "raw_reply": reply, "exit": exit})
+}
+
+/// Connected Devices is in `account`.
+fn joined_in(replay: &PairReplay, account: &str) -> Value {
+    material_step(replay, 3, &REFUSAL.replace(REFUSAL_ACCOUNT, account))
+}
+
+/// A computer that removed itself from `account`: its saved key is the one that the
+/// service has retired, and the recorded computer's key is the next one.
+fn removed_from(account: &str) -> PairReplay {
+    let replay = with_two_keys(SECOND_KEY_ID);
+    let old = SigningKey::from_bytes(&[0x42; 32]);
+    Machine {
+        account: account.into(),
+        key_id: Some("01BX5ZZKBKACTAV9WEVGEMMVRZ".into()),
+        public_key_hex: hex(old.verifying_key().as_bytes()),
+        label: "Old name".into(),
+        vault_key_id: Some(MACHINE_KEY_ID.into()),
+        enrollment_jti: None,
+        signin_method: Some("github".into()),
+    }
+    .save(&replay.run.paths.machine)
+    .unwrap();
+    replay
+}
+
+fn key_is_revoked() -> Step {
+    Step::new("POST", "/v1/machine/token/challenge", Value::Null).refusal(401, "machine_revoked")
+}
+
+/// The request that registers the account key, answered with `reply`.
+fn keys_step(replay: &PairReplay, reply: Value) -> Step {
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex").to_owned();
+    let label = s(replay.replay.computer(), "name").to_owned();
+    let completed = replay.replay.completed();
+    Step::new("POST", KEYS, reply).expect(move |request| {
+        let body = request.body();
+        standin::exactly(
+            body,
+            &[
+                "attestation",
+                "ed25519_pubkey_hex",
+                "label",
+                "replaces",
+                "sig_hex",
+            ],
+        );
+        assert_eq!(body["ed25519_pubkey_hex"], public);
+        assert_eq!(body["label"], label);
+        assert_eq!(body["attestation"], completed.attestation.as_str());
+        assert_eq!(request.bearer(), Some(completed.authorization.as_str()));
+    })
+}
+
+fn key_added() -> Value {
+    json!({"key_id": NEW_KEY_ID, "created_at_ms": 1_800_000_000_000_u64})
+}
+
+fn recorded(name: &str, base: &str) -> Vec<Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/login-pair-account-key-v1")
+        .join(name);
+    let lines = fs::read_to_string(path).unwrap();
+    lines
+        .lines()
+        .map(|line| {
+            serde_json::from_str(&line.replace("https://account.cortexkit.io", base)).unwrap()
+        })
+        .collect()
+}
+
+/// Every step that Connected Devices was asked for, also those whose failure is ignored.
+fn callosum_calls(replay: &PairReplay) -> Vec<Value> {
+    fs::read_to_string(replay.run._dir.path().join("callosum-called"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn assert_only_material_was_asked(replay: &PairReplay) {
+    assert_eq!(
+        callosum_calls(replay),
+        [json!(["callosum", "join", "material"])]
+    );
+}
+
+fn paths(server: &StandIn) -> Vec<String> {
+    let requests = server.requests();
+    requests.into_iter().map(|request| request.path).collect()
+}
+
+/// Runs `--pair --json` through the browser step and compares its recorded lines.
+fn run_json(replay: &PairReplay, fresh: &Fresh, joined: Value, lines: &str, exit: i32) {
+    let mut lines = recorded(lines, &fresh.server.base);
+    let after_the_sign_in = lines.split_off(2);
+    // `hand_back` checks the link and the wait against these same values.
+    assert_eq!(
+        lines,
+        [
+            json!({"event": "link", "url": approval_url(&fresh.server.base, &fresh.flow_id, &fresh.open_token),
+                "comparison_phrase": PHRASE, "sensitive": true}),
+            json!({"event": "waiting", "for": "sign_in"}),
+        ]
+    );
+    let command = replay.command(&fresh.server.base, vec![joined], Some(GITHUB_LOGIN));
+    let mut stream = replay.stream(command);
+    fresh.hand_back(&stream);
+    stream.finish(after_the_sign_in, exit);
+    replay.finish_script();
+}
+
+fn assert_key_added(replay: &PairReplay) {
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(machine.account, ACCOUNT);
+    assert_eq!(machine.key_id.as_deref(), Some(NEW_KEY_ID));
+    assert_eq!(machine.vault_key_id.as_deref(), Some(replay.key_id));
+    assert!(!replay.run.paths.enrollment.exists());
+    assert!(!replay.run.registration.exists());
+    assert_only_material_was_asked(replay);
+}
+
+#[test]
+fn a_computer_that_removed_only_its_account_key_gets_a_new_one() {
+    let replay = removed_from(ACCOUNT);
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![key_is_revoked()],
+        true,
+        vec![keys_step(&replay, key_added())],
+        ACCOUNT,
+        REDIRECT,
+    );
+    let joined = joined_in(&replay, ACCOUNT);
+    run_json(&replay, &fresh, joined, "joined.jsonl", 0);
+    fresh.server.finish();
+    assert_key_added(&replay);
+}
+
+/// The view of the request for the account key alone.
+fn waiting_view(replay: &PairReplay, state: &str) -> Value {
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
+    let mut view = standin::machine_enrollment(standin::ENROLLMENT_ID, public, state);
+    view["account"] = json!(ACCOUNT);
+    view["device_id"] = json!(NEW_KEY_ID);
+    view["device_name"] = replay.replay.computer()["name"].clone();
+    view["platform"] = json!(test_platform());
+    view
+}
+
+#[test]
+fn the_account_key_can_wait_for_approval() {
+    let replay = removed_from(ACCOUNT);
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex").to_owned();
+    let id = standin::ENROLLMENT_ID;
+    let route = format!("/v1/machine/enrollments/{id}");
+    let poll = |state| {
+        Step::new(
+            "GET",
+            route.clone(),
+            json!({"enrollment": waiting_view(&replay, state), "retry_after_s": 1}),
+        )
+        .expect(|request| assert_eq!(request.bearer(), Some("key.token")))
+    };
+    let expires = (machine::now_ms() + 120_000).to_string();
+    let fingerprint = standin::fingerprint(&public);
+    let transcript = format!(
+        "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{id}|1|1|2|{fingerprint}|{}|{}|{expires}",
+        standin::CHALLENGE_ID, standin::NONCE
+    );
+    let signature = hex(&replay.key().sign(transcript.as_bytes()).to_bytes());
+    let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
+        "enrollment_token": "key.token", "retry_after_s": 1});
+    let later = vec![
+        keys_step(&replay, pending),
+        poll("pending"),
+        poll("active"),
+        Step::new(
+            "POST",
+            format!("{route}/proof/challenge"),
+            json!({"purpose": "collect", "challenge_id": standin::CHALLENGE_ID,
+                "nonce": standin::NONCE, "expires_at_ms": expires, "account": ACCOUNT,
+                "lifecycle_generation": "0", "enrollment_id": id, "enrollment_version": "1",
+                "target_approval_generation": "1", "owner_generation": "2",
+                "target_roster": "machine", "target_device_id": NEW_KEY_ID,
+                "target_approval_fingerprint": fingerprint, "ed25519_pubkey_hex": public,
+                "transcript": transcript}),
+        ),
+        Step::new(
+            "POST",
+            format!("{route}/collect"),
+            json!({"status": "active", "enrollment_id": id, "key_id": NEW_KEY_ID,
+                "created_at_ms": 1_800_000_000_000_u64}),
+        )
+        .expect(move |request| assert_eq!(request.body()["sig_hex"], signature)),
+    ];
+    let earlier = vec![key_is_revoked()];
+    let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
+    let joined = joined_in(&replay, ACCOUNT);
+    run_json(&replay, &fresh, joined, "waiting-for-approval.jsonl", 0);
+    fresh.server.finish();
+    assert_key_added(&replay);
+}
+
+/// The sign-in names its account before this computer signs anything, so the run ends there:
+/// not even the completion is asked for, and what was saved stays as it was.
+#[test]
+fn a_sign_in_to_another_account_registers_and_saves_nothing() {
+    for saved in [true, false] {
+        let (replay, earlier) = if saved {
+            (removed_from(ACCOUNT), vec![key_is_revoked()])
+        } else {
+            (with_two_keys(MACHINE_KEY_ID), vec![])
+        };
+        let before = fs::read(&replay.run.paths.machine).ok();
+        assert_eq!(before.is_some(), saved);
+        let mut expected: Vec<_> = earlier.iter().map(|step| step.path.clone()).collect();
+        expected.extend([START.into(), "/v1/machine/complete/challenge".into()]);
+        let fresh = Fresh::build_mode(&replay, earlier, false, vec![], ACCOUNT, REDIRECT);
+        let refusal = material_step(&replay, 3, REFUSAL);
+        run_json(&replay, &fresh, refusal, "another-account.jsonl", 3);
+        assert_eq!(paths(&fresh.server), expected);
+        fresh.server.finish();
+        assert_eq!(fs::read(&replay.run.paths.machine).ok(), before);
+        assert!(!replay.run.paths.enrollment.exists());
+        assert!(!replay.run.registration.exists());
+        assert_only_material_was_asked(&replay);
+    }
+}
+
+/// `--account` decides where to sign in, and Connected Devices' account never replaces it.
+#[test]
+fn the_account_of_connected_devices_does_not_stand_in_for_the_persons_choice() {
+    for (named, code) in [
+        (None, "needs_account"),
+        (Some("01K00000000000000000000F99"), "account_mismatch"),
+    ] {
+        let replay = with_two_keys(MACHINE_KEY_ID);
+        let fresh = Fresh::build_mode(&replay, vec![], false, vec![], ACCOUNT, REDIRECT);
+        let script = vec![joined_in(&replay, ACCOUNT)];
+        let mut stream = replay.stream(replay.command(&fresh.server.base, script, named));
+        fresh.hand_back(&stream);
+        let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["code"], code);
+        stream.finish(vec![], 1);
+        fresh.server.finish();
+        assert!(!replay.run.paths.machine.exists());
+    }
+}
+
+/// A run that ends with Connected Devices' answer to the first step, `ck callosum join
+/// material`: nothing is sent or saved, and Connected Devices is asked for nothing more.
+fn ends_at_material(replay: &PairReplay, material: Value, expected: Vec<Value>, exit: i32) {
+    let server = StandIn::new(vec![]);
+    let named = replay.app_input.is_none().then_some(ACCOUNT);
+    replay
+        .stream(replay.command(&server.base, vec![material], named))
+        .finish(expected, exit);
+    replay.finish_script();
+    assert!(server.requests().is_empty());
+    server.finish();
+    assert!(!replay.run.paths.machine.exists());
+    assert_only_material_was_asked(replay);
+}
+
+#[test]
+fn without_a_valid_account_the_run_stops_and_names_the_other_command() {
+    let mut details = vec![json!({"reason": "already_joined"})];
+    for account in [
+        json!(null),
+        json!(7),
+        json!([ACCOUNT]),
+        json!(""),
+        json!(ACCOUNT.to_lowercase()),
+        json!(&ACCOUNT[1..]),
+        json!(format!("{ACCOUNT} ")),
+        json!(format!("8{}", &ACCOUNT[1..])),
+    ] {
+        details.push(json!({"reason": "already_joined", "account_id": account}));
+    }
+    for detail in details {
+        let refusal = json!({"error": {"code": "fed_join_refused",
+            "message": "this computer has already joined an account", "detail": detail}});
+        let replay = PairReplay::new();
+        let material = material_step(&replay, 3, &refusal.to_string());
+        ends_at_material(&replay, material, recorded("no-account-named.jsonl", ""), 3);
+    }
+    assert_eq!(
+        recorded("no-account-named.jsonl", ""),
+        [refused("connected_devices_refused", NO_ACCOUNT_NAMED)]
+    );
+}
+
+#[test]
+fn an_apps_sign_in_still_stops() {
+    let mut replay = PairReplay::new();
+    replay.app_input = Some(app_line(ACCOUNT, ACCOUNT));
+    let material = joined_in(&replay, ACCOUNT);
+    let expected = vec![refused("connected_devices_refused", NO_ACCOUNT_NAMED)];
+    ends_at_material(&replay, material, expected, 3);
+}
+
+/// Only `already_joined` as a refusal says that the other half is there.
+#[test]
+fn every_other_answer_of_connected_devices_ends_the_run_also_with_an_account() {
+    let joined = REFUSAL.replace(REFUSAL_ACCOUNT, ACCOUNT);
+    for (exit, reason, code) in [
+        (3, "already_waiting", "connected_devices_refused"),
+        (3, "already_active", "connected_devices_refused"),
+        (3, "no_machine_key", "connected_devices_refused"),
+        (4, "already_joined", "connected_devices_unavailable"),
+    ] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![]);
+        let refusal = joined.replace(r#""already_joined""#, &format!("{reason:?}"));
+        let script = vec![material_step(&replay, exit, &refusal)];
+        let output = replay
+            .command(&server.base, script, Some(ACCOUNT))
+            .output()
+            .unwrap();
+        let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(line["code"], code, "{reason}");
+        assert!(
+            s(&line, "message").contains(&format!("({reason})")),
+            "{line}"
+        );
+        assert_eq!(output.status.code(), Some(exit), "{reason}");
+        assert!(server.requests().is_empty());
+        server.finish();
+        assert_only_material_was_asked(&replay);
+    }
+}
+
+/// A retired key needs a second sign-in, which adds only the account key as well.
+#[test]
+fn a_retired_key_is_replaced_without_asking_connected_devices_again() {
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let later = vec![
+        Step::new("POST", KEYS, Value::Null).refusal(409, "key_retired"),
+        Step::new("POST", START, Value::Null).refusal(503, "authentication_unavailable"),
+    ];
+    let fresh = Fresh::build_mode(&replay, vec![], true, later, ACCOUNT, REDIRECT);
+    let script = vec![joined_in(&replay, ACCOUNT)];
+    let mut stream = replay.stream(replay.command(&fresh.server.base, script, Some(ACCOUNT)));
+    fresh.hand_back(&stream);
+    let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(line.contains("[authentication_unavailable]"), "{line}");
+    stream.finish(vec![], 1);
+    let requests = fresh.server.requests();
+    let starts: Vec<_> = requests.iter().filter(|r| r.path == START).collect();
+    assert_eq!(starts.len(), 2);
+    for start in &starts {
+        assert_eq!(start.body().get("pair"), None);
+    }
+    assert_ne!(
+        starts[0].body()["ed25519_pubkey_hex"],
+        starts[1].body()["ed25519_pubkey_hex"]
+    );
+    fresh.server.finish();
+    assert_only_material_was_asked(&replay);
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
+}
+
+/// `login --pair` for a person who chooses the link and GitHub, then pastes the completion
+/// code.
+fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> Output {
+    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    let mut child = replay
+        .cli(&fresh.server.base)
+        .args(["login", "--pair", "--account", ACCOUNT])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write!(stdin, "2\n1\n{}\n", fresh.completion_code).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let left = fs::read_to_string(replay.script_path()).unwrap();
+    assert_eq!(left, "[]", "{output:?}");
+    output
+}
+
+#[test]
+fn a_person_reads_what_is_added_before_signing_in() {
+    for same_account in [true, false] {
+        let replay = removed_from(ACCOUNT);
+        let earlier = vec![key_is_revoked()];
+        let later = if same_account {
+            vec![keys_step(&replay, key_added())]
+        } else {
+            vec![]
+        };
+        let fresh = Fresh::build_mode(&replay, earlier, same_account, later, ACCOUNT, PASTE);
+        let joined = if same_account {
+            joined_in(&replay, ACCOUNT)
+        } else {
+            material_step(&replay, 3, REFUSAL)
+        };
+        let output = run_for_a_person(&replay, &fresh, vec![joined]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stdout.matches(ONLY_ITS_KEY).count(), 1, "{stdout}");
+        assert!(
+            stdout.find(ONLY_ITS_KEY) < stdout.find("Your code:"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains(BACK), "{stdout}");
+        if same_account {
+            assert_eq!(output.status.code(), Some(0), "{stderr}");
+            assert!(stdout.contains(&format!("Machine enrolled for account {ACCOUNT}.")));
+            assert_key_added(&replay);
+        } else {
+            assert_eq!(output.status.code(), Some(3), "{stderr}");
+            assert!(stderr.contains(ELSEWHERE), "{stderr}");
+        }
+        for text in [&stdout, &stderr] {
+            assert!(!text.contains(REFUSAL_ACCOUNT), "{text}");
+        }
+        fresh.server.finish();
+    }
+}
+
+/// A removed computer has to be paired anew with the others. That is said only if this
+/// computer knows that it was in this very account before.
+#[test]
+fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
+    for (before, told) in [
+        (Some(ACCOUNT), true),
+        (Some("01K00000000000000000000F99"), false),
+        (None, false),
+    ] {
+        let (mut replay, earlier) = match before {
+            Some(account) => (removed_from(account), vec![key_is_revoked()]),
+            None => (with_two_keys(MACHINE_KEY_ID), vec![]),
+        };
+        replay.active = true;
+        let asked = Asked {
+            pair: true,
+            paste: true,
+        };
+        let later = join_steps(&replay);
+        let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, asked);
+        let script = vec![
+            replay.material(&fresh.server.base),
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("active"),
+        ];
+        let output = run_for_a_person(&replay, &fresh, script);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert_eq!(stdout.trim_end().ends_with(BACK), told, "{stdout}");
+        assert_eq!(stdout.contains(BACK), told, "{stdout}");
+        assert!(!stdout.contains(ONLY_ITS_KEY), "{stdout}");
+        fresh.server.finish();
+    }
+}
+
+#[test]
+fn the_recorded_lines_match_their_checksums() {
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/login-pair-account-key-v1");
+    let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    let mut pinned = Vec::new();
+    for line in sums.lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let bytes = fs::read(dir.join(name)).unwrap();
+        assert_eq!(expected, hex(&Sha256::digest(bytes)), "{name}");
+        pinned.push(name);
+    }
+    assert_eq!(
+        pinned,
+        [
+            "README.md",
+            "another-account.jsonl",
+            "joined.jsonl",
+            "no-account-named.jsonl",
+            "waiting-for-approval.jsonl"
+        ]
+    );
+    assert!(recorded("another-account.jsonl", "")
+        .contains(&refused("connected_devices_refused", ELSEWHERE)));
+}

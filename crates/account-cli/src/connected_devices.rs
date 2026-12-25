@@ -32,6 +32,7 @@ pub enum StepError {
     Refused {
         code: String,
         message: String,
+        /// Connected Devices' own `detail`, unchecked. It is never shown.
         detail: Option<Value>,
     },
     #[error("Connected Devices is not available right now ({code}): {message}")]
@@ -291,13 +292,13 @@ impl ConnectedDevices {
                 } else {
                     helper_refusal(reason)
                 };
-                let error_code = error_code.into();
+                let error_code: String = error_code.into();
                 let message = message.into();
                 Err(match code {
                     3 => StepError::Refused {
                         code: error_code,
                         message,
-                        detail: None,
+                        detail: reply.error.detail,
                     },
                     4 => StepError::Unavailable {
                         code: error_code,

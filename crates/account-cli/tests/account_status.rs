@@ -520,7 +520,7 @@ fn status_revoked_and_unknown_key_refusals_human_and_json() {
             assert!(output.stderr.is_empty(), "{output:?}");
             assert_no_secrets(&output);
             let message = format!(
-                "This computer was removed from account {ACCOUNT}. Run `ck account login` to add it again."
+                "This computer's account key was removed from account {ACCOUNT}. Run `ck account login` to add it again."
             );
             if json_output {
                 let value: Value = serde_json::from_slice(&output.stdout).unwrap();

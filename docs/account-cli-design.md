@@ -49,6 +49,10 @@ ck account human-token [--method github|google|email|apple|passkey]
   end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default.
+- `--pair` on a computer whose Connected Devices is in an account already adds only the account
+  key, if Connected Devices names its account and the person signs in to the same one. Otherwise
+  it stops with exit code 3 and nothing is registered or saved.
+  `crates/account-cli/tests/fixtures/login-pair-account-key-v1` holds recorded runs.
 - `--resume`, only with `--pair`, goes on with a request this computer already made and never
   starts a sign-in. Without one it refuses with `nothing_to_resume`.
 - `--signed-in`, only with `--pair --json` and never with `--account`, is for an app that has

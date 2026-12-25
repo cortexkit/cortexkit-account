@@ -48,6 +48,7 @@ fn accepting() -> Confirmation<'static, Accept> {
         expected_account: None,
         previous_account: None,
         expected_method: None,
+        connected_devices_account: None,
     }
 }
 impl MachineSigner for TestSigner {
@@ -836,6 +837,7 @@ async fn completion_confirmation_precedes_signing_and_persistence() {
                 expected_account: pin,
                 previous_account: Some("01K00000000000000000000090"),
                 expected_method: None,
+                connected_devices_account: None,
             };
             let start: Start =
                 serde_json::from_value(body(&observation("enrollment:start"), "reply")).unwrap();
@@ -3231,6 +3233,24 @@ fn preparing_key_step() -> Value {
     step
 }
 
+/// Accepts the account and keeps what is shown.
+#[cfg(feature = "test-seam")]
+#[derive(Default)]
+struct Shown(std::sync::Mutex<Vec<String>>);
+#[cfg(feature = "test-seam")]
+impl Confirmer for Shown {
+    fn interactive(&self) -> bool {
+        true
+    }
+    fn show(&self, line: &str) -> Result<(), Error> {
+        self.0.lock().unwrap().push(line.into());
+        Ok(())
+    }
+    fn prompt(&self, _: &str) -> Result<String, Error> {
+        Ok("y".into())
+    }
+}
+
 /// Runs the real `enroll` against a stand-in that answers the completion as recorded and
 /// then each key request with the next of `key_steps`. The wait before a retry is
 /// recorded instead of slept. Returns the outcome, the waits asked for, the stand-in and
@@ -3259,6 +3279,7 @@ async fn enroll_against(
     let dir = dir();
     let waits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = waits.clone();
+    let shown = Shown::default();
     let outcome = enroll_with_wait(
         &server.client(),
         &TestSigner,
@@ -3270,7 +3291,13 @@ async fn enroll_against(
             machine: dir.path().join("machine.json"),
             enrollment: dir.path().join("enrollment.json"),
         },
-        &accepting(),
+        &Confirmation {
+            confirmer: &shown,
+            expected_account: None,
+            previous_account: None,
+            expected_method: None,
+            connected_devices_account: None,
+        },
         move |delay| {
             recorded.lock().unwrap().push(delay);
             std::future::ready(())
@@ -3278,6 +3305,12 @@ async fn enroll_against(
     )
     .await;
     let waits = waits.lock().unwrap().clone();
+    // Said through the confirmer, because a program that reads JSON lines gets nothing else.
+    let said = shown.0.lock().unwrap();
+    let said = said
+        .iter()
+        .filter(|line| line.contains("Retrying the same request in 60 seconds"));
+    assert_eq!(said.count(), waits.len());
     (outcome, waits, server, dir)
 }
 

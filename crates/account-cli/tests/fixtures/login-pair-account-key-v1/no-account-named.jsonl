@@ -1,0 +1,1 @@
+{"event":"refused","code":"connected_devices_refused","message":"Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it."}

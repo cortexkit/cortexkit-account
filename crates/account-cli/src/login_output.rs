@@ -9,8 +9,13 @@
 //!   service has retired this computer's key and the sign-in has to use a new one.
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
-//! - `done`: `account` is the account identifier.
+//! - `done`: `account` is the account identifier. This computer's key and its Connected
+//!   Devices are both in that account.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
+//!
+//! If Connected Devices is in an account already and names it, the run adds only this
+//! computer's key, with the same lines. It ends with `connected_devices_refused` if the
+//! person signs in to another account, or if Connected Devices doesn't name its account.
 //!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
@@ -87,6 +92,10 @@ account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, j
 connected_devices_unavailable, connected_devices_failed, connected_devices_invalid,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
 malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.
+
+If Connected Devices is already signed in on this computer, only the account key is added. The events
+are the same. connected_devices_refused then means that it is in another account than the sign-in, or
+that this version of Connected Devices doesn't say which account it is in.
 
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
@@ -285,6 +294,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             Refusal::NothingToResume => "nothing_to_resume",
         },
         AppError::Pair(pair) => match pair {
+            PairError::AlreadyJoined { .. } => "connected_devices_refused",
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
@@ -325,6 +335,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::JoinDeclined => "join_declined",
         Error::NeedsAccount => "needs_account",
         Error::AccountMismatch { .. } => "account_mismatch",
+        Error::ConnectedDevicesElsewhere => "connected_devices_refused",
         Error::UnprovenAccount => "unproven_account",
         Error::EnrollmentBusy => "enrollment_busy",
         Error::ResumePair => "resume_pair",
