@@ -2240,7 +2240,11 @@ mod computer_name_tests {
     #[test]
     fn save_refuses_names_the_account_refuses() {
         let root = crate::test_support::private_tempdir();
-        let name_path = root.path().join("computer-name.json");
+        let name_path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("computer-name.json");
         let long_ascii = "x".repeat(65);
         let long_multi = "é".repeat(33);
         for bad in ["", "has|pipe", "line\nbreak", &long_ascii, &long_multi] {
@@ -2252,7 +2256,11 @@ mod computer_name_tests {
     #[test]
     fn malformed_overlong_and_oversized_files_count_as_none() {
         let root = crate::test_support::private_tempdir();
-        let name_path = root.path().join("computer-name.json");
+        let name_path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("computer-name.json");
         // write_secret_atomic appends a newline, so MAX_STATE_BYTES - 1 bytes lands on the cap.
         let mut padded = serde_json::to_vec(&serde_json::json!({"name": "Studio"})).unwrap();
         padded.resize(MAX_STATE_BYTES - 1, b' ');
@@ -2334,7 +2342,11 @@ mod computer_name_tests {
     #[test]
     fn files_with_a_broad_dacl_count_as_none() {
         let root = crate::test_support::private_tempdir();
-        let name_path = root.path().join("computer-name.json");
+        let name_path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("computer-name.json");
         save_computer_name_to(&name_path, "Studio").unwrap();
         subc_os::windows_acl::test_support::apply_sddl(&name_path, "D:P(A;;FA;;;WD)", false)
             .unwrap();
