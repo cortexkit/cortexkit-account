@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     client::{is_printable_code, AccountClient, ClientError},
-    devices::{DevicesError, Session},
+    devices::{self, DevicesError, Joining, Session},
+    enrollment_state,
     flow::LoginMethod,
     machine::{self, Machine},
     notice::local_time,
@@ -130,6 +131,8 @@ pub struct Report {
     pub deletion: Option<crate::deletion::DeletionView>,
     pub reachable: bool,
     pub error: Option<ReportError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joining: Option<Joining>,
 }
 
 impl Report {
@@ -142,6 +145,14 @@ impl Report {
             deletion: None,
             reachable: false,
             error: None,
+            joining: None,
+        }
+    }
+
+    fn joining(joining: Joining) -> Self {
+        Self {
+            joining: Some(joining),
+            ..Self::signed_out()
         }
     }
 
@@ -154,6 +165,7 @@ impl Report {
             deletion: None,
             reachable: false,
             error: None,
+            joining: None,
         }
     }
 
@@ -228,6 +240,18 @@ pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyLi
 /// Local metadata and vault failures remain ordinary command errors; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
 pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
+    let enrollment_path = enrollment_state::path()?;
+    if let Some(pending) = enrollment_state::load(&enrollment_path)? {
+        match Machine::load(&machine::state_path()?) {
+            Ok(machine) if enrollment_state::belongs_to(&pending, &machine) => {
+                return Ok(Report::joining(
+                    devices::joining(client, &machine, &enrollment_path, pending).await,
+                ));
+            }
+            Ok(_) | Err(machine::Error::NotEnrolled) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let session = match Session::load() {
         Ok(session) => session,
         Err(DevicesError::Machine(machine::Error::NotEnrolled)) => {
@@ -236,6 +260,15 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
         Err(error) => return Err(error),
     };
     let machine = session.machine.clone();
+    if let Some(pending) = session
+        .pending
+        .as_ref()
+        .filter(|pending| enrollment_state::belongs_to(pending, &machine))
+    {
+        return Ok(Report::joining(
+            devices::joining(client, &machine, &enrollment_path, pending.clone()).await,
+        ));
+    }
     let mut local = Report::local(&machine);
     let Some(key_id) = machine.key_id.as_deref() else {
         return Err(session.waiting(client).await);
@@ -380,7 +413,9 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
 
 fn print_human(report: &Report) {
     if !report.signed_in {
-        if let Some(error) = &report.error {
+        if let Some(joining) = &report.joining {
+            println!("{}", joining.message);
+        } else if let Some(error) = &report.error {
             println!("{}", error.message);
         } else {
             println!("Not signed in. Run `ck account login`.");

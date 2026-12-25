@@ -1,0 +1,150 @@
+//! Noninteractive completion of a request that this computer already saved.
+
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+use serde::Serialize;
+
+use crate::{
+    client::{AccountClient, ClientError},
+    connected_devices::ConnectedDevices,
+    devices::{DevicesError, Terminal},
+    enrollment_state::{self, TransitionLock},
+    machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine},
+    machine_signer::VaultSigner,
+};
+
+const MAX_FINISH_TIME: Duration = Duration::from_secs(90);
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Reply {
+    None,
+    Busy,
+    Waiting {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        by_itself_at_ms: Option<u64>,
+    },
+    Finished {
+        account_id: String,
+    },
+    Unfinished,
+    Cancelled,
+    Unreachable,
+    Failed {
+        code: &'static str,
+    },
+}
+
+pub async fn run(base_url: &str) -> i32 {
+    let deadline = Instant::now() + finish_time();
+    let approved = Cell::new(false);
+    let result =
+        tokio::time::timeout_at(deadline.into(), finish(base_url, deadline, &approved)).await;
+    let incomplete = || {
+        if approved.get() {
+            Reply::Unfinished
+        } else {
+            Reply::Unreachable
+        }
+    };
+    let reply = match result {
+        Ok(Ok(reply)) => reply,
+        Err(_) => incomplete(),
+        Ok(Err(Error::EnrollmentBusy)) => Reply::Busy,
+        Ok(Err(Error::EnrollmentCancelled)) => Reply::Cancelled,
+        Ok(Err(Error::Client(ClientError::Api {
+            status: reqwest::StatusCode::CONFLICT,
+            code,
+        }))) if code == "enrollment_cancelled" => Reply::Cancelled,
+        Ok(Err(Error::Client(ClientError::Transport(_)))) => incomplete(),
+        Ok(Err(_)) if Instant::now() >= deadline => incomplete(),
+        Ok(Err(error)) => Reply::Failed {
+            code: failure_code(&error),
+        },
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&reply).expect("finish reply serialization cannot fail")
+    );
+    i32::from(matches!(reply, Reply::Failed { .. }))
+}
+
+fn failure_code(error: &Error) -> &'static str {
+    match error {
+        Error::Client(ClientError::Api { .. } | ClientError::Terminal(_)) => "service_refused",
+        Error::Client(_) => "service_error",
+        Error::JoinRefused { .. } | Error::JoinEnded { .. } | Error::JoinUnreadable => {
+            "join_failed"
+        }
+        Error::Vault | Error::Helper(_) | Error::VaultProcess(_) => "vault_failed",
+        Error::EnrollmentIdentityMismatch => "identity_mismatch",
+        _ => "invalid_state",
+    }
+}
+
+async fn finish(base_url: &str, deadline: Instant, approved: &Cell<bool>) -> Result<Reply, Error> {
+    let path = enrollment_state::path()?;
+    let _transition = TransitionLock::acquire(&path)?;
+    if enrollment_state::load(&path)?.is_none() {
+        return Ok(Reply::None);
+    }
+    let client = AccountClient::new(base_url)?;
+    let mut machine = Machine::load(&machine::state_path()?)?;
+    let signer = VaultSigner::from_env()?
+        .until(deadline)
+        .for_machine(machine.vault_key_id.as_deref())?;
+    let join = ConnectedDevices::until(deadline);
+    Ok(
+        match machine
+            .wait_for_join_with(
+                &client,
+                &signer,
+                &path,
+                &QuietTerminal,
+                &join,
+                Some(approved),
+            )
+            .await?
+        {
+            JoinOutcome::Waiting(by_itself_at_ms) => Reply::Waiting { by_itself_at_ms },
+            JoinOutcome::Finished => Reply::Finished {
+                account_id: machine.account,
+            },
+            JoinOutcome::Cancelled => Reply::Cancelled,
+        },
+    )
+}
+
+fn finish_time() -> Duration {
+    #[cfg(feature = "test-seam")]
+    if let Some(ms) = std::env::var("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms).min(MAX_FINISH_TIME);
+    }
+    MAX_FINISH_TIME
+}
+
+struct QuietTerminal;
+
+impl Terminal for QuietTerminal {
+    fn prompt(&self, _: &str) -> Result<String, DevicesError> {
+        Err(DevicesError::NeedsTerminal)
+    }
+
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+
+    async fn wait(&self, seconds: u64) {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+
+    fn enrollment_progress(&self, _: EnrollmentProgress<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+}

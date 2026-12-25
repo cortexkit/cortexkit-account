@@ -71,7 +71,7 @@ pub trait Terminal {
             EnrollmentProgress::Approved { pair } => {
                 println!();
                 if pair {
-                    println!("This computer was approved: it is on your account and connected to your other devices.");
+                    println!("This computer was approved and is on your account now.");
                 } else {
                     println!("This computer was approved and is now enrolled.");
                 }
@@ -194,11 +194,10 @@ impl Session {
     }
 
     fn is_pending(&self) -> bool {
-        self.machine.key_id.is_none()
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|p| enrollment_state::belongs_to(p, &self.machine))
+        self.pending.as_ref().is_some_and(|p| {
+            (self.machine.key_id.is_none() || p.pair.is_some())
+                && enrollment_state::belongs_to(p, &self.machine)
+        })
     }
 
     /// Like [`Self::not_enrolled`], with what the account service says about a waiting
@@ -208,30 +207,17 @@ impl Session {
         let Some(pending) = self.pending.as_ref().filter(|_| self.is_pending()) else {
             return self.not_enrolled();
         };
-        let pair = pending.pair.is_some();
-        let enrollment =
-            crate::approval::Enrollment::from_stored(pending.clone(), self.enrollment_path.clone())
-                .for_machine(&self.machine);
-        // A service that can't be reached, or a token that the next login renews, says
-        // nothing about the request.
-        let Ok(status) = enrollment.status(client).await else {
-            return self.not_enrolled();
-        };
-        let view = status.enrollment;
-        let finish = resume_command(pair);
-        DevicesError::Pending(match view.state.as_str() {
-            "active" => {
-                format!("This computer was added to your account. Run `{finish}` once to finish.")
-            }
-            "cancelled" => return MachineError::EnrollmentCancelled.into(),
-            _ => {
-                let mut lines =
-                    vec!["This computer waits for approval on another device of yours.".to_owned()];
-                lines.extend(timer_lines("It turns on", &view));
-                lines.push(format!("Run `{finish}` to see its code."));
-                lines.join(" ")
-            }
-        })
+        let report = joining(
+            client,
+            &self.machine,
+            &self.enrollment_path,
+            pending.clone(),
+        )
+        .await;
+        match report.state {
+            JoiningState::Cancelled => MachineError::EnrollmentCancelled.into(),
+            _ => DevicesError::Pending(report.message),
+        }
     }
 
     /// Why this computer can't use the account yet: it was never added, or its request
@@ -263,7 +249,7 @@ impl Session {
             .as_ref()
             .is_some_and(|pending| pending.pair.is_some())
         {
-            return Err(MachineError::ResumePair.into());
+            return Err(self.waiting(client).await);
         }
         // A computer that already holds its machine key has nothing left to collect.
         if self.machine.key_id.is_some() {
@@ -317,7 +303,7 @@ impl Session {
                 self.machine.enrollment_jti = None;
                 self.machine.save(&self.state_path)?;
                 self.pending = None;
-                println!("The device request for this computer was cancelled, and cancellation is final. Run `ck account login` to start a new request.");
+                println!("{}", MachineError::EnrollmentCancelled);
                 Ok(Collected::Nothing)
             }
             _ => {
@@ -334,8 +320,8 @@ impl Session {
     async fn principal_calling(&self, client: &AccountClient) -> Result<Principal, DevicePending> {
         if self.is_pending() {
             return Err(DevicePending {
-                message: pending_message(self.pending.as_ref(), Some(&self.machine)),
-                error: None,
+                message: String::new(),
+                error: Some(self.waiting(client).await),
             });
         }
         let machine = self.machine.clone();
@@ -394,6 +380,71 @@ impl Session {
 pub struct DevicePending {
     pub message: String,
     pub error: Option<DevicesError>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoiningState {
+    Waiting,
+    Approved,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct Joining {
+    pub state: JoiningState,
+    pub account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_itself_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub(crate) message: String,
+}
+
+/// A read-only view of a local request: an expired token or a failed read cannot
+/// tell us how far the service has progressed, and does not change the local state.
+pub(crate) async fn joining(
+    client: &AccountClient,
+    machine: &Machine,
+    path: &std::path::Path,
+    pending: enrollment_state::Pending,
+) -> Joining {
+    let pair = pending.pair.is_some();
+    let mut report = Joining {
+        state: JoiningState::Unknown,
+        account_id: machine.account.clone(),
+        by_itself_at_ms: None,
+        message: if pair {
+            MachineError::ResumePair.to_string()
+        } else {
+            pending_message(Some(&pending), Some(machine))
+        },
+    };
+    let enrollment = Enrollment::from_stored(pending, path.to_path_buf()).for_machine(machine);
+    let Ok(status) = enrollment.status(client).await else {
+        return report;
+    };
+    let view = status.enrollment;
+    let finish = resume_command(pair);
+    (report.state, report.message) = match view.state.as_str() {
+        "active" => (
+            JoiningState::Approved,
+            format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with `{finish}`."),
+        ),
+        "cancelled" => (
+            JoiningState::Cancelled,
+            MachineError::EnrollmentCancelled.to_string(),
+        ),
+        _ => {
+            report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view);
+            let mut lines =
+                vec!["This computer waits for approval on another device of yours.".to_owned()];
+            lines.extend(timer_lines("It turns on", &view));
+            lines.push(format!("Run `{finish}` to see its code."));
+            (JoiningState::Waiting, lines.join(" "))
+        }
+    };
+    report
 }
 
 fn pending_message(

@@ -206,7 +206,10 @@ impl JoinSteps for NoJoinSteps {
     }
 }
 
-pub struct ConnectedDevices;
+#[derive(Default)]
+pub struct ConnectedDevices {
+    deadline: Option<std::time::Instant>,
+}
 
 enum CallosumStep<'a> {
     Join(&'a str),
@@ -235,6 +238,12 @@ impl JoinSteps for ConnectedDevices {
 }
 
 impl ConnectedDevices {
+    pub(crate) fn until(deadline: std::time::Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+        }
+    }
+
     pub fn rename(&self, name: &str) -> Result<(), StepError> {
         self.run(CallosumStep::Rename(name), None).map(|_| ())
     }
@@ -259,8 +268,8 @@ impl ConnectedDevices {
             }
             CallosumStep::Rename(name) => command.args(["rename", name]),
         };
-        let (status, stdout) =
-            run_bounded(command, input, Duration::from_secs(120)).map_err(|_| {
+        let (status, stdout) = run_bounded(command, input, Duration::from_secs(120), self.deadline)
+            .map_err(|_| {
                 unavailable("The Connected Devices helper could not complete its request.")
             })?;
         match (step, status.code()) {

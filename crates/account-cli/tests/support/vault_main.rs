@@ -124,6 +124,7 @@ fn main() {
 }
 
 fn callosum(root: &Path, args: &[String]) {
+    append(&root.join("callosum-called"), &argv_json(args));
     let path = root.join("callosum-steps.json");
     let mut steps: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let step = steps.remove(0);
@@ -139,6 +140,11 @@ fn callosum(root: &Path, args: &[String]) {
         );
     }
     fs::write(path, json!(steps).to_string()).unwrap();
+    if step["no_reply"] == true {
+        // The guard keeps a broken caller from leaving a stand-in running forever.
+        std::thread::park_timeout(std::time::Duration::from_secs(8));
+        std::process::exit(4);
+    }
     println!("{}", step["reply"]);
     std::io::stdout().flush().unwrap();
     std::process::exit(step["exit"].as_i64().unwrap() as i32);

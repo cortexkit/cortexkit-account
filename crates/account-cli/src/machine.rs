@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     io::IsTerminal,
     path::{Path, PathBuf},
     time::Duration,
@@ -34,7 +35,7 @@ const MAX_STATE_BYTES: usize = 8192;
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("Another device cancelled this computer's request, and cancellation is final. Run `ck account login` to start a new request.")]
+    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
     EnrollmentCancelled,
     #[error("Invalid machine proof or server response.")]
     Invalid,
@@ -95,6 +96,12 @@ pub enum EnrollmentProgress<'a> {
     Waiting,
     Notice(&'a str),
     Approved { pair: bool },
+}
+
+pub(crate) enum JoinOutcome {
+    Finished,
+    Waiting(Option<u64>),
+    Cancelled,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -280,6 +287,20 @@ impl Machine {
         terminal: &impl Terminal,
         join: &impl crate::connected_devices::JoinSteps,
     ) -> Result<(), Error> {
+        self.wait_for_join_with(client, signer, enrollment_path, terminal, join, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn wait_for_join_with(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+        terminal: &impl Terminal,
+        join: &impl crate::connected_devices::JoinSteps,
+        quiet_approved: Option<&Cell<bool>>,
+    ) -> Result<JoinOutcome, Error> {
         let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
         pending.check_origin(client)?;
         if !crate::enrollment_state::belongs_to(&pending, self) {
@@ -300,10 +321,32 @@ impl Machine {
         let mut told_unavailable = false;
         // The person reads the request once, and again only when something in it changes.
         let mut shown = None;
+        // `login --finish` must see approval before handing over the Connected Devices
+        // credential or collecting the vault key. Keep that view for collection retries.
+        let quiet_view = if let Some(approved) = quiet_approved {
+            refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
+            let view = enrollment
+                .status(client)
+                .await
+                .map_err(approval_error)?
+                .enrollment;
+            match view.state.as_str() {
+                "active" => {
+                    approved.set(true);
+                    crate::pair_login::retire_registration(client, &enrollment)?;
+                    Some(view)
+                }
+                "cancelled" => return Ok(JoinOutcome::Cancelled),
+                _ => return Ok(JoinOutcome::Waiting(crate::notice::by_itself_at_ms(&view))),
+            }
+        } else {
+            None
+        };
         loop {
             let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
             let connected = !pair
-                || (handed_over
+                || (quiet_view.is_none()
+                    && handed_over
                     && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
             if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
                 pair.collected_key_id.clone().or_else(|| {
@@ -314,7 +357,11 @@ impl Machine {
                     }
                 })
             }) {
-                if connected {
+                if connected
+                    || (quiet_view.is_some()
+                        && handed_over
+                        && join_active(&enrollment, join, terminal, &mut told_unavailable)?)
+                {
                     self.key_id = Some(key_id);
                     self.enrollment_jti = None;
                     self.save(&enrollment_path.with_file_name("machine.json"))?;
@@ -324,37 +371,32 @@ impl Machine {
                 terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
                 continue;
             }
-            if enrollment.state.token_nears_expiry(
-                crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS,
-                terminal.now_ms(),
-            ) {
-                enrollment
-                    .refresh(client, signer)
-                    .await
-                    .map_err(approval_error)?;
-            }
-            let status = match enrollment.status(client).await {
-                Ok(status) => {
-                    transport_errors = 0;
-                    status
+            let (view, retry_after_s) = if let Some(view) = &quiet_view {
+                (view.clone(), 0)
+            } else {
+                refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
+                match enrollment.status(client).await {
+                    Ok(status) => {
+                        transport_errors = 0;
+                        (status.enrollment, status.retry_after_s)
+                    }
+                    Err(ApprovalError::Client(ClientError::Transport(_))) => {
+                        // A network failure proves nothing about the request, so it stays
+                        // pending and the wait gets longer instead of giving up.
+                        transport_errors = transport_errors.saturating_add(1);
+                        let delay = crate::devices::next_poll_seconds(
+                            crate::devices::LOGIN_POLL_SECONDS,
+                            0,
+                            transport_errors,
+                            terminal.now_ms(),
+                        );
+                        terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+                        terminal.wait(delay).await;
+                        continue;
+                    }
+                    Err(error) => return Err(approval_error(error)),
                 }
-                Err(ApprovalError::Client(ClientError::Transport(_))) => {
-                    // A network failure proves nothing about the request, so it stays
-                    // pending and the wait gets longer instead of giving up.
-                    transport_errors = transport_errors.saturating_add(1);
-                    let delay = crate::devices::next_poll_seconds(
-                        crate::devices::LOGIN_POLL_SECONDS,
-                        0,
-                        transport_errors,
-                        terminal.now_ms(),
-                    );
-                    terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                    terminal.wait(delay).await;
-                    continue;
-                }
-                Err(error) => return Err(approval_error(error)),
             };
-            let view = status.enrollment;
             match view.state.as_str() {
                 // The vault key waits for the hand-over rather than finishing alone, so
                 // the computer never ends up on the account without Connected Devices.
@@ -363,6 +405,7 @@ impl Machine {
                     terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
                 }
                 "active" => {
+                    let had_target = enrollment.state.target_machine_key_id.is_some();
                     enrollment.remember_target(&view);
                     let key_id = match enrollment.collect(client, signer).await {
                         Ok(id) => id,
@@ -385,6 +428,9 @@ impl Machine {
                             status: reqwest::StatusCode::CONFLICT,
                             code,
                         })) if code == "enrollment_cancelled" => {
+                            if quiet_view.is_some() {
+                                return Ok(JoinOutcome::Cancelled);
+                            }
                             return self.cancelled_enrollment(enrollment_path, &enrollment);
                         }
                         Err(error) => return Err(approval_error(error)),
@@ -400,6 +446,16 @@ impl Machine {
                         if !connected {
                             continue;
                         }
+                    } else if !had_target
+                        && enrollment.state.target_machine_key_id.as_deref()
+                            != Some(enrollment.state.device_id.as_str())
+                    {
+                        // Legacy machine-only records can lack the assigned key ID. The
+                        // next run must still match the request after machine.json is saved.
+                        enrollment.state = crate::enrollment_state::save_loaded(
+                            &enrollment.state_path,
+                            &enrollment.state,
+                        )?;
                     }
                     self.key_id = Some(key_id);
                     self.enrollment_jti = None;
@@ -417,15 +473,13 @@ impl Machine {
                     }
                     let delay = crate::devices::next_poll_seconds(
                         crate::devices::LOGIN_POLL_SECONDS,
-                        status.retry_after_s,
+                        retry_after_s,
                         0,
                         terminal.now_ms(),
                     );
                     let floor = crate::devices::ERROR_POLL_SECONDS;
                     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                    terminal
-                        .wait(delay.min(floor.max(status.retry_after_s)))
-                        .await;
+                    terminal.wait(delay.min(floor.max(retry_after_s))).await;
                 }
             }
         }
@@ -436,18 +490,19 @@ impl Machine {
         enrollment_path: &Path,
         enrollment: &crate::approval::Enrollment,
         terminal: &impl Terminal,
-    ) -> Result<(), Error> {
+    ) -> Result<JoinOutcome, Error> {
         crate::enrollment_state::clear(enrollment_path, &enrollment.state)?;
         terminal.enrollment_progress(EnrollmentProgress::Approved {
             pair: enrollment.state.pair.is_some(),
-        })
+        })?;
+        Ok(JoinOutcome::Finished)
     }
 
     fn cancelled_enrollment(
         &mut self,
         path: &Path,
         enrollment: &crate::approval::Enrollment,
-    ) -> Result<(), Error> {
+    ) -> Result<JoinOutcome, Error> {
         self.enrollment_jti = None;
         self.save(&path.with_file_name("machine.json"))?;
         crate::enrollment_state::clear(path, &enrollment.state)?;
@@ -729,6 +784,24 @@ fn approval_error(error: ApprovalError) -> Error {
         | ApprovalError::Invalid
         | ApprovalError::ActivationPending(_) => Error::Invalid,
     }
+}
+
+async fn refresh_join_token(
+    enrollment: &mut crate::approval::Enrollment,
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    now_ms: u64,
+) -> Result<(), Error> {
+    if enrollment
+        .state
+        .token_nears_expiry(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS, now_ms)
+    {
+        enrollment
+            .refresh(client, signer)
+            .await
+            .map_err(approval_error)?;
+    }
+    Ok(())
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns

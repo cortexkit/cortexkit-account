@@ -14,6 +14,7 @@ pub mod flow;
 mod helper;
 mod helper_io;
 pub mod login_choice;
+pub mod login_finish;
 pub mod machine;
 pub mod machine_identity;
 pub mod machine_listener;

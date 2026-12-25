@@ -47,7 +47,10 @@ With --json, prints one object with this shape (null fields remain present):\n\
 {\"signed_in\": bool, \"account_id\": string|null, \"methods\": [{\"kind\",\"label\"}]|null, \"computer\": {\"label\",\"key_id\",\"created_at_ms\",\"last_used_at_ms\",\"revoked\": bool}|null, \"deletion\": object|null, \"reachable\": bool, \"error\": {\"code\",\"message\"}|null}.\n\
 Times are Unix milliseconds or null when no live key record was read. A removed\n\
 computer or a service failure prints an error object and exits 1; no local machine\n\
-file prints signed_in=false and exits 0. If only deletion status is unavailable, the\n\
+file prints signed_in=false and exits 0. A saved enrollment that has not finished\n\
+also exits 0 with signed_in=false and a joining object: account_id, state (waiting,\n\
+approved, cancelled or unknown), and by_itself_at_ms when automatic approval has a time.\n\
+If only deletion status is unavailable, the\n\
 account details are still shown and the command exits 0. A deletion request shows when\n\
 it can start and how to cancel, or why it was cancelled. A deleted account\n\
 prints signed_in=false and exits 5. Run `ck account forget` to clear it before\n\
@@ -135,6 +138,8 @@ enum Command {
         /// approval adds both.
         #[arg(long)]
         pair: bool,
+        #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method"])]
+        finish: bool,
         /// With --pair, stream JSON lines without prompting or opening a browser.
         #[arg(long, requires = "pair")]
         json: bool,
@@ -298,6 +303,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             publisher_cli::run(command, base_url, cli.no_browser).await?;
             return Ok(0);
         }
+        Some(Command::Login { finish: true, .. }) => {
+            return Ok(cortexkit_account_cli::login_finish::run(base_url).await);
+        }
         Some(Command::Login {
             method,
             paste,
@@ -305,6 +313,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             pair,
             json,
             signed_in,
+            finish: false,
         }) => {
             let output = login_output::Output::new(json);
             let options = LoginOptions {
@@ -576,7 +585,7 @@ async fn login(
     };
     let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
     let mut signer = VaultSigner::from_env()?;
-    let join = ConnectedDevices;
+    let join = ConnectedDevices::default();
     let registration_path = enrollment_state::registration_path()?;
     // A computer-pair request in flight is finished before anything else, with or
     // without --pair, so a plain login never starts a second request beside it. One
@@ -603,7 +612,7 @@ async fn login(
                     pair_login::Ended::NotReceived =>
                         "The first try to join this computer didn't get through. Starting a new sign-in.",
                     pair_login::Ended::Cancelled =>
-                        "The first try to join this computer was cancelled. Starting a new sign-in.",
+                        "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
                     pair_login::Ended::KeyRetired => NEW_KEY,
                 }
             ));
@@ -681,6 +690,13 @@ async fn login(
             .await
         {
             Ok(_) => {
+                // A previous collection may have stopped after saving machine.json.
+                // A successful exchange confirms that its matching request is done.
+                if let Some(pending) = enrollment_state::load(&enrollment_path)?.filter(|pending| {
+                    pending.pair.is_none() && enrollment_state::belongs_to(pending, state)
+                }) {
+                    enrollment_state::clear(&enrollment_path, &pending)?;
+                }
                 output.human_line(format_args!(
                     "This machine is already enrolled for account {}.",
                     state.account

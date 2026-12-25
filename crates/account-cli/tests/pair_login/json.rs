@@ -2,6 +2,8 @@
 //! pipe with stdin still open. In particular, the browser redirect is sent only
 //! after the parent has seen both the link and the sign-in wait event.
 
+#[path = "finish.rs"]
+mod finish;
 #[path = "interactive.rs"]
 mod interactive;
 #[path = "signed_in.rs"]
@@ -1069,31 +1071,26 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
     );
     let waits = "This computer waits for approval on another device of yours.";
     let finish = "`ck account login --pair`";
-    for (view, code, expected) in [
+    for (view, expected) in [
         (
             Some(waiting.clone()),
-            1,
             format!("{waits} It turns on by itself at {due} unless cancelled. Run {finish} to see its code."),
         ),
         (
             Some(with("automatic_hold", "security_email_unavailable")),
-            1,
             format!("{waits} Waiting alone isn't enough,"),
         ),
         (
             Some(with("state", "active")),
-            1,
-            format!("This computer was added to your account. Run {finish} once to finish."),
+            format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with {finish}."),
         ),
         (
             Some(with("state", "cancelled")),
-            1,
-            "Another device cancelled this computer's request".into(),
+            "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.".into(),
         ),
         // The service doesn't answer as expected, so nothing is known about the request.
         (
             None,
-            1,
             format!("This computer isn't on your account yet. Run {finish}"),
         ),
     ] {
@@ -1111,9 +1108,10 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
         replay.store_pending(&server.base);
         fs::write(replay.script_path(), "[]").unwrap();
         let output = replay.cli(&server.base).arg("status").output().unwrap();
-        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains(&expected), "{expected}\n{text}");
-        assert_eq!(output.status.code(), Some(code), "{text}");
+        assert_eq!(output.status.code(), Some(0), "{text}");
         // Asking changes nothing: the next login finishes or drops the request.
         assert!(enrollment_state::load(&replay.run.paths.enrollment)
             .unwrap()
@@ -1241,7 +1239,13 @@ fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
 fn device_reconciliation_leaves_pair_state_owned_by_login() {
     for (collected, lock_held) in [(false, false), (true, false), (true, true)] {
         let replay = PairReplay::new();
-        let server = StandIn::new(vec![]);
+        // If a login is not holding the lock, these commands read the status to
+        // explain their refusal but leave the stored pair for login to finish.
+        let server = StandIn::new(if lock_held {
+            vec![]
+        } else {
+            vec![replay.pending_poll(), replay.pending_poll()]
+        });
         replay.store_pending(&server.base);
         let path = &replay.run.paths.enrollment;
         let mut pending = enrollment_state::load(path).unwrap().unwrap();
@@ -1355,7 +1359,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        refused("enrollment_cancelled", "Another device cancelled this computer's request, and cancellation is final. Run `ck account login` to start a new request."),
+        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request."),
     ], 3);
     replay.finish_script();
     server.finish();

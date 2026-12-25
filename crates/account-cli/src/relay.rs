@@ -749,6 +749,7 @@ impl Relay {
     fn vault(&self) -> Vault<'_> {
         Vault {
             helper: &self.helper,
+            deadline: None,
         }
     }
 

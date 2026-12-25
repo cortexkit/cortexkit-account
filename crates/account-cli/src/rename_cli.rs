@@ -36,7 +36,7 @@ pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
             report_account_failure(error)
         }
     };
-    let devices = match ConnectedDevices.rename(name) {
+    let devices = match ConnectedDevices::default().rename(name) {
         Ok(()) => {
             println!("Connected Devices: renamed");
             0

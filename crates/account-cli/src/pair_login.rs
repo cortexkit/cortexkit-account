@@ -28,7 +28,7 @@ use crate::{
     device_transcript::{
         pair_machine_transcript, PairApprovalFingerprint, PairChallenge, PairKeys, PairMetadata,
     },
-    enrollment_state::{PairPending, PairRegistration, Pending},
+    enrollment_state::{self, PairPending, PairRegistration, Pending},
     machine::{self, ConfirmedEnrollment, Error, Machine, Paths},
     machine_signer::MachineSigner,
     notice::EnrollmentView,
@@ -379,6 +379,35 @@ pub async fn send_registration(
     } else {
         Err(refusal(error))
     }
+}
+
+/// A stopped login can leave both the saved registration request and the enrollment
+/// created from its reply. Once the service reports the enrollment active, retire its
+/// matching registration so the next interactive login cannot resend the old request.
+pub(crate) fn retire_registration(
+    client: &AccountClient,
+    enrollment: &crate::approval::Enrollment,
+) -> Result<(), crate::machine::Error> {
+    let Some(pair) = &enrollment.state.pair else {
+        return Ok(());
+    };
+    let path = enrollment
+        .state_path
+        .with_file_name("pair-registration.json");
+    let Some(saved) = enrollment_state::load_registration(&path)? else {
+        return Ok(());
+    };
+    Rendezvous::new(&saved.rendezvous_origin).map_err(|_| crate::machine::Error::Invalid)?;
+    if pair.registration_id.as_deref() != Some(saved.write_id.as_str())
+        || saved.account != enrollment.account
+        || saved.service_origin != client.url("/")?.origin().ascii_serialization()
+        || saved.machine_ed25519_pubkey_hex != enrollment.state.ed25519_pubkey_hex
+        || saved.x25519_pubkey_hex != pair.x25519_pubkey_hex
+        || saved.ed25519_pubkey_hex != pair.ed25519_pubkey_hex
+    {
+        return Err(crate::machine::Error::EnrollmentIdentityMismatch);
+    }
+    enrollment_state::clear_registration(&path, &saved)
 }
 
 /// Drops a saved registration that is too old to be answered, and returns whether it

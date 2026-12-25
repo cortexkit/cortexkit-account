@@ -11,6 +11,7 @@ const VAULT_FAILED: &str = "ck-auth could not complete the vault operation.";
 
 pub(crate) struct Vault<'a> {
     pub helper: &'a Helper,
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Vault<'_> {
@@ -21,6 +22,7 @@ impl Vault<'_> {
             command,
             secret.map(|secret| secret.0.as_bytes()),
             Duration::from_secs(120),
+            self.deadline,
         )
         .map_err(|error| match error {
             RunError::Spawn => Error::AuthUnavailable,

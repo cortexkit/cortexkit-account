@@ -673,17 +673,33 @@ impl MergeView {
     }
 }
 
+pub(crate) fn by_itself_at_ms(enrollment: &EnrollmentView) -> Option<u64> {
+    if waiting_is_not_enough(enrollment.automatic_hold.as_deref()) {
+        return None;
+    }
+    crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms).ok()
+}
+
+fn waiting_is_not_enough(hold: Option<&str>) -> bool {
+    matches!(
+        hold,
+        Some("security_email_unavailable" | "recipient_unusable")
+    )
+}
+
 /// What a person reads about something that happens after a wait unless it is cancelled:
 /// `timed` names what happens and when. A hold changes that. Some holds end by themselves,
 /// so only the time can move. Two of them can last for ever, so no time is named then.
 pub fn by_itself_lines(timed: &str, hold: Option<&str>) -> Vec<String> {
     let longer = match hold {
         None => return vec![timed.into()],
-        Some("security_email_unavailable") => {
-            return vec!["Waiting alone isn't enough, because your account has no confirmed email address for the warning.".into()]
-        }
-        Some("recipient_unusable") => {
-            return vec!["Waiting alone isn't enough now, because one of your devices has never read its notices. Running `ck account devices list` on that device reads them.".into()]
+        Some(hold) if waiting_is_not_enough(Some(hold)) => {
+            let reason = if hold == "security_email_unavailable" {
+                "Waiting alone isn't enough, because your account has no confirmed email address for the warning."
+            } else {
+                "Waiting alone isn't enough now, because one of your devices has never read its notices. Running `ck account devices list` on that device reads them."
+            };
+            return vec![reason.into()];
         }
         Some("coverage_incomplete") => {
             "This can take longer, because not all your devices have received the notice yet."

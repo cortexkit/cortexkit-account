@@ -36,8 +36,14 @@ pub(crate) fn run_bounded(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), RunError> {
-    let started = Instant::now();
+    let now = Instant::now();
+    let own_deadline = now + timeout;
+    let deadline = deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+    if deadline <= now {
+        return Err(RunError::Timeout);
+    }
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -88,7 +94,7 @@ pub(crate) fn run_bounded(
         let mut pending = 2 + usize::from(input.is_some());
         let mut stdout = Zeroizing::new(Vec::new());
         while pending > 0 {
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             match receive.recv_timeout(remaining) {
                 Ok(event) => {
                     if let Done::Stdout(bytes) = event? {
@@ -101,7 +107,7 @@ pub(crate) fn run_bounded(
             }
         }
         loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(RunError::Timeout);
             }
@@ -170,7 +176,7 @@ mod tests {
     #[test]
     fn refuses_helpers_that_flood_either_output_pipe() {
         for (mode, stream) in [("flood-stdout", "stdout"), ("flood-stderr", "stderr")] {
-            let result = run_bounded(stand_in(mode), None, Duration::from_secs(5));
+            let result = run_bounded(stand_in(mode), None, Duration::from_secs(5), None);
             assert!(matches!(result, Err(RunError::OutputLimit(s)) if s == stream));
         }
     }
@@ -181,7 +187,7 @@ mod tests {
         let pid_path = dir.path().join("pid");
         let mut command = stand_in("hang");
         command.env("CK_ACCOUNT_UNIT_HELPER_PID", &pid_path);
-        let result = run_bounded(command, None, Duration::from_secs(2));
+        let result = run_bounded(command, None, Duration::from_secs(2), None);
         assert!(matches!(result, Err(RunError::Timeout)));
         let pid: u32 = std::fs::read_to_string(pid_path).unwrap().parse().unwrap();
         #[cfg(unix)]
@@ -206,6 +212,7 @@ mod tests {
             stand_in("output-first"),
             Some(&input),
             Duration::from_secs(5),
+            None,
         )
         .unwrap();
         assert!(status.success());

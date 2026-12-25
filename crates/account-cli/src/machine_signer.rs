@@ -58,6 +58,7 @@ impl MachineSigner for StepUpSigner {
 pub struct VaultSigner {
     helper: Helper,
     id: String,
+    deadline: Option<std::time::Instant>,
 }
 
 impl VaultSigner {
@@ -78,6 +79,7 @@ impl VaultSigner {
         Self {
             helper: self.helper.clone(),
             id,
+            deadline: self.deadline,
         }
     }
 
@@ -118,6 +120,11 @@ impl VaultSigner {
         Ok(signer)
     }
 
+    pub(crate) fn until(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     #[cfg(feature = "test-seam")]
     pub fn new(bin: std::path::PathBuf) -> Self {
         Self::with_helper(Helper::AuthOverride(bin))
@@ -127,6 +134,7 @@ impl VaultSigner {
         Self {
             helper,
             id: KEY_ID.into(),
+            deadline: None,
         }
     }
 
@@ -137,6 +145,7 @@ impl VaultSigner {
     fn vault(&self) -> Vault<'_> {
         Vault {
             helper: &self.helper,
+            deadline: self.deadline,
         }
     }
 
@@ -239,11 +248,16 @@ impl MachineSigner for VaultSigner {
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
         let mut command = self.command()?;
         command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
-        let (status, stdout) = run_bounded(command, Some(payload), Duration::from_secs(30))
-            .map_err(|error| match error {
-                RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
-                _ => Error::Vault,
-            })?;
+        let (status, stdout) = run_bounded(
+            command,
+            Some(payload),
+            Duration::from_secs(30),
+            self.deadline,
+        )
+        .map_err(|error| match error {
+            RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
+            _ => Error::Vault,
+        })?;
         if !status.success() || stdout.len() > 8192 {
             return Err(Error::Vault);
         }

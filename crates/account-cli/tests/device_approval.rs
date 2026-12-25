@@ -2049,6 +2049,68 @@ async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
     server.finish();
 }
 
+#[test]
+fn quiet_finish_refreshes_then_collects_a_machine_only_request() {
+    let home = StateHome::without_machine();
+    let mut machine = machine_state();
+    machine.key_id = None;
+    machine.save(&home.machine_path()).unwrap();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("old.token", Some(1)),
+    )
+    .unwrap();
+
+    let route = format!("/v1/machine/enrollments/{ENROLLMENT_ID}");
+    let active = || json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "active"), "retry_after_s": 60});
+    let server = StandIn::new(vec![
+        Step::new("GET", &route, active()).expect(|req| assert_eq!(req.bearer(), Some("old.token"))),
+        Step::new("POST", format!("{route}/proof/challenge"), possession("refresh"))
+            .expect(|req| {
+                assert_eq!(req.body(), &json!({"purpose":"refresh"}));
+                assert_eq!(req.bearer(), Some("old.token"));
+            }),
+        Step::new("POST", format!("{route}/refresh"), json!({"enrollment_token": "fresh.token", "expires_at_ms": "1900000000000"}))
+            .expect(|req| assert_eq!(req.bearer(), Some("old.token"))),
+        Step::new("GET", &route, active()).expect(|req| assert_eq!(req.bearer(), Some("fresh.token"))),
+        Step::new("POST", format!("{route}/proof/challenge"), possession("collect"))
+            .expect(|req| {
+                assert_eq!(req.body(), &json!({"purpose":"collect"}));
+                assert_eq!(req.bearer(), Some("fresh.token"));
+            }),
+        Step::new("POST", format!("{route}/collect"), json!({"status":"active", "enrollment_id": ENROLLMENT_ID, "key_id": KEY_ID, "created_at_ms": 1800000000000u64}))
+            .expect(|req| assert_eq!(req.bearer(), Some("fresh.token"))),
+    ]);
+    bind_pending(&home, &server.client());
+    let cli = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        cmd.args(["--base-url", &server.base]);
+        cmd.stdin(std::process::Stdio::null());
+        cmd
+    };
+    let status = cli().arg("status").output().unwrap();
+    assert_eq!(status.status.code(), Some(0));
+    assert!(status.stderr.is_empty());
+    assert_eq!(status.stdout, b"This computer was added to your account. It finishes by itself in a few minutes, or at once with `ck account login`.\n");
+
+    let output = cli().args(["login", "--finish"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{{\"state\":\"finished\",\"account_id\":\"{ACCOUNT}\"}}\n").into_bytes()
+    );
+    assert_eq!(
+        Machine::load(&home.machine_path())
+            .unwrap()
+            .key_id
+            .as_deref(),
+        Some(KEY_ID)
+    );
+    assert!(!home.enrollment_path().exists());
+    server.finish();
+}
+
 #[tokio::test]
 async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
     let home = StateHome::without_machine();
