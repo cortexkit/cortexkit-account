@@ -27,7 +27,7 @@ installation, after checking their ownership and permissions, and never searches
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. |
 | `ck-account rename <name>` | Rename this computer. |
-| `ck-account link` | Merge a second account into your main account. |
+| `ck-account link` | Add another way to sign in to your account, or merge a second account into it. |
 | `ck-account relay connect github` | Connect GitHub event delivery. |
 | `ck-account relay unbind <installation-id> [--method <method>]` | Unbind a GitHub installation for every computer on the account. This needs a fresh sign-in. |
 | `ck-account publisher-key --scope <name>` | Register or recover a catalog publisher key. |

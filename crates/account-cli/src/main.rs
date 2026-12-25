@@ -64,7 +64,8 @@ The name must be 1 to 64 UTF-8 bytes without control characters or '|'. \
 If only one update succeeds, run the same command again to finish.\n\n\
 Exits 0 when both updates succeed, 3 if either is refused, 4 if Connected Devices \
 is unavailable and neither is refused, or 1 for other failures.";
-const LINK_SUMMARY: &str = "Merge a second account into your main account";
+const LINK_SUMMARY: &str =
+    "Add another way to sign in to your account, or merge a second account into it";
 const DEVICES_SUMMARY: &str = "Review device requests, removals and this computer's notices";
 const RELAY_SUMMARY: &str = "Connect a relay event source, check its status, or disconnect it";
 const HUMAN_TOKEN_SUMMARY: &str =
@@ -510,15 +511,29 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             // A committed merge without a live session is reported as its own sentence,
             // whether it arrived on the first reply or on the reconciliation retry.
             let result = match first {
-                Ok(result) => link_committed(result)?,
+                Ok(result) => result,
                 Err(ClientError::Transport(_)) => {
                     eprintln!(
                         "Merge response was lost; reconciling with the same signed operation."
                     );
-                    link_committed(client.post("/v1/account/link", &body).await?)?
+                    client.post("/v1/account/link", &body).await?
                 }
                 Err(error) => return Err(error.into()),
             };
+            if let ("pending", Some(waiting)) = (result.status.as_str(), &result.merge) {
+                let lines = cortexkit_account_cli::notice::waiting_link_lines(
+                    waiting,
+                    primary.as_str(),
+                    secondary.as_str(),
+                )
+                .map_err(cortexkit_account_cli::devices::DevicesError::from)?;
+                println!("\n{}", lines.join("\n"));
+                if output.is_some() {
+                    println!("No session was written, because the accounts aren't linked yet.");
+                }
+                return Ok(0);
+            }
+            let result = link_committed(result)?;
             let secrets = [
                 link_token.as_str(),
                 authorization.as_str(),
@@ -1153,7 +1168,12 @@ async fn wait_for_approval(
 /// recorded either way, so a reply without a usable session is refused before anything
 /// says the merge succeeded, and the person is told what happened and what to do next.
 fn link_committed(mut result: LinkResult) -> Result<LinkResult, AppError> {
-    if result.status != "committed" {
+    if result.status == "cancelled" {
+        return Err(AppError::Usage(
+            "This link was cancelled, so the two accounts stay separate. If you didn't cancel it, somebody with one of your devices or your email did.".into(),
+        ));
+    }
+    if result.status != "committed" || result.operation_id.is_empty() {
         return Err(AppError::Usage(
             "The account service did not confirm the merge.".into(),
         ));

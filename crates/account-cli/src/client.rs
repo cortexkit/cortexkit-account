@@ -691,11 +691,19 @@ fn optional_signin_context<'de, D: Deserializer<'de>>(
 #[derive(Deserialize)]
 pub struct LinkResult {
     pub status: String,
+    // Only a finished link has these. One that waits, or was cancelled, has `merge`.
+    #[serde(default)]
     pub operation_id: String,
+    #[serde(default)]
     pub account_id: String,
+    #[serde(default)]
     pub absorbed_account_id: String,
+    #[serde(default)]
     pub primary_method: String,
+    #[serde(default)]
     pub secondary_method: String,
+    #[serde(default)]
+    pub merge: Option<crate::notice::MergeView>,
     #[serde(default, deserialize_with = "optional_secret")]
     pub account_jwt: Option<Zeroizing<String>>,
     pub error_code: Option<String>,

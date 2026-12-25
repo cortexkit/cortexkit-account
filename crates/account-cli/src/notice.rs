@@ -713,6 +713,38 @@ pub fn by_itself_lines(timed: &str, hold: Option<&str>) -> Vec<String> {
     vec![timed.into(), longer.into()]
 }
 
+/// What a person reads after linking two accounts when one of them already has a device.
+/// The service then warns both accounts first and links them by itself later. `kept` and
+/// `added` are the sign-in methods of the account that stays and of the other one.
+pub fn waiting_link_lines(
+    view: &MergeView,
+    kept: &str,
+    added: &str,
+) -> Result<Vec<String>, ViewError> {
+    view.validate()?;
+    let at = crate::device_scalar::decimal_value("execute_after_ms", &view.execute_after_ms)?;
+    let mut lines = vec![
+        "The two aren't linked yet. One of the accounts already has a device, so CortexKit warns both accounts first.".to_owned(),
+    ];
+    lines.extend(by_itself_lines(
+        &format!(
+            "They are linked by themselves at {} unless cancelled. You don't need to run anything again.",
+            local_moment(at)
+        ),
+        view.automatic_hold.as_deref(),
+    ));
+    lines.push(format!(
+        "Until then, sign in to your account with {}. Afterwards, {} works, too.",
+        signin_label(kept),
+        signin_label(added)
+    ));
+    lines.push(format!(
+        "To stop it, run this on a computer that is signed in to one of the accounts: ck account link cancel {}",
+        view.merge_id
+    ));
+    Ok(lines)
+}
+
 /// Accepts the small integer `retry_after_s` on device-approval replies, defaulting to
 /// the documented 60 seconds when a server omits it.
 pub fn retry_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {

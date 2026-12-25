@@ -884,6 +884,67 @@ fn a_committed_link_with_an_inactive_primary_reports_no_session_and_never_succes
     assert!(!output_path.exists(), "no session file may exist");
 }
 
+/// An account with a device is never linked at once: the service answers with the time at
+/// which it links the two by itself. That is a success, and the person reads when it
+/// happens, what works until then, and how to stop it.
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_link_that_waits_says_when_it_happens_and_how_to_stop_it() {
+    let recorded = fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/device-approval-server/merge-list-replies.json"),
+    )
+    .unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&recorded).unwrap();
+    let list = cases
+        .iter()
+        .find(|case| case["case"] == "two-item")
+        .unwrap();
+    let list: Value = serde_json::from_str(list["reply_bytes"].as_str().unwrap()).unwrap();
+    let mut merge = list["merges"][1].clone();
+    assert_eq!(merge["state"], "pending");
+    let run = |status: &str, merge: &Value| {
+        let (result, session, _temp) =
+            run_link(json!({"status": status, "merge": merge}).to_string());
+        assert!(!session.exists(), "there is no session yet");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+        (
+            result.status.success(),
+            text(&result.stdout),
+            text(&result.stderr),
+        )
+    };
+
+    let (success, stdout, stderr) = run("pending", &merge);
+    assert!(success, "{stderr}");
+    for part in [
+        "The two aren't linked yet.",
+        "They are linked by themselves at ",
+        " unless cancelled. You don't need to run anything again.",
+        "Until then, sign in to your account with email code. Afterwards, Google works, too.",
+        "ck account link cancel 01ARZ3NDEKTSV4RRFFQ69G5FAX",
+        "No session was written, because the accounts aren't linked yet.",
+    ] {
+        assert!(stdout.contains(part), "{part}: {stdout}");
+    }
+
+    // Waiting alone doesn't end this hold, so no time may be promised.
+    merge["automatic_hold"] = json!("recipient_unusable");
+    let (success, stdout, _) = run("pending", &merge);
+    assert!(success);
+    assert!(
+        stdout.contains("Waiting alone isn't enough now"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("by themselves"), "{stdout}");
+
+    merge["automatic_hold"] = Value::Null;
+    merge["state"] = json!("cancelled");
+    let (success, _, stderr) = run("cancelled", &merge);
+    assert!(!success);
+    assert!(stderr.contains("This link was cancelled"), "{stderr}");
+}
+
 /// The ordinary committed reply still prints the success line and saves the session, so
 /// the sentence above is about that one reply and not about links in general.
 #[cfg(feature = "test-seam")]
