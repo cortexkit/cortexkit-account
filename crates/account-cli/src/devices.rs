@@ -709,6 +709,14 @@ impl Devices<'_> {
             return self.self_revoke(&session, jwt).await;
         }
         let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
+        let subject = name.as_deref().unwrap_or("The other computer").to_owned();
+        if keys
+            .iter()
+            .any(|key| key.key_id == key_id && key.revoked_at_ms.is_some())
+        {
+            println!("{subject} was already removed from your account.");
+            return Ok(());
+        }
         match &name {
             Some(name) => println!("Removing {name} ({key_id})."),
             None => println!("Removing the other computer ({key_id})."),
@@ -741,7 +749,7 @@ impl Devices<'_> {
             "mutation_body": {},
         });
         handoff.fields(&mut body);
-        let start: machine::Start = self
+        let start: Result<machine::Start, _> = self
             .client
             .machine_request(
                 reqwest::Method::POST,
@@ -750,8 +758,14 @@ impl Devices<'_> {
                 Some(human.as_str()),
                 None,
             )
-            .await
-            .map_err(refuse)?;
+            .await;
+        let start = match start {
+            Err(error) if self.already_removed(&error, worker_jwt, key_id).await => {
+                println!("{subject} was already removed from your account.");
+                return Ok(());
+            }
+            start => start.map_err(refuse)?,
+        };
         let code = handoff
             .receive(self.client, &start, self.no_browser)
             .await?;
@@ -779,7 +793,12 @@ impl Devices<'_> {
             .await
             .map_err(refuse)?;
         if let Some((status, code, _)) = reply.refusal() {
-            return Err(refuse(ClientError::Api { status, code }));
+            let error = ClientError::Api { status, code };
+            if self.already_removed(&error, worker_jwt, key_id).await {
+                println!("{subject} was already removed from your account.");
+                return Ok(());
+            }
+            return Err(refuse(error));
         }
         match DeleteReply::decode(&reply.body).map_err(DevicesError::Approval)? {
             DeleteReply::Pending(removal) => {
@@ -812,12 +831,24 @@ impl Devices<'_> {
             DeleteReply::Revoked => {
                 // The key stopped working when the service answered. Only the relay for
                 // GitHub events hears about it a little later.
-                let subject = name.as_deref().unwrap_or("The other computer");
                 println!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
                 println!("Connected Devices keeps its own list. To remove it there too, use `ck callosum devices remove`.");
             }
         }
         Ok(())
+    }
+
+    /// Whether the service refused because the other computer is gone already. The refusal
+    /// alone doesn't say whose removal it means, so the list has to confirm it.
+    async fn already_removed(&self, error: &ClientError, jwt: &str, key_id: &str) -> bool {
+        let gone = matches!(error, ClientError::Api { code, .. }
+            if matches!(code.as_str(), "machine_revoked" | "machine_not_found"));
+        if !gone || jwt.is_empty() {
+            return false;
+        }
+        status::read_keys(self.client, jwt)
+            .await
+            .is_ok_and(|keys| !live_keys(&keys.keys, jwt).any(|key| key.key_id == key_id))
     }
 
     async fn self_revoke(

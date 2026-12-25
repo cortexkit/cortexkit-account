@@ -1418,6 +1418,72 @@ fn a_finished_removal_says_that_the_computer_is_removed() {
     );
 }
 
+/// Somebody else removed it first, or the reply to an earlier try got lost.
+#[test]
+fn removing_a_computer_that_is_gone_already_says_so() {
+    let removed = |key_id: &str| {
+        let mut key = live_key(key_id, "Work laptop", None);
+        key["revoked_at_ms"] = json!(1_800_000_000_000u64);
+        key
+    };
+    let run = |steps: Vec<Step>| {
+        let _home = StateHome::with_machine();
+        let server = StandIn::new(steps);
+        let input = format!("{NONCE}\n");
+        let output = run_protected_removal(
+            &server,
+            &[OTHER_KEY_ID, "--method", "github"],
+            &input,
+            false,
+        );
+        server.finish();
+        output
+    };
+    let refused = |list_after: Step| {
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([live_key(
+            OTHER_KEY_ID,
+            "Work laptop",
+            None
+        )])));
+        steps.extend(protected_removal_steps(
+            message_refusal("machine_revoked"),
+            401,
+            "github",
+        ));
+        steps.push(list_after);
+        run(steps)
+    };
+    let known = {
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([removed(OTHER_KEY_ID)])));
+        run(steps)
+    };
+    for output in [
+        known,
+        refused(keys_step(json!([]))),
+        refused(keys_step(json!([removed(OTHER_KEY_ID)]))),
+    ] {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{error}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(" was already removed from your account."),
+            "{text}"
+        );
+    }
+    // The computer is still there, or nobody can tell: then the refusal stands.
+    for list in [
+        keys_step(json!([live_key(OTHER_KEY_ID, "Work laptop", None)])),
+        keys_step(json!([])).refusal(503, "unavailable"),
+    ] {
+        let output = refused(list);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("machine_revoked"), "{error}");
+    }
+}
+
 fn remove_by_name_with_passkey(reply: Value, expected: &str) {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
