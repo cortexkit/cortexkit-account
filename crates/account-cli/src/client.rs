@@ -444,6 +444,9 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         }
         "account_not_active" => "The account is inactive.",
         "activation_pending" => "Activation is pending.",
+        "address_has_account" => {
+            "This address already has a CortexKit account that you opened with another way to sign in. Nothing was changed. Try again with the way you used before, for example --method passkey."
+        }
         "apple_receipt_expired" => "Apple sign-in confirmation expired.",
         "approval_unavailable" => {
             "Approval is temporarily unavailable. Try again in a minute."
