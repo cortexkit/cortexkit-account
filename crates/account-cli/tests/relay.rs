@@ -447,7 +447,10 @@ impl Harness {
                         let body = expected
                             .raw_body
                             .unwrap_or_else(|| expected.body.to_string());
-                        write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", expected.code, body.len(), body).unwrap();
+                        let written = write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", expected.code, body.len(), body);
+                        // A test can stop the client while it polls, so nobody may be left to
+                        // read this answer. Every other answer has to arrive.
+                        assert!(repeat || written.is_ok(), "{written:?}");
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if server_stop.load(Ordering::SeqCst) || Instant::now() >= end {
