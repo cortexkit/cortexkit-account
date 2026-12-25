@@ -303,6 +303,28 @@ pub fn local_time(ms: u64) -> String {
     }
 }
 
+/// [`local_time`] with its time zone, for a time that a person plans by. The same moment
+/// also stands in a mail, in another zone.
+pub fn local_moment(ms: u64) -> String {
+    match (civil_local(ms), local_offset_seconds(ms)) {
+        (Some(text), Some(offset)) => format!("{text} ({})", zone(offset)),
+        _ => local_time(ms),
+    }
+}
+
+fn zone(offset_seconds: i64) -> String {
+    let minutes = offset_seconds / 60;
+    if minutes == 0 {
+        return "UTC".into();
+    }
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let (hours, rest) = (minutes.abs() / 60, minutes.abs() % 60);
+    match rest {
+        0 => format!("UTC{sign}{hours}"),
+        _ => format!("UTC{sign}{hours}:{rest:02}"),
+    }
+}
+
 // Civil date and time from Unix milliseconds, without a calendar crate. The offset
 // comes from the platform, so "turns on by itself at" reads in the person's own time.
 fn civil_local(ms: u64) -> Option<String> {
@@ -685,6 +707,19 @@ pub fn retry_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_time_zone_is_written_as_its_distance_from_utc() {
+        for (seconds, text) in [
+            (0, "UTC"),
+            (3_600, "UTC+1"),
+            (-18_000, "UTC-5"),
+            (20_700, "UTC+5:45"),
+            (-12_600, "UTC-3:30"),
+        ] {
+            assert_eq!(zone(seconds), text);
+        }
+    }
 
     fn enrollment_value() -> Value {
         let ed = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";

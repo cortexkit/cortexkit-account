@@ -3,7 +3,7 @@
 //! states and times.
 
 use super::*;
-use cortexkit_account_cli::notice::local_time;
+use cortexkit_account_cli::notice::{local_moment, local_time};
 
 const NOW: u64 = 1_800_000_000_000;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -274,7 +274,7 @@ async fn age_never_hides_what_is_waiting_or_in_progress() {
 async fn each_state_has_one_sentence_that_is_true_in_it() {
     let requested = NOW - DAY;
     let on = local_time(requested);
-    let due = local_time(requested + 2 * DAY);
+    let due = local_moment(requested + 2 * DAY);
     let mut rotated = removal(9, "Phone", "rotated", requested);
     rotated["kind"] = json!("rotate-token");
     // Only a Connected Devices target can get a new access key. Its views come with another
@@ -525,11 +525,11 @@ Waiting or in progress:
         computers(OTHER_KEY_ID, "Studio PC", "", 60, 30),
         computers(&other, "Build server", "", 50, 9),
         local_time(NOW - hours(3)),
-        local_time(NOW - hours(3) + 2 * DAY),
+        local_moment(NOW - hours(3) + 2 * DAY),
         waiting["enrollment_id"].as_str().unwrap(),
         waiting["enrollment_id"].as_str().unwrap(),
         local_time(NOW - hours(5)),
-        local_time(NOW - hours(5) + 2 * DAY),
+        local_moment(NOW - hours(5) + 2 * DAY),
         leaving["removal_id"].as_str().unwrap(),
     );
     let removals = format!(

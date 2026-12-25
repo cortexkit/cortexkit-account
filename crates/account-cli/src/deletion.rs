@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::{
     client::{AccountClient, ClientError, RawReply},
     device_scalar::{decimal_string, small_integer, validate_decimal, validate_ulid},
-    notice::local_time,
+    notice::{local_moment, local_time},
 };
 
 pub const NOTICE_KIND: &str = "account-deletion-v1";
@@ -173,7 +173,9 @@ impl DeletionView {
         let mut lines = match self.state {
             State::Pending => vec![format!(
                 "Account deletion is pending (not before {}).",
-                shown(&self.execute_after_ms)
+                self.execute_after_ms
+                    .parse()
+                    .map_or_else(|_| self.execute_after_ms.clone(), local_moment)
             )],
             // Status shows this for days after the cancellation, so it must not read as if
             // something were still going on.

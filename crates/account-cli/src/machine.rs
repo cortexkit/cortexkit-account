@@ -59,7 +59,7 @@ pub enum Error {
     #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
     EnrollmentBusy,
     #[error(
-        "This computer waits for approval on another device of yours. Run `ck account login --pair` to see its code and how long it takes."
+        "This computer isn't on your account yet. Run `ck account login --pair` to see its code and how long it takes, or to finish if it was approved."
     )]
     ResumePair,
     #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]

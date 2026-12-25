@@ -1054,21 +1054,72 @@ fn status_must_name_the_pending_account_before_collect() {
     server.finish();
 }
 
+/// Somebody who lost every other device comes back hours later, and asks this command.
 #[test]
-fn status_says_that_this_computer_waits_and_not_that_it_was_never_added() {
+fn status_says_where_the_waiting_request_of_this_computer_stands() {
     let replay = PairReplay::new();
-    let server = StandIn::new(vec![]);
-    replay.store_pending(&server.base);
-    fs::write(replay.script_path(), "[]").unwrap();
-    let output = replay.cli(&server.base).arg("status").output().unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let text = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        text.contains("This computer waits for approval on another device of yours."),
-        "{text}"
+    let waiting = replay.registered()["enrollment"].clone();
+    let with = |member: &str, value: &str| {
+        let mut view = waiting.clone();
+        view[member] = json!(value);
+        view
+    };
+    let due = cortexkit_account_cli::notice::local_moment(
+        s(&waiting, "activate_after_ms").parse().unwrap(),
     );
-    assert!(text.contains("ck account login --pair"), "{text}");
-    server.finish();
+    let waits = "This computer waits for approval on another device of yours.";
+    let finish = "`ck account login --pair`";
+    for (view, code, expected) in [
+        (
+            Some(waiting.clone()),
+            1,
+            format!("{waits} It turns on by itself at {due} unless cancelled. Run {finish} to see its code."),
+        ),
+        (
+            Some(with("automatic_hold", "security_email_unavailable")),
+            1,
+            format!("{waits} Waiting alone isn't enough,"),
+        ),
+        (
+            Some(with("state", "active")),
+            1,
+            format!("This computer was added to your account. Run {finish} once to finish."),
+        ),
+        (
+            Some(with("state", "cancelled")),
+            1,
+            "Another device cancelled this computer's request".into(),
+        ),
+        // The service doesn't answer as expected, so nothing is known about the request.
+        (
+            None,
+            1,
+            format!("This computer isn't on your account yet. Run {finish}"),
+        ),
+    ] {
+        let id = s(&waiting, "enrollment_id");
+        let path = format!("/v1/machine/enrollments/{id}");
+        let step = match view {
+            Some(view) => Step::new(
+                "GET",
+                path,
+                json!({"enrollment": view, "retry_after_s": 60}),
+            ),
+            None => Step::new("GET", path, Value::Null).refusal(500, "internal_error"),
+        };
+        let server = StandIn::new(vec![step]);
+        replay.store_pending(&server.base);
+        fs::write(replay.script_path(), "[]").unwrap();
+        let output = replay.cli(&server.base).arg("status").output().unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(&expected), "{expected}\n{text}");
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        // Asking changes nothing: the next login finishes or drops the request.
+        assert!(enrollment_state::load(&replay.run.paths.enrollment)
+            .unwrap()
+            .is_some());
+        server.finish();
+    }
 }
 
 #[test]

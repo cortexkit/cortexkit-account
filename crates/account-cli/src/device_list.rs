@@ -14,8 +14,8 @@ use crate::{
     display,
     machine::Machine,
     notice::{
-        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
-        MachineNotice, MergeView, NoticeView, RemovalView,
+        by_itself_lines, local_moment, local_time, platform_label, signin_label, EnrollmentView,
+        InboxNotice, MachineNotice, MergeView, NoticeView, RemovalView,
     },
 };
 
@@ -383,6 +383,11 @@ fn time(ms: &str) -> String {
     number(ms).map_or_else(|| ms.to_owned(), local_time)
 }
 
+/// A time that a person waits for.
+fn moment(ms: &str) -> String {
+    number(ms).map_or_else(|| ms.to_owned(), local_moment)
+}
+
 fn failure_reason(failure: &str) -> &'static str {
     match failure {
         "enroll_limit" => "your account is at its device limit",
@@ -487,7 +492,7 @@ impl<'a> Words<'a> {
             lines.extend(by_itself_lines(
                 &format!(
                     "It joins by itself at {} unless cancelled.",
-                    time(&view.activate_after_ms)
+                    moment(&view.activate_after_ms)
                 ),
                 view.automatic_hold.as_deref(),
             ));
@@ -530,7 +535,7 @@ impl<'a> Words<'a> {
             };
             return vec![subject, requested, progress.into()];
         }
-        let due = time(&view.execute_after_ms);
+        let due = moment(&view.execute_after_ms);
         let (subject, what_happens, command) = if rotates {
             (
                 format!("The access key of {device} is going to be replaced."),
@@ -585,7 +590,7 @@ impl<'a> Words<'a> {
         lines.extend(by_itself_lines(
             &format!(
                 "It happens at {} unless cancelled.",
-                time(&view.execute_after_ms)
+                moment(&view.execute_after_ms)
             ),
             view.automatic_hold.as_deref(),
         ));

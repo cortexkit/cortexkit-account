@@ -201,6 +201,39 @@ impl Session {
                 .is_some_and(|p| enrollment_state::belongs_to(p, &self.machine))
     }
 
+    /// Like [`Self::not_enrolled`], with what the account service says about a waiting
+    /// request now. A person who lost every other device comes back a day later, and then
+    /// the time at which the computer joins by itself is what they need.
+    pub(crate) async fn waiting(&self, client: &AccountClient) -> DevicesError {
+        let Some(pending) = self.pending.as_ref().filter(|_| self.is_pending()) else {
+            return self.not_enrolled();
+        };
+        let pair = pending.pair.is_some();
+        let enrollment =
+            crate::approval::Enrollment::from_stored(pending.clone(), self.enrollment_path.clone())
+                .for_machine(&self.machine);
+        // A service that can't be reached, or a token that the next login renews, says
+        // nothing about the request.
+        let Ok(status) = enrollment.status(client).await else {
+            return self.not_enrolled();
+        };
+        let view = status.enrollment;
+        let finish = resume_command(pair);
+        DevicesError::Pending(match view.state.as_str() {
+            "active" => {
+                format!("This computer was added to your account. Run `{finish}` once to finish.")
+            }
+            "cancelled" => return MachineError::EnrollmentCancelled.into(),
+            _ => {
+                let mut lines =
+                    vec!["This computer waits for approval on another device of yours.".to_owned()];
+                lines.extend(timer_lines("It turns on", &view));
+                lines.push(format!("Run `{finish}` to see its code."));
+                lines.join(" ")
+            }
+        })
+    }
+
     /// Why this computer can't use the account yet: it was never added, or its request
     /// still waits.
     pub fn not_enrolled(&self) -> DevicesError {
@@ -456,6 +489,16 @@ pub fn print_pending(enrollment: &EnrollmentView) {
     println!("\n{}\n", pending_text(enrollment));
 }
 
+/// The command that finishes a request of this computer, also hours after it was approved:
+/// nothing on the computer collects its access before that.
+fn resume_command(pair: bool) -> &'static str {
+    if pair {
+        "ck account login --pair"
+    } else {
+        "ck account login"
+    }
+}
+
 fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
     by_itself_lines(
         &format!(
@@ -468,7 +511,7 @@ fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
 
 fn activate_text(enrollment: &EnrollmentView) -> String {
     crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms)
-        .map(local_time)
+        .map(crate::notice::local_moment)
         .unwrap_or_else(|_| enrollment.activate_after_ms.clone())
 }
 

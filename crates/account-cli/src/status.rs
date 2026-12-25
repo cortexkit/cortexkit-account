@@ -238,7 +238,7 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     let machine = session.machine.clone();
     let mut local = Report::local(&machine);
     let Some(key_id) = machine.key_id.as_deref() else {
-        return Err(session.not_enrolled());
+        return Err(session.waiting(client).await);
     };
 
     let jwt = match machine
