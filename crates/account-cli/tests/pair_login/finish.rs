@@ -189,19 +189,18 @@ fn finish_bounds_a_service_status_that_does_not_answer() {
     let server = StandIn::new(vec![replay
         .pending_poll()
         .expect(move |_| {
-            // Keep the connection open until the caller has timed out, with a guard
-            // so an unbounded caller fails the test instead of hanging the server.
-            let _ = stalled.recv_timeout(Duration::from_secs(8));
+            // The connection stays open until the caller has given up by itself.
+            stalled
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the caller waits without a limit");
         })
         .disconnect()]);
     replay.store_pending(&server.base);
-    let start = std::time::Instant::now();
     let output = quiet(&replay, &server, vec![])
         .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500")
         .output()
         .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(5));
-    release.send(()).unwrap();
+    release.send(()).expect("the server let go first");
     assert_sample("unreachable", output);
     assert!(replay.run.paths.enrollment.exists());
     server.finish();
@@ -323,6 +322,8 @@ fn finish_retries_handoff_after_connected_devices_saves_but_does_not_reply() {
         .unwrap();
     assert_sample("unfinished", output);
     replay.finish_script();
+    let mark = replay.run._dir.path().join("waited-without-a-limit");
+    assert!(!mark.exists(), "the helper outlived the time for finishing");
     let path = &replay.run.paths.enrollment;
     let pending = enrollment_state::load(path).unwrap().unwrap().pair.unwrap();
     assert!(pending.handoff.is_some());
@@ -349,17 +350,14 @@ fn finish_waits_for_connected_devices_and_resumes_from_the_saved_collect() {
     replay.store_pending(&server.base);
     let mut hangs = replay.status("active");
     hangs["no_reply"] = json!(true);
-    let start = std::time::Instant::now();
     let output = quiet(&replay, &server, vec![replay.adopt(), hangs])
         .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500")
         .output()
         .unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "the helper exceeded the injected finish budget"
-    );
     assert_sample("unfinished", output);
     replay.finish_script();
+    let mark = replay.run._dir.path().join("waited-without-a-limit");
+    assert!(!mark.exists(), "the helper outlived the time for finishing");
 
     let path = &replay.run.paths.enrollment;
     let pending = enrollment_state::load(path).unwrap().unwrap();

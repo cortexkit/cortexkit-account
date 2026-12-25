@@ -240,6 +240,7 @@ pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyLi
 /// Local metadata and vault failures remain ordinary command errors; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
 pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
+    // A request that waits is reported without the vault, which may be closed.
     let enrollment_path = enrollment_state::path()?;
     if let Some(pending) = enrollment_state::load(&enrollment_path)? {
         match Machine::load(&machine::state_path()?) {
@@ -260,15 +261,6 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
         Err(error) => return Err(error),
     };
     let machine = session.machine.clone();
-    if let Some(pending) = session
-        .pending
-        .as_ref()
-        .filter(|pending| enrollment_state::belongs_to(pending, &machine))
-    {
-        return Ok(Report::joining(
-            devices::joining(client, &machine, &enrollment_path, pending.clone()).await,
-        ));
-    }
     let mut local = Report::local(&machine);
     let Some(key_id) = machine.key_id.as_deref() else {
         return Err(session.waiting(client).await);

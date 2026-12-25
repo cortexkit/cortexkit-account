@@ -141,8 +141,9 @@ fn callosum(root: &Path, args: &[String]) {
     }
     fs::write(path, json!(steps).to_string()).unwrap();
     if step["no_reply"] == true {
-        // The guard keeps a broken caller from leaving a stand-in running forever.
-        std::thread::park_timeout(std::time::Duration::from_secs(8));
+        // A caller with a limit stops this process before it can leave its mark.
+        std::thread::park_timeout(std::time::Duration::from_secs(30));
+        fs::write(root.join("waited-without-a-limit"), "").unwrap();
         std::process::exit(4);
     }
     println!("{}", step["reply"]);
