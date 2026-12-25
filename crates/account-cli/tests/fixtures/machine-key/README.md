@@ -1,6 +1,7 @@
 # Machine-key exchange vectors
 
-Recorded account service replies and test vectors for the machine-key exchange.
+Normative source: `.cortexkit/internal-docs/designs/device-credential-exchange.md`, reviewed
+revision 6, **“B.10 Required vectors and races”**, with the reviewed campaign overrides.
 The GitHub corpus and the separate revision-6 corpus exercise enrollment and step-up behind
 method enables. Completion challenges support GitHub, email, passkey, Apple and Google sign-in.
 These fixtures do not authorize cutover or certify client, real-browser or operator support.
@@ -9,23 +10,53 @@ These fixtures do not authorize cutover or certify client, real-browser or opera
 
 | File | Purpose | SHA-256 |
 | --- | --- | --- |
-| `vectors.json` | Real account-route requests/replies, raw proof transcripts and UTF-8 hex, Ed25519 signatures, JWT headers/claims and refusals. | `5b48f75cba4414da969895ddcb9fdc92993faa4b84391ce3d25ff3dbd12c1272` |
-| `refusals.json` | Error/status catalogue copied from the design's B.8 wire contract, independent of route implementation; checked against live enrollment, exchange, relay mint and step-up replies (including exact body fields and retry headers). | `98041300fda819e6ffd526460ada9731140541b5c33780538a9e42dd4543c4ce` |
-| `r6-methods.json` | New-method enrollment and all three operation ceremonies: route requests/replies, completion proofs and attestations. | `a1b653f9a02767eeca79f02398010adbf18f87a030bcedec2953bf5c3efa5749` |
+| `vectors.json` | Real account-route requests/replies, raw proof transcripts and UTF-8 hex, Ed25519 signatures, JWT headers/claims and refusals. | `3b8b39680ef1e29f81b515f9a3703c6685c454e46c5ce98196b3bc026f57f0c9` |
+| `refusals.json` | Error/status catalogue copied from the design's B.8 wire contract, independent of route implementation; checked against live enrollment, exchange, relay mint and step-up replies (including exact body fields and retry headers). | `e970d1dfe66614182121c95d13d39956a5b50894c486eea6d5284cb421cd57ad` |
+| `r6-methods.json` | Enrollment and all three step-up operations: route requests and replies, completion proofs and attestation claims for passkey, Apple, email and Google. | `deeadd3ede27222367221f21215040fe6862ce45696ea7a70dfe35c1a27d58f4` |
+| `account-self.json` | Read-only machine account summaries, roster refusal parity for an expired bearer, and the revoked-key worker-token challenge refusal. | `210b445aae4c9422bd1e3e897a200537d1f62db578e11c815f94c8133adae8af` |
+| `self-label-put-replies.json` | Self-label PUT requests and exact replies, including same-label success, invalid input and credential refusals. | `16d455b6fa1d4883ae59cdfe5542ae289b1e24fa1a7ab1ce9acb738b87ac5c3c` |
 
-See `SOURCE` for file digests and the `cortexkit/cortexkit-cloud` tag and commit for `r6-methods.json`.
+This README is the checksum index, not a hashed artifact (a self-hash would be circular).
+The independent rendezvous device-token renewal corpus is [`test-vectors/rendezvous/renewal.json`](../rendezvous/renewal.json).
+Its SHA-256 is `db64c094b196eff84e75b1b411cf6b86b8e3c8c356baf0d1e877fe6773356edf`.
+The machine-key generator never reads it as a generation input or writes it.
 
-## How the replies were recorded
+## Generation and checks
 
-The two corpora use the same fixed time and per-ceremony seeded entropy. Only provider
+From `workers/account`:
+
+```sh
+bun x vitest run test/machine-vectors.test.ts --max-workers=1 --no-isolate
+UPDATE_MACHINE_KEY_VECTORS=1 bun x vitest run test/machine-vectors.test.ts --max-workers=1 --no-isolate
+bun run vitest run test/machine-vectors-r6.test.ts --max-workers=1 --no-isolate
+UPDATE_MACHINE_KEY_VECTORS=1 bun run vitest run test/machine-vectors-r6.test.ts --max-workers=1 --no-isolate
+bun run vitest run test/machine-account-vectors.test.ts --max-workers=1 --no-isolate
+UPDATE_MACHINE_KEY_VECTORS=1 bun run vitest run test/machine-account-vectors.test.ts --max-workers=1 --no-isolate
+```
+
+The normal test compares newly generated **bytes** to the committed file. A separate test hashes
+the committed file and compares it to this README, not to the generator's output. Update mode in
+`test/machine-vectors.test.ts` rewrites `vectors.json` and its SHA-256 here, and no other corpus
+(including `r6-methods.json`, `refusals.json` and rendezvous renewal). Review changes before pinning;
+an update is not a way to approve a changed security outcome.
+
+`test/machine-vectors-r6.test.ts` updates only `r6-methods.json`, `refusals.json` and their two
+SHA-256 cells. Its ordinary mode regenerates both byte-for-byte, independently hashes the
+committed corpora against this README, and checks the unchanged revision-5 checksum. The new
+corpus uses the same fixed time and per-ceremony seeded entropy as the original. Only provider
 network/JWKS and mail delivery are stubbed; WebAuthn assertions and completion proofs are signed
 and verified through registered routes with real D1. The Ed25519 authenticator uses public
 RFC 8032 test material so assertion signatures are reproducible. Provider signing keys are
 ephemeral; the Apple/Google token and JWKS network replies are not pinned. GitHub configuration is deliberately wrong
 throughout the new-method ceremonies to check that shared routes do not depend on its pins.
 
-The GitHub corpus comes from service tests that exercise the registered routes with real D1
-transactions. The GitHub network stub checks the pinned redirect URI
+`test/machine-account-vectors.test.ts` uses registered routes, real D1, a fixed clock, seeded
+fixture IDs and test keys. It rewrites only `account-self.json`, `self-label-put-replies.json` and
+their SHA-256 cells in update mode. A still-valid bearer from a retired key can read the account
+summary until it expires, but it cannot rename the retired key.
+
+`workers/account/test/machine-vectors.test.ts` calls the registered Worker routes with real D1
+transactions. Only the GitHub network boundary is stubbed; it checks the pinned redirect URI
 at authorization and code exchange. A fake Date and a substituted SQLite clock fix Unix time at
 `1800000000000` ms without replacing admission predicates or transaction behavior. Entropy is seeded independently for each operation. Public RFC 8032 test key material makes
 requests, sealed challenges, signatures and compact JWTs byte-stable. The keys, OAuth code, cookies and other credentials in this corpus are
@@ -37,11 +68,12 @@ signature. `artifacts` decodes signed route output, retaining its compact repres
 `completion_challenges` decodes the sealed challenge payloads, including `signed_in_as`, for
 GitHub in `vectors.json` and email, passkey, Apple and Google in `r6-methods.json`. Apple enrollment
 includes verified ordinary-email, verified private-relay-email and null-email cases. Google enrollment
-includes both a verified address and a null-email case. The identity appears only in
+and its three step-ups carry the verified token address; a separate Google enrollment
+(`r6:google:machine_enroll:unverified-email`) has no verified address and signs `email: null`. The identity appears only in
 the sealed challenge, not as a new reply member. Canonical identity member order is
-`email,github_login,method`. GitHub enrollment and all three step-up challenges change, as do
-email and passkey enrollment and their three step-ups; their completion signatures change too.
-Apple and Google include completion proofs and attestations for enrollment and all three step-ups.
+`email,github_login,method`. Each method includes completion proofs and attestations for
+enrollment and all three step-up operations. Each method's step-ups are
+authorized by the account JWT returned from that method's own enrollment completion.
 Replay ledger counts are independently asserted, but race schedules and outcomes are never pinned
 as bytes. Concurrency tests in `machine-enrollment.test.ts` and `machine-exchange.test.ts` run
 alongside this file: enrollment exact retries share one registration/spend; worker replay has
@@ -56,6 +88,7 @@ not derived from the response under test.
 | Enrollment possession / attestation | `enroll` / `enrollment:attestation` |
 | Possession-bound result recovery, including disabled issuance | `recover` |
 | Worker exchange, account audience | `worker:cortexkit-account` |
+| Account summary and refusals (`account-self.json`) | `account-self:linked-methods`, `account-self:email-only`, `account-self:github-no-email`, `account-self:expired-bearer`, `keys:expired-bearer`, `worker:revoked-key-challenge` |
 | Worker exchange, relay audience | `worker:cortexkit-webhook-relay` |
 | Worker exchange, runners audience | `worker:cortexkit-runners` |
 | Relay credential authorization / permit | `relay-permit` |
@@ -73,14 +106,14 @@ The new-method corpus covers `passkey`, `apple`, `email` and `google`, each with
 and `machine_revoke_other`, `relay_credential_revoke_other` and `relay_installation_unbind`.
 `auth`, `confirm` and `complete` name route observations;
 `attestation` names a decoded artifact retaining its compact JWT. These fixtures use paste
-hand-back and do not record a Google `--pair` loopback ceremony. The CLI pair replay uses a
-synthetic Google challenge bound to the recorded pair's flow and keys. These fixtures do not
-certify live browser or operator support.
+hand-back; the adapter suites separately cover loopback. No `ck account` client changes or
+client-support claims are implied.
 
 ## B.10 rule-to-proof index
 
-The rows describe security rules covered by the recorded service tests. `proven` names
-an executable guard regression, not a claim of live
+The rows name security rules from the normative design's rule-to-vector checklist;
+their names are copied verbatim from **“B.10 Required vectors and races”**. `proven` names
+an executable guard regression and its reviewed implementation commit, not a claim of live
 browser/CLI interoperability. `follow-up` is an explicit unfulfilled release obligation. Every follow-up has an owner:
 `server` and `rendezvous` are **cutover blockers**; non-GitHub methods are required **before any
 outside user**. Client/operator obligations need their corresponding integration or deployment
@@ -88,11 +121,32 @@ checks, not inference from a similar passing test. In particular, this index is 
 certification of every subcase in the design checklist. Prior relay/verifier mutation evidence
 is accepted from the reviewed implementation deliveries; it is not re-run to inflate coverage.
 
-The proof prefixes identify the areas tested: account enrollment (`E`), exchange (`X`),
-lifecycle (`L`), key storage (`K`), outbox (`O`), and challenges (`H`); relay lifecycle
-(`M`), credentials (`C`), and step-up (`S`); worker-token (`V`) and relay-permit (`P`)
-verification; and device renewal (`D`). `new` marks added machine and relay regression
-cases; `R/` marks regressions for rollout checks on the account and paired-device services.
+The short prefixes in the Proof column identify these repository-relative test files and
+full implementation commit IDs. The existing proofs below are reviewed commits on main;
+the newly added closure commit is listed separately for review:
+
+- `E`: `workers/account/test/machine-enrollment.test.ts`, `624468f129d13831cd61657cbb1904714965ec27`.
+- `X`: `workers/account/test/machine-exchange.test.ts`, `624468f129d13831cd61657cbb1904714965ec27`.
+- `L`: `workers/account/test/machine-lifecycle.test.ts`, `31ecff5aa8324e9d07a6b583702c59257932dba9`.
+- `K`: `workers/account/test/machine-key-store.test.ts`, `0edea27b634544bf755694b30dff8320ad4f4767`.
+- `O`: `workers/account/test/machine-outbox.test.ts`, `0edea27b634544bf755694b30dff8320ad4f4767`.
+- `M`: `workers/webhook-relay/test/machine-lifecycle.test.ts`, `fc991d297e5edabdb5b6d129fece6a00f635be42`.
+- `C`: `workers/webhook-relay/test/credential.test.ts`, `624468f129d13831cd61657cbb1904714965ec27`.
+- `S`: `workers/webhook-relay/test/machine-step-up.test.ts`, `1160b5ad08369afe9b354d7148b33be0c51e3cbb`.
+- `V`: `packages/account-auth/test/worker-verifier.test.ts`, `4ac1eac6c6db7514bb8ad1121dda3837867ad3af`.
+- `P`: `packages/account-auth/test/relay-permit-verifier.test.ts`, `624468f129d13831cd61657cbb1904714965ec27`.
+- `H`: `workers/account/test/machine-challenge.test.ts`, `b3d3a1ae37890d2abe9292284eae77022ec2a17b`.
+- `D`: `workers/rendezvous/test/device-renewal.test.ts` and `device-renewal-vectors.test.ts`, unchanged at `1160b5ad08369afe9b354d7148b33be0c51e3cbb`.
+- `new`: expanded enrollment-write, permanent-fingerprint, possession-budget, self-revocation race,
+  own-child DELETE and pinning regressions. Their evidence is pinned by the first commit adding this README.
+- The five former server/rendezvous cutover blockers are proved by commit
+  `459cfcc5a83b88d73a99dd3815bc6e15ecb513ce`, with exact test names in their rows below.
+  Its file references are `R/E`: `workers/account/test/machine-enrollment.test.ts`;
+  `R/X`: `workers/account/test/machine-exchange.test.ts`;
+  `R/C`: `workers/webhook-relay/test/credential.test.ts`;
+  `R/M`: `workers/webhook-relay/test/machine-lifecycle.test.ts`;
+  `R/S`: `workers/webhook-relay/test/machine-step-up.test.ts`;
+  `R/D`: `workers/rendezvous/test/device-renewal.test.ts`.
 
 | Rule | Status | Proof / remaining obligation | Owner |
 | --- | --- | --- | --- |
@@ -100,14 +154,14 @@ cases; `R/` marks regressions for rollout checks on the account and paired-devic
 | B.2 Immutable approval tuple | proven | E `enrolls only with the dedicated attestation and exact possession-bound tuple`; `confirmation is native form-only and CSRF-bound with no tuple substitutions`. |
 | B.2 Human confirmation and safe rendering | proven | E `requires explicit confirmation with safe text and the terminal comparison phrase`. |
 | B.2 Browser claim and callback binding | follow-up | E `refuses flow-id-only opens and foreign browser claims and replayed callback state`; `refuses another flow or session and the relay OAuth state namespace`. Real-browser fixation, authenticated two-tab/ambient-session and frame/callback continuity scenarios remain. | client |
-| B.2 Two GitHub callbacks | follow-up | E `pins the CortexKit enrollment callback at authorization and token exchange`; relay `two registered callbacks route ordinary relay connect and install return to the relay default`. Actual App callback registration/default ordering and live cross-endpoint exercise are operator obligations. | operator |
+| B.2 Two GitHub callbacks | follow-up | E `pins the CortexKit enrollment callback at authorization and token exchange`; relay `test/consent.test.ts` `two registered callbacks route ordinary relay connect and install return to the relay default` at 624468f129d13831cd61657cbb1904714965ec27. Actual App callback registration/default ordering and live cross-endpoint exercise are operator obligations. | operator |
 | B.2 Existing GitHub account only | proven | E `unlinked GitHub subject creates neither an account nor an identity`. |
 | B.2 Supported methods and intents | follow-up | E `strict start formats refuse duplicate or unknown fields and unsupported methods` preserves the default-disabled observations. Four new adapters now have separate revision-6 vectors; merge-gate review must attach exact regression names and commits before promoting their server subcases. Method enables remain off and no client support is inferred. | server |
 | B.2 Loopback binding and scope | follow-up | E `loopback is a literal bound 303 and refuses foreign origin or port hand-backs`. Exclusive local listener, duplicate/refused callback handling, off-host behavior and other OS-user scope require client tests. | client |
 | B.2 Paste reverse binding; no downgrade | proven | E `paste reveals a code only after the terminal user code and enforces attempts`; `strict start formats refuse duplicate or unknown fields and unsupported methods`. |
 | B.2/B.8 Raw code, not hash, proves hand-back | proven | E `raw completion code is required at both endpoints even with a captured valid proof`; `completion requires possession and spends code and proof exactly once`. |
 | B.2/B.8 Fresh-auth deadline | proven | E `fresh authentication expiry cannot be reset by confirmation or handoff`; `completion challenge is bound to the flow and code with an earlier deadline`. |
-| B.2 URL residue and logging | follow-up | E `requires explicit confirmation with safe text and the terminal comparison phrase`; service deployment preflight. CLI local query/history/Referer/error-residue and instrumentation inspection remain. | client |
+| B.2 URL residue and logging | follow-up | E `requires explicit confirmation with safe text and the terminal comparison phrase`; account `test/preflight-deploy.node.mjs` at b3d3a1ae37890d2abe9292284eae77022ec2a17b. CLI local query/history/Referer/error-residue and instrumentation inspection remain. | client |
 | B.2 Enrollment cap and replacement credit | proven | E `two replacements have one winner; losing admission leaves its attestation and fingerprint untouched`; `the twentieth live key has one winner with no loser spend or cap eviction`. |
 | B.2 Permanent fingerprint retirement | proven | new E `retired fingerprint survives roster cleanup and refuses enrollment in the same or another account`; L `raw operational deletion retires keys and preserves permanent evidence`; E `absorbed enrollment recovery returns nothing and exchange never mints under the primary`. |
 | B.2 Possession-bound result recovery | proven | E `recovery requires exact tuple and fresh possession, is single-use, and works with issuance disabled`; `expired attestation is not new enrollment authority, but possession recovers the permanent live result`. |
@@ -136,10 +190,10 @@ cases; `R/` marks regressions for rollout checks on the account and paired-devic
 | B.6 Mutation-local step-up binding | proven | S `credential parent substitution refuses without burning the exact step-up`; `bodyless DELETE binding rejects added mutation parameters at both public routes`; E `a completed revocation ceremony authorizes exactly one public machine-key retirement`. |
 | B.6 DO RPC and statement-time expiry | proven | S `credential expiry at SQLite statement time leaves mutation and spend unchanged`; `installation expiry at SQLite statement time leaves mutation and spend unchanged`; zero-row rollback/reuse and concurrent replay tests. |
 | B.6 Unlink generation and loss warning | proven | S `installation unlink rebind invalidates the old generation without a spend`; `installation generation is rechecked after the alarm await`; E `issues relay_installation_unbind only after human confirmation without enrolling the channel key`. |
-| B.6 Scope and existing controls | proven | Account service tests `service create rejects an attestation from a different admin account` and `mint-service attestations cannot be reused between enrollment and rotation`; machine allowlist remains closed. |
+| B.6 Scope and existing controls | proven | Account `test/index.test.ts` `service create rejects an attestation from a different admin account`; `mint-service attestations cannot be reused between enrollment and rotation` at 1160b5ad08369afe9b354d7148b33be0c51e3cbb; machine allowlist remains closed. |
 | B.8 Exact format and refusal fixtures | proven | R/E `every account JSON endpoint rejects unknown, duplicate, missing, wrong-type and oversized fields before mutation`; `canonical identifiers, keys, secrets, labels and nested step-up targets refuse without normalization`; `browser query and confirmation fields are exact and byte-bounded`; `all five possession transcripts use exact UTF-8 separators and no trailing newline`. R/C `relay mint exact field and refusal fixtures reject malformed bodies without a child or spend`; `relay refusal fixtures pin permit expiry, principal mismatch, cap, fence and service failure statuses`. R/E, R/X and R/S also apply the independent `refusals.json` catalogue to existing live refusal scenarios, checking exact statuses/fields/header equality; existing relay DELETE `not_found` remains separate. Pinned route/proof/JWT bytes remain unchanged. | |
 | B.8 Envelope/MAC and deadlines | proven | H `refuses noncanonical JSON and tampered MACs`; `rotates issuance to the current key and refuses previous after retention`; X statement-time challenge expiry; S statement-time step-up expiry. |
-| B.9 Additive deploy and rollback floor | proven | Account service test `previous resolve, guarded merge DELETE and status UPDATE work with populated machine state`; relay test `closed gate preserves delivery for connected null-parent and parented credentials`. Closed-gate deployment and null-parent retirement remain coordinated operator steps. |
+| B.9 Additive deploy and rollback floor | proven | Account `test/rollback-compat.test.ts` `previous resolve, guarded merge DELETE and status UPDATE work with populated machine state` at 31ecff5aa8324e9d07a6b583702c59257932dba9; relay `test/machine-lifecycle.test.ts` `closed gate preserves delivery for connected null-parent and parented credentials` at fc991d297e5edabdb5b6d129fece6a00f635be42. Closed-gate deployment and null-parent retirement remain coordinated operator steps. |
 | B.9 Off-by-default kill switch | proven | X `new authority remains off by default under missing and false switches`; E `revocation step-up login and completion remain usable while machine issuance is off`; C `valid permit still cannot mint while the Part B switch is missing or false`. |
 | Delivery/Part A carry-overs | proven | D renewal regression set and `workers/rendezvous/test/verifier.test.ts`, unchanged; Part A byte/SHA comparison and the account/relay missing-switch gates rerun in this delivery. |
 | B.2 Ordinary-login intent refusal | follow-up | Review POST `/v1/login/start`, `/v1/login/email/start`, `/v1/login/apple/start`, `/v1/login/passkey/prepare` and `/v1/login/passkey/start` for `machine_enroll`, `step_up` and unknown-intent refusal with both switch states; preserve poll, verify and existing callbacks. Attach named tests and implementation commit. | server |
@@ -166,5 +220,5 @@ their security subcases. Independent release obligations remain:
 | Apple claimed rejoin in a real browser | follow-up | Cross-site form POST omits the Lax claim cookie; following first-party resume GET carries it, and explicit Continue is required. | browser/client |
 | Isolated passkey page and explicit hand-back | follow-up | A real browser executes the nonce-CSP WebAuthn page and reaches script-free Confirm without auto-confirmation; hand-back follows explicit Confirm only. Client paste/loopback support needs client evidence. | browser/client |
 | Provider callback registration and Google Web identity | follow-up | Live Apple/Google callback registration; pinned Google authorize/exchange redirect and S256, correct/wrong verifier behavior, and equality of Web-client/device-flow `sub`. | operator |
-| Method enablement and email approval policy | follow-up | Record server and live checks separately before enabling a method. For email, the open question is whether any linked method may approve a machine or only the strongest linked method may do so. | operator |
+| Method enablement and email approval policy | follow-up | Record server merge-gate and live checks separately before any enable; email additionally requires the owner's pending decision on whether any linked method, including email, may approve a machine or the strongest linked method is required (decision record `ask_59782f621d035620`). | operator |
 | Relay targets at Confirm time | follow-up | Credential/installation metadata recheck is deferred; unchanged relay mutation-local checks are not evidence of a Confirm-time lookup. | server |

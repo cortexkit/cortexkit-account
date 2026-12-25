@@ -28,6 +28,7 @@
   "permit_expired": 409,
   "permit_spent": 409,
   "key_already_enrolled": 409,
+  "key_retired": 409,
   "replacement_conflict": 409,
   "enrollment_conflict": 409,
   "enrollment_not_found": 404,

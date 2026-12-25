@@ -996,23 +996,23 @@ fn vendored_machine_files_match_independent_sha256_pins() {
     for (file, digest) in [
         (
             "refusals.json",
-            "98041300fda819e6ffd526460ada9731140541b5c33780538a9e42dd4543c4ce",
+            "e970d1dfe66614182121c95d13d39956a5b50894c486eea6d5284cb421cd57ad",
         ),
         (
             "README.md",
-            "c64ff0b22dd4174e2681d8b7dd75cf9a7e710a7ec552ef1ec661a7eaa9ef0d9d",
+            "4b7d1580fd22ead5e98c32044adef1ec474def65a53984a82e172640ab9c188c",
         ),
         (
             "vectors.json",
-            "5b48f75cba4414da969895ddcb9fdc92993faa4b84391ce3d25ff3dbd12c1272",
+            "3b8b39680ef1e29f81b515f9a3703c6685c454e46c5ce98196b3bc026f57f0c9",
         ),
         (
             "r6-methods.json",
-            "a1b653f9a02767eeca79f02398010adbf18f87a030bcedec2953bf5c3efa5749",
+            "deeadd3ede27222367221f21215040fe6862ce45696ea7a70dfe35c1a27d58f4",
         ),
         (
             "machine-key-contract.md",
-            "c40041859d3fbee93adf5b271fc82e699bcc514afab75fa9d24b57989aba0c9a",
+            "2a2a1a7c58ada69eda6aea1578a939392ba8ac08704c5434e6152c4b3a0b9254",
         ),
     ] {
         assert!(source.contains(&format!("{file} {digest}")));
@@ -2141,7 +2141,7 @@ async fn catalogued_refusals_fail_closed_without_human_fallback() {
         serde_json::from_str(include_str!("fixtures/machine-key/refusals.json")).unwrap();
     assert_eq!(catalogue["invalid_request"], 400);
     assert_eq!(catalogue["enrollment_method_unsupported"], 403);
-    assert_eq!(catalogue.as_object().unwrap().len(), 40);
+    assert_eq!(catalogue.as_object().unwrap().len(), 41);
     for (code, status) in catalogue.as_object().unwrap() {
         let mut step = observation("worker:cortexkit-account:challenge");
         step["reply"]["status"] = json!(status);

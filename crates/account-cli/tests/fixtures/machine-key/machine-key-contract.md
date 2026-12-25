@@ -6,12 +6,16 @@ The existing GitHub browser ceremony is unchanged. Passkey, Apple, email and Goo
 adapters also implement enrollment and step-up, but refuse until their individual enable is
 exactly `true`. Adapter implementation and passing server tests are **not cutover approval** or
 evidence of real-browser or provider-console support. Google device-code machine enrollment is
-unsupported. The `ck account` client is unchanged; nothing here is evidence of client support
-for the new methods. Ordinary account login and rendezvous device-token renewal remain separate
+unsupported. Verify client support separately before enabling a method.
+Ordinary account login and rendezvous device-token renewal remain separate
 protocols; the ordinary-login start intent refusals below do not change successful login flows.
 
-See the [vector index](README.md) for what the recordings cover. Tests against the protocol
-are separate from live service checks needed to enable a sign-in method.
+The normative source is the reviewed revision 6 of
+`.cortexkit/internal-docs/designs/device-credential-exchange.md`: B.1–B.9 define the protocol;
+**“B.10 Required vectors and races”** defines its release obligations. Method enablement requires
+the separate operator evidence in the account-service runbook, not just the server merge gate.
+[account-service.md](account-service.md#machine-key-lifecycle) describes storage and deployment;
+[webhook-relay.md](webhook-relay.md#machine-parents-permits-and-step-ups) describes consumers.
 
 ## Origins, authentication and formats
 
@@ -29,12 +33,12 @@ Do not normalize a noncanonical input into a value that verifies.
 | Account, key id, flow id, request id, JTI | Canonical uppercase ULID, `[0-7][0-9A-HJKMNP-TV-Z]{25}`. |
 | Ed25519 public key / signature | Raw 32 / 64 bytes as 64 / 128 lowercase hex characters. Invalid and small-order public keys refuse. |
 | Key fingerprint | Lowercase SHA-256 hex of the decoded 32-byte public key, never its hex text. |
-| Label | Nonempty valid UTF-8, at most 64 bytes, no controls or `\|`; label hash is SHA-256 of those exact UTF-8 bytes. |
+| Label | Nonempty valid UTF-8 in Unicode's composed form (NFC), at most 64 bytes, no controls or `\|`; label hash is SHA-256 of those exact UTF-8 bytes. |
 | `replaces` | Required JSON `null` or canonical key id. Transcripts use `-` for null. |
 | Nonce, open token, raw completion code, handoff secret | 32 random bytes as canonical unpadded base64url (43 characters). Hash decoded bytes, not encoded text. |
 | Paste user code | Eight uppercase Crockford base32 characters displayed `XXXX-XXXX`; this is not a completion code. |
 | Handoff | `paste` or `loopback`, immutable at start. Loopback port: integer 1024–65535; host is literal `127.0.0.1`. |
-| Audience, purpose, relay source | Exact allowlisted case-sensitive literals. Relay source is currently only `github`, independent of the authentication method. |
+| Audience, purpose, relay source | Exact allowlisted case-sensitive literals. Relay mint and credential-revocation proofs allow `github` and `github-apps`, independent of authentication method. Installation unlink allows only `github`. |
 | `_ms` times | Safe-integer Unix milliseconds, not date strings. |
 | JWT `iat`, `exp`, `auth_time` | Safe-integer Unix seconds. No expiry grace; worker verification allows `iat` at most 60 seconds in the future. |
 | Sequences / event heads | Positive safe integers; head may be zero. No counter wrap or reset. |
@@ -59,7 +63,9 @@ Machine inventory is independent of rendezvous devices: retiring one does not re
 
 1. Generate the key locally. For loopback, bind an exclusive listener **before** starting.
    `POST /v1/machine/enroll/start` takes
-   `{method:"github"|"passkey"|"apple"|"email"|"google",ed25519_pubkey_hex,label,replaces,handoff_mode,loopback_port?,handoff_secret?}`.
+   `{method:"github"|"passkey"|"apple"|"email"|"google",ed25519_pubkey_hex,label,replaces,handoff_mode,loopback_port?,handoff_secret?,platform?,pair?}`.
+   To register a computer key and Connected Devices together, send `pair:true`, `replaces:null`
+   and `platform` set to `macos`, `linux` or `windows`. Otherwise omit `pair`.
    Paste forbids port/secret; loopback requires both. Reply:
    `{flow_id,open_token,approval_url,comparison_phrase,paste_user_code?,expires_at_ms}`.
 2. Open `approval_url`, which is `GET /v1/machine/enroll?flow_id=…&open_token=…`.
@@ -73,7 +79,9 @@ Machine inventory is independent of rendezvous devices: retiring one does not re
    `GET /v1/machine/auth/confirm`; GitHub retains its inline callback Confirm page.
    Fresh authentication rotates the claiming cookie. The first-party page shows the computer label,
    account sign-in, persistent-access warning, replacement label, comparison phrase, start time,
-   approval deadline and how the terminal will finish. A native **Details** disclosure, closed by
+   approval deadline and how the terminal will finish. For Google, the Account row shows the
+   verified address from this sign-in or, if none is available, the CortexKit account ID.
+   A native **Details** disclosure, closed by
    default and usable without JavaScript, shows the account identifier (ULID) and full proposed-key
    fingerprint; replacements also show the replaced key ID. Dangerous-action Details shows the key
    ID to remove, or relay credential ID with parent key ID and source, or installation binding
@@ -100,15 +108,18 @@ Machine inventory is independent of rendezvous devices: retiring one does not re
    The readable, MAC-sealed challenge payload includes `signed_in_as`, with exactly
    `{method,github_login,email}`: GitHub uses `{method:"github",github_login:<login>,email:null}`;
    email uses `{method:"email",github_login:null,email:<verified address>}`; passkey uses
-   `{method:"passkey",github_login:null,email:null}`; Apple uses
-   `{method:"apple",github_login:null,email:<verified address or null>}`. Apple's email is
-   recorded only when the ID token's `email_verified` is boolean `true` or string `"true"`
-   and the address is at most 254 UTF-8 bytes with exactly one `@` and non-empty sides.
-   Otherwise it is null; a recorded address may be an Apple private-relay address and is
-   preserved as-is. A GitHub login is 1–39 ASCII letters or
+   `{method:"passkey",github_login:null,email:null}`. Apple and Google use
+   `{method:"apple"|"google",github_login:null,email:<verified address or null>}`.
+   Google requires boolean `true` for `email_verified` in the current ID token; Apple also
+   accepts the string `"true"`. The address must be at most 254 UTF-8 bytes with exactly one
+   `@` and non-empty sides. Keep the original spelling, including any Apple private-relay
+   address. If the address is missing, invalid or unverified, use null, never a stored email.
+   A GitHub login is 1–39 ASCII letters or
    digits with optional single internal hyphens, never leading, trailing or consecutive hyphens.
    The identity is sealed only: there is no top-level `signed_in_as` in the reply. Clients can
-   display it and ask for consent before signing the whole challenge. Unsupported methods and
+   display it and ask for consent before signing the whole challenge. For Google, show the
+   same address or account ID as the browser. When `email` is null, only the account ID can
+   match an explicit account selection. An email selection must fail. Unsupported methods and
    older GitHub flows without a recorded login refuse the challenge with `auth_failed` rather
    than issue an identity the client cannot validate. Completion checks the sealed identity
    against the current flow; challenges lacking it also fail `auth_failed`.
@@ -123,12 +134,17 @@ Machine inventory is independent of rendezvous devices: retiring one does not re
    ```
 
    Read the account ULID from the sealed payload. Completion spends raw-code authority and proof
-   in one transaction and returns `{jwt,attestation}`. The attestation's `iat` is fresh-auth time,
+   in one transaction. Step-up and ordinary enrollment return `{jwt,attestation}`. Enrollment
+   on accounts enforcing device approval and all paired enrollments return
+   `{enrollment_authorization,attestation}` instead. For a pair, use this authorization at
+   the rendezvous (`POST /v1/device/pair/challenge`, then `POST /v1/device/pair`), not step 6.
+   The attestation's `iat` is fresh-auth time,
    `exp = iat + 300`; neither confirmation nor handoff resets it. The completion deadline is the
    earlier of confirmation +300 seconds and fresh authentication +300 seconds, and caps its
    challenge. If the completion reply is lost, obtain a new purpose-bound login and first-party confirmation
    rather than replaying the completion request.
-6. `POST /v1/machine/keys`, authenticated by the returned human JWT, takes
+6. For enrollment of a computer key alone, `POST /v1/machine/keys` uses the returned human JWT
+   or the [enrollment authorization](device-approval.md#machine-enrollment-and-actions) as its bearer and takes
    `{attestation,ed25519_pubkey_hex,label,replaces,sig_hex}`. Sign:
 
    ```text
@@ -146,8 +162,8 @@ Machine inventory is independent of rendezvous devices: retiring one does not re
    and cannot re-enroll under any account. A merge retires secondary keys, never transfers them.
 
 Possession transcripts, hand-back and the enrollment and step-up attestation claim sets are
-unchanged across methods. Completion challenges identify GitHub, email, passkey or Apple sign-in in
-`signed_in_as`; Google cannot obtain a completion challenge. Stored flow kind, method and
+unchanged across methods. The same `signed_in_as` rules apply to ordinary and paired computer
+enrollment and to all three step-up operations. Stored flow kind, method and
 successful attempt bind the ceremony; method and kind are not new attestation claims. There is
 no second completion endpoint.
 
@@ -181,6 +197,10 @@ these fields are ignored, never identity, authority, redirects or HTML. Denial a
 permits only `error_description` (at most 1024 UTF-8 bytes) and `error_uri` (at most 2048 ASCII
 bytes), neither rendered nor followed. Passkey `credential` is a bounded standard WebAuthn
 AuthenticationResponseJSON, not registration data; `userHandle` never selects the account.
+The browser can add fields inside the signed `clientDataJSON` (at most 2,048 decoded bytes).
+The service checks the type, challenge and origin, rejects cross-origin requests, `topOrigin`
+and duplicate members, and verifies the signature over the original data. It ignores other
+fields inside that JSON. The surrounding credential and response formats remain closed.
 
 Google uses `GOOGLE_BROWSER_CLIENT_ID` and `GOOGLE_BROWSER_CLIENT_SECRET`, the pinned
 `https://account.cortexkit.io/v1/login/google/callback`, S256 PKCE and an OIDC nonce, not device
@@ -202,15 +222,79 @@ Passkey options and email send allow up to three attempts per flow. Machine emai
 exactly eight decimal digits as a string, expire after at most 300 seconds (also capped by the
 flow deadline), and lock the flow on the fifth wrong guess. Ten failed guesses per address in
 15 minutes lock machine verification for 15 minutes; a new flow cannot bypass that lock.
-Machine and ordinary email sends count toward the same limits: five sends per address and
-twenty per IP in 15 minutes.
+Machine and ordinary email sends count toward the same limits: twenty per IP in 15 minutes, five
+in 15 minutes and ten in a rolling day per address and client network, and over all networks
+fifteen per address in a rolling hour and fifty in a rolling day. A client network is an IPv4
+address or an IPv6 /64. One that redeemed a code mailed to the address in the last 90 days isn't
+held to the two limits over all networks.
 An ineligible identity receives the same generic page and non-authorizing attempt, with no mail
 sent. Machine codes are not ordinary login codes, paste user codes or completion codes.
 
 The five ordinary-login start routes refuse `machine_enroll`, `step_up` and unknown intents
-with 403 `enrollment_method_unsupported`, regardless of the master switch. Existing
-ordinary-login intents and requests with no explicit intent keep their behavior.
-Poll, verify and the ordinary Apple/passkey callbacks are unchanged.
+with 403 `enrollment_method_unsupported`, regardless of the master switch. Omitted intent, `link`
+and `link_primary` keep their existing behavior. `mint_service`, `catalog_key` and
+`raise_ceiling` work only in the GitHub and Google flow (`/v1/login/start`), and `engram_enable`
+there and at the email start; every other start refuses them with 400 `bad_request`, because it
+can't give out their attestation. People turn on backup with the computer's own check and
+`POST /v1/machine/backup-enable` ([below](#turning-on-cloud-backup)), whichever sign-in method their
+account has. Poll, verify and the ordinary Apple/passkey callbacks are unchanged.
+
+## A sign-in in the app that also adds the computer
+
+A person signs in inside the app. If the account never had a computer, that one sign-in may also add the
+computer that the app runs on, with any of the five methods, an emailed code included. Every further
+computer takes the browser ceremony above. The browser page protects a computer's key against a person
+who is tricked into signing in for somebody else; an account that never had a computer has nothing yet
+that such a key would open.
+
+`POST /v1/machine/enroll/first`, with `Authorization: Bearer <account_jwt>` and exactly
+`{signin_context,ed25519_pubkey_hex,label,platform}`:
+
+- `signin_context` is the member that the sign-in returned together with this `account_jwt`. It belongs
+  to that token alone and counts for five minutes from the sign-in.
+- `ed25519_pubkey_hex` and `label` follow the formats above. `platform` is `macos`, `linux` or `windows`.
+
+The reply is `{enrollment_authorization,attestation}`, the same two members that `POST /v1/machine/complete`
+returns for a pair, with the same claims; `iat` is the time of the sign-in and everything ends five
+minutes after it. From here on the computer goes the way of every pair: `POST /v1/device/pair/challenge`,
+`POST /v1/device/pair`, then each half collects ([device-approval.md](device-approval.md)).
+`POST /v1/machine/keys` refuses this attestation with 401 `auth_failed`, whatever the bearer.
+
+**Asking again.** The request uses nothing up. Until a computer is registered, the same sign-in may ask
+again after a lost reply, or with another key, for example after `key_retired`. The app joins afterwards as a
+device of its own with the same `account_jwt` and `signin_context`. Let the computer go first: on an account
+that asks for approval, the first device is in at once and can then approve the app.
+
+**Never had a computer** means: no account key was ever installed for this account, not even one that was
+removed since, and no computer with another account key is waiting or about to collect its key. A computer that was
+cancelled before it got a key doesn't count. The account service checks this for the reply and again in the
+transaction that registers the computer. So two computers may both get a reply, but only the one that
+registers first joins; `POST /v1/device/pair` answers the other with exactly 409 `not_first_computer`.
+
+| Code | HTTP | What the program does |
+| --- | --- | --- |
+| `invalid_request` | 400 | Its own fault: a missing or unknown member, a wrong type, or a malformed key or name. |
+| `label_invalid` | 400 | Normalize the name to Unicode's composed form (NFC) and send it again. |
+| `invalid_platform` | 400 | Its own fault: `platform` isn't one of the three names. |
+| `auth_failed` | 401 | The bearer isn't a valid account JWT of a person. A computer's own token never works here. Let the person sign in again. |
+| `signin_context_required` | 403 | The sign-in is older than five minutes, or the context belongs to another token. Let the person sign in again, or go on with the browser ceremony. |
+| `not_first_computer` | 409 | Final for this way. Go on with the browser ceremony by itself, with the same key. Also from `POST /v1/device/pair`. |
+| `account_not_active`, `account_deleted` | 403 | Stop and tell the person. The browser ceremony refuses this account too. |
+| `account_deletion_pending` | 409 | Tell the person. No computer can join until the deletion is cancelled. |
+| `sequence_exhausted` | 409 | Stop and tell the person to write to help@cortexkit.io. An internal counter of the account is used up, and only we can repair that. |
+| `rate_limited` | 429 | Wait for `Retry-After`. The limits are 30 requests per client network and 10 per account in 15 minutes. |
+| `exchange_disabled`, `approval_unavailable`, `account_check_unavailable` | 503 | Try again after `Retry-After`, while the sign-in is fresh. `approval_unavailable` also means that the account is being switched to approval or merged. |
+
+This route doesn't say whether the key is known, because the request doesn't prove it. The registration does,
+once the key has signed: `POST /v1/device/pair` answers `key_retired` (make a new account key and ask this
+route again with the same sign-in), `enrolled_elsewhere` or `enroll_conflict` as for every pair.
+
+When a computer that joined this way and was let in at once collects its account key, the account's
+addresses get a mail that names it, once per account. If the computer has to wait for an approval, the
+approval notices are the warning instead.
+
+[`test-vectors/first-computer/`](../test-vectors/first-computer/README.md) holds the whole way from the
+emailed code to the app's own join, the refusals, and both mails.
 
 ## Lost enrollment reply recovery
 
@@ -246,28 +330,134 @@ fresh spend. A lost mint reply uses a new challenge, never recovers the old work
 
 Reply is `{jwt}`. Protected header is `{alg:"EdDSA",kid,typ:"ck-worker+jwt"}`, signed by the
 account JWKS key. Payload has **exactly** `{account,device,iat,exp,aud,jti}`, no issuer or class
-claim. `device` is key id; `iat` is D1 commit milliseconds floored to seconds; `exp = iat + 900`.
-`aud` is one string: `cortexkit-account`, `cortexkit-webhook-relay` or `cortexkit-runners`, never an array.
+claim. `device` is key id; `iat` is D1 commit milliseconds floored to seconds; `exp = iat + 900`,
+or `iat + 300` for `cortexkit-account:backup-enable`.
+`aud` is one string from the table below, never an array.
 Delayed signing/delivery never starts a new lifetime. Refuse at expiry. The verifier requires
 trusted unambiguous kid, EdDSA, exact claim inventory, canonical ids and safe integer times.
 Human and worker verifier paths refuse the other kind; legacy human JWTs remain human.
 
 | Audience | Entire machine-token allowlist |
 | --- | --- |
-| `cortexkit-account` | `GET /v1/machine/keys`; bodyless `DELETE /v1/machine/keys/{key_id}` only for its own device; the relay proof routes below only for that same device. |
+| `cortexkit-account` | `GET /v1/machine/keys`; `GET /v1/machine/account`; `PUT /v1/machine/keys/self/label` only for its own key; bodyless `DELETE /v1/machine/keys/{key_id}` only for its own device; the relay proof routes below only for that same device. For an active computer also the routes of [device approval](device-approval.md) under `/v1/machine/approvals`, `/v1/machine/removals`, `/v1/machine/notices` and `/v1/machine/merges`; `GET /v1/machine/deletion` and `POST /v1/machine/deletion/cancel` ([account deletion](account-deletion.md)); `GET /v1/machine/credit`. |
 | `cortexkit-webhook-relay` | `POST /v1/relay/github/connect`; `GET /v1/relay/github/connect/{attempt_id}`; `GET /v1/relay/github/status`; permit-gated `POST /v1/relay/github/credentials`; bodyless `DELETE /v1/relay/github/credentials/{id}` only for its own child. |
 | `cortexkit-runners` | `POST /v1/leases`; `POST /v1/leases/{job_id}/reattach`; `GET /v1/tenant`. |
+| `cortexkit-hub` | `POST /v1/hub/leaf-credential`. The hosted hub is switched off. |
+| `cortexkit-account:backup-read` | `GET /v1/machine/credit`; `GET /v1/machine/backup-enable`. For the page that offers cloud backup, before the person decides. |
+| `cortexkit-account:backup-enable` | `POST /v1/machine/backup-enable`. |
 
 List reply: `{keys:[{key_id,public_key,fingerprint,label,created_at_ms,last_used_at_ms,revoked_at_ms}]}`.
+
+`GET /v1/machine/account` uses the same Bearer authentication, refusals and rate limit as
+`GET /v1/machine/keys`. It reads only the authenticated account and returns
+`{"account_id":"<ULID>","created_at_ms":<int>,"methods":[{"kind":"github","label":"..."}]}` in that
+member order. `created_at_ms` is the account's creation time. Methods are ordered GitHub, Google,
+Apple, email, passkey (wire kinds `github`, `google`, `apple`, `email`, `passkey`), and within each
+kind by identity creation time, then subject. Labels preserve stored email addresses exactly,
+including Apple private-relay addresses. Null or empty addresses use `GitHub account`, `Google account`,
+`Apple account` or `Email`. Passkey rows are combined into one entry labeled `Passkey` for one or
+`<n> passkeys` for more. Subjects and credential IDs are not returned. A revoked key cannot
+exchange for a fresh bearer, but one already issued can still read until it expires.
+
+`PUT /v1/machine/keys/self/label` takes exactly `{"label":"<name>"}`. It requires the calling
+computer's machine worker token and a live key. A human token cannot rename a key. The label
+must be 1 to 64 UTF-8 bytes in Unicode's composed form (NFC) with no controls, surrogates or `|`. The route has the same rate
+limit as `GET /v1/machine/account`. It returns `{"key_id":"<ULID>","label":"<name>"}` with
+`Cache-Control: no-store`. If the label is unchanged, it returns success without updating the
+key. It needs no approval from another device and no fresh sign-in, whether or not the account
+requires device approval. The name on an existing approval
+request does not change.
+
 Self machine retirement reply: `{revoked:true,relay_propagation:"pending"}`. Own relay-child
 retirement reply: `{revoked:true}`, without a fresh human login or `CK-Step-Up`, even when issuance is off. Another machine's
 child is 404; any DELETE body is 400. The relay WebSocket uses the standing relay credential,
 not a worker JWT. Public setup/result pages and provider callbacks gain no machine privilege.
 
+## Turning on cloud backup
+
+The first record of an account's cloud backup decides whose keys own that backup. A person turns
+backup on in the app. The computer's credential vault asks "Verify it's you" and only then exchanges
+the machine key for a token with the audience `cortexkit-account:backup-enable`. The account service
+cannot see that check. It gives a permission for one first record, limits how often, and tells the
+person by email.
+
+`POST /v1/machine/backup-enable` takes that token as `Authorization: Bearer` and exactly
+`{wrapper_locator,wrapper_ct_hash,genesis_hash}`. Each value is 32 bytes as unpadded base64url. The
+reply is:
+
+```json
+{"attestation":"<JWT>","expires_at_ms":1797936000000,"notified":"email"}
+```
+
+- `attestation` is the `engram-enable` attestation: audience `cortexkit-account:engram-enable`, purpose
+  `engram-enable`, the account in `sub` and `account_id`, the three values of the request, and five
+  minutes of life. The backup service accepts it alone, for uploading exactly that recovery copy and
+  that first record. **The reply never contains an account JWT.** An account JWT can add and remove
+  devices, so it comes only from a person's sign-in, never from a machine key.
+- `expires_at_ms` is the attestation's expiry.
+- `notified` is `email` when an email to the person is queued or already went out for the same three
+  values, and `none` when the account has no address that takes mail. With `none`, the app tells the
+  person on their other devices.
+
+**Before the person presses.** `GET /v1/machine/backup-enable`, with a token for
+`cortexkit-account:backup-read` and no request body, answers:
+
+```json
+{"refusal":"backup_exists","first_computer":{"name":"Study computer","at_ms":1797936000000}}
+```
+
+`refusal` is `null`, or `out_of_credit` or `backup_exists` as the refusal that the `POST` would give
+now. So the page can offer the right next step, and nobody confirms for nothing. `first_computer` is
+set only with `backup_exists`: the name that the computer had when it made the first record, and the
+time. It is `null` when that is not known, for example for a backup from before this route. A computer
+that joins the backup can be read by that first computer, so the page shows both to the person. The
+token needs no confirmation by the person. The route refuses with `401 auth_failed`, also for a computer
+that was removed from the account, and with `403 account_deleted` or `403 account_not_active`. Unlike
+the `POST`, it still answers when machine credentials are switched off.
+
+**What the backup service reports.** After it has stored an account's first record, the backup service
+calls `EngramUsageIngest.backupStarted(accountId, genesisHash)` over its service binding. The account
+service finds the permission with that `genesis_hash` from the last 24 hours and remembers the
+computer's name and the time. It returns `{"ok":true,"known":true}`, or `known: false` when no such
+permission exists, and changes nothing then. Repeating the call is harmless. A later first record,
+after the backup was erased, replaces the remembered one. Errors are `{ok:false,status,code}` as for
+`creditState`.
+
+**Repeating.** A token belongs to the three values it was first accepted with. The same token with the
+same values gets a new attestation until the token expires, without counting again and without
+checking the credit or an existing backup again. With other values it is refused. So a lost reply can
+be repeated, and nothing secret is stored for it.
+
+Checks run in this order. Every error body is `{"error":"<code>"}`; `429` and `503` add
+`retry_after_s` and the `Retry-After` header.
+
+| Status | `error` | When |
+| --- | --- | --- |
+| `503` | `exchange_disabled` | Machine credentials are switched off |
+| `401` | `auth_failed` | No bearer, an expired one, or any other kind of token, including an account JWT and a worker token for another audience |
+| `400` | `invalid_request` | The body is not exactly the three values |
+| `401` | `machine_revoked` | The computer was removed from the account after the token was issued |
+| `403` | `account_deleted` | Account deletion has started |
+| `403` | `account_not_active` | The account is suspended |
+| `409` | `token_bound` | The token was already used with other values |
+| `403` | `out_of_credit` | The account's credit state is `out_of_credit` (usage metering contract, section 16.2) |
+| `409` | `backup_exists` | In the last three hours, the backup service reported a backup for this account, or its first record |
+| `429` | `rate_limited` | The account already got ten permissions in 24 hours. `retry_after_s` is the time until the oldest of them is 24 hours old |
+
+`backup_exists` is an early answer, not the deciding one: the backup service reports every hour, and it
+refuses a second first record itself. When its reports stop, this check passes.
+
+The email goes to the addresses that credit notices use (usage metering contract, section 16.5). It
+names the computer and the time, contains no link, and says what to do if the person did not expect
+it. It is sent when the permission is given, before the first record exists, because a permission that
+the person did not ask for is already worth knowing about. If every address refuses the email, it is
+tried again for 24 hours, until one address accepts it.
+
 ## Relay credential permits
 
 With a human JWT or account-audience worker JWT, call
-`POST /v1/machine/relay-credential/challenge` with `{key_id,source:"github",request_id}`;
+`POST /v1/machine/relay-credential/challenge` with `{key_id,source,request_id}`, where
+`source` is `github` or `github-apps`;
 reply is `{challenge,expires_at_ms}`. The principal must own that live key, and a machine
 principal's device must equal key id. `POST /v1/machine/relay-credential/authorize` adds
 `challenge` and `sig_hex`. Sign:
@@ -308,7 +498,7 @@ The returned `{jwt,attestation}` contains `ck-step-up+jwt`, never an enrollment 
 | Operation | Exact target | Consumer and mutation-local spend |
 | --- | --- | --- |
 | `machine_revoke_other` | `{account,key_id}` | Account `DELETE /v1/machine/keys/{key_id}`, D1 `machine_attestation_spends`. |
-| `relay_credential_revoke_other` | `{account,source:"github",credential_id,parent_key_id}` | Relay `DELETE /v1/relay/github/credentials/{credential_id}`, account-DO `relay_step_up_spends`. |
+| `relay_credential_revoke_other` | `{account,source,credential_id,parent_key_id}`, with `source` equal to `github` or `github-apps` | Relay `DELETE /v1/relay/{source}/credentials/{credential_id}`, account-DO `relay_step_up_spends`. |
 | `relay_installation_unbind` | `{account,source:"github",installation_id,binding_gen}` | Relay `DELETE /v1/relay/github/installations/{installation_id}`, installation-DO `installation_step_up_spends`. |
 
 The attestation has exactly `{iss,aud,account,purpose,operation,target,request_hash,auth_time,iat,exp,jti}`,
@@ -362,6 +552,7 @@ an equal `Retry-After` header. Existing provider/relay-consent codes keep their 
 | Code | HTTP | Client action |
 | --- | --- | --- |
 | `invalid_request` | 400 | Fix format, tuple, unsupported audience/source. |
+| `label_invalid` | 400 | The computer's name is valid but not in Unicode's composed form (NFC). Normalize it and send it again. |
 | `auth_failed`, `signature_invalid`, `principal_mismatch` | 401 | Wrong credential, proof or actor; do not retry the same proof. |
 | `machine_revoked`, `machine_not_found` | 401 | Enroll a new key with fresh login; missing keys reveal no other account. |
 | `account_not_active` | 403 | Terminal. |
@@ -379,6 +570,7 @@ an equal `Retry-After` header. Existing provider/relay-consent codes keep their 
 | `challenge_expired`, `challenge_spent`, `issuance_expired`, `permit_expired` | 409 | New challenge and proof immediately. |
 | `permit_spent` | 409 | Inspect children, revoke any lost-result child, then new proof; never replay. |
 | `key_already_enrolled`, `replacement_conflict`, `enrollment_conflict` | 409 | Recover an exact winner or new ceremony with a new key. |
+| `key_retired` | 409 | Only `POST /v1/machine/keys`, after the key has signed the request: the key belonged to a computer that was removed or replaced, and no account has it as a live key. A key is never enrolled twice. Make a new key and start a new ceremony with it. A key that is live in some account gets `key_already_enrolled`. |
 | `enrollment_not_found` | 404 | No committed result; recovery cannot create one. |
 | `key_limit`, `credential_limit` | 409 | Free a slot explicitly; no eviction. |
 | `revocation_fence` | 409 | Re-read account/key status; never replay the old permit. A retired parent key cannot regain authority. |
