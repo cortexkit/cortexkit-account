@@ -512,3 +512,201 @@ fn device_exit_one_is_a_failure_not_unavailable() {
     assert!(text.contains("Could not save the name"), "{text}");
     server.finish();
 }
+
+fn computer_name_path(fixture: &Fixture) -> PathBuf {
+    fixture
+        .dir
+        .path()
+        .join("cortexkit/account/computer-name.json")
+}
+
+fn rename_steps(name: &str, status: u16, reply: Value) -> Vec<Step> {
+    let mut steps = token_steps();
+    let expected = name.to_owned();
+    steps.push(
+        Step::new("PUT", LABEL_PATH, reply)
+            .status(status)
+            .expect(move |request| {
+                assert_eq!(request.body(), &json!({"label": expected}));
+            }),
+    );
+    steps
+}
+
+#[test]
+fn rename_saves_name_owner_only_without_changing_machine_json() {
+    let fixture = Fixture::new();
+    let name_path = computer_name_path(&fixture);
+    cortexkit_account_cli::secret_file::write_secret_atomic(
+        &name_path,
+        br#"{"name":"Previous name"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&name_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let machine_path = fixture.dir.path().join("cortexkit/account/machine.json");
+    let machine_before = fs::read(&machine_path).unwrap();
+
+    let server = StandIn::new(rename_steps("Büro Mac", 200, json!({})));
+    let output = fixture
+        .command(&server)
+        .args(["rename", "--", "Bu\u{308}ro Mac"])
+        .env("RENAME_EXPECTED_NAME", "Büro Mac")
+        .env("RENAME_EXIT", "0")
+        .output()
+        .unwrap();
+    server.finish();
+    assert_eq!(
+        stdout(&output, 0),
+        "Account: renamed to B\u{fc}ro Mac\nConnected Devices: renamed\n"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&name_path).unwrap()).unwrap(),
+        json!({"name": "B\u{fc}ro Mac"})
+    );
+    assert_eq!(
+        fs::metadata(&name_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(&machine_path).unwrap(), machine_before);
+
+    // A later rename replaces the saved name.
+    let server = StandIn::new(rename_steps("Second Name", 204, Value::Null));
+    let output = fixture
+        .command(&server)
+        .args(["rename", "--", "Second Name"])
+        .env("RENAME_EXPECTED_NAME", "Second Name")
+        .env("RENAME_EXIT", "0")
+        .output()
+        .unwrap();
+    server.finish();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&name_path).unwrap()).unwrap(),
+        json!({"name": "Second Name"})
+    );
+}
+
+#[test]
+fn rename_saves_name_when_account_took_it_even_if_devices_failed() {
+    for (device_exit, expected_exit, name) in [
+        (0, 0, "Both Updated"),
+        (1, 1, "Device Failed"),
+        (3, 3, "Device Refused"),
+        (4, 4, "Device Unavailable"),
+    ] {
+        let fixture = Fixture::new();
+        let server = StandIn::new(rename_steps(name, 200, json!({})));
+        let output = fixture
+            .command(&server)
+            .args(["rename", "--", name])
+            .env("RENAME_EXPECTED_NAME", name)
+            .env("RENAME_EXIT", device_exit.to_string())
+            .output()
+            .unwrap();
+        server.finish();
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "{name}: {output:?}"
+        );
+        let name_path = computer_name_path(&fixture);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&name_path).unwrap()).unwrap(),
+            json!({"name": name}),
+            "account took {name} but it was not saved"
+        );
+        assert_eq!(
+            fs::metadata(&name_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn rename_does_not_save_name_when_account_did_not_take_it() {
+    for (status, reply, expected_exit, label) in [
+        (
+            400,
+            json!({"error":"label_invalid"}),
+            3,
+            "Refused By Account",
+        ),
+        (
+            403,
+            json!({"error":"machine_revoked"}),
+            3,
+            "Revoked Computer",
+        ),
+        (500, json!({"error":"internal_error"}), 1, "Server Failure"),
+        (
+            403,
+            json!({"error":"account_deleted"}),
+            5,
+            "Deleted Account",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let server = StandIn::new(rename_steps(label, status, reply));
+        let output = fixture
+            .command(&server)
+            .args(["rename", "--", label])
+            .env("RENAME_EXPECTED_NAME", label)
+            .env("RENAME_EXIT", "0")
+            .output()
+            .unwrap();
+        server.finish();
+        assert_eq!(
+            output.status.code(),
+            Some(expected_exit),
+            "{label}: {output:?}"
+        );
+        assert!(
+            !computer_name_path(&fixture).exists(),
+            "failed account rename saved {label}"
+        );
+    }
+
+    // A name refused locally never reaches the service and saves nothing.
+    let fixture = Fixture::new();
+    let server = StandIn::new(vec![]);
+    let too_long = "x".repeat(65);
+    let output = fixture.run(&server, &too_long, 0);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(!computer_name_path(&fixture).exists());
+    server.finish();
+}
+
+#[test]
+fn rename_save_failure_keeps_result_and_warns_in_one_sentence() {
+    const WARNING: &str =
+        "The name could not be saved on this computer, so after a new sign-in it will use the system's name.";
+    for (device_exit, expected_exit) in [(0, 0), (4, 4)] {
+        let fixture = Fixture::new();
+        // A directory at the target path makes the atomic replace refuse the destination.
+        fs::create_dir_all(computer_name_path(&fixture)).unwrap();
+        let server = StandIn::new(rename_steps(NAME, 200, json!({})));
+        let output = fixture.run(&server, NAME, device_exit);
+        server.finish();
+        assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "Account: renamed to Studio Mac");
+        assert_eq!(
+            lines.iter().filter(|line| **line == WARNING).count(),
+            1,
+            "{text}"
+        );
+        if device_exit == 0 {
+            assert_eq!(lines[2], "Connected Devices: renamed");
+        } else {
+            assert!(
+                lines[2].contains("Connected Devices is not running"),
+                "{text}"
+            );
+        }
+        assert!(computer_name_path(&fixture).is_dir());
+    }
+}

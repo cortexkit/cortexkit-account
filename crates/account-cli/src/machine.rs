@@ -778,6 +778,62 @@ pub fn state_path() -> Result<PathBuf, Error> {
     Ok(default_jwt_path()?.with_file_name("machine.json"))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedComputerName {
+    name: String,
+}
+
+/// The file beside `machine.json` that remembers the name given with `ck account rename`.
+/// It lives outside `machine.json` because `machine.json`'s label is signed in one
+/// enrollment, while a name given on this computer carries over to new sign-ins.
+pub fn computer_name_path() -> Result<PathBuf, Error> {
+    Ok(default_jwt_path()?.with_file_name("computer-name.json"))
+}
+
+/// Saves this computer's chosen name owner-only by atomic replacement.
+pub fn save_computer_name(name: &str) -> Result<(), Error> {
+    save_computer_name_to(&computer_name_path()?, name)
+}
+
+/// The name saved on this computer, or `None` when no usable one is saved. A missing,
+/// unreadable, non-owner-only, oversized or malformed file, or a name the account
+/// cannot store, counts as none and is never reported or echoed.
+pub fn saved_computer_name() -> Option<String> {
+    load_computer_name_from(&computer_name_path().ok()?)
+}
+
+fn save_computer_name_to(path: &Path, name: &str) -> Result<(), Error> {
+    label_hash(name)?;
+    let body = serde_json::to_vec(&SavedComputerName {
+        name: name.to_owned(),
+    })
+    .map_err(|_| Error::Invalid)?;
+    write_secret_atomic(path, &body)?;
+    Ok(())
+}
+
+fn load_computer_name_from(path: &Path) -> Option<String> {
+    let saved: SavedComputerName =
+        crate::secret_file::with_state_file(path, |file| -> Result<SavedComputerName, Error> {
+            let bytes = crate::secret_file::read_state(&file, MAX_STATE_BYTES).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    Error::Invalid
+                } else {
+                    Error::Io(e)
+                }
+            })?;
+            // Serde's struct visitor also accepts a positional array; only an object is this file.
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()).copied() != Some(b'{') {
+                return Err(Error::Invalid);
+            }
+            serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
+        })
+        .ok()?;
+    label_hash(&saved.name).ok()?;
+    Some(saved.name)
+}
+
 fn approval_error(error: ApprovalError) -> Error {
     match error {
         ApprovalError::Machine(error) => error,
@@ -2120,5 +2176,168 @@ mod system_name_tests {
         let name = system_name().expect("every supported system names itself");
         assert_eq!(name, name.trim());
         assert!(!name.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod computer_name_tests {
+    use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn fixture_machine() -> Machine {
+        Machine {
+            account: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            key_id: None,
+            public_key_hex: "00".repeat(32),
+            label: "enrollment label".into(),
+            vault_key_id: None,
+            enrollment_jti: None,
+            signin_method: None,
+        }
+    }
+
+    fn write_raw(path: &Path, bytes: &[u8]) {
+        write_secret_atomic(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn saved_name_roundtrips_owner_only_without_touching_machine_json() {
+        let root = crate::test_support::private_tempdir();
+        let root = root.path().canonicalize().unwrap();
+        let dir = root.join("state");
+        fs::create_dir(&dir).unwrap();
+        let machine_path = dir.join("machine.json");
+        let name_path = dir.join("computer-name.json");
+        fixture_machine().save(&machine_path).unwrap();
+        let machine_before = fs::read(&machine_path).unwrap();
+
+        assert_eq!(load_computer_name_from(&name_path), None);
+        save_computer_name_to(&name_path, "Büro Mac").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&name_path).unwrap()).unwrap(),
+            serde_json::json!({"name": "Büro Mac"})
+        );
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&name_path).unwrap().mode() & 0o777, 0o600);
+        #[cfg(windows)]
+        subc_os::windows_acl::test_support::assert_owner_only(&name_path, false, true);
+
+        // Replacing a wider-permission leftover still ends owner-only.
+        #[cfg(unix)]
+        fs::set_permissions(&name_path, fs::Permissions::from_mode(0o644)).unwrap();
+        save_computer_name_to(&name_path, "Studio PC").unwrap();
+        assert_eq!(
+            load_computer_name_from(&name_path).as_deref(),
+            Some("Studio PC")
+        );
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&name_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&machine_path).unwrap(), machine_before);
+    }
+
+    #[test]
+    fn save_refuses_names_the_account_refuses() {
+        let root = crate::test_support::private_tempdir();
+        let name_path = root.path().join("computer-name.json");
+        let long_ascii = "x".repeat(65);
+        let long_multi = "é".repeat(33);
+        for bad in ["", "has|pipe", "line\nbreak", &long_ascii, &long_multi] {
+            assert!(save_computer_name_to(&name_path, bad).is_err(), "{bad:?}");
+            assert!(!name_path.exists());
+        }
+    }
+
+    #[test]
+    fn malformed_overlong_and_oversized_files_count_as_none() {
+        let root = crate::test_support::private_tempdir();
+        let name_path = root.path().join("computer-name.json");
+        // write_secret_atomic appends a newline, so MAX_STATE_BYTES - 1 bytes lands on the cap.
+        let mut padded = serde_json::to_vec(&serde_json::json!({"name": "Studio"})).unwrap();
+        padded.resize(MAX_STATE_BYTES - 1, b' ');
+        write_raw(&name_path, &padded);
+        assert_eq!(
+            load_computer_name_from(&name_path).as_deref(),
+            Some("Studio")
+        );
+
+        let mut over_cap = padded.clone();
+        over_cap.push(b' ');
+        let many_cases: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"{not json".to_vec(),
+            b"null".to_vec(),
+            b"[\"Studio\"]".to_vec(),
+            br#"{"label":"Studio"}"#.to_vec(),
+            br#"{"name":"Studio","extra":1}"#.to_vec(),
+            br#"{"name":7}"#.to_vec(),
+            br#"{"name":"A","name":"B"}"#.to_vec(),
+            br#"{"name":""}"#.to_vec(),
+            br#"{"name":"a|b"}"#.to_vec(),
+            b"{\"name\":\"\xff\"}".to_vec(),
+            serde_json::to_vec(&serde_json::json!({"name": "x".repeat(65)})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"name": "é".repeat(33)})).unwrap(),
+            over_cap,
+        ];
+        for bytes in many_cases {
+            write_raw(&name_path, &bytes);
+            assert_eq!(
+                load_computer_name_from(&name_path),
+                None,
+                "case len {}",
+                bytes.len()
+            );
+        }
+
+        // A directory in place of the file counts as none too.
+        fs::remove_file(&name_path).unwrap();
+        fs::create_dir(&name_path).unwrap();
+        assert_eq!(load_computer_name_from(&name_path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_readable_by_others_symlinks_and_fifos_count_as_none() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::private_tempdir();
+        let root = root.path().canonicalize().unwrap();
+        let name_path = root.join("computer-name.json");
+        write_raw(&name_path, br#"{"name":"Studio"}"#);
+        for mode in [0o640, 0o604, 0o644, 0o666] {
+            fs::set_permissions(&name_path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(load_computer_name_from(&name_path), None, "mode {mode:o}");
+        }
+        fs::set_permissions(&name_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_computer_name_from(&name_path).as_deref(),
+            Some("Studio")
+        );
+
+        let target = root.join("target.json");
+        write_raw(&target, br#"{"name":"Studio"}"#);
+        fs::remove_file(&name_path).unwrap();
+        symlink(&target, &name_path).unwrap();
+        assert_eq!(load_computer_name_from(&name_path), None);
+
+        fs::remove_file(&name_path).unwrap();
+        crate::secret_file::test_helpers::fifo(&name_path);
+        let loaded = crate::secret_file::test_helpers::promptly({
+            let name_path = name_path.clone();
+            move || load_computer_name_from(&name_path)
+        });
+        assert_eq!(loaded, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn files_with_a_broad_dacl_count_as_none() {
+        let root = crate::test_support::private_tempdir();
+        let name_path = root.path().join("computer-name.json");
+        save_computer_name_to(&name_path, "Studio").unwrap();
+        subc_os::windows_acl::test_support::apply_sddl(&name_path, "D:P(A;;FA;;;WD)", false)
+            .unwrap();
+        assert_eq!(load_computer_name_from(&name_path), None);
     }
 }

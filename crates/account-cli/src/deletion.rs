@@ -543,6 +543,7 @@ pub fn remove_account_files(
         "pair-registration.json",
         "relay.json",
         "machine.json",
+        "computer-name.json",
     ] {
         #[cfg(unix)]
         let result = {

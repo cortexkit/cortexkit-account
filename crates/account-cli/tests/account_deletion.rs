@@ -893,6 +893,7 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
         "enrollment.json",
         "pair-registration.json",
         "relay.json",
+        "computer-name.json",
         "keep-me",
     ] {
         write_secret_atomic(&state.join(name), b"test local data").unwrap();
@@ -912,6 +913,7 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
         json!([DELETED_KEY, OLDER_KEY, LOOKALIKE, OTHER_KEY])
     );
     assert!(state.join("machine.json").exists());
+    assert!(state.join("computer-name.json").exists());
     server.finish();
 
     let mut steps = exchange_steps();
@@ -930,6 +932,7 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
         "enrollment.json",
         "pair-registration.json",
         "relay.json",
+        "computer-name.json",
     ] {
         assert!(!state.join(name).exists(), "{name} was not removed");
     }

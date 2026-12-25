@@ -26,6 +26,11 @@ pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
     let account = match rename_account(base_url, name, signer).await {
         Ok(()) => {
             println!("Account: renamed to {name}");
+            if machine::save_computer_name(name).is_err() {
+                println!(
+                    "The name could not be saved on this computer, so after a new sign-in it will use the system's name."
+                );
+            }
             0
         }
         Err(error) => {

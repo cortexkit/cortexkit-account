@@ -59,7 +59,7 @@ const LOGIN_SUMMARY: &str =
     "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access";
 const RENAME_SUMMARY: &str = "Rename this computer on your account and in Connected Devices";
 const RENAME_LONG: &str = "Rename this computer on your account and in Connected Devices. \
-No approval is needed.\n\n\
+No approval is needed. This computer keeps this name when it signs in again.\n\n\
 The name must be 1 to 64 UTF-8 bytes without control characters or '|'. \
 If only one update succeeds, run the same command again to finish.\n\n\
 Exits 0 when both updates succeed, 3 if either is refused, 4 if Connected Devices \
@@ -580,10 +580,13 @@ async fn login(
     let mut app_sign_in = signed_in.then(AppSignIn::from_stdin).transpose()?;
     let app_account = app_sign_in.as_ref().map(|s| s.account().to_owned());
     let expected_account = app_account.as_deref().or(expected_account);
-    // The account and the approving devices show this computer by its own name, so the
-    // person never types one. A name the account cannot store refuses before any
-    // sign-in starts, and is not echoed, because it may hold terminal controls.
-    let label = machine::system_name().ok_or(Refusal::MissingMachineName)?;
+    // The account and the approving devices show this computer by its name, so the
+    // person never types one: a name given on this computer first, else the system's
+    // name. A name the account cannot store refuses before any sign-in starts, and
+    // is not echoed, because it may hold terminal controls.
+    let label = machine::saved_computer_name()
+        .or_else(machine::system_name)
+        .ok_or(Refusal::MissingMachineName)?;
     if machine::label_hash(&label).is_err() {
         return Err(Refusal::InvalidMachineName.into());
     }
