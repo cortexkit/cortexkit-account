@@ -1,0 +1,17 @@
+[
+  {"name":"none","line":"{\"state\":\"none\"}\n","exit_code":0},
+  {"name":"busy","line":"{\"state\":\"busy\"}\n","exit_code":0},
+  {"name":"waiting","line":"{\"state\":\"waiting\",\"by_itself_at_ms\":1800000000000}\n","exit_code":0},
+  {"name":"waiting_held","line":"{\"state\":\"waiting\"}\n","exit_code":0},
+  {"name":"finished","line":"{\"state\":\"finished\",\"account_id\":\"01K00000000000000000000F02\"}\n","exit_code":0},
+  {"name":"unfinished","line":"{\"state\":\"unfinished\"}\n","exit_code":0},
+  {"name":"cancelled","line":"{\"state\":\"cancelled\"}\n","exit_code":0},
+  {"name":"unreachable","line":"{\"state\":\"unreachable\"}\n","exit_code":0},
+  {"name":"failed","line":"{\"state\":\"failed\",\"code\":\"service_refused\"}\n","exit_code":1},
+  {"name":"status_none","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null}\n","exit_code":0},
+  {"name":"status_waiting","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null,\"joining\":{\"state\":\"waiting\",\"account_id\":\"01K00000000000000000000F02\",\"by_itself_at_ms\":1800000000000}}\n","exit_code":0},
+  {"name":"status_waiting_held","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null,\"joining\":{\"state\":\"waiting\",\"account_id\":\"01K00000000000000000000F02\"}}\n","exit_code":0},
+  {"name":"status_approved","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null,\"joining\":{\"state\":\"approved\",\"account_id\":\"01K00000000000000000000F02\"}}\n","exit_code":0},
+  {"name":"status_cancelled","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null,\"joining\":{\"state\":\"cancelled\",\"account_id\":\"01K00000000000000000000F02\"}}\n","exit_code":0},
+  {"name":"status_unknown","line":"{\"signed_in\":false,\"account_id\":null,\"methods\":null,\"computer\":null,\"deletion\":null,\"reachable\":false,\"error\":null,\"joining\":{\"state\":\"unknown\",\"account_id\":\"01K00000000000000000000F02\"}}\n","exit_code":0}
+]
