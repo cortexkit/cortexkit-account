@@ -1,5 +1,11 @@
 name: Release
 
+# A release builds nothing. A rehearsal builds the packages and keeps them as run
+# artifacts, people install and test those, and the tag then publishes the same bytes. A
+# second build would give everyone files that nobody has tried. The order is therefore:
+# rehearse the commit (rehearse=true), test its packages, try the publishing half
+# (rehearse_publish=true), then tag exactly that commit.
+#
 # Build assets on the platforms they run on. In the vault release lane, crypto
 # assembly compiled through a Zig shim on macOS but failed to link for Linux.
 # Linux still builds on the target architecture; Zig sets the glibc baseline,
@@ -10,18 +16,29 @@ on:
       # Version tags only (v0.4.0). A bare "v*" also matched sample tags such as
       # vault-access-approval-vectors-v1 and started a release for them.
       - "v[0-9]*"
-  # Manual, so a release can be re-cut when a tag already exists (a dropped webhook, or
-  # assets re-uploaded after a workflow fix) without inventing a throwaway tag.
+  # Manual, for rehearsals, and so a release can be re-cut when a tag already exists (a
+  # dropped webhook, or assets re-uploaded after a workflow fix) without inventing a
+  # throwaway tag.
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and upload assets for"
+        description: "Existing tag to publish the tested packages for"
+        required: false
+      tested_run:
+        description: "Id of the tested rehearsal run (the number in its address), needed only when several rehearsed the commit"
         required: false
       # Rehearsal uses the dispatch commit. It does not check a release tag, only
       # warns about development-only code, and never creates, replaces or publishes
       # a GitHub release. A green rehearsal does not make a tag releasable.
       rehearse:
         description: "Verify all release assets without touching a GitHub release"
+        type: boolean
+        default: false
+      # The publishing half otherwise runs for the first time on the release day. The
+      # trial runs it for the dispatched commit with the same refusals, but it creates no
+      # draft and uploads and publishes nothing.
+      rehearse_publish:
+        description: "Try publishing the tested packages of this commit without touching a GitHub release"
         type: boolean
         default: false
       replace_published:
@@ -44,19 +61,16 @@ jobs:
   # THE RELEASE MUST EXIST BEFORE ANY ASSET UPLOADS INTO IT, and `gh release upload`
   # does NOT create one -- it resolves the tag to an existing release and fails if there
   # is none. Without this job the whole workflow depends on a human having run
-  # `gh release create` first, in the right order, every time; get it backwards and the
-  # runners can all build perfectly and then fail at the last step.
-  #
-  # It is a SEPARATE JOB rather than a step in the matrix because runners starting
-  # together would race to create the same release. One job creates it before the
-  # matrix fans out behind `needs`.
+  # `gh release create` first, in the right order, every time.
   #
   # Draft, so a release cannot be seen with a partial asset set: the last job publishes it
-  # only after every platform has uploaded. A watcher polling for the release either does
-  # not see it or sees it complete.
+  # only after every file has been uploaded and checked. A watcher polling for the release
+  # either does not see it or sees it complete.
   prepare:
     permissions:
       contents: write
+      # To find the tested run and read its release manifest.
+      actions: read
     name: Prepare release or rehearsal
     runs-on: ubuntu-latest
     outputs:
@@ -64,9 +78,16 @@ jobs:
       asset_matrix: ${{ steps.platforms.outputs.matrix }}
       requires_core: ${{ steps.core.outputs.requires_core }}
       crate_version: ${{ steps.version.outputs.version }}
+      tested_run: ${{ steps.tested.outputs.run }}
     steps:
+      - name: Refuse two rehearsals at once
+        if: inputs.rehearse && inputs.rehearse_publish
+        run: |
+          echo "REFUSING: rehearse builds the packages and rehearse_publish needs them tested, so set only one." >&2
+          exit 1
+
       - name: Require a tag for a manual release
-        if: github.event_name == 'workflow_dispatch' && !inputs.rehearse
+        if: github.event_name == 'workflow_dispatch' && !inputs.rehearse && !inputs.rehearse_publish
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -76,7 +97,7 @@ jobs:
           fi
 
       - name: Require a version tag before resolving it
-        if: ${{ !inputs.rehearse }}
+        if: ${{ !inputs.rehearse && !inputs.rehearse_publish }}
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -92,7 +113,7 @@ jobs:
       # checkout cannot reliably answer whether the tag is on master.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.rehearse && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
+          ref: ${{ (inputs.rehearse || inputs.rehearse_publish) && github.sha || format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           fetch-depth: 0
 
       - name: Refuse a commit that is not on master
@@ -137,7 +158,7 @@ jobs:
       # source. No test would otherwise notice a marker still in the release tree.
       - name: Refuse development-only code
         env:
-          REHEARSE: ${{ inputs.rehearse || false }}
+          REHEARSE: ${{ inputs.rehearse || inputs.rehearse_publish || false }}
         run: |
           set -euo pipefail
           # A failed scan is not evidence that the source tree is clean.
@@ -170,10 +191,11 @@ jobs:
                    if p["name"]=="cortexkit-account-cli"))')
           printf 'version=%s\n' "$have" >> "$GITHUB_OUTPUT"
 
+      # A trial has no tag, so it checks the one this commit would need.
       - name: Refuse a tag that disagrees with the crate version
         if: ${{ !inputs.rehearse }}
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ inputs.rehearse_publish && format('v{0}', steps.version.outputs.version) || inputs.tag || github.ref_name }}
           CRATE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           if [[ "$TAG" != "v$CRATE_VERSION" ]]; then
@@ -189,12 +211,34 @@ jobs:
           requires_core=$(python3 scripts/release-manifest.py)
           printf 'requires_core=%s\n' "$requires_core" >> "$GITHUB_OUTPUT"
 
-      - name: Create the release if it does not exist
+      - name: Generate release manifest
+        env:
+          REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}
+        run: |
+          printf '{"requires_core":"%s"}\n' "$REQUIRES_CORE" > release-manifest.json
+
+      # Before any draft exists. The rehearsal must be of the very commit checked above:
+      # that commit is on master, so the workflow file that made the packages was
+      # reviewed too.
+      - name: Find the tested run
+        id: tested
         if: ${{ !inputs.rehearse }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-          REPLACE_PUBLISHED: ${{ inputs.replace_published || false }}
+          CHECKED_SHA: ${{ steps.checked.outputs.sha }}
+          ASSET_MATRIX: ${{ steps.platforms.outputs.matrix }}
+          TESTED_RUN: ${{ inputs.tested_run }}
+        run: |
+          set -euo pipefail
+          run=$(python3 scripts/tested-run.py pick release-manifest.json)
+          echo "publishing the packages of run $run"
+          printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
+      - name: Write the release's title and text
+        id: release-text
+        if: ${{ !inputs.rehearse }}
+        env:
+          TAG: ${{ inputs.rehearse_publish && format('v{0}', steps.version.outputs.version) || inputs.tag || github.ref_name }}
           REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}
         run: |
           set -euo pipefail
@@ -203,7 +247,7 @@ jobs:
             echo "REFUSING: missing or empty tracked release notes: $notes_source" >&2
             exit 1
           fi
-          title="CortexKit Account (ck account) ${TAG#v}"
+          printf 'title=%s\n' "CortexKit Account (ck account) ${TAG#v}" >> "$GITHUB_OUTPUT"
           # One line per paragraph, because GitHub shows every line break.
           cat - "$notes_source" > release-notes.txt <<NOTES
           \`ck account\` signs this computer in to your CortexKit account and manages the devices in it.
@@ -213,35 +257,42 @@ jobs:
           This is an alpha version. It needs CortexKit $REQUIRES_CORE or newer.
 
           NOTES
+
+      # A step of its own, so a trial meets this refusal without reaching a command that
+      # changes a release.
+      - name: Refuse to replace a published release
+        if: ${{ !inputs.rehearse }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.rehearse_publish && format('v{0}', steps.version.outputs.version) || inputs.tag || github.ref_name }}
+          REPLACE_PUBLISHED: ${{ inputs.replace_published || false }}
+        run: |
+          set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
             if [ "$draft" != "true" ] && [ "$REPLACE_PUBLISHED" != "true" ]; then
               echo "REFUSING: $TAG is published; set replace_published explicitly to replace its assets." >&2
               exit 1
             fi
-            # Hide the release while its replacement asset set is incomplete.
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=true \
-              --title "$title" --notes-file release-notes.txt
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "$title" --draft --verify-tag \
-              --notes-file release-notes.txt
           fi
 
-      - name: Generate release manifest
-        env:
-          REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}
-        run: |
-          printf '{"requires_core":"%s"}\n' "$REQUIRES_CORE" > release-manifest.json
-
-      - name: Upload release manifest
-        if: ${{ !inputs.rehearse }}
+      - name: Create the release if it does not exist
+        if: ${{ !inputs.rehearse && !inputs.rehearse_publish }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          TITLE: ${{ steps.release-text.outputs.title }}
         run: |
-          gh release upload "$TAG" release-manifest.json \
-            --repo "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Hide the release while its replacement asset set is incomplete.
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=true \
+              --title "$TITLE" --notes-file release-notes.txt
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" --draft --verify-tag \
+              --notes-file release-notes.txt
+          fi
 
       - name: Upload rehearsal manifest
         if: inputs.rehearse
@@ -253,14 +304,15 @@ jobs:
           overwrite: true
 
   assets:
+    if: inputs.rehearse
     permissions:
-      contents: write
+      contents: read
     name: ${{ matrix.platform }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       # Let the other platforms finish so their failures are visible in the same run.
-      # The publish job still requires every platform to succeed.
+      # A release takes its packages only from a run in which every platform succeeded.
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.asset_matrix) }}
     env:
@@ -396,8 +448,8 @@ jobs:
 
       # The release never falls back to ad hoc signing. The pinned identifier keeps
       # macOS privacy grants stable across builds; hardened runtime prevents debugger
-      # attachment while the CLI holds account data. Both releases and rehearsals must
-      # have all five credentials and complete signing, notarization and verification.
+      # attachment while the CLI holds account data. All five credentials are required, and
+      # signing, notarization and verification must complete.
       - name: Import Developer ID certificate (macOS)
         if: runner.os == 'macOS'
         env:
@@ -600,16 +652,6 @@ jobs:
           done
           finished=1
 
-      - name: Upload to the release
-        if: ${{ !inputs.rehearse }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
-        shell: bash
-        run: |
-          gh release upload "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" --clobber
-
       - name: Upload rehearsal archives
         if: inputs.rehearse
         uses: actions/upload-artifact@v4
@@ -619,31 +661,95 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Verify the stored bytes, not the original build files.
-  verify:
+  # Every file is checked before the first upload, so a damaged or incomplete artifact
+  # never reaches the draft.
+  tested_packages:
+    if: ${{ !inputs.rehearse }}
     permissions:
-      # This job only reads. GitHub requires write access to view draft releases,
-      # and job permissions cannot depend on the workflow input.
       contents: write
-    name: Verify all uploaded assets
-    needs: [prepare, assets]
+      # To download the artifacts of the tested run.
+      actions: read
+    name: Upload the tested packages
+    needs: prepare
     runs-on: ubuntu-latest
-    env:
-      ASSET_DIR: verified-assets
+    outputs:
+      sha256: ${{ steps.fetch.outputs.sha256 }}
     steps:
-      - name: Download draft release assets
-        if: ${{ !inputs.rehearse }}
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.checked_sha }}
+          persist-credentials: false
+
+      - name: Download and check the tested packages
+        id: fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TESTED_RUN: ${{ needs.prepare.outputs.tested_run }}
+          ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}
+        run: python3 scripts/tested-run.py fetch tested-packages
+
+      - name: Upload the tested packages to the release
+        if: ${{ !inputs.rehearse && !inputs.rehearse_publish }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$ASSET_DIR" \
-            --pattern '*.zip' --pattern '*.zip.sha256' --pattern release-manifest.json
+          gh release upload "$TAG" tested-packages/* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Verify the stored bytes, not the original build files.
+  #
+  # The jobs before this one differ between a rehearsal and a release, and the others are
+  # skipped. GitHub skips a job after a skipped one unless its condition calls a status
+  # function such as cancelled(). Such a condition also runs after a failure, so it must
+  # name the results it needs.
+  verify:
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+      ((inputs.rehearse && needs.assets.result == 'success') ||
+      (!inputs.rehearse && needs.tested_packages.result == 'success')) }}
+    permissions:
+      # This job only reads. GitHub requires write access to view draft releases,
+      # and job permissions cannot depend on the workflow input.
+      contents: write
+      # A trial downloads the artifacts of the tested run.
+      actions: read
+    name: Verify all uploaded assets
+    needs: [prepare, assets, tested_packages]
+    runs-on: ubuntu-latest
+    env:
+      ASSET_DIR: verified-assets
+    steps:
+      - uses: actions/checkout@v5
+        if: ${{ !inputs.rehearse }}
+        with:
+          ref: ${{ needs.prepare.outputs.checked_sha }}
+          persist-credentials: false
+
+      # Every file of the draft, so that one which the tested run doesn't have is noticed.
+      - name: Download draft release assets
+        if: ${{ !inputs.rehearse && !inputs.rehearse_publish }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$ASSET_DIR"
 
       - name: Download rehearsal artifacts
         if: inputs.rehearse
         uses: actions/download-artifact@v4
         with:
+          pattern: rehearsal-*
+          path: ${{ env.ASSET_DIR }}
+          merge-multiple: true
+
+      # A trial has no draft, so a second download of the tested run stands in for it.
+      - name: Download the tested packages in place of a draft
+        if: inputs.rehearse_publish
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ needs.prepare.outputs.tested_run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: rehearsal-*
           path: ${{ env.ASSET_DIR }}
           merge-multiple: true
@@ -687,9 +793,27 @@ jobs:
             exit 1
           fi
 
-  # No partial or unverified release can be published, even with fail-fast disabled.
+      # The checksum files come from the same draft, so a changed archive with a matching
+      # checksum file would pass the step above.
+      - name: Compare the draft with the tested run
+        if: ${{ !inputs.rehearse }}
+        env:
+          ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}
+          TESTED_SHA256: ${{ needs.tested_packages.outputs.sha256 }}
+        run: python3 scripts/tested-run.py compare "$ASSET_DIR"
+
+      - name: Say what a release would have uploaded
+        if: inputs.rehearse_publish
+        env:
+          TESTED_RUN: ${{ needs.prepare.outputs.tested_run }}
+          TESTED_SHA256: ${{ needs.tested_packages.outputs.sha256 }}
+        run: python3 scripts/tested-run.py report
+
+  # No partial or unverified release can be published. The build job is always skipped
+  # in a release, and GitHub passes a skip on to every later job. cancelled() turns that
+  # off here too, so the condition asks for a green verify by name.
   publish:
-    if: ${{ !inputs.rehearse }}
+    if: ${{ !cancelled() && !inputs.rehearse && !inputs.rehearse_publish && needs.verify.result == 'success' }}
     permissions:
       contents: write
     name: Publish verified release
@@ -701,7 +825,7 @@ jobs:
           ref: ${{ format('refs/tags/{0}', inputs.tag || github.ref_name) }}
           persist-credentials: false
 
-      # The build is pinned to the checked SHA, but a moved tag could still put
+      # The tested packages belong to the checked SHA, but a moved tag could still put
       # the verified assets under the wrong source. Recheck before undrafting.
       - name: Refuse publication if the tag moved
         env:
@@ -713,7 +837,7 @@ jobs:
           fi
 
       - name: Undraft the release
-        if: ${{ !inputs.rehearse }}
+        if: ${{ !inputs.rehearse && !inputs.rehearse_publish }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}

@@ -136,7 +136,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn('continue-on-error', step(check))
         self.assertIn('python3 scripts/check-release-glibc.py "$RELEASE_DIR/ck-account"', step(check))
         self.assertLess(labels.index('Build release binaries'), labels.index(check))
-        for label in ('Package assets', 'Upload to the release', 'Upload rehearsal archives'):
+        for label in ('Package assets', 'Upload rehearsal archives'):
             self.assertLess(labels.index(check), labels.index(label))
 
     def test_the_archive_carries_checked_third_party_notices_for_its_own_target(self):
@@ -158,7 +158,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         names = [name for name, _ in steps()]
         order = [names.index('name: ' + name) for name in (
             'Generate third-party notices', 'Package assets', 'Check third-party notices in the archive',
-            'Upload to the release', 'Upload rehearsal archives')]
+            'Upload rehearsal archives')]
         self.assertEqual(order, sorted(order))
 
     def test_macos_release_signs_notarizes_and_cleans_up_before_upload(self):
@@ -167,7 +167,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'Generate third-party notices', 'Import Developer ID certificate (macOS)',
             'Sign, package, notarize and verify macOS archive', 'Remove signing credentials (macOS)',
             'Check third-party notices in the archive', 'Verify packaged versions and revisions',
-            'Upload to the release', 'Upload rehearsal archives',
+            'Upload rehearsal archives',
         )
         positions = [labels.index(label) for label in ordered]
         self.assertEqual(positions, sorted(positions))
@@ -247,15 +247,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_rehearsal_never_calls_gh_release_and_verify_gates_publish(self):
         release_steps = [(label, body) for label, body in steps() if re.search(r'\bgh\s+release\b', body)]
         self.assertCountEqual([label for label, _ in release_steps], [
-            'name: Create the release if it does not exist', 'name: Upload release manifest',
-            'name: Upload to the release', 'name: Download draft release assets', 'name: Undraft the release',
+            'name: Refuse to replace a published release', 'name: Create the release if it does not exist',
+            'name: Upload the tested packages to the release', 'name: Download draft release assets',
+            'name: Undraft the release',
         ])
         for label, body in release_steps:
-            self.assertIn('        if: ${{ !inputs.rehearse }}\n', body, label)
+            # Looking for a published release changes nothing, so a trial does it too.
+            condition = '!inputs.rehearse' if 'Refuse' in label else '!inputs.rehearse && !inputs.rehearse_publish'
+            self.assertIn('        if: ${{ ' + condition + ' }}\n', body, label)
         self.assertIn('  verify:\n', WORKFLOW)
-        self.assertIn('    needs: [prepare, assets]\n', WORKFLOW.split('  verify:\n')[1].split('  publish:\n')[0])
+        self.assertIn('    needs: [prepare, assets, tested_packages]\n',
+                      WORKFLOW.split('  verify:\n')[1].split('  publish:\n')[0])
         publish = WORKFLOW.split('  publish:\n')[1]
-        self.assertIn('    if: ${{ !inputs.rehearse }}\n', publish)
+        self.assertIn("    if: ${{ !cancelled() && !inputs.rehearse && !inputs.rehearse_publish && "
+                      "needs.verify.result == 'success' }}\n", publish)
         self.assertIn('    needs: [prepare, verify]\n', publish)
         for label in ('Upload rehearsal manifest', 'Upload rehearsal archives', 'Download rehearsal artifacts'):
             self.assertIn('        if: inputs.rehearse\n', step(label))
@@ -268,7 +273,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('  group: release-${{ inputs.tag || github.ref_name }}\n  cancel-in-progress: false', WORKFLOW)
         self.assertIn('      contents: write\n', WORKFLOW)
         self.assertIn('permissions:\n  contents: read\n', WORKFLOW)
-        assets = WORKFLOW.split('  assets:\n')[1].split('  verify:\n')[0]
+        assets = WORKFLOW.split('  assets:\n')[1].split('  tested_packages:\n')[0]
         self.assertIn('    needs: prepare\n', assets)
         self.assertIn('      fail-fast: false\n', assets)
         self.assertIn('          ref: ${{ needs.prepare.outputs.checked_sha }}\n', assets)
@@ -370,7 +375,7 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                             self.assert_ok(result)
                 shutil.rmtree(self.root / 'dist')
 
-    def test_manifest_upload_has_the_exact_workspace_core_floor_shape(self):
+    def test_manifest_has_the_exact_workspace_core_floor_shape(self):
         output = self.root / 'core-output'
         self.assert_ok(self.run_step('Resolve minimum core version', cwd=ROOT, GITHUB_OUTPUT=str(output)))
         key, core = output.read_text().strip().split('=', 1)
@@ -378,13 +383,7 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
         self.assertRegex(core, r'^\d+\.\d+\.\d+$')
         self.assertIn('REQUIRES_CORE: ${{ steps.core.outputs.requires_core }}', step('Generate release manifest'))
         self.assert_ok(self.run_step('Generate release manifest', REQUIRES_CORE=core))
-        self.executable('gh', '''printf '%s\n' "$@" > "$HOME/upload-args"
-cp release-manifest.json "$HOME/uploaded-manifest"''')
-        self.assert_ok(self.run_step('Upload release manifest', TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo'))
-        self.assertEqual((self.root / 'uploaded-manifest').read_bytes(), f'{{"requires_core":"{core}"}}\n'.encode())
-        self.assertEqual((self.root / 'upload-args').read_text().splitlines(), [
-            'release', 'upload', 'v0.1.0', 'release-manifest.json', '--repo', 'scratch/repo', '--clobber',
-        ])
+        self.assertEqual((self.root / 'release-manifest.json').read_bytes(), f'{{"requires_core":"{core}"}}\n'.encode())
 
     def test_draft_requires_tracked_release_notes_and_explicit_replacement(self):
         self.executable('gh', '''case "$*" in
@@ -396,17 +395,25 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
                 cp release-notes.txt "$HOME/captured-notes" ;;
             *) exit 99 ;;
         esac''')
+        output = self.root / 'text-output'
         env = dict(TAG='v0.1.0', GITHUB_REPOSITORY='scratch/repo', REPLACE_PUBLISHED='false',
-                   PUBLISHED='false', REQUIRES_CORE='9.8.7')
-        label = 'Create the release if it does not exist'
-        self.assert_refused(self.run_step(label, **env), 'missing or empty tracked release notes')
-        capture = self.root / 'captured-notes'
-        self.assertFalse(capture.exists())
+                   PUBLISHED='false', REQUIRES_CORE='9.8.7', GITHUB_OUTPUT=str(output))
+        text, refuse = "Write the release's title and text", 'Refuse to replace a published release'
+        create = 'Create the release if it does not exist'
+        self.assert_refused(self.run_step(text, **env), 'missing or empty tracked release notes')
+        self.assertFalse(output.exists())
         notes = self.root / '.cortexkit/release-notes/v0.1.0.md'
         notes.parent.mkdir(parents=True)
         extra = '# Release-specific notes\n\n`ck account status`\n'
         notes.write_text(extra)
-        self.assert_ok(self.run_step(label, **env))
+        self.assert_ok(self.run_step(text, **env))
+        self.assertEqual(output.read_text(), 'title=CortexKit Account (ck account) 0.1.0\n')
+        self.assertIn('        id: release-text\n', step(text))
+        self.assertIn('          TITLE: ${{ steps.release-text.outputs.title }}\n', step(create))
+        env['TITLE'] = output.read_text().strip().removeprefix('title=')
+        self.assert_ok(self.run_step(refuse, **env))
+        self.assert_ok(self.run_step(create, **env))
+        capture = self.root / 'captured-notes'
         captured = capture.read_text()
         self.assertIn('It needs CortexKit 9.8.7 or newer.', captured)
         self.assertIn('run `ck setup`, or `ck upgrade`', captured)
@@ -414,10 +421,13 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
         self.assertTrue(captured.endswith(extra))
         env['PUBLISHED'] = 'true'
         capture.unlink()
-        self.assert_refused(self.run_step(label, **env), 'is published; set replace_published explicitly')
-        self.assertFalse(capture.exists())
+        self.assert_refused(self.run_step(refuse, **env), 'is published; set replace_published explicitly')
+        # A refusal protects a published release only when it comes before the step that changes one.
+        labels = [label for label, _ in steps()]
+        self.assertLess(labels.index('name: ' + refuse), labels.index('name: ' + create))
         env['REPLACE_PUBLISHED'] = 'true'
-        self.assert_ok(self.run_step(label, **env))
+        self.assert_ok(self.run_step(refuse, **env))
+        self.assert_ok(self.run_step(create, **env))
         self.assertEqual(capture.read_text(), captured)
 
     def uploaded_release(self):
@@ -470,19 +480,16 @@ cp release-manifest.json "$HOME/uploaded-manifest"''')
         self.executable('gh', '''case "$*" in
             *"release download"*)
                 shift 3
-                destination=.; patterns=()
+                destination=.
                 while [ "$#" -gt 0 ]; do
                     case "$1" in
                         --dir) destination="$2"; shift 2 ;;
-                        --pattern) patterns+=("$2"); shift 2 ;;
                         --repo) shift 2 ;;
                         *) exit 99 ;;
                     esac
                 done
                 mkdir -p "$destination"
-                for pattern in "${patterns[@]}"; do
-                    cp "$HOME/uploaded/"$pattern "$destination/"
-                done ;;
+                cp "$HOME/uploaded/"* "$destination/" ;;
             *"release edit"*"--draft=false"*) printf '%s\n' "$@" > "$HOME/publish-args" ;;
             *) exit 99 ;;
         esac''')

@@ -22,6 +22,9 @@ jobs:
       - name: Check tracked CortexKit layout
         run: scripts/check-cortexkit-layout.sh
 
+      - name: Test the release workflow and scripts
+        run: python3 -m unittest discover -s scripts/tests
+
       # A pinned compiler, so that a new Rust release can't fail the checks on its own day.
       # Raise it here, in the macOS job and in release.yml together.
       - name: Setup Rust
