@@ -138,7 +138,7 @@ enum Command {
         /// approval adds both.
         #[arg(long)]
         pair: bool,
-        #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method"])]
+        #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method", "resume"])]
         finish: bool,
         /// With --pair, stream JSON lines without prompting or opening a browser.
         #[arg(long, requires = "pair")]
@@ -147,6 +147,10 @@ enum Command {
         /// sign-in from stdin and add this computer with it, if it is the account's first.
         #[arg(long, requires_all = ["pair", "json"], conflicts_with = "account")]
         signed_in: bool,
+        /// With --pair, only go on with a request that this computer already made, and
+        /// refuse if there is none. Never starts a new sign-in.
+        #[arg(long, requires = "pair", conflicts_with_all = ["method", "paste", "signed_in"])]
+        resume: bool,
     },
     #[command(about = publisher_cli::SUMMARY, long_about = publisher_cli::HELP)]
     PublisherKey(publisher_cli::Command),
@@ -313,6 +317,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             pair,
             json,
             signed_in,
+            resume,
             finish: false,
         }) => {
             let output = login_output::Output::new(json);
@@ -323,6 +328,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 expected_account: account.as_deref(),
                 pair,
                 signed_in,
+                resume,
                 output: &output,
             };
             let result = async {
@@ -542,6 +548,7 @@ struct LoginOptions<'a> {
     expected_account: Option<&'a str>,
     pair: bool,
     signed_in: bool,
+    resume: bool,
     output: &'a login_output::Output,
 }
 
@@ -555,6 +562,7 @@ async fn login(
         expected_account,
         pair,
         signed_in,
+        resume,
         output,
     }: LoginOptions<'_>,
 ) -> Result<String, AppError> {
@@ -606,16 +614,18 @@ async fn login(
         Resumed::Nothing => false,
         Resumed::Finished(account) => return Ok(account),
         Resumed::StartAgain(ended) => {
-            output.human_line(format_args!(
-                "{}",
-                match ended {
-                    pair_login::Ended::NotReceived =>
-                        "The first try to join this computer didn't get through. Starting a new sign-in.",
-                    pair_login::Ended::Cancelled =>
-                        "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
-                    pair_login::Ended::KeyRetired => NEW_KEY,
-                }
-            ));
+            if !resume {
+                output.human_line(format_args!(
+                    "{}",
+                    match ended {
+                        pair_login::Ended::NotReceived =>
+                            "The first try to join this computer didn't get through. Starting a new sign-in.",
+                        pair_login::Ended::Cancelled =>
+                            "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
+                        pair_login::Ended::KeyRetired => NEW_KEY,
+                    }
+                ));
+            }
             if ended != pair_login::Ended::NotReceived {
                 // A cancelled computer may have been active before it was removed.
                 let saved = Machine::load(&path)?.vault_key_id;
@@ -625,6 +635,13 @@ async fn login(
                     retired_key_line(output, old.credential_id());
                 }
                 got_new_key = ended == pair_login::Ended::KeyRetired;
+            }
+            // Only now, so that the next sign-in already has the key it needs.
+            if resume {
+                return Err(match ended {
+                    pair_login::Ended::Cancelled => machine::Error::EnrollmentCancelled.into(),
+                    _ => Refusal::NothingToResume.into(),
+                });
             }
             true
         }
@@ -723,6 +740,9 @@ async fn login(
             }
             Err(e) => return Err(e.into()),
         }
+    }
+    if resume {
+        return Err(Refusal::NothingToResume.into());
     }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already

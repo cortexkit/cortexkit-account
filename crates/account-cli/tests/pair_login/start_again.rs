@@ -42,7 +42,7 @@ pub(super) fn with_two_keys(recorded: &'static str) -> PairReplay {
 
 /// Leaves what a run leaves whose registration got no reply, saved at the
 /// given time. The key is the one the vault holds as number 1.
-fn save_lost_request(replay: &PairReplay, base: &str, saved_at_ms: u64) {
+pub(super) fn save_lost_request(replay: &PairReplay, base: &str, saved_at_ms: u64) {
     let request = body(replay.replay.case("pair challenge"), "request");
     let public = if replay.key_id == MACHINE_KEY_ID {
         s(&request, "machine_ed25519_pubkey_hex").to_owned()

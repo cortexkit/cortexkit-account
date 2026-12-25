@@ -1,0 +1,7 @@
+[
+  {"name": "approved_while_waiting", "lines": ["{\"event\":\"resumed\"}\n", "{\"code\":\"6240-0849-9931\",\"event\":\"code\",\"sensitive\":true}\n", "{\"event\":\"waiting\",\"for\":\"approval\"}\n", "{\"account\":\"01K00000000000000000000F02\",\"event\":\"done\"}\n"], "exit_code": 0},
+  {"name": "cancelled", "lines": ["{\"event\":\"resumed\"}\n", "{\"code\":\"enrollment_cancelled\",\"event\":\"refused\",\"message\":\"This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.\"}\n"], "exit_code": 3},
+  {"name": "cancelled_before_it_waited", "lines": ["{\"code\":\"enrollment_cancelled\",\"event\":\"refused\",\"message\":\"This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.\"}\n"], "exit_code": 3},
+  {"name": "nothing", "lines": ["{\"code\":\"nothing_to_resume\",\"event\":\"refused\",\"message\":\"This computer has no request to go on with. Run `ck account login` to sign in.\"}\n"], "exit_code": 1},
+  {"name": "busy", "lines": ["{\"code\":\"enrollment_busy\",\"event\":\"refused\",\"message\":\"A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.\"}\n"], "exit_code": 1}
+]

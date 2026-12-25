@@ -6,6 +6,8 @@
 mod finish;
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "resume.rs"]
+mod resume;
 #[path = "signed_in.rs"]
 mod signed_in;
 #[path = "start_again.rs"]

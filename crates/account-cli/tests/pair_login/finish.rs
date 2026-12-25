@@ -440,5 +440,5 @@ fn finish_samples_pin_the_json_and_its_readme() {
         );
         pinned.push(path);
     }
-    assert_eq!(pinned, ["README.md", "cases.json"]);
+    assert_eq!(pinned, ["README.md", "cases.json", "resume.json"]);
 }

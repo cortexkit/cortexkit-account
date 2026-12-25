@@ -24,7 +24,8 @@
 //! `connected_devices_failed`, `connected_devices_invalid`, `invalid_base_url`,
 //! `insecure_base_url`, `base_url_has_query_or_fragment`, `response_too_large`,
 //! `malformed_response`, `malformed_signin_context`, `service_refused`,
-//! `transport_error`, `login_failed`. With `--signed-in` also `invalid_sign_in_input` and
+//! `transport_error`, `login_failed`. With `--resume` also `nothing_to_resume`. With
+//! `--signed-in` also `invalid_sign_in_input` and
 //! the service's own codes in `first_computer::KNOWN_REFUSALS`.
 
 use std::{
@@ -86,6 +87,13 @@ account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, j
 connected_devices_unavailable, connected_devices_failed, connected_devices_invalid,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
 malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.
+
+Notes for --resume:
+Goes on with a request that this computer already made, for example to show its code again after a
+restart. The events are the same, but there is never a link: if no request waits, refused has the code
+nothing_to_resume, and enrollment_cancelled if it was cancelled. enrollment_busy means that another
+program is finishing the request right now; try again in a minute. A computer that is in the account
+already prints done.
 
 Notes for --signed-in:
 For an app that has just signed the person in. Works only with --pair --json, not with --account.
@@ -259,6 +267,8 @@ pub enum Refusal {
     InvalidMachineName,
     #[error("This computer is waiting for approval, but its enrollment token is missing. Run `ck account devices list` from an approved device to check it.")]
     MissingEnrollmentToken,
+    #[error("This computer has no request to go on with. Run `ck account login` to sign in.")]
+    NothingToResume,
 }
 
 fn refusal_code(error: &AppError) -> &'static str {
@@ -272,6 +282,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             Refusal::MissingMachineName => "missing_machine_name",
             Refusal::InvalidMachineName => "invalid_machine_name",
             Refusal::MissingEnrollmentToken => "missing_enrollment_token",
+            Refusal::NothingToResume => "nothing_to_resume",
         },
         AppError::Pair(pair) => match pair {
             PairError::Mismatch => "pair_mismatch",

@@ -24,7 +24,7 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ```text
 ck account login [--method github|google|apple|passkey] [--paste]
                  [--no-browser] [--base-url URL]
-                 [--pair [--json [--signed-in]]]
+                 [--pair [--resume] [--json [--signed-in]]]
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
@@ -49,6 +49,8 @@ ck account human-token [--method github|google|email|apple|passkey]
   end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default.
+- `--resume`, only with `--pair`, goes on with a request this computer already made and never
+  starts a sign-in. Without one it refuses with `nothing_to_resume`.
 - `--signed-in`, only with `--pair --json` and never with `--account`, is for an app that has
   just signed the person in. It reads `{account, account_jwt, signin_context}` as one line of
   JSON from stdin (at most 16 KiB, within 10 seconds) and adds the account's first computer
