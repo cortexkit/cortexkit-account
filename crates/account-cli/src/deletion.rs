@@ -202,9 +202,9 @@ impl DeletionView {
             if let Some(hold) = self.automatic_hold {
                 let reason = match hold {
                     Hold::CoverageIncomplete => "Some notices have not been accepted yet.",
-                    Hold::SecurityEmailUnavailable => {
-                        "A security email notice could not be sent yet."
-                    }
+                    // Every deletion starts with this hold, because the mail goes out up to a
+                    // minute after the request. So it says nothing of a failure.
+                    Hold::SecurityEmailUnavailable => "The security email hasn't been sent yet.",
                 };
                 lines.push(format!(
                     "{reason} The deletion time moves once the last hold clears."

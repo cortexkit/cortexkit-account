@@ -456,7 +456,7 @@ fn passkey_prepare_uses_deletion_intent_and_verify_rejects_an_extra_member() {
             assert_line(&out, "invalid deletion sign-in reply");
             assert_eq!(server.requests().len(), 3);
         } else {
-            assert_line(&out, "security email notice could not be sent");
+            assert_line(&out, "The security email hasn't been sent yet");
             assert_line(&out, "time moves once the last hold clears");
         }
         server.finish();
@@ -631,7 +631,7 @@ fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
         (
             None,
             view("pending", None, Some("security_email_unavailable")),
-            "security email notice could not be sent",
+            "The security email hasn't been sent yet",
         ),
         (
             None,
