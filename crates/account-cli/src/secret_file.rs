@@ -3,6 +3,7 @@ use std::path::Path;
 use std::{env, io, io::Read, path::PathBuf};
 
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 mod darwin_acl;
@@ -219,6 +220,24 @@ fn verify_state_file(file: &File) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The most bytes that a saved file about this computer's account may have. Writers and
+/// readers share it, so whatever was saved can be read again.
+pub(crate) const MAX_STATE_BYTES: usize = 64 * 1024;
+
+/// The JSON to save for `value`. Its size is checked here, before the writer replaces the
+/// file that is there now.
+pub(crate) fn state_json(value: &impl serde::Serialize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let json = Zeroizing::new(serde_json::to_vec(value)?);
+    // The writer ends every file with a line break.
+    if json.len() + 1 > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state file exceeds size limit",
+        ));
+    }
+    Ok(json)
 }
 
 /// Verify and bound reads from the opened file, not just its initial reported size.

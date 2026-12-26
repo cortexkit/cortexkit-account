@@ -10,7 +10,7 @@ use crate::{
     machine_signer::MachineSigner,
     notice::EnrollmentView,
     relay::Source,
-    secret_file::{default_jwt_path, write_secret_atomic},
+    secret_file::{default_jwt_path, state_json, write_secret_atomic, MAX_STATE_BYTES},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
@@ -29,7 +29,6 @@ use zeroize::Zeroizing;
 
 pub const ACCOUNT_AUD: &str = "cortexkit-account";
 pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
-const MAX_STATE_BYTES: usize = 8192;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -164,7 +163,7 @@ impl Machine {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Error> {
-        write_secret_atomic(path, &serde_json::to_vec(self).map_err(|_| Error::Invalid)?)?;
+        write_secret_atomic(path, &state_json(self).map_err(|_| Error::Invalid)?)?;
         Ok(())
     }
 
@@ -805,7 +804,7 @@ pub fn saved_computer_name() -> Option<String> {
 
 fn save_computer_name_to(path: &Path, name: &str) -> Result<(), Error> {
     label_hash(name)?;
-    let body = serde_json::to_vec(&SavedComputerName {
+    let body = state_json(&SavedComputerName {
         name: name.to_owned(),
     })
     .map_err(|_| Error::Invalid)?;

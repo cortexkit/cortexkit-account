@@ -109,7 +109,9 @@ webhook relay (`hooks.cortexkit.io`).
 On Unix, `$XDG_STATE_HOME/cortexkit/account/` (default `~/.local/state/cortexkit/account/`),
 and on Windows, `%LOCALAPPDATA%\cortexkit\account\` (XDG and HOME are ignored), hold
 `machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment)
-and the relay's journal of minted and pending relay credentials (`relay.rs`). Secret-bearing
+and the relay's journal of minted and pending relay credentials (`relay.rs`). Each
+file about the account has at most 64 KiB, checked before it is replaced; the relay's
+journal has its own limit. Secret-bearing
 files are written owner-only through `secret_file.rs`: exclusive temporary creation,
 no symlinks followed, mode 0600 with missing directories created 0700 on Unix (existing
 directory modes are unchanged). Windows uses `subc-os` protected current-user-only

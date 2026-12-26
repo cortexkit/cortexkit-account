@@ -267,7 +267,7 @@ fn without_a_saved_name_all_three_ways_use_the_system_name() {
 #[test]
 fn malformed_or_overlong_saved_names_count_as_none_on_all_three_ways() {
     let mut oversized = serde_json::to_vec(&json!({"name": MARKER})).unwrap();
-    oversized.resize(9000, b' ');
+    oversized.resize(64 * 1024 + 1, b' ');
 
     let long_name = format!("{}-{}", "x".repeat(64), MARKER);
     let cases: Vec<Vec<u8>> = vec![

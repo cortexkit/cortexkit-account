@@ -24,6 +24,7 @@ use crate::{
     device_scalar::{validate_hex32, validate_ulid},
     device_transcript::{MachineApprovalFingerprint, PairApprovalFingerprint},
     machine::{Error, Machine},
+    secret_file::{state_json, MAX_STATE_BYTES},
 };
 
 fn secret_text<S: serde::Serializer>(value: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
@@ -353,8 +354,7 @@ pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
         }
     }
     let meta = file.metadata()?;
-    let mut pending: Pending =
-        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    let mut pending = read_pending(&file, meta.len())?;
     pending.validate()?;
     pending.loaded = Some(Arc::new(LoadedFile {
         parent,
@@ -378,7 +378,7 @@ pub fn save(path: &Path, pending: &Pending) -> Result<(), Error> {
 #[cfg(unix)]
 pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
     pending.validate()?;
-    let body = Zeroizing::new(serde_json::to_vec(pending).map_err(|_| Error::Invalid)?);
+    let body = state_json(pending).map_err(|_| Error::Invalid)?;
     let (parent, name, file) = crate::secret_file::write_secret_atomic_tracked(path, &body)?;
     let meta = file.metadata()?;
     let mut saved = pending.clone();
@@ -419,8 +419,7 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
     if meta.dev() != loaded.dev || meta.ino() != loaded.ino {
         return Ok(());
     }
-    let current: Pending =
-        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    let current = read_pending(&file, meta.len())?;
     if current.account != expected.account
         || current.device_id != expected.device_id
         || current.ed25519_pubkey_hex != expected.ed25519_pubkey_hex
@@ -443,8 +442,7 @@ pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
         let _lock = parent.lock()?;
         let path = parent.leaf(path)?;
         let file = crate::secret_file::open_checked(&path)?;
-        let mut pending: Pending = serde_json::from_reader(std::io::Read::take(&file, 8193))
-            .map_err(|_| Error::Invalid)?;
+        let mut pending = read_pending(&file, file.metadata()?.len())?;
         pending.validate()?;
         let write_id = pending
             .write_id
@@ -485,7 +483,7 @@ pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
     let write_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut saved = pending.clone();
     saved.write_id = Some(write_id.clone());
-    let body = Zeroizing::new(serde_json::to_vec(&saved).map_err(|_| Error::Invalid)?);
+    let body = state_json(&saved).map_err(|_| Error::Invalid)?;
     let (parent, path) = crate::secret_file::write_tracked(path, &body)?;
     saved.loaded = Some(Arc::new(LoadedFile {
         parent,
@@ -509,8 +507,7 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let current: Pending =
-        serde_json::from_reader(std::io::Read::take(&file, 8193)).map_err(|_| Error::Invalid)?;
+    let current = read_pending(&file, file.metadata()?.len())?;
     drop(file);
     if current.write_id.as_deref() == Some(loaded.write_id.as_str())
         && current.account == expected.account
@@ -573,7 +570,7 @@ pub fn save_registration(
     mut registration: PairRegistration,
 ) -> Result<PairRegistration, Error> {
     registration.write_id = crate::machine::request_id();
-    let body = Zeroizing::new(serde_json::to_vec(&registration).map_err(|_| Error::Invalid)?);
+    let body = state_json(&registration).map_err(|_| Error::Invalid)?;
     crate::secret_file::write_secret_atomic(path, &body)?;
     Ok(registration)
 }
@@ -636,7 +633,7 @@ pub fn clear_registration(path: &Path, expected: &PairRegistration) -> Result<()
 }
 
 fn same_registration(file: &fs::File, expected: &PairRegistration) -> Result<bool, Error> {
-    let current = decode_registration(&read_bounded(file)?)?;
+    let current = decode_registration(&read_bounded(file, file.metadata()?.len())?)?;
     Ok(current.write_id == expected.write_id
         && current.account == expected.account
         && current.challenge_id == expected.challenge_id
@@ -662,7 +659,7 @@ fn read_owner_only(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
         Err(error) => return Err(Error::Io(error)),
     };
     check_owner(&file)?;
-    read_bounded(&file).map(Some)
+    read_bounded(&file, file.metadata()?.len()).map(Some)
 }
 
 #[cfg(unix)]
@@ -674,13 +671,20 @@ fn check_owner(file: &fs::File) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_bounded(file: &fs::File) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, 8193), &mut bytes)?;
-    if bytes.len() > 8192 {
+/// Reads a whole saved file at once. `size` is the size the file reports: a buffer made for
+/// it never grows, so no part of a token stays behind in memory that was given back.
+fn read_bounded(file: impl std::io::Read, size: u64) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let limit = MAX_STATE_BYTES as u64;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(size.min(limit) as usize + 1));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes)?;
+    if bytes.len() > MAX_STATE_BYTES {
         return Err(Error::Invalid);
     }
     Ok(bytes)
+}
+
+fn read_pending(file: impl std::io::Read, size: u64) -> Result<Pending, Error> {
+    serde_json::from_slice(&read_bounded(file, size)?).map_err(|_| Error::Invalid)
 }
 
 #[cfg(windows)]
@@ -690,7 +694,7 @@ fn read_owner_only(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
         let _lock = parent.lock()?;
         let path = parent.leaf(path)?;
         let file = crate::secret_file::open_checked(&path)?;
-        read_bounded(&file).map(Some)
+        read_bounded(&file, file.metadata()?.len()).map(Some)
     })();
     match result {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -823,6 +827,106 @@ mod tests {
             loaded.pair.unwrap().handoff.unwrap().as_str(),
             "{\"device_enrollment_token\":\"t\"}"
         );
+    }
+
+    /// Two opaque values of 4 KiB each, one of them escaped inside the handed-over JSON.
+    fn large_pair() -> Pending {
+        let ed = |seed: u8| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let x25519 = crate::machine::hex(ed(9).to_montgomery().as_bytes());
+        let ed25519 = crate::machine::hex(ed(8).as_bytes());
+        let mut value = pending();
+        value.approval_fingerprint = PairApprovalFingerprint::from_public_keys_hex(
+            &value.ed25519_pubkey_hex,
+            &x25519,
+            &ed25519,
+        )
+        .unwrap()
+        .to_hex();
+        value.enrollment_token = Zeroizing::new("m".repeat(4096));
+        let handoff = serde_json::json!({"device_enrollment_token": "d".repeat(4096)});
+        value.pair = Some(PairPending {
+            x25519_pubkey_hex: x25519,
+            ed25519_pubkey_hex: ed25519,
+            handoff: Some(Zeroizing::new(handoff.to_string())),
+            vault_collected: false,
+            collected_key_id: None,
+            registration_id: None,
+        });
+        value
+    }
+
+    #[test]
+    fn whatever_was_saved_can_be_read_and_a_larger_request_replaces_nothing() {
+        let dir = dir();
+        let path = dir.path().join("enrollment.json");
+        let mut value = large_pair();
+        save(&path, &value).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.token(), value.token());
+        assert_eq!(
+            loaded.pair.unwrap().handoff.unwrap(),
+            *value.pair.as_ref().unwrap().handoff.as_ref().unwrap()
+        );
+
+        let room = MAX_STATE_BYTES - fs::metadata(&path).unwrap().len() as usize;
+        value.enrollment_token = Zeroizing::new("m".repeat(4096 + room));
+        save(&path, &value).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STATE_BYTES as u64);
+        let loaded = load(&path).unwrap().unwrap();
+        let largest = fs::read(&path).unwrap();
+
+        value.enrollment_token = Zeroizing::new("m".repeat(4096 + room + 1));
+        assert!(matches!(save(&path, &value), Err(Error::Invalid)));
+        assert_eq!(fs::read(&path).unwrap(), largest);
+        clear(&path, &loaded).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_registration_past_the_limit_replaces_nothing() {
+        let dir = dir();
+        let path = dir.path().join("pair-registration.json");
+        let registration = |size: usize| PairRegistration {
+            write_id: String::new(),
+            saved_at_ms: 1,
+            rendezvous_origin: "https://rdv.cortexkit.io".into(),
+            service_origin: "https://account.cortexkit.io".into(),
+            account: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            challenge_id: "01ARZ3NDEKTSV4RRFFQ69G5FAY".into(),
+            machine_ed25519_pubkey_hex: "00".repeat(32),
+            x25519_pubkey_hex: "00".repeat(32),
+            ed25519_pubkey_hex: "00".repeat(32),
+            body: Zeroizing::new("b".repeat(size)),
+        };
+        save_registration(&path, registration(8192)).unwrap();
+        let room = MAX_STATE_BYTES - fs::metadata(&path).unwrap().len() as usize;
+        let saved = save_registration(&path, registration(8192 + room)).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STATE_BYTES as u64);
+        assert!(save_registration(&path, registration(8192 + room + 1)).is_err());
+        let loaded = load_registration(&path).unwrap().unwrap();
+        assert_eq!(loaded.write_id, saved.write_id);
+        clear_registration(&path, &saved).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_saved_request_is_read_in_a_few_large_steps() {
+        struct Counting<'a>(&'a [u8], &'a std::cell::Cell<usize>);
+        impl std::io::Read for Counting<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.1.set(self.1.get() + 1);
+                self.0.read(buffer)
+            }
+        }
+        let bytes = serde_json::to_vec(&large_pair()).unwrap();
+        let reads = std::cell::Cell::new(0);
+        read_pending(Counting(&bytes, &reads), bytes.len() as u64).unwrap();
+        // The standard library reads the content in pieces of at least 8 KiB.
+        assert!(reads.get() <= 4, "{} reads", reads.get());
+        let padded = [bytes.as_slice(), &vec![b' '; MAX_STATE_BYTES]].concat();
+        assert!(read_pending(padded.as_slice(), 1).is_err());
+        let trailing = [bytes.as_slice(), b"{}"].concat();
+        assert!(read_pending(trailing.as_slice(), trailing.len() as u64).is_err());
     }
 
     #[test]
