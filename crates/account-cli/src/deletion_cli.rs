@@ -196,8 +196,8 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
             "Clearing the local account was not confirmed.".into(),
         ));
     }
-    // Connected Devices would refuse the next sign-in while it still waits for its half of the
-    // request. It can be stopped, so its failure doesn't matter here.
+    // Connected Devices keeps its own record of an unfinished join and refuses a new one
+    // while it has it. The account's files are cleared also if Connected Devices is stopped.
     if enrollment_state::load(&enrollment_path)
         .is_ok_and(|pending| pending.is_some_and(|pending| pending.pair.is_some()))
     {

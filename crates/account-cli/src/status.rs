@@ -365,7 +365,8 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
 }
 
 /// A request that was sent without getting an answer. Only the next login can find out what
-/// became of it. What an ended request left behind is no request.
+/// became of it. After a request has ended, `machine.json` stays without a key ID, and that
+/// alone doesn't count as a request.
 fn unanswered(machine: &Machine) -> Result<Option<Joining>, machine::Error> {
     let registration =
         enrollment_state::load_registration(&enrollment_state::registration_path()?)?;

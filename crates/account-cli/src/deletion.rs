@@ -537,8 +537,9 @@ pub fn remove_account_files(
         return Ok(false);
     }
 
-    // The last two files are what proves the deletion, so if one of the others stays, the same
-    // command can be run again.
+    // `enrollment.json` and `machine.json` let the service confirm that this computer's
+    // account was deleted. They go last, so that `forget` can be run again if another file
+    // can't be removed.
     for name in [
         "account.jwt",
         "pair-registration.json",
