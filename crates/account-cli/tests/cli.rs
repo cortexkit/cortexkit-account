@@ -1,20 +1,22 @@
 #[path = "support/platform.rs"]
 mod platform;
+#[path = "support/standin.rs"]
+mod standin;
 
+use serde_json::{json, Value};
+use standin::{StandIn, Step};
 use std::{
     fs,
-    io::{Read, Write},
-    net::TcpListener,
+    io::Write,
     process::{Command, Stdio},
-    thread,
 };
+#[cfg(feature = "test-seam")]
+use std::{io::Read, net::TcpListener, thread};
 
 #[cfg(feature = "test-seam")]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 #[cfg(feature = "test-seam")]
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-#[cfg(feature = "test-seam")]
-use serde_json::{json, Value};
 
 /// `ck account` exists only while `ck-account --ck-domain` exits 0 with exactly one
 /// non-empty line; anything else and the dispatcher refuses to route to this binary.
@@ -105,6 +107,7 @@ fn help_names_ck_account_and_lists_status() {
     );
 }
 
+#[cfg(feature = "test-seam")]
 fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut bytes = Vec::new();
     let mut buf = [0_u8; 1024];
@@ -133,10 +136,12 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+#[cfg(feature = "test-seam")]
 fn respond(stream: &mut std::net::TcpStream, body: &str) {
     respond_status(stream, "200 OK", body);
 }
 
+#[cfg(feature = "test-seam")]
 fn respond_status(stream: &mut std::net::TcpStream, status: &str, body: &str) {
     write!(
         stream,
@@ -180,41 +185,14 @@ fn login_rejects_email_machine_enrollment_without_network_or_jwt_output() {
 #[test]
 fn human_token_runs_an_ordinary_sign_in_and_writes_only_the_owner_only_file() {
     const TOKEN: &str = "human.account.jwt";
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut start_stream, _) = listener.accept().unwrap();
-        let start = read_request(&mut start_stream);
-        assert!(start.starts_with("POST /v1/login/email/start "), "{start}");
-        let start_body: serde_json::Value =
-            serde_json::from_str(start.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(start_body["email"], "person@example.com");
-        assert!(
-            start_body.get("intent").is_none(),
-            "an ordinary sign-in sends no intent: {start_body}"
-        );
-        respond(
-            &mut start_stream,
-            r#"{"login_handle":"ordinary-flow","status":"sent","expires_in":600}"#,
-        );
-        let (mut verify_stream, _) = listener.accept().unwrap();
-        let verify = read_request(&mut verify_stream);
-        assert!(verify.starts_with("POST /v1/login/verify "), "{verify}");
-        let verify_body: serde_json::Value =
-            serde_json::from_str(verify.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(verify_body["code"], "11111111");
-        respond(
-            &mut verify_stream,
-            &format!(r#"{{"status":"complete","account_jwt":"{TOKEN}"}}"#),
-        );
-    });
+    let server = email_server(json!({"status":"complete", "account_jwt":TOKEN}).to_string());
 
     // The writer refuses any symlink in the path, and macOS's temp dir sits under /var,
     // a symlink to /private/var, so root the test at the resolved path.
     let home = platform::tempdir();
     let output = home.path().join("nested/enroll.jwt");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
-        .args(["--base-url", &format!("http://{address}"), "human-token"])
+        .args(["--base-url", &server.base, "human-token"])
         .args(["--method", "email", "--email", "person@example.com"])
         .arg("--output")
         .arg(&output)
@@ -233,12 +211,12 @@ fn human_token_runs_an_ordinary_sign_in_and_writes_only_the_owner_only_file() {
         .write_all(b"11111111\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
-    server.join().unwrap();
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    server.finish();
     assert!(!String::from_utf8_lossy(&result.stdout).contains(TOKEN));
     assert!(!String::from_utf8_lossy(&result.stderr).contains(TOKEN));
 
@@ -292,6 +270,28 @@ fn human_token_temp() -> tempfile::TempDir {
     platform::tempdir_in(&base)
 }
 
+/// If the command exits before sending a request, `finish` reports the missing step
+/// instead of waiting for a connection that will never come.
+fn email_server(verify_body: String) -> StandIn {
+    StandIn::new(vec![
+        Step::new(
+            "POST",
+            "/v1/login/email/start",
+            json!({"login_handle":"human-flow", "status":"sent", "expires_in":600}),
+        )
+        .expect(|request| {
+            assert_eq!(request.body()["email"], "person@example.com");
+            assert!(request.body().get("intent").is_none());
+        }),
+        Step::new("POST", "/v1/login/verify", Value::Null)
+            .raw_reply(verify_body)
+            .expect(|request| {
+                assert_eq!(request.body()["login_handle"], "human-flow");
+                assert_eq!(request.body()["code"], "11111111");
+            }),
+    ])
+}
+
 /// Runs one ordinary email sign-in against a stand-in that answers the verify call with
 /// `verify_body`; `extra_args` before the shared context path stand in for the flag name.
 fn sign_in_with_verify_reply(
@@ -299,26 +299,14 @@ fn sign_in_with_verify_reply(
     extra_args: &[&str],
     temp: &tempfile::TempDir,
 ) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut start_stream, _) = listener.accept().unwrap();
-        assert!(read_request(&mut start_stream).starts_with("POST /v1/login/email/start "));
-        respond(
-            &mut start_stream,
-            r#"{"login_handle":"human-flow","status":"sent","expires_in":600}"#,
-        );
-        let (mut verify_stream, _) = listener.accept().unwrap();
-        assert!(read_request(&mut verify_stream).starts_with("POST /v1/login/verify "));
-        respond(&mut verify_stream, &verify_body);
-    });
+    let server = email_server(verify_body);
 
     let home = temp.path();
     let jwt_path = home.join("secrets/account.jwt");
     let context_path = home.join("secrets/enroll.context");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
     command
-        .args(["--base-url", &format!("http://{address}"), "human-token"])
+        .args(["--base-url", &server.base, "human-token"])
         .args(["--method", "email", "--email", "person@example.com"])
         .arg("--output")
         .arg(&jwt_path)
@@ -341,18 +329,7 @@ fn sign_in_with_verify_reply(
         .write_all(b"11111111\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
-    // A client that exits before both requests leaves the stand-in waiting on accept
-    // forever. Join it only once it has finished, so such a failure reaches the caller's
-    // assertions with the child's stderr instead of hanging the suite.
-    if server.is_finished() {
-        server.join().unwrap();
-    } else {
-        assert!(
-            !result.status.success(),
-            "the stand-in still waits for a request the client never sent: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
+    server.finish();
     (result, jwt_path, context_path)
 }
 
@@ -529,25 +506,18 @@ fn link_refuses_redirected_stdin_before_network_access() {
 
 #[tokio::test]
 async fn remote_error_messages_never_reach_output() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let request = read_request(&mut stream);
-        assert!(request.starts_with("POST /v1/machine/enroll/start "));
-        respond_status(
-            &mut stream,
-            "502 Bad Gateway",
-            r#"{"error":"provider_error","message":"secret.account.jwt"}"#,
-        );
-    });
-    let client =
-        cortexkit_account_cli::client::AccountClient::new(&format!("http://{address}")).unwrap();
-    let error = client
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        json!({"error":"provider_error", "message":"secret.account.jwt"}),
+    )
+    .status(502)]);
+    let error = server
+        .client()
         .post::<serde_json::Value, _>("/v1/machine/enroll/start", &serde_json::json!({}))
         .await
         .unwrap_err();
-    server.join().unwrap();
+    server.finish();
     assert!(error.to_string().contains("provider_error"));
     assert!(!error.to_string().contains("secret.account.jwt"));
 }
@@ -1007,46 +977,45 @@ fn a_wrong_code_is_asked_for_again_and_every_refusal_says_why() {
         ("11111111\n\n", &["invalid"], &[AGAIN], Some("This code isn't right.")),
         ("11111111\n", &["invalid"], &[AGAIN], Some("This code isn't right.")),
         (
-            "11111111\n",
-            &["too_many_attempts"],
-            &[],
+            "11111111\n11111111\n11111111\n11111111\n11111111\n22222222\n",
+            &["invalid", "invalid", "invalid", "invalid", "too_many_attempts"],
+            &[AGAIN],
             Some("The code was wrong too many times. Run the command again to get a new one."),
         ),
         (
-            "11111111\n",
+            "11111111\n22222222\n",
             &["expired"],
             &[],
             Some("This code has expired or belongs to another sign-in. Run the command again to get a new one."),
         ),
         ("\n", &[], &[], Some("The confirmation code has exactly eight digits.")),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let replies = replies.to_vec();
-        let server = thread::spawn(move || {
-            let (mut start, _) = listener.accept().unwrap();
-            read_request(&mut start);
-            respond(
-                &mut start,
-                r#"{"login_handle":"human-flow","status":"sent","expires_in":600}"#,
-            );
-            for status in replies {
-                let (mut verify, _) = listener.accept().unwrap();
-                read_request(&mut verify);
-                let body = if status == "complete" {
-                    format!(r#"{{"status":"complete","account_jwt":"{TOKEN}"}}"#)
-                } else {
-                    format!(r#"{{"status":"{status}"}}"#)
-                };
-                respond(&mut verify, &body);
-            }
-        });
-        let home = platform::tempdir();
+        // Only one start is allowed. A short code never reaches the service, and an
+        // extra line of input must not cause another attempt after a final refusal.
+        let mut steps = vec![Step::new(
+            "POST",
+            "/v1/login/email/start",
+            json!({"login_handle":"human-flow", "status":"sent", "expires_in":600}),
+        )];
+        for &status in replies {
+            let (code, body) = if status == "complete" {
+                ("22222222", json!({"status":status,"account_jwt":HUMAN_JWT}))
+            } else {
+                ("11111111", json!({"status":status}))
+            };
+            steps.push(Step::new("POST", "/v1/login/verify", body).expect(move |request| {
+                assert_eq!(request.body()["login_handle"], "human-flow");
+                assert_eq!(request.body()["code"], code);
+            }));
+        }
+        let server = StandIn::new(steps);
+        let home = human_token_temp();
+        let path = home.path().join("nested/account.jwt");
         let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
-            .args(["--base-url", &format!("http://{address}"), "human-token"])
+            .args(["--base-url", &server.base, "human-token"])
             .args(["--method", "email", "--email", "person@example.com"])
             .arg("--output")
-            .arg(home.path().join("nested/account.jwt"))
+            .arg(&path)
             .env("HOME", home.path())
             .env("LOCALAPPDATA", home.path())
             .env_remove("XDG_STATE_HOME")
@@ -1059,7 +1028,13 @@ fn a_wrong_code_is_asked_for_again_and_every_refusal_says_why() {
         stdin.write_all(typed.as_bytes()).unwrap();
         drop(stdin);
         let output = child.wait_with_output().unwrap();
-        server.join().unwrap();
+        server.finish();
+        assert_neither_secret_reached_output(&output);
+        if ended.is_none() {
+            assert_eq!(fs::read_to_string(path).unwrap(), format!("{HUMAN_JWT}\n"));
+        } else {
+            assert!(!path.exists());
+        }
         let shown = String::from_utf8_lossy(&output.stdout);
         let error = String::from_utf8_lossy(&output.stderr);
         for line in said {
