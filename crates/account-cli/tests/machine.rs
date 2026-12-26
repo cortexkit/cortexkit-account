@@ -2466,7 +2466,7 @@ fn unbind_with_a_terminal_can_cancel_before_sign_in_or_step_up() {
         (unbind_several_methods(), "  1. Google\n  2. Passkey\n"),
         (
             Value::Null,
-            "  1. GitHub\n  2. Google\n  3. Apple\n  4. Passkey\n  5. Email\n",
+            "  1. GitHub\n  2. Google\n  3. Apple\n  4. Passkey\n",
         ),
     ] {
         let server = Server::new_guarded(unbind_reads(unbind_status(), Some(methods)));
@@ -2477,6 +2477,8 @@ fn unbind_with_a_terminal_can_cancel_before_sign_in_or_step_up() {
             text.contains(menu) && text.contains("Please type a number from 1 to "),
             "{text}"
         );
+        // An email code can't confirm anything.
+        assert!(!text.contains("Email"), "{text}");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("no new sign-in was started"));
         assert_eq!(server.requests.lock().unwrap().len(), 6);

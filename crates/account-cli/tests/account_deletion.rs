@@ -1227,7 +1227,10 @@ fn forget_beside_another_login_asks_and_changes_nothing() {
     let server = StandIn::new(vec![]);
     let out = home.run(&server, &["forget"], true, "forget\n");
     assert_exit(&out, 1);
-    assert_line(&out, "A login is already changing enrollment state.");
+    assert_line(
+        &out,
+        "Another command is still working on this computer's sign-in, so this one changed nothing.",
+    );
     assert_eq!(fs::read(&state).unwrap(), before);
     assert_eq!(home.keys(), json!([DELETED_KEY]));
     server.finish();
