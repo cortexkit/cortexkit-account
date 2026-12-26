@@ -1687,6 +1687,8 @@ fn relay_look_steps(source: &str, parents: Option<&[&str]>) -> Vec<Step> {
 #[test]
 fn removing_the_computer_that_made_the_connection_names_the_way_back() {
     const GITHUB: &str = "GitHub events came through that computer's connection. To get them again, run `ck account relay connect github` on this computer.\n";
+    // The relay has heard of the removal already, and doesn't say whose credential the last was.
+    const ENDED: &str = "GitHub events don't reach this computer any more. To get them again, run `ck account relay connect github` on this computer.\n";
     const APPS: &str = "GitHub Apps events came through that computer's connection. To get them again, run `ck account relay connect github-apps` on this computer.\n";
     for (saved, look, expected) in [
         // The removed computer's own credential can still be listed for a moment.
@@ -1698,7 +1700,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         (
             &["relay:github"][..],
             Some(("github", Some(&[] as &[&str]))),
-            GITHUB,
+            ENDED,
         ),
         (
             &["relay:github-apps"][..],

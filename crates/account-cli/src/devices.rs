@@ -1299,10 +1299,15 @@ impl Devices<'_> {
         let Some(relay) = self.relay() else {
             return;
         };
-        for source in relay.sources_ended_with(removed_key_id).await {
+        for (source, came_through_it) in relay.sources_ended_with(removed_key_id).await {
+            let label = source.label();
+            let ended = if came_through_it {
+                format!("{label} events came through that computer's connection.")
+            } else {
+                format!("{label} events don't reach this computer any more.")
+            };
             println!(
-                "{} events came through that computer's connection. To get them again, run `{}` on this computer.",
-                source.label(),
+                "{ended} To get them again, run `{}` on this computer.",
                 source.connect_command()
             );
         }

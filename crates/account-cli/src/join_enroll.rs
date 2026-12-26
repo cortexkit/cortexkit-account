@@ -24,7 +24,7 @@ use crate::{
     pair_login::{joined_otherwise, same_account, PairError},
     secret_file::{
         default_jwt_path, read_state, state_json, with_state_file, write_secret_atomic,
-        MAX_STATE_BYTES,
+        SecretFileError, MAX_STATE_BYTES,
     },
 };
 
@@ -49,20 +49,37 @@ pub fn path() -> Result<PathBuf, Error> {
 /// The saved request. A file that is missing or can't be used counts as none, because it must
 /// never stop a sign-in.
 pub fn load(path: &Path) -> Option<Saved> {
-    let saved: Saved = with_state_file(path, |file| -> Result<Saved, Error> {
+    read(path).ok().flatten()
+}
+
+/// [`load`] for a caller that has to know whether there is no request or nobody could look.
+pub(crate) fn read(path: &Path) -> Result<Option<Saved>, Error> {
+    let saved = with_state_file(path, |file| -> Result<Saved, Error> {
         let bytes = read_state(&file, MAX_STATE_BYTES)?;
         // The JSON reader would also accept an array of the values.
         if bytes.trim_ascii_start().first() != Some(&b'{') {
             return Err(Error::Invalid);
         }
         serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)
-    })
-    .ok()?;
+    });
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(Error::Io(error) | Error::State(SecretFileError::Io(error)))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let usable = machine::ulid(&saved.account).is_ok()
         && machine::ulid(&saved.enrollment_id).is_ok()
         && crate::connected_devices::is_comparison_code(&saved.code)
         && saved.by_itself_at_ms().is_some();
-    usable.then_some(saved)
+    if usable {
+        Ok(Some(saved))
+    } else {
+        Err(Error::Invalid)
+    }
 }
 
 impl Saved {
@@ -388,6 +405,7 @@ mod tests {
             crate::test_support::private_tempdir_in(&std::env::temp_dir().canonicalize().unwrap());
         let path = dir.path().join(FILE_NAME);
         assert!(load(&path).is_none());
+        assert!(matches!(read(&path), Ok(None)));
         saved().save(&path).unwrap();
         assert!(load(&path).is_some_and(|loaded| loaded.code == saved().code));
 
@@ -413,6 +431,7 @@ mod tests {
         ] {
             write_secret_atomic(&path, bad.as_bytes()).unwrap();
             assert!(load(&path).is_none(), "{bad}");
+            assert!(read(&path).is_err(), "{bad}");
         }
     }
 

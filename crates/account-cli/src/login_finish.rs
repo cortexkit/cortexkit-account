@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::{
     client::{AccountClient, ClientError},
-    connected_devices::{ConnectedDevices, StepError},
+    connected_devices::ConnectedDevices,
     devices::{DevicesError, Terminal},
     enrollment_state::{self, TransitionLock},
     join_enroll,
@@ -122,19 +122,23 @@ async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
 /// and a computer without that file asks nothing here: `join status` calls every computer active
 /// that once joined, so only the file tells a request that is finished now. What the file says
 /// about a request that is over stays, so that the next login can tell the person.
+///
+/// The credential vault asks again after `Unreachable`, but never after `None`. So `None` is only
+/// for a computer that certainly has no such request, and not for one where nobody could look.
 fn connected_devices_request(deadline: Instant) -> Reply {
     use join_enroll::State;
-    let Some((path, saved)) = join_enroll::path()
-        .ok()
-        .and_then(|path| join_enroll::load(&path).map(|saved| (path, saved)))
-    else {
-        return Reply::None;
+    let Ok(path) = join_enroll::path() else {
+        return Reply::Unreachable;
     };
-    let has_its_key = machine::state_path()
-        .and_then(|path| Machine::load(&path))
-        .is_ok_and(|machine| machine.key_id.is_some() && machine.account == saved.account);
-    if !has_its_key {
-        return Reply::None;
+    let saved = match join_enroll::read(&path) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return Reply::None,
+        Err(_) => return Reply::Unreachable,
+    };
+    match machine::state_path().and_then(|path| Machine::load(&path)) {
+        Ok(machine) if machine.key_id.is_some() && machine.account == saved.account => {}
+        Ok(_) | Err(Error::NotEnrolled) => return Reply::None,
+        Err(_) => return Reply::Unreachable,
     }
     let own = |request: &Option<String>| request.as_ref() == Some(&saved.enrollment_id);
     match join_enroll::ask(&ConnectedDevices::until(deadline)) {
@@ -155,8 +159,8 @@ fn connected_devices_request(deadline: Instant) -> Reply {
             join_enroll::remove(&path);
             Reply::None
         }
-        Err(StepError::Unavailable { .. } | StepError::Invalid) => Reply::Unreachable,
-        Err(_) => Reply::None,
+        // No refusal here says that the request is over. That is `State::Over`.
+        Err(_) => Reply::Unreachable,
     }
 }
 

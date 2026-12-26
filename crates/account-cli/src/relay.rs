@@ -1668,11 +1668,12 @@ impl Relay {
             .collect()
     }
 
-    /// The sources in this vault whose events have ended with the computer `removed_key_id`: no
-    /// other live credential is left for them. Its own can still be listed for a moment, because
-    /// the relay hears a little later that the key is gone. A source that can't be checked is
-    /// left out.
-    pub(crate) async fn sources_ended_with(&self, removed_key_id: &str) -> Vec<Source> {
+    /// The sources in this vault whose events have ended now that the computer `removed_key_id` is
+    /// gone: no other live credential is left for them. Its own can still be listed for a moment,
+    /// because the relay hears a little later that the key is gone. With `true`, it is, so the
+    /// events came through that computer. An empty list doesn't tell whose the last one was.
+    /// A source that can't be checked is left out.
+    pub(crate) async fn sources_ended_with(&self, removed_key_id: &str) -> Vec<(Source, bool)> {
         let look = async {
             let vault = Vault {
                 helper: &self.helper,
@@ -1686,7 +1687,7 @@ impl Relay {
                 .filter(|source| entries.contains(&source.vault_id()))
                 .collect();
             if saved.is_empty() {
-                return saved;
+                return Vec::new();
             }
             let Ok((jwt, _)) = self.jwt().await else {
                 return Vec::new();
@@ -1701,7 +1702,7 @@ impl Relay {
                     .iter()
                     .all(|c| c.parent_key_id.as_deref() == Some(removed_key_id))
                 {
-                    ended.push(source);
+                    ended.push((source, !remote.credentials.is_empty()));
                 }
             }
             ended

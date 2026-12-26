@@ -682,6 +682,36 @@ fn the_quiet_run_finishes_a_waiting_request() {
         server.finish();
     }
 
+    // Nobody could look, so the vault has to ask again.
+    let refused = |reason: &str| {
+        let mut refused = join_error("status", Value::Null, 3, "fed_join_refused", "no");
+        refused["reply"]["error"]["detail"] = json!({"reason": reason});
+        refused
+    };
+    let deleted = join_error("status", Value::Null, 3, "account_deleted", "deleted");
+    for (unreadable, script) in [
+        (Some(false), vec![]),
+        (Some(true), vec![]),
+        (None, vec![refused("made_up_later")]),
+        (None, vec![refused("account_key_mismatch")]),
+        (None, vec![deleted]),
+    ] {
+        let replay = in_the_account();
+        let file = save_request(&replay, ACCOUNT, DUE);
+        if let Some(machine) = unreadable {
+            let path = if machine {
+                &replay.run.paths.machine
+            } else {
+                &file
+            };
+            write_secret_atomic(path, b"not JSON").unwrap();
+        }
+        let server = StandIn::new(vec![]);
+        super::finish::run_quiet(&replay, &server, script, "unreachable");
+        assert!(file.exists());
+        server.finish();
+    }
+
     // The file is of another account, or there is no account key that it belongs to.
     for (account, has_key) in [(OTHER_ACCOUNT, true), (ACCOUNT, false)] {
         let replay = PairReplay::new();
