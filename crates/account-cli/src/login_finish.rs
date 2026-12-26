@@ -9,9 +9,10 @@ use serde::Serialize;
 
 use crate::{
     client::{AccountClient, ClientError},
-    connected_devices::ConnectedDevices,
+    connected_devices::{ConnectedDevices, StepError},
     devices::{DevicesError, Terminal},
     enrollment_state::{self, TransitionLock},
+    join_enroll,
     machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine, Quiet},
     machine_signer::VaultSigner,
 };
@@ -94,7 +95,7 @@ async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
     let path = enrollment_state::path()?;
     let _transition = TransitionLock::acquire(&path)?;
     if enrollment_state::load(&path)?.is_none() {
-        return Ok(Reply::None);
+        return Ok(connected_devices_request(quiet.deadline));
     }
     let client = AccountClient::new(base_url)?;
     let mut machine = Machine::load(&machine::state_path()?)?;
@@ -115,6 +116,48 @@ async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
             JoinOutcome::Unfinished => Reply::Unfinished,
         },
     )
+}
+
+/// Asks once about a request to sign in only Connected Devices. It is saved in a file of its own,
+/// and a computer without that file asks nothing here: `join status` calls every computer active
+/// that once joined, so only the file tells a request that is finished now. What the file says
+/// about a request that is over stays, so that the next login can tell the person.
+fn connected_devices_request(deadline: Instant) -> Reply {
+    use join_enroll::State;
+    let Some((path, saved)) = join_enroll::path()
+        .ok()
+        .and_then(|path| join_enroll::load(&path).map(|saved| (path, saved)))
+    else {
+        return Reply::None;
+    };
+    let has_its_key = machine::state_path()
+        .and_then(|path| Machine::load(&path))
+        .is_ok_and(|machine| machine.key_id.is_some() && machine.account == saved.account);
+    if !has_its_key {
+        return Reply::None;
+    }
+    let own = |request: &Option<String>| request.as_ref() == Some(&saved.enrollment_id);
+    match join_enroll::ask(&ConnectedDevices::until(deadline)) {
+        Ok(State::Waits { request }) if own(&request) => Reply::Waiting {
+            by_itself_at_ms: saved.by_itself_at_ms(),
+        },
+        Ok(State::Joined { request, account })
+            if own(&request) && account.as_ref() == Some(&saved.account) =>
+        {
+            join_enroll::remove(&path);
+            Reply::Finished {
+                account_id: saved.account,
+            }
+        }
+        Ok(State::Over { request, .. }) if own(&request) => Reply::Cancelled,
+        // Another request, or none, took its place.
+        Ok(_) => {
+            join_enroll::remove(&path);
+            Reply::None
+        }
+        Err(StepError::Unavailable { .. } | StepError::Invalid) => Reply::Unreachable,
+        Err(_) => Reply::None,
+    }
 }
 
 fn finish_time() -> Duration {

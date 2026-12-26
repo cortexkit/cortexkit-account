@@ -94,6 +94,11 @@ An empty answer cancels before any new enrollment starts.
 Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
 
+If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
+terminal for one more sign-in to the same account and then signs in Connected Devices. The computer's
+account key stays as it is. If another device has to approve that, its code is shown here. After
+Ctrl-C, the same command goes on with the request.
+
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
 Open the link yourself and compare the phrase shown by the sign-in page before confirming.
@@ -363,7 +368,15 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::AlreadyJoined { .. }
             | PairError::WaitsForAnother
             | PairError::OtherHalfMissing(_)
-            | PairError::AccountNotNamed => "connected_devices_refused",
+            | PairError::AccountNotNamed
+            // An app never gets the ones below, because only a person is asked for the sign-in
+            // that they are about.
+            | PairError::OwnRequestWaits
+            | PairError::RequestOver
+            | PairError::SignInNotTaken(_)
+            | PairError::AnswerNotProven => "connected_devices_refused",
+            PairError::OtherAccountSignedIn { .. } => "account_mismatch",
+            PairError::ServiceBusy => "connected_devices_unavailable",
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",

@@ -7,7 +7,10 @@
 //! The protected removal of another device asks for a fresh human sign-in and its
 //! exact-target step-up, and never falls back to the machine credential.
 
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde_json::json;
 
@@ -17,14 +20,14 @@ use crate::{
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, Pause, RawReply},
-    connected_devices::ConnectedDevices,
+    connected_devices::{ConnectedDevices, StepError},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
     display, enrollment_state,
     flow::{self, LoginMethod},
-    login_choice,
+    join_enroll, login_choice,
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
@@ -599,6 +602,29 @@ pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
     lines.join("\n")
 }
 
+/// The same facts about a request to sign in only Connected Devices. `saved` is missing if this
+/// program doesn't have the code, and nobody can compare the request on another device then.
+pub(crate) fn join_text(saved: Option<&join_enroll::Saved>, now_ms: u64) -> String {
+    let Some(saved) = saved else {
+        return "Connected Devices on this computer still waits to join your account.\nIts code isn't saved here, so nobody can compare it on another device. Leave this open to let the computer join by itself, or press Ctrl-C to stop waiting. The request stays open then.\nTo get a new code, press Ctrl-C, run `ck callosum join cancel`, then run `ck account login --pair` again.".into();
+    };
+    let mut lines = vec![
+        "Approve this computer on another device of yours. Compare the code there with this one."
+            .to_owned(),
+        format!("  Code: {}", saved.code),
+    ];
+    lines.extend(by_itself_lines(
+        |when| format!("  No other device? It joins by itself {when} unless cancelled."),
+        &saved.activate_after_ms,
+        None,
+        true,
+        now_ms,
+    ));
+    lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost: `ck account login --pair` goes on with it.".into());
+    lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
+    lines.join("\n")
+}
+
 pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
     println!("\n{}\n", pending_text(enrollment, now_ms));
 }
@@ -816,8 +842,13 @@ impl Devices<'_> {
         let own = own_waiting_request()?
             .map(|own| own.device_id)
             .filter(|own| enrollment_id.is_none_or(|id| id == own));
+        let of_connected_devices = join_enroll::load(&join_enroll::path()?)
+            .filter(|saved| enrollment_id.is_none_or(|id| id == saved.enrollment_id));
         match (own, enrollment_id) {
             (Some(own), _) => self.withdraw(&own, terminal).await,
+            _ if of_connected_devices.is_some() => {
+                withdraw_connected_devices(enrollment_id, terminal)
+            }
             (None, Some(id)) => self.cancel(id).await,
             (None, None) => Err(nothing_to_withdraw()),
         }
@@ -834,14 +865,7 @@ impl Devices<'_> {
             return Err(DevicesError::NeedsTerminal);
         }
         let path = enrollment_state::path()?;
-        let _transition = enrollment_state::TransitionLock::acquire(&path).map_err(|error| {
-            match error {
-                MachineError::EnrollmentBusy => DevicesError::Usage(
-                    "Another program is using this computer's request. If `ck account login` still waits in another window, press Ctrl-C there. Then run this command again.".into(),
-                ),
-                error => error.into(),
-            }
-        })?;
+        let _transition = lock_own_request(&path)?;
         // Another program may have finished or replaced the request before this one got the lock.
         let session = Session::load()?;
         let Some(pending) = session
@@ -892,12 +916,7 @@ impl Devices<'_> {
             "This computer waits to join account {}. If you withdraw the request, it won't join.",
             pending.account
         );
-        let answer = terminal.prompt("Withdraw the request? [y/N]: ")?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Err(DevicesError::Usage(
-                "Nothing was withdrawn. The request still waits.".into(),
-            ));
-        }
+        confirm_withdrawal(terminal)?;
         let mut enrollment =
             Enrollment::from_stored(pending, path.clone()).for_machine(&session.machine);
         let withdrawn = match machine::refresh_join_token(
@@ -953,7 +972,7 @@ impl Devices<'_> {
         if let Some(line) = join_left {
             println!("{line}");
         }
-        println!("To ask again, run `{finish}`. The account can make you wait up to 24 hours before it accepts a new request.");
+        println!("{}", ask_again(finish));
         Ok(())
     }
 
@@ -1403,6 +1422,88 @@ fn own_waiting_request() -> Result<Option<enrollment_state::Pending>, DevicesErr
 fn waits_with(pending: &enrollment_state::Pending, machine: &Machine) -> bool {
     (machine.key_id.is_none() || pending.pair.is_some())
         && enrollment_state::belongs_to(pending, machine)
+}
+
+fn lock_own_request(path: &Path) -> Result<enrollment_state::TransitionLock, DevicesError> {
+    enrollment_state::TransitionLock::acquire(path).map_err(|error| match error {
+        MachineError::EnrollmentBusy => DevicesError::Usage(
+            "Another program is using this computer's request. If `ck account login` still waits in another window, press Ctrl-C there. Then run this command again.".into(),
+        ),
+        error => error.into(),
+    })
+}
+
+fn confirm_withdrawal(terminal: &impl Terminal) -> Result<(), DevicesError> {
+    let answer = terminal.prompt("Withdraw the request? [y/N]: ")?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(());
+    }
+    Err(DevicesError::Usage(
+        "Nothing was withdrawn. The request still waits.".into(),
+    ))
+}
+
+fn ask_again(command: &str) -> String {
+    format!("To ask again, run `{command}`. The account can make you wait up to 24 hours before it accepts a new request.")
+}
+
+/// Asks once, then withdraws the request to sign in only Connected Devices, which this computer
+/// saved. Whether it still waits is what Connected Devices says, before the question and again
+/// after it.
+fn withdraw_connected_devices(
+    request_id: Option<&str>,
+    terminal: &impl Terminal,
+) -> Result<(), DevicesError> {
+    use join_enroll::State;
+    if !terminal.interactive() {
+        return Err(DevicesError::NeedsTerminal);
+    }
+    let _transition = lock_own_request(&enrollment_state::path()?)?;
+    let path = join_enroll::path()?;
+    // Another program may have finished the request before this one got the lock.
+    let Some(saved) = join_enroll::load(&path)
+        .filter(|saved| request_id.is_none_or(|id| id == saved.enrollment_id))
+    else {
+        return Err(nothing_to_withdraw());
+    };
+    let join = ConnectedDevices::default();
+    match join_enroll::ask(&join) {
+        Ok(State::Waits { request }) if request.as_ref() == Some(&saved.enrollment_id) => {}
+        Ok(State::Joined { request, .. }) if request.as_ref() == Some(&saved.enrollment_id) => {
+            join_enroll::remove(&path);
+            return Err(DevicesError::Usage(
+                "Connected Devices on this computer has joined your account already, so its request can't be withdrawn any more. To sign it out, run `ck callosum devices remove this-computer`.".into(),
+            ));
+        }
+        Ok(_) => {
+            join_enroll::remove(&path);
+            return Err(nothing_to_withdraw());
+        }
+        Err(StepError::Unavailable { .. }) => {
+            return Err(DevicesError::Usage(
+                "Connected Devices can't check the request right now, so nothing was withdrawn. Try again in a minute.".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(DevicesError::Usage(
+                "Connected Devices didn't say whether it still waits to join, so nothing was withdrawn. If it does, end that with `ck callosum join cancel`.".into(),
+            ));
+        }
+    }
+    println!(
+        "Connected Devices on this computer waits to join account {}. If you withdraw the request, it won't join. This computer's account key stays.",
+        saved.account
+    );
+    confirm_withdrawal(terminal)?;
+    if let Some(left) = pair_login::stop_request(&join, &saved.enrollment_id, &saved.account) {
+        return Err(DevicesError::Usage(left.into()));
+    }
+    join_enroll::remove(&path);
+    println!(
+        "The request is withdrawn. Connected Devices on this computer won't join the account."
+    );
+    println!("{}", ask_again(resume_command(true)));
+    Ok(())
 }
 
 fn nothing_to_withdraw() -> DevicesError {

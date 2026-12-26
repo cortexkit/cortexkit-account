@@ -26,7 +26,7 @@ pub enum Command {
     },
     /// Cancel a device request, or withdraw the one that this computer waits with. This is final.
     #[command(
-        long_about = "Cancel the request of a device that wants to join your account. This is final. It also works after the request was approved, as long as the device isn't in yet. A device that is in already has to be removed: with `ck account devices remove` from your account, with `ck callosum devices remove` from Connected Devices.\n\nOn a computer that waits for approval itself, run it without an id to withdraw that computer's own request. It asks once."
+        long_about = "Cancel the request of a device that wants to join your account. This is final. It also works after the request was approved, as long as the device isn't in yet. A device that is in already has to be removed: with `ck account devices remove` from your account, with `ck callosum devices remove` from Connected Devices.\n\nOn a computer that waits for approval itself, run it without an id to withdraw that computer's own request, also if only its Connected Devices waits. It asks once."
     )]
     Cancel {
         /// The enrollment id from `ck account devices list`. Not needed to withdraw this

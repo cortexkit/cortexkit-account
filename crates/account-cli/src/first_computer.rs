@@ -300,7 +300,7 @@ fn may_be_lost(error: &ClientError) -> bool {
 
 /// The account an account token belongs to. As in the service, either claim names it, and
 /// two that differ make the token invalid.
-fn token_account(jwt: &str) -> Result<String, Error> {
+pub(crate) fn token_account(jwt: &str) -> Result<String, Error> {
     // The token goes into a request header, which takes no other characters.
     if !jwt.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::Invalid);

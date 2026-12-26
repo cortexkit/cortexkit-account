@@ -8,6 +8,7 @@ crates/account-cli/src/
   main.rs                 command line (clap) and the login / human-token / link commands
   login_choice.rs         sign-in questions for login, device removal and relay unbind
   pair_login.rs           `login --pair`: vault key and Connected Devices keys in one request
+  join_enroll.rs          `login --pair` with a working account key: signs in Connected Devices alone
   first_computer.rs       `login --signed-in`: the account's first computer joins with an app's sign-in
   login_output.rs         the JSON lines of `login --pair --json` and the login help page
   flow.rs                 browser sign-in flows per method (GitHub, Google, email, Apple, passkey)
