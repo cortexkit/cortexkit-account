@@ -7,7 +7,8 @@
 //!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
 //!   another try ends the first run before it starts the next one.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
-//!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
+//!   finish, there is no `resumed`: the same run starts a new sign-in with `link`. Only if
+//!   somebody cancelled it, the run ends with `enrollment_cancelled` instead.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
 //!   service has retired this computer's key and the sign-in has to use a new one.
 //!   They can follow `resumed` too, if this computer was approved and then removed from the
@@ -97,8 +98,10 @@ Events and their fields:
   code: code, sensitive: true (enter the code on an approving device)
   waiting: for (sign_in or approval). A sign-in that ended in the browser with an error or was cancelled
     there is still waited for, for up to 15 minutes. End this run before you start another one, which
-    is otherwise refused with enrollment_busy.
-  resumed: no additional fields. If an earlier request can't be finished, link follows instead.
+    is otherwise refused with enrollment_busy. approval comes once, for every wait after the sign-in,
+    also while the approved computer is installed or the account service doesn't answer.
+  resumed: no additional fields. If an earlier request can't be finished, link follows instead, or
+    refused with enrollment_cancelled if somebody cancelled it.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
 They also follow resumed, if this computer was removed from the account before it was done.
   done: account (account identifier)
@@ -128,8 +131,8 @@ while the account still has the request. The request stays saved: run the comman
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
 restart. The events are the same, but there is never a link: if no request waits, refused has the code
-nothing_to_resume, and enrollment_cancelled if it was cancelled. enrollment_busy means that another
-program is finishing the request right now; try again in a minute. A computer that is in the account
+nothing_to_resume, and enrollment_cancelled if it was cancelled or the account doesn't have it any more
+(message says which). A computer that is in the account
 already prints done, if Connected Devices is in that account too.
 
 Notes for --signed-in:
@@ -372,7 +375,8 @@ fn machine_code(error: &machine::Error) -> &'static str {
     use machine::Error;
     match error {
         Error::NotEnrolled => "not_enrolled",
-        Error::EnrollmentCancelled => "enrollment_cancelled",
+        // An app has to do the same for both. Only the message differs.
+        Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
         Error::Invalid | Error::WrongClock => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",

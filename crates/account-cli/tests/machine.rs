@@ -3516,7 +3516,7 @@ async fn registration_and_recovery_refuse_duplicate_success_members_before_savin
 }
 
 #[test]
-fn cancelled_recovery_and_retired_journals_start_fresh_login_without_rotating_keys() {
+fn cancelled_recovery_ends_the_run_and_the_next_login_keeps_the_key() {
     for recover_cancelled in [true, false] {
         let dir = dir();
         let machine_path = dir.path().join("state/cortexkit/account/machine.json");
@@ -3548,14 +3548,26 @@ fn cancelled_recovery_and_retired_journals_start_fresh_login_without_rotating_ke
         ]);
         let server = Server::new(steps);
         let request = body(&completion, "request");
-        let output = run_method_login(
-            &server,
-            &dir,
-            "github",
-            &state.account,
-            "Vector workstation",
-            s(&request, "completion_code"),
-        );
+        let login = || {
+            run_method_login(
+                &server,
+                &dir,
+                "github",
+                &state.account,
+                "Vector workstation",
+                s(&request, "completion_code"),
+            )
+        };
+        if recover_cancelled {
+            let ended = login();
+            assert_eq!(ended.status.code(), Some(3));
+            let shown = String::from_utf8_lossy(&ended.stderr).into_owned();
+            assert!(
+                shown.contains("only 24 hours after the cancellation"),
+                "{shown}"
+            );
+        }
+        let output = login();
         assert!(
             output.status.success(),
             "{}",

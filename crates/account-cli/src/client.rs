@@ -752,7 +752,7 @@ pub enum ClientError {
         #[source]
         pause: Option<Pause>,
     },
-    #[error("An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
+    #[error("An earlier request to join this computer was cancelled or declined. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
     EnrollmentCooldown(Option<u64>),
     /// A 429 `rate_limited` refusal that carries `Retry-After` in its seconds, if sent.
     #[error("{}", rate_limited_text(*.0))]

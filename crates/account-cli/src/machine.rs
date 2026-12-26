@@ -36,6 +36,10 @@ pub enum Error {
     NotEnrolled,
     #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
     EnrollmentCancelled,
+    /// The account doesn't find the request. That can have other reasons than a cancellation, and
+    /// only after a cancellation the next request has to wait.
+    #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
+    EnrollmentMissing,
     #[error("Invalid machine proof or server response.")]
     Invalid,
     #[error(
@@ -86,8 +90,9 @@ pub enum Error {
     #[error("Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry.")]
     JoinUnreadable,
     /// Without the message of Connected Devices, which knows only its own half. The account
-    /// service was asked too, and didn't say that the request is over.
-    #[error("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, withdraw the request with `ck account devices cancel`.")]
+    /// service was asked too, and didn't say that the request is over. A request can be withdrawn
+    /// only while it waits for approval, so the text says so.
+    #[error("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If `ck account status` says then that this computer still waits for approval, you can withdraw the request with `ck account devices cancel`.")]
     JoinEnded { code: String, message: String },
     /// The refusal came before this computer had anything of that account, so there is nothing
     /// that `ck account forget` could clear.
@@ -362,6 +367,9 @@ impl Machine {
         let pair = enrollment.state.pair.is_some();
         let mut told_no_answer = false;
         let mut told_unavailable = false;
+        // Set once Connected Devices says that it has no such join, although the account approved
+        // the request. Only the account key is left to collect then.
+        let mut join_lost = false;
         // An account key can be removed while Connected Devices still has to finish. A key that
         // was just collected works. After every pause, and for a key that an earlier run
         // collected, the account service is asked before the key is dropped or called a success.
@@ -391,32 +399,47 @@ impl Machine {
             None
         };
         loop {
-            let halves = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)
-                .and_then(|handed_over| {
-                    let connected = !pair
-                        || (quiet_view.is_none()
-                            && handed_over
-                            && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
-                    Ok((handed_over, connected))
-                });
+            let halves = if join_lost {
+                Ok((true, false))
+            } else {
+                hand_over(&mut enrollment, join, terminal, &mut told_unavailable).and_then(
+                    |handed_over| {
+                        let connected = !pair
+                            || (quiet_view.is_none()
+                                && handed_over
+                                && join_active(
+                                    &enrollment,
+                                    join,
+                                    terminal,
+                                    &mut told_unavailable,
+                                )?);
+                        Ok((handed_over, connected))
+                    },
+                )
+            };
             let (handed_over, connected) = match halves {
                 Ok(halves) => halves,
                 Err(error) if quiet.is_none() && ends_the_join(&error) => {
-                    return self
-                        .ended_by_connected_devices(
-                            client,
-                            signer,
-                            enrollment_path,
-                            enrollment,
-                            terminal,
-                            key_is_fresh,
-                            error,
-                        )
-                        .await;
+                    self.ended_by_connected_devices(
+                        client,
+                        signer,
+                        enrollment_path,
+                        &mut enrollment,
+                        terminal,
+                        key_is_fresh,
+                        error,
+                    )
+                    .await?;
+                    join_lost = true;
+                    (true, false)
                 }
                 Err(error) => return Err(error),
             };
             if let Some(key_id) = collected_key(&enrollment, self) {
+                if join_lost {
+                    self.keep_key(key_id, enrollment_path, &enrollment)?;
+                    return Err(Error::OtherHalfEnded);
+                }
                 if connected
                     || (quiet_view.is_some()
                         && handed_over
@@ -466,12 +489,18 @@ impl Machine {
                         told_no_answer = false;
                         (status.enrollment, status.retry_after_s)
                     }
-                    Err(error) if request_is_over(&error, pair) => {
-                        return self
-                            .cancelled_enrollment(client, signer, enrollment_path, &enrollment)
-                            .await;
-                    }
                     Err(error) => {
+                        if let Some(ended) = end_of_request(&error, pair) {
+                            return self
+                                .cancelled_enrollment(
+                                    client,
+                                    signer,
+                                    enrollment_path,
+                                    &enrollment,
+                                    ended,
+                                )
+                                .await;
+                        }
                         let Some(cause) = no_answer(&error) else {
                             return Err(error);
                         };
@@ -531,7 +560,7 @@ impl Machine {
                         }
                         Err(error) => {
                             let error = approval_error(error);
-                            if request_is_over(&error, pair) {
+                            if let Some(ended) = end_of_request(&error, pair) {
                                 if quiet.is_some() {
                                     return Ok(JoinOutcome::Cancelled);
                                 }
@@ -541,6 +570,7 @@ impl Machine {
                                         signer,
                                         enrollment_path,
                                         &enrollment,
+                                        ended,
                                     )
                                     .await;
                             }
@@ -586,7 +616,13 @@ impl Machine {
                 }
                 "cancelled" => {
                     return self
-                        .cancelled_enrollment(client, signer, enrollment_path, &enrollment)
+                        .cancelled_enrollment(
+                            client,
+                            signer,
+                            enrollment_path,
+                            &enrollment,
+                            Error::EnrollmentCancelled,
+                        )
                         .await;
                 }
                 _ => {
@@ -642,26 +678,29 @@ impl Machine {
     /// run. Only the account service knows what became of the request, so the saved request
     /// is dropped on its word alone, and otherwise the run ends with `error`.
     ///
-    /// A key that was collected already stands for itself: the account keeps it when only the
-    /// Connected Devices half was removed, and can have removed it when that half is still
-    /// there. So the service is asked about the key before the request goes.
+    /// An account key that works stands for itself, whatever became of the request. The saved
+    /// request is of no use any more once Connected Devices says that it has no such join, so the
+    /// key is kept as this computer's own.
+    ///
+    /// Returns only if Connected Devices says that and the account has approved the request. The
+    /// caller then collects the key.
     #[allow(clippy::too_many_arguments)]
     async fn ended_by_connected_devices(
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
         enrollment_path: &Path,
-        mut enrollment: crate::approval::Enrollment,
+        enrollment: &mut crate::approval::Enrollment,
         terminal: &impl Terminal,
         key_is_fresh: bool,
         error: Error,
-    ) -> Result<JoinOutcome, Error> {
-        let mut collected = collected_key(&enrollment, self);
+    ) -> Result<(), Error> {
+        let mut collected = collected_key(enrollment, self);
         if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
             match self.try_key(client, signer, key_id).await {
                 Ok(()) => {}
                 Err(removed) if key_was_removed(&removed) => {
-                    self.keep_key(key_id.clone(), enrollment_path, &enrollment)?;
+                    self.keep_key(key_id.clone(), enrollment_path, enrollment)?;
                     return Err(removed);
                 }
                 Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
@@ -669,45 +708,57 @@ impl Machine {
             }
         }
         if collected.is_none() {
-            match self.key_of_lost_collect(client, signer, &enrollment).await {
+            match self.key_of_lost_collect(client, signer, enrollment).await {
                 Ok(installed) => collected = installed,
                 Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(_) => return Err(error),
             }
         }
-        let over = match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
-            Ok(status) => status.enrollment.state == "cancelled",
-            Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
-            Err(asked) => request_is_over(&asked, true),
-        };
+        // The other errors say only that the answer can't be used.
+        let has_no_join = matches!(error, Error::JoinEnded { .. });
+        let mut over = None;
+        if collected.is_none() || !has_no_join {
+            over = match read_request(enrollment, client, signer, terminal.now_ms()).await {
+                Ok(status) => match status.enrollment.state.as_str() {
+                    "cancelled" => Some(Error::EnrollmentCancelled),
+                    "active" if has_no_join => return Ok(()),
+                    _ => return Err(error),
+                },
+                Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
+                Err(asked) => match end_of_request(&asked, true) {
+                    Some(ended) => Some(ended),
+                    None => return Err(error),
+                },
+            };
+        }
         match collected {
-            _ if !over => Err(error),
             Some(key_id) => {
-                self.keep_key(key_id, enrollment_path, &enrollment)?;
+                self.keep_key(key_id, enrollment_path, enrollment)?;
                 Err(Error::OtherHalfEnded)
             }
             None => {
-                self.drop_request(enrollment_path, &enrollment)?;
-                Err(Error::EnrollmentCancelled)
+                self.drop_request(enrollment_path, enrollment)?;
+                Err(over.unwrap_or(error))
             }
         }
     }
 
-    /// Ends the run for a request that the account service calls over. The account can have
-    /// installed the key and lost only its answer; the key then outlives the request.
+    /// Ends the run for a request that the account service calls over, with `ended`. The account
+    /// can have installed the key and lost only its answer; the key then outlives the request.
     async fn cancelled_enrollment(
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
         path: &Path,
         enrollment: &crate::approval::Enrollment,
+        ended: Error,
     ) -> Result<JoinOutcome, Error> {
         if let Some(key_id) = self.key_of_lost_collect(client, signer, enrollment).await? {
             self.keep_key(key_id, path, enrollment)?;
             return Err(Error::OtherHalfEnded);
         }
         self.drop_request(path, enrollment)?;
-        Err(Error::EnrollmentCancelled)
+        Err(ended)
     }
 
     /// The account key that was asked for without an answer, if it works. An error means that
@@ -1218,7 +1269,25 @@ pub(crate) fn refusal_ends_request(refusal: &ClientError, pair: bool) -> bool {
 }
 
 pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
-    matches!(error, Error::Client(refusal) if refusal_ends_request(refusal, pair))
+    end_of_request(error, pair).is_some()
+}
+
+/// What the person is told if the refusal says that the request has ended.
+fn end_of_request(error: &Error, pair: bool) -> Option<Error> {
+    match error {
+        Error::Client(refusal) if refusal_ends_request(refusal, pair) => {
+            Some(what_ended_request(refusal))
+        }
+        _ => None,
+    }
+}
+
+/// The same, for a refusal that is known to end the request.
+pub(crate) fn what_ended_request(refusal: &ClientError) -> Error {
+    match refusal {
+        ClientError::Api { code, .. } if code == "enrollment_not_found" => Error::EnrollmentMissing,
+        _ => Error::EnrollmentCancelled,
+    }
 }
 
 /// The account isn't usable at the moment, but can be again. The service says so in another
@@ -1376,6 +1445,10 @@ fn join_active(
                 "active" => Err(Error::JoinUnreadable),
                 "pending" => Ok(false),
                 // It confirmed saving this half, so holding none means it lost it.
+                "none" | "cancelled" | "ended" => Err(Error::JoinEnded {
+                    code: status.state.clone(),
+                    message: String::new(),
+                }),
                 _ => Err(Error::JoinUnreadable),
             }
         }

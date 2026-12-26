@@ -8,8 +8,9 @@ the complete stdout bytes to these samples, and expect no stderr.
 
 The quiet login finishes only requests the computer has already saved. It can
 be run again after `busy`, `waiting`, `unreachable`, or `unfinished` without
-starting a new request. `cancelled` does not remove the saved request. `failed`
-has a short client-defined code and no service message or credential.
+starting a new request. `cancelled` does not remove the saved request, and does not say
+that an account key which this computer already collected stopped working: the login
+finds that out. `failed` has a short client-defined code and no service message or credential.
 
 When present, `joining` describes a saved request, not a signed-in account.
 `approved` means the service has let the computer in but local completion is
@@ -21,5 +22,10 @@ milliseconds and is present for `waiting` when the service can name a time.
 the exit code. The command goes on with a request that this computer already made, for
 example to show its code again after a restart. It takes no `--method`, and there is never a
 `link`. `nothing` also stands for a first try that never reached the account. `busy` means
-that another program is finishing the request right now, which can take up to 90 seconds.
-The code is synthetic.
+that another command works on this computer's sign-in. `login --finish` is done after at most
+90 seconds, but a login that waits for a person or for the approval has no time limit, and the
+sample does not tell which one it is.
+`cancelled_account_key` is a request for the account key alone, `cancelled_before_it_waited` a
+pair request whose first answer was lost, and `missing` a pair request that the account does not
+find any more. All three have the code `enrollment_cancelled`; only a request that was really
+cancelled makes the next one wait. The code is synthetic.

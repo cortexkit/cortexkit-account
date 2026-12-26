@@ -323,6 +323,7 @@ fn exit_code(error: &AppError) -> i32 {
         }
         AppError::Machine(
             machine::Error::EnrollmentCancelled
+            | machine::Error::EnrollmentMissing
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
             | machine::Error::OtherHalfEnded
@@ -653,7 +654,8 @@ async fn login(
     let registration_path = enrollment_state::registration_path()?;
     // A computer-pair request in flight is finished before anything else, with or
     // without --pair, so a plain login never starts a second request beside it. One
-    // that can never finish is dropped, and this run goes on to a new sign-in.
+    // that can never finish is dropped, and this run goes on to a new sign-in, unless somebody
+    // cancelled it: the person hears of that before anything starts again.
     let mut got_new_key = false;
     // Set if the account key of such a request works, but its Connected Devices half is over.
     let mut lost_other_half = false;
@@ -682,18 +684,17 @@ async fn login(
             if ended == pair_login::Ended::Unknown {
                 output.human_line(format_args!("{FIRST_TRY_UNKNOWN}"));
             }
-            if !resume {
-                output.human_line(format_args!(
-                    "{}",
-                    match ended {
-                        pair_login::Ended::NotReceived =>
-                            "The first try to join this computer didn't get through. Starting a new sign-in.",
-                        pair_login::Ended::Unknown => "Starting a new sign-in.",
-                        pair_login::Ended::Cancelled =>
-                            "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
-                        pair_login::Ended::KeyRetired => NEW_KEY,
-                    }
-                ));
+            match ended {
+                _ if resume => {}
+                pair_login::Ended::NotReceived => output.human_line(format_args!(
+                    "The first try to join this computer didn't get through. Starting a new sign-in."
+                )),
+                pair_login::Ended::Unknown => {
+                    output.human_line(format_args!("Starting a new sign-in."));
+                }
+                // The run ends with that below.
+                pair_login::Ended::Cancelled => {}
+                pair_login::Ended::KeyRetired => output.human_line(format_args!("{NEW_KEY}")),
             }
             if matches!(
                 ended,
@@ -709,11 +710,11 @@ async fn login(
                 got_new_key = ended == pair_login::Ended::KeyRetired;
             }
             // Only now, so that the next sign-in already has the key it needs.
+            if ended == pair_login::Ended::Cancelled {
+                return Err(Refusal::CancelledBeforeItWaited.into());
+            }
             if resume {
-                return Err(match ended {
-                    pair_login::Ended::Cancelled => Refusal::CancelledBeforeItWaited.into(),
-                    _ => Refusal::NothingToResume.into(),
-                });
+                return Err(Refusal::NothingToResume.into());
             }
             true
         }
@@ -775,8 +776,6 @@ async fn login(
                         }
                         None
                     }
-                    // A new sign-in follows, unless this run may not start one.
-                    Err(machine::Error::EnrollmentCancelled) if !resume => None,
                     Err(error) if machine::key_was_removed(&error) => {
                         previous_account = Some(state.account.clone());
                         signer = next_machine_signer(&signer, output)?;

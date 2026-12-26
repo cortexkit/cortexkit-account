@@ -23,6 +23,7 @@ use cortexkit_account_cli::{
     connected_devices::{
         Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
+    deletion::TerminalRefusal,
     devices::{pending_text, DevicesError, Terminal},
     enrollment_state,
     machine::{self, hex, Completed, Error, Machine, Paths},
@@ -136,6 +137,9 @@ impl JoinSteps for RecordedJoin {
                 message: "the join was cancelled".into(),
                 detail: None,
             });
+        }
+        if state == "account-held" {
+            return Err(StepError::Terminal(TerminalRefusal::Pending));
         }
         // An active join names its enrollment and account, as Connected Devices does;
         // the test can also script a status for another account.
@@ -761,22 +765,24 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
     let registered = replay.registered();
     let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
     let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
-    // First run: the vault key is collected but Connected Devices then stops
-    // answering, so the run ends with the join still open.
+    // First run: the vault key is collected, but Connected Devices then says that the
+    // account can't go on for now, so the run ends with the join still open.
     let server = Recorded::new(vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
         status_step(enrollment_id, machine_token, &registered["enrollment"]),
         (replay.case("machine collect challenge").clone(), None),
         (replay.case("machine collect").clone(), None),
-        // The account still has the request, so it stays saved for the later run.
-        status_step(enrollment_id, machine_token, &registered["enrollment"]),
         // The later run asks whether the collected key still works.
         token_challenge_step(&registered["enrollment"]),
-        exchange_step("/v1/machine/token", json!({"jwt": "worker.account.jwt"})),
+        exchange_step(
+            "/v1/machine/token",
+            &registered["enrollment"]["machine"]["key_id"],
+            json!({"jwt": "worker.account.jwt"}),
+        ),
     ]);
     let run = run_dir();
-    let join = replay.join(false, vec!["pending", "ended"]);
+    let join = replay.join(false, vec!["pending", "account-held"]);
     register(&replay, &server.base, &join, &run).await.unwrap();
     let client = AccountClient::new(&server.base).unwrap();
     let signer = VectorSigner(seed(
@@ -796,7 +802,10 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, Error::JoinEnded { .. }), "{error}");
+    assert_eq!(
+        TerminalRefusal::from_error(&error),
+        Some(TerminalRefusal::Pending)
+    );
     let stored = enrollment_state::load(&run.paths.enrollment)
         .unwrap()
         .unwrap();
@@ -861,7 +870,6 @@ async fn an_answered_refusal_keeps_nothing_to_resend() {
 
 #[tokio::test]
 async fn deleted_or_pending_account_is_terminal_at_push_pair_registration() {
-    use cortexkit_account_cli::deletion::TerminalRefusal;
     for (http, code, terminal) in [
         (403, "account_deleted", TerminalRefusal::Deleted),
         (409, "account_deletion_pending", TerminalRefusal::Pending),

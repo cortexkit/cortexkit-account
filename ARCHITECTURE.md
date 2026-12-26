@@ -64,7 +64,9 @@ webhook relay (`hooks.cortexkit.io`).
   removed by itself, also between the collection of the account key and the end of the join.
   Before a collected key is dropped with its request, or called a success, the account service
   is asked for a token with it (`machine.rs`). A key that works is saved first, and the run
-  says that Connected Devices is missing. A removed key makes this a removed computer.
+  says that Connected Devices is missing. A removed key makes this a removed computer. If
+  Connected Devices has no such join although the account approved the request, the run collects
+  the account key and then says the same.
 - **`login --pair` with Connected Devices already joined:** a computer that removed itself with
   `devices remove` has lost only its account key, because each half leaves with its own key.
   Connected Devices then refuses `join material` with `already_joined` before the browser

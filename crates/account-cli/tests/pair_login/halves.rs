@@ -30,26 +30,25 @@ fn waiting(steps: impl FnOnce(&PairReplay) -> Vec<Step>) -> (PairReplay, StandIn
     (replay, server, key_id)
 }
 
-/// The request is over for the account, but the key is a computer of its own by now. Dropping
-/// the request without saving the key would sign this computer out for good.
+/// The key is a computer of its own by now, whatever the account says about the request.
+/// Dropping the request without saving the key would sign this computer out for good.
 #[test]
 fn a_working_key_is_kept_when_only_connected_devices_was_removed() {
-    for (found, resume) in [(true, false), (false, false), (true, true)] {
+    for (none, resume) in [(false, false), (true, false), (false, true)] {
         let (replay, server, key_id) = waiting(|replay| {
             let mut steps = Vec::from(key_works(replay));
-            let poll = replay.poll(cancelled_view(replay));
-            steps.push(if found {
-                poll
-            } else {
-                poll.refusal(404, "enrollment_not_found")
-            });
             steps.extend(key_works(replay));
             steps.extend(key_works(replay));
             steps
         });
+        let lost = if none {
+            step("status", Value::Null, json!({"state": "none"}))
+        } else {
+            join_is_over(&replay)
+        };
         let script = vec![
-            join_is_over(&replay),
-            join_is_over(&replay),
+            lost.clone(),
+            lost,
             replay.material("https://rdv.cortexkit.io"),
             cancel(),
         ];
@@ -91,17 +90,27 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
     let after = |installed: Option<bool>| {
         let (replay, mut steps) = lost();
         steps.push(replay.poll(cancelled_view(&replay)));
+        // A key that works is asked for once more, before Connected Devices is asked.
+        let mut script = vec![replay.status("active")];
         match installed {
-            Some(true) => steps.extend(key_works(&replay)),
+            Some(true) => {
+                steps.extend(key_works(&replay));
+                steps.extend(key_works(&replay));
+                script.extend([
+                    join_is_over(&replay),
+                    replay.material("https://rdv.cortexkit.io"),
+                    cancel(),
+                ]);
+            }
             Some(false) => steps.push(key_is("machine_not_found")),
             None => steps.push(key_is("machine_not_found").disconnect()),
         }
         let server = StandIn::new(steps);
         replay.store_pending(&server.base);
         run_quiet(&replay, &server, vec![replay.adopt()], "unfinished");
-        let mut command = replay.command(&server.base, vec![replay.status("active")], None);
-        command.arg("--resume");
-        let output = command.stdin(Stdio::null()).output().unwrap();
+        let mut command = replay.command(&server.base, script, None);
+        let output = output_of(command.arg("--resume"));
+        replay.finish_script();
         server.finish();
         let machine = Machine::load(&replay.run.paths.machine).unwrap();
         let waits = replay.run.paths.enrollment.exists();
@@ -178,10 +187,21 @@ fn a_removed_key_leads_to_a_new_sign_in_in_the_same_run() {
     let mut material = replay.material(&server.base);
     material["input"]["machine_key_id"] = json!("signing:ck-account-machine:2");
     script.extend([material, cancel()]);
-    let output = replay.command(&server.base, script, None).output().unwrap();
+    let output = output_of(&mut replay.command(&server.base, script, Some(ACCOUNT)));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout);
     assert!(shown.contains("[authentication_unavailable]"), "{shown}");
+    replay.finish_script();
+    server.finish();
+
+    // Without somebody who can confirm the account, no sign-in starts.
+    let (replay, server, _) =
+        waiting(|_| vec![key_is("machine_revoked"), key_is("machine_revoked")]);
+    let script = vec![replay.status("active")];
+    let needs_account = machine::Error::NeedsAccount.to_string();
+    Stream::start(&mut replay.command(&server.base, script, None))
+        .finish(vec![resumed(), refused("needs_account", &needs_account)], 1);
+    replay.finish_script();
     server.finish();
 }
 
@@ -248,12 +268,18 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
     let not_running = |replay: &PairReplay| {
         join_error("adopt", replay.handoff(), 4, "not_running", "not running")
     };
-    for (status, code) in [(409, "enrollment_cancelled"), (404, "enrollment_not_found")] {
+    use machine::Error::{EnrollmentCancelled, EnrollmentMissing};
+    for (status, code, ended) in [
+        (409, "enrollment_cancelled", EnrollmentCancelled),
+        (404, "enrollment_not_found", EnrollmentMissing),
+    ] {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![renewal(&replay, status, code)]);
         replay.store_pending(&server.base);
         old_token(&replay);
-        let ended = machine::Error::EnrollmentCancelled.to_string();
+        let ended = ended.to_string();
+        // Only after a cancellation the account makes the next request wait.
+        assert_eq!(ended.contains("24 hours"), status == 409);
         let script = vec![not_running(&replay)];
         Stream::start(replay.command(&server.base, script, None).arg("--resume"))
             .finish(vec![resumed(), refused("enrollment_cancelled", &ended)], 3);

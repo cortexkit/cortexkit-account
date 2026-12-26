@@ -406,14 +406,33 @@ fn after_an_active_computer_was_removed_the_next_run_joins_with_the_next_key() {
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
 }
 
+/// Somebody cancelled the request, so nothing starts again before the person has read that.
 #[test]
-fn a_cancelled_request_is_replaced_in_the_same_run_with_the_next_key() {
+fn a_cancelled_request_ends_the_run_and_the_next_one_joins_with_the_next_key() {
     let replay = with_two_keys(SECOND_KEY_ID);
-    joins(
+    let server = StandIn::new(vec![repeat().refusal(409, "enrollment_cancelled")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    let cancelled = "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.";
+    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+        .finish(vec![refused("enrollment_cancelled", cancelled)], 3);
+    replay.finish_script();
+    server.finish();
+    assert!(!replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
+
+    Fresh::new(&replay, true, join_steps(&replay)).run(
         &replay,
-        vec![repeat().refusal(409, "enrollment_cancelled")],
-        after_the_challenge_expired(),
+        vec![
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ],
+        Some(ACCOUNT),
+        vec![code_event(), approval_wait(), done()],
+        0,
     );
+    assert_joined(&replay);
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
 }
 
@@ -634,7 +653,7 @@ fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
         (
             repeat().status(429).raw_reply(cooldown.to_string()),
             "service_refused",
-            "An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 5 hours. Run the same command again then.",
+            "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.",
             1,
         ),
     ] {
@@ -668,7 +687,7 @@ fn the_wait_after_a_cancellation_is_told_once_and_in_hours() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "ck account: An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 24 hours. Run the same command again then.\n"
+        "ck account: An earlier request to join this computer was cancelled or declined. The account accepts a new one in 24 hours. Run the same command again then.\n"
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("86285"));
     replay.finish_script();

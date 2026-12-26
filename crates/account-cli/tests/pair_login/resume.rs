@@ -1,6 +1,6 @@
 //! `ck account login --pair --json --resume`: goes on with a request, and never makes one.
 use super::start_again::{
-    after_the_challenge_expired, repeat, save_lost_request, vault_keys, with_two_keys,
+    after_the_challenge_expired, plain_login, repeat, save_lost_request, vault_keys, with_two_keys,
     SECOND_KEY_ID,
 };
 use super::*;
@@ -9,12 +9,12 @@ const CASES: &str = include_str!("../fixtures/login-finish-v1/resume.json");
 
 /// Runs the command and compares every byte it prints with the sample.
 fn resume(replay: &PairReplay, server: &StandIn, script: Vec<Value>, sample: &str) {
-    let output = replay
-        .command(&server.base, script, None)
-        .arg("--resume")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let mut command = replay.command(&server.base, script, None);
+    prints(replay, command.arg("--resume"), sample);
+}
+
+fn prints(replay: &PairReplay, command: &mut Command, sample: &str) {
+    let output = output_of(command);
     replay.finish_script();
     let rows: Vec<Value> = serde_json::from_str(CASES).unwrap();
     let row = rows.iter().find(|row| row["name"] == sample).unwrap();
@@ -62,9 +62,9 @@ fn a_request_that_is_over_never_becomes_a_new_sign_in() {
     server.finish();
 }
 
-/// Connected Devices was joined already, so the request was for the account key alone.
-#[test]
-fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
+/// Connected Devices was joined already, so the request was for the account key alone, and its
+/// answer never came. The account says now that it was cancelled.
+fn cancelled_account_key(later: Vec<Step>) -> (PairReplay, StandIn) {
     let replay = PairReplay::new();
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
     let label = s(replay.replay.computer(), "name");
@@ -88,7 +88,7 @@ fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
         URL_SAFE_NO_PAD.encode([2; 32])
     );
     let cancelled = super::account_key::waiting_view(&replay, "cancelled");
-    let server = StandIn::new(vec![
+    let mut steps = vec![
         Step::new(
             "POST",
             "/v1/machine/keys/recover/challenge",
@@ -99,10 +99,46 @@ fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
             "/v1/machine/keys/recover",
             json!({"status": "cancelled", "enrollment": cancelled}),
         ),
-    ]);
-    resume(&replay, &server, vec![], "cancelled_before_it_waited");
+    ];
+    steps.extend(later);
+    (replay, StandIn::new(steps))
+}
+
+#[test]
+fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
+    let (replay, server) = cancelled_account_key(vec![]);
+    resume(&replay, &server, vec![], "cancelled_account_key");
     // The request is gone now.
     resume(&replay, &server, vec![], "nothing");
+    server.finish();
+}
+
+/// The person hears of the cancellation, and of the time that the next request has to wait,
+/// before anything starts again. Only the next run signs in.
+#[test]
+fn a_cancelled_request_starts_no_new_sign_in_in_the_same_run() {
+    let start = || {
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+            .refusal(503, "authentication_unavailable")
+    };
+    let (replay, server) = cancelled_account_key(vec![start()]);
+    let mut command = replay.command(&server.base, vec![], Some(ACCOUNT));
+    prints(&replay, &mut command, "cancelled_account_key");
+    let script = vec![replay.material(&server.base), cancel()];
+    let next = output_of(&mut replay.command(&server.base, script, Some(ACCOUNT)));
+    let shown = String::from_utf8(next.stdout).unwrap();
+    assert!(shown.contains("[authentication_unavailable]"), "{shown}");
+    replay.finish_script();
+    server.finish();
+
+    // In a terminal, without --pair.
+    let (replay, server) = cancelled_account_key(vec![]);
+    let output = plain_login(&replay, &server.base, "");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("ck account: {}\n", machine::Error::EnrollmentCancelled)
+    );
     server.finish();
 }
 
@@ -126,7 +162,7 @@ fn a_request_that_connected_devices_reports_as_over_is_dropped_when_the_account_
     for (what, service) in [
         ("cancelled", None),
         ("cancelled", Some((409, "enrollment_cancelled"))),
-        ("cancelled", Some((404, "enrollment_not_found"))),
+        ("missing", Some((404, "enrollment_not_found"))),
     ] {
         for none in [false, true] {
             let replay = PairReplay::new();

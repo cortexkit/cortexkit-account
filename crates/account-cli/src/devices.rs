@@ -455,7 +455,7 @@ pub(crate) async fn joining(
             deleted @ ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted),
         )) => return Err(deleted),
         Err(ApprovalError::Client(refusal)) if machine::refusal_ends_request(&refusal, pair) => {
-            (report.state, report.message) = over;
+            (report.state, report.message) = over(machine::what_ended_request(&refusal));
             return Ok(report);
         }
         Err(_) => return Ok(report),
