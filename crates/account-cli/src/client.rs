@@ -32,11 +32,16 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// cannot be one it issued and is refused rather than carried around.
 const MAX_SIGNIN_CONTEXT_LEN: usize = 4096;
 
-fn install_tls_provider() {
-    // Reqwest needs a provider even when the caller uses a loopback HTTP URL.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
+/// The process's TLS provider, set up by the first client. Nothing else in this crate
+/// needs one, and reqwest needs it even for a loopback HTTP URL.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+    if CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
+    CryptoProvider::get_default()
+        .expect("a provider was just installed")
+        .clone()
 }
 
 #[derive(Clone)]
@@ -47,7 +52,6 @@ pub struct AccountClient {
 
 impl AccountClient {
     pub fn new(base: &str) -> Result<Self, ClientError> {
-        install_tls_provider();
         // URL parsing discards an empty userinfo marker, so check the raw authority too.
         let has_userinfo = base.split_once(':').is_some_and(|(_, rest)| {
             rest.trim_start_matches(['/', '\\', '\t', '\r', '\n'])
@@ -72,10 +76,7 @@ impl AccountClient {
         }
         let trimmed_path = base.path().trim_end_matches('/').to_string();
         base.set_path(&trimmed_path);
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .expect("install_tls_provider installs a crypto provider")
-            .clone();
-        let mut tls = cortexkit_tls::client_config(provider)
+        let mut tls = cortexkit_tls::client_config(tls_provider())
             .expect("the aws-lc-rs provider supports rustls's default TLS versions");
         // Preconfigured TLS settings carry their own ALPN list. Reqwest's HTTP/2
         // feature is off here, so offer only HTTP/1.1 as its builder did.
@@ -206,21 +207,14 @@ impl AccountClient {
         path: &str,
         bearer: &str,
     ) -> Result<(StatusCode, zeroize::Zeroizing<Vec<u8>>), ClientError> {
-        let mut response = self
+        let response = self
             .http
             .request(method, self.url(path)?)
             .bearer_auth(bearer)
             .send()
             .await?;
-        let status = response.status();
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(ClientError::ResponseTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((status, bytes))
+        let reply = read_reply(response, MAX_RESPONSE_BYTES).await?;
+        Ok((reply.status, reply.body))
     }
 
     /// A raw machine call whose success body the caller decodes itself, for a route
@@ -284,29 +278,12 @@ impl AccountClient {
         Self::raw_reply(request.send().await?).await
     }
 
-    async fn raw_reply(mut response: reqwest::Response) -> Result<RawReply, ClientError> {
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|value| value.parse::<u64>().ok());
-        let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(ClientError::ResponseTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if let Some(terminal) = deletion::terminal_reply(status, &bytes) {
+    async fn raw_reply(response: reqwest::Response) -> Result<RawReply, ClientError> {
+        let reply = read_reply(response, MAX_RESPONSE_BYTES).await?;
+        if let Some(terminal) = deletion::terminal_reply(reply.status, &reply.body) {
             return Err(ClientError::Terminal(terminal));
         }
-        Ok(RawReply {
-            status,
-            retry_after,
-            body: bytes,
-        })
+        Ok(reply)
     }
 
     async fn decode<T: DeserializeOwned>(
@@ -320,39 +297,43 @@ impl AccountClient {
 
     async fn decode_bounded<T: DeserializeOwned>(
         &self,
-        mut response: reqwest::Response,
+        response: reqwest::Response,
         limit: usize,
     ) -> Result<(T, usize), ClientError> {
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        // The shared rate limit may clear after the advertised wait. Never echo the URL.
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            eprintln!(
-                "ck account: the account service answered 429; {}",
-                match retry_after {
-                    Some(seconds) => format!("the server asks to wait {seconds} s (Retry-After)"),
-                    None => "the server gave no Retry-After".into(),
-                }
-            );
+        let reply = read_reply(response, limit).await?;
+        if !reply.status.is_success() {
+            return Err(api_error(reply.status, &reply.body, reply.retry_after));
         }
-        let mut bytes = Zeroizing::new(Vec::new());
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > limit.saturating_sub(bytes.len()) {
-                return Err(ClientError::ResponseTooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if !status.is_success() {
-            return Err(api_error(status, &bytes, retry_after));
-        }
-        serde_json::from_slice(&bytes)
-            .map(|value| (value, bytes.len()))
+        serde_json::from_slice(&reply.body)
+            .map(|value| (value, reply.body.len()))
             .map_err(ClientError::MalformedResponse)
     }
+}
+
+/// Reads a reply of at most `limit` bytes, whatever its status.
+async fn read_reply(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<RawReply, ClientError> {
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(ClientError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(RawReply {
+        status,
+        retry_after,
+        body,
+    })
 }
 
 fn step_up_header(attestation: &str) -> Result<HeaderValue, ClientError> {
@@ -389,7 +370,7 @@ impl RawReply {
     }
 }
 
-pub(crate) fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
+fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
     if let Some(terminal) = deletion::terminal_reply(status, bytes) {
         return ClientError::Terminal(terminal);
     }
@@ -402,7 +383,11 @@ pub(crate) fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u6
         let wait = serde_json::from_slice::<Wait>(bytes).map(|wait| wait.retry_after_s);
         return ClientError::EnrollmentCooldown(wait.ok().or(retry_after));
     }
-    ClientError::Api { status, code }
+    ClientError::Api {
+        status,
+        code,
+        pause: retry_after.map(Pause),
+    }
 }
 
 /// When to try again after a 429 `rate_limited` refusal: the seconds from `Retry-After`
@@ -721,6 +706,23 @@ struct WireError {
     error: String,
 }
 
+/// The seconds after which the service wants to be asked again (`Retry-After`).
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("The service asks you to wait {0} seconds before you try again.")]
+pub struct Pause(pub u64);
+
+impl Pause {
+    /// The pause that came with the refusal behind `error`, if any.
+    pub fn from_error(mut error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        loop {
+            if let Some(pause) = error.downcast_ref::<Self>() {
+                return Some(*pause);
+            }
+            error = error.source()?;
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("{0}")]
@@ -740,7 +742,14 @@ pub enum ClientError {
     #[error("account service returned a malformed sign-in context")]
     MalformedSigninContext,
     #[error("account service refused the request ({status}). {}", refusal_diagnostic(.code))]
-    Api { status: StatusCode, code: String },
+    Api {
+        status: StatusCode,
+        code: String,
+        /// Not part of the message: the command shows it to a person, and an app's reply
+        /// stays as it is.
+        #[source]
+        pause: Option<Pause>,
+    },
     #[error("An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
     EnrollmentCooldown(Option<u64>),
     /// A 429 `rate_limited` refusal that carries `Retry-After` in its seconds, if sent.

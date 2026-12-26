@@ -406,16 +406,6 @@ async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
         )
         .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
     );
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/removals",
-        json!({"removals": [], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/notices?accept=account-deletion-v1",
-        json!({"notices": [], "cursor": null}),
-    ));
     steps.push(
         Step::new(
             "POST",
@@ -481,16 +471,6 @@ async fn approve_refuses_a_retyped_code_that_does_not_match() {
         "GET",
         "/v1/machine/approvals",
         json!({"enrollments": [view], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/removals",
-        json!({"removals": [], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/notices?accept=account-deletion-v1",
-        json!({"notices": [], "cursor": null}),
     ));
     let server = StandIn::new(steps);
     let client = server.client();
@@ -744,6 +724,10 @@ fn devices_list_starts_with_the_live_computers_and_sanitizes_their_names() {
     server.finish();
 }
 
+/// A cursor is opaque: each of its characters has to arrive, also those with a meaning in a
+/// query.
+const SPECIAL_CURSOR: &str = "seq+7&accept=?";
+
 /// The notice cursor is a resume position that the server returns with every page,
 /// including the empty one after the last notice. Reading stops at that empty page;
 /// following the cursor until it disappears would repeat the request without end.
@@ -767,13 +751,13 @@ fn devices_list_stops_reading_notices_at_the_first_empty_page() {
         Step::new(
             "GET",
             "/v1/machine/notices?accept=account-deletion-v1",
-            json!({"notices": [notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor": "seq-7"}),
+            json!({"notices": [notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor": SPECIAL_CURSOR}),
         )
         .expect(|request| assert_eq!(request.query.as_deref(), Some("accept=account-deletion-v1"))),
         Step::new(
             "GET",
-            "/v1/machine/notices?accept=account-deletion-v1&cursor=seq-7",
-            json!({"notices": [], "cursor": "seq-7"}),
+            "/v1/machine/notices?accept=account-deletion-v1&cursor=seq%2B7%26accept%3D%3F",
+            json!({"notices": [], "cursor": SPECIAL_CURSOR}),
         ),
         Step::new(
             "GET",
@@ -825,9 +809,9 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         Step::new("GET", "/v1/machine/removals", json!({"removals":[], "cursor":null})),
         reject_notice_opt_in(),
         Step::new("GET", "/v1/machine/notices", json!({
-            "notices":[notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor":"seq-7"
+            "notices":[notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor":SPECIAL_CURSOR
         })).expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
-        Step::new("GET", "/v1/machine/notices?cursor=seq-7", json!({"notices":[], "cursor":"seq-7"})),
+        Step::new("GET", "/v1/machine/notices?cursor=seq%2B7%26accept%3D%3F", json!({"notices":[], "cursor":SPECIAL_CURSOR})),
         Step::new("GET", "/v1/machine/merges", json!({"merges":[], "cursor":null})),
         keys_step(json!([])),
         Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), json!({
@@ -1080,7 +1064,8 @@ async fn device_pending_on_either_permit_step_is_reported_as_pending() {
         let machine::Error::Client(client_error) = &error else {
             panic!("expected the server's own refusal, got {error}");
         };
-        let cortexkit_account_cli::client::ClientError::Api { status, code } = client_error else {
+        let cortexkit_account_cli::client::ClientError::Api { status, code, .. } = client_error
+        else {
             panic!("expected the server's own refusal, got {error}");
         };
         assert_eq!(status.as_u16(), 403);
@@ -1090,6 +1075,7 @@ async fn device_pending_on_either_permit_step_is_reported_as_pending() {
                 cortexkit_account_cli::client::ClientError::Api {
                     status: *status,
                     code: code.clone(),
+                    pause: None,
                 },
             ),
         ))
@@ -1662,6 +1648,118 @@ fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
         assert_eq!(server.requests().len(), 3);
         server.finish();
     }
+}
+
+/// The service says how long to wait. A person reads it once, and an app's JSON reply comes
+/// without any other output.
+#[test]
+fn a_person_is_told_the_pause_that_a_rate_limit_asks_for() {
+    const PAUSE: &str = "The service asks you to wait 37 seconds before you try again.";
+    let _home = StateHome::with_machine();
+    for (args, told) in [
+        (&["devices", "list"][..], 1),
+        (&["status"][..], 1),
+        (&["status", "--json"][..], 0),
+    ] {
+        let server = StandIn::new(vec![token_steps()
+            .remove(0)
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "37")]);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &server.base])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stdout.matches(PAUSE).count() + stderr.matches(PAUSE).count(),
+            told,
+            "{args:?}: {output:?}"
+        );
+        if told == 0 {
+            assert!(stderr.is_empty(), "{stderr}");
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["error"]["code"], "rate_limited");
+            assert!(report.get("pause").is_none());
+        }
+        server.finish();
+    }
+}
+
+/// Only a list that was read can say that a name doesn't exist in it.
+#[test]
+fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
+    let _home = StateHome::with_machine();
+    let challenge = |step: fn(Step) -> Step| vec![step(token_steps().remove(0))];
+    let list = |step: fn(Step) -> Step| {
+        let mut steps = token_steps();
+        steps.push(step(keys_step(json!([]))));
+        steps
+    };
+    let unavailable = |step: Step| step.refusal(503, "account_check_unavailable");
+    let deleted = |step: Step| step.refusal(403, "account_deleted");
+    const NOT_FOUND: &str = "Computer not found.";
+    const NOT_LOOKED_UP: &str = "The computer was not looked up";
+    const DELETED: &str = "This account no longer exists.";
+    for (steps, target, code, text) in [
+        (list(|step| step), "Work laptop", 1, NOT_FOUND),
+        (challenge(unavailable), "Work laptop", 1, NOT_LOOKED_UP),
+        (list(unavailable), "Work laptop", 1, NOT_LOOKED_UP),
+        (list(Step::disconnect), "Work laptop", 1, NOT_LOOKED_UP),
+        (challenge(deleted), "Work laptop", 5, DELETED),
+        (list(deleted), "Work laptop", 5, DELETED),
+        (list(deleted), OTHER_KEY_ID, 5, DELETED),
+    ] {
+        let requests = steps.len();
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[target], "", false);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{error}");
+        assert!(error.contains(text), "{error}");
+        assert_eq!(error.contains(NOT_FOUND), text == NOT_FOUND, "{error}");
+        assert_eq!(server.requests().len(), requests, "no sign-in may start");
+        server.finish();
+    }
+}
+
+/// If the account's sign-in methods can't be read, the person is offered all of them. But a
+/// reply that the account is deleted ends the command.
+#[test]
+fn a_deleted_account_ends_a_removal_before_the_method_question() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend([
+        keys_step(json!([])),
+        account_methods_step(json!([])).refusal(403, "account_deleted"),
+    ]);
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(&server, &[OTHER_KEY_ID], "", false);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    server.finish();
+}
+
+#[test]
+fn devices_list_ends_when_the_computer_list_says_that_the_account_is_deleted() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend(reply_roster(vec![], vec![]));
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges": [], "cursor": null}),
+        ),
+        keys_step(json!([])).refusal(403, "account_deleted"),
+    ]);
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    server.finish();
 }
 
 #[tokio::test]
@@ -2395,16 +2493,9 @@ fn reply_merge(c: &Value, state: &str) -> Value {
     view
 }
 
+/// The first three reads of `devices list`: requests, removals and an empty notice inbox.
 fn reply_roster(enrollments: Vec<Value>, removals: Vec<Value>) -> Vec<Step> {
-    reply_roster_for_server(enrollments, removals, false)
-}
-
-fn reply_roster_for_server(
-    enrollments: Vec<Value>,
-    removals: Vec<Value>,
-    legacy: bool,
-) -> Vec<Step> {
-    let mut steps = vec![
+    vec![
         Step::new(
             "GET",
             "/v1/machine/approvals",
@@ -2415,19 +2506,35 @@ fn reply_roster_for_server(
             "/v1/machine/removals",
             json!({"removals": removals, "cursor": null}),
         ),
-    ];
-    let inbox = if legacy {
-        steps.push(reject_notice_opt_in());
-        "/v1/machine/notices"
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices":[], "cursor":null}),
+        ),
+    ]
+}
+
+/// The only list that approving, cancelling or keeping one device reads: `approvals` or
+/// `removals`, with the wanted one on the second page. The stand-in refuses every other read.
+fn reply_only_list(route: &str, view: Value) -> Vec<Step> {
+    let member = if route == "approvals" {
+        "enrollments"
     } else {
-        "/v1/machine/notices?accept=account-deletion-v1"
+        "removals"
     };
-    steps.push(Step::new(
-        "GET",
-        inbox,
-        json!({"notices":[], "cursor":null}),
-    ));
-    steps
+    let path = format!("/v1/machine/{route}");
+    vec![
+        Step::new(
+            "GET",
+            path.as_str(),
+            json!({member: [], "cursor": "page-2"}),
+        ),
+        Step::new(
+            "GET",
+            format!("{path}?cursor=page-2"),
+            json!({member: [view], "cursor": null}),
+        ),
+    ]
 }
 
 fn reply_nothing_signed(home: &StateHome, domain: &str, server: &StandIn) {
@@ -2457,11 +2564,7 @@ async fn reply_action_context_is_bound_before_signing() {
                 view["account"] = other;
             }
             let mut steps = token_steps();
-            let mut roster = reply_roster(vec![view.clone()], vec![]);
-            if mismatch != "challenge-account" {
-                roster.truncate(1);
-            }
-            steps.extend(roster);
+            steps.extend(reply_only_list("approvals", view.clone()));
             // A bad roster account can be refused before fetching the challenge.
             if mismatch == "challenge-account" {
                 steps.push(Step::new(
@@ -2503,11 +2606,7 @@ async fn reply_removal_context_is_bound_before_signing() {
             _ => challenge["removal_version"] = json!("8"),
         }
         let mut steps = token_steps();
-        let mut roster = reply_roster(vec![], vec![view]);
-        if mismatch == "both-accounts" {
-            roster.truncate(2);
-        }
-        steps.extend(roster);
+        steps.extend(reply_only_list("removals", view));
         if mismatch != "both-accounts" {
             steps.push(Step::new(
                 "POST",
@@ -2652,11 +2751,7 @@ async fn reply_action_completion_requires_matching_identity_and_terminal_state()
             };
             let stored = fs::read(home.machine_path()).unwrap();
             let mut steps = token_steps();
-            steps.extend(reply_roster_for_server(
-                vec![view.clone()],
-                vec![],
-                mismatch == "matching",
-            ));
+            steps.extend(reply_only_list("approvals", view.clone()));
             steps.push(Step::new(
                 "POST",
                 format!("/v1/machine/approvals/{id}/challenge"),
@@ -2741,10 +2836,9 @@ async fn reply_veto_completion_requires_matching_identity_and_cancelled_state() 
             }
             let mut steps = token_steps();
             let route = if family == "D" {
-                steps.extend(reply_roster_for_server(
-                    vec![],
-                    vec![reply_removal(&challenge, "pending")],
-                    mismatch == "matching",
+                steps.extend(reply_only_list(
+                    "removals",
+                    reply_removal(&challenge, "pending"),
                 ));
                 "removals"
             } else {

@@ -33,6 +33,7 @@ mod relay_wire;
 pub mod secret_file;
 pub mod status;
 mod terminal_echo;
+pub mod vault_grants;
 
 #[cfg(test)]
 pub(crate) mod test_support {

@@ -29,7 +29,6 @@ pub enum Grammar {
     Action,
     Purpose,
     RemovalKind,
-    NoticeKind,
     SigninMethod,
     DisplayText,
     /// A computer actor carries the literal `-` here, never a phone key id.
@@ -142,33 +141,6 @@ pub fn validate_platform(field: &'static str, s: &str) -> Result<()> {
 /// newer one must not hide the other requests.
 pub fn validate_signin_method(field: &'static str, s: &str) -> Result<()> {
     validate_display_text(field, s, 32).or_else(|_| invalid(field, Grammar::SigninMethod))
-}
-
-pub fn validate_action(field: &'static str, s: &str) -> Result<()> {
-    if matches!(s, "approve" | "cancel" | "authorize") {
-        Ok(())
-    } else {
-        invalid(field, Grammar::Action)
-    }
-}
-
-pub fn validate_purpose(field: &'static str, s: &str) -> Result<()> {
-    if matches!(s, "collect" | "refresh" | "withdraw") {
-        Ok(())
-    } else {
-        invalid(field, Grammar::Purpose)
-    }
-}
-
-pub fn validate_notice_kind(field: &'static str, s: &str) -> Result<()> {
-    if matches!(
-        s,
-        "device-approval-v1" | "device-removal-v1" | "device-merge-v1"
-    ) {
-        Ok(())
-    } else {
-        invalid(field, Grammar::NoticeKind)
-    }
 }
 
 /// Device names, platforms and sign-in method labels are untrusted display text. A

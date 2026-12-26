@@ -102,10 +102,11 @@ pub async fn run(
     let mut events = Vec::new();
     let mut progress = |event: Progress| {
         if let Progress::Message { message } = &event {
-            if !json {
+            if json {
+                events.push(event);
+            } else {
                 println!("{message}");
             }
-            events.push(event);
         }
     };
     let result = async {
@@ -115,11 +116,7 @@ pub async fn run(
         config.open_browser = Box::new(move |url| {
             let opened = !no_browser && cortexkit_account_cli::flow::try_open_browser(url);
             if !opened {
-                if json {
-                    eprintln!("Open this URL manually: {url}");
-                } else {
-                    println!("Open this URL manually: {url}");
-                }
+                println!("Open this URL manually: {url}");
             }
             opened
         });
@@ -133,11 +130,8 @@ pub async fn run(
                 relay
                     .unbind(installation_id, paste, no_browser, method)
                     .await?;
-                output(
-                    json,
-                    "Installation unbound for every machine.",
-                    &serde_json::json!({"unbound":true}),
-                )
+                println!("Installation unbound for every machine.");
+                Ok(None)
             }
             Command::Connect {
                 source,
@@ -178,7 +172,7 @@ pub async fn run(
     .await;
     match result {
         Ok(outcome) => {
-            if json {
+            if let Some(outcome) = outcome {
                 println!(
                     "{}",
                     serde_json::json!({"ok":true,"outcome":outcome,"progress":events})
@@ -198,13 +192,17 @@ pub async fn run(
     }
 }
 
+/// Prints the result as text, or gives back its JSON for the one object that --json prints.
 fn output(
     json: bool,
     message: &str,
     outcome: &impl Serialize,
-) -> Result<serde_json::Value, relay::Error> {
+) -> Result<Option<serde_json::Value>, relay::Error> {
     if !json {
         println!("{message}");
+        return Ok(None);
     }
-    serde_json::to_value(outcome).map_err(|_| relay::Error::InvalidResponse)
+    serde_json::to_value(outcome)
+        .map(Some)
+        .map_err(|_| relay::Error::InvalidResponse)
 }

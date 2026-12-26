@@ -1,7 +1,7 @@
 //! Client calls for the account service's device-approval routes.
 //!
 //! Every call here goes through `AccountClient`, so a refusal arrives as
-//! `ClientError::Api { status, code }` and keeps the server's own code. The caller
+//! `ClientError::Api { status, code, .. }` and keeps the server's own code. The caller
 //! decides what to say; this module never guesses at a success it did not decode.
 //! Signing is always the local machine key in the vault, reached through the
 //! `MachineSigner` trait; nothing in this module holds a private key.
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    client::{AccountClient, ClientError},
+    client::{AccountClient, ClientError, Pause},
     device_scalar::{decimal_value, small_integer, validate_ulid, RETRY_SECONDS},
     device_transcript::{
         action_transcript, merge_transcript, possession_transcript, removal_transcript,
@@ -215,13 +215,16 @@ impl PageBudget {
 fn page_path(route: &str, cursor: Option<&Cursor>) -> String {
     match cursor {
         None => route.to_owned(),
-        Some(next) => {
-            // Treat the cursor as a single opaque value, not additional query syntax.
-            let mut query = url_query();
-            query.query_pairs_mut().append_pair("cursor", next.as_str());
-            format!("{route}?{}", query.query().unwrap_or_default())
-        }
+        Some(next) => with_query(route, &[("cursor", next.as_str())]),
     }
+}
+
+/// Encodes each value, so that an opaque cursor arrives as the service sent it and never
+/// adds query syntax of its own.
+fn with_query(route: &str, members: &[(&str, &str)]) -> String {
+    let mut url = url_query();
+    url.query_pairs_mut().extend_pairs(members);
+    format!("{route}?{}", url.query().unwrap_or_default())
 }
 
 fn url_query() -> reqwest::Url {
@@ -576,21 +579,16 @@ impl Principal {
         let mut accept_deletion = true;
         for _ in 0..MAX_NOTICE_PAGES {
             let page: NoticeList = loop {
-                let mut path = "/v1/machine/notices".to_owned();
-                if accept_deletion {
-                    path.push_str("?accept=");
-                    path.push_str(crate::deletion::NOTICE_KIND);
-                }
-                if let Some(next) = &cursor {
-                    path.push_str(if accept_deletion {
-                        "&cursor="
-                    } else {
-                        "?cursor="
-                    });
-                    path.push_str(next.as_str());
-                }
+                let route = "/v1/machine/notices";
+                let path = if accept_deletion {
+                    let mut members = vec![("accept", crate::deletion::NOTICE_KIND)];
+                    members.extend(cursor.as_ref().map(|next| ("cursor", next.as_str())));
+                    with_query(route, &members)
+                } else {
+                    page_path(route, cursor.as_ref())
+                };
                 match self.send(client, Method::GET, &path, None).await {
-                    Err(ApprovalError::Client(ClientError::Api { status, code }))
+                    Err(ApprovalError::Client(ClientError::Api { status, code, .. }))
                         if accept_deletion
                             && status == StatusCode::BAD_REQUEST
                             && code == "invalid_request" =>
@@ -633,7 +631,7 @@ impl Principal {
         Ok(reply)
     }
 
-    async fn enrollments(&self, client: &AccountClient) -> Result<Vec<EnrollmentView>> {
+    pub(crate) async fn enrollments(&self, client: &AccountClient) -> Result<Vec<EnrollmentView>> {
         let mut enrollments = Vec::new();
         let mut budget = PageBudget::default();
         let mut cursor = None;
@@ -655,7 +653,7 @@ impl Principal {
         Err(ApprovalError::Invalid)
     }
 
-    async fn removals(&self, client: &AccountClient) -> Result<Vec<RemovalView>> {
+    pub(crate) async fn removals(&self, client: &AccountClient) -> Result<Vec<RemovalView>> {
         let mut removals = Vec::new();
         let mut budget = PageBudget::default();
         let mut cursor = None;
@@ -675,17 +673,6 @@ impl Principal {
             }
         }
         Err(ApprovalError::Invalid)
-    }
-
-    /// The combined roster of pending requests and the removal list, in one read.
-    pub async fn roster(
-        &self,
-        client: &AccountClient,
-    ) -> Result<(Vec<EnrollmentView>, Vec<RemovalView>)> {
-        Ok((
-            self.enrollments(client).await?,
-            self.removals(client).await?,
-        ))
     }
 
     async fn action_challenge(
@@ -1184,7 +1171,12 @@ impl Enrollment {
                     retry_after.unwrap_or(RETRY_SECONDS),
                 ));
             }
-            return Err(ClientError::Api { status, code }.into());
+            return Err(ClientError::Api {
+                status,
+                code,
+                pause: retry_after.map(Pause),
+            }
+            .into());
         }
         let reply: Collected =
             serde_json::from_slice(&reply.body).map_err(|_| ApprovalError::Invalid)?;

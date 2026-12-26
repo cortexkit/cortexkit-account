@@ -1,6 +1,6 @@
 use cortexkit_account_cli::{
     approval::refusal_next_step,
-    client::{refusal_text, AccountClient, ClientError},
+    client::{refusal_text, AccountClient, ClientError, Pause},
     connected_devices::{ConnectedDevices, StepError},
     deletion::TerminalRefusal,
     devices::{DevicesError, Session},
@@ -50,7 +50,28 @@ pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
             println!("{terminal}");
             return Ok(terminal.exit_code());
         }
-        Err(error) => report_device_failure(error),
+        Err(StepError::Refused { message, .. }) => {
+            println!("Connected Devices: rename refused: {}", one_line(&message));
+            3
+        }
+        Err(StepError::Unavailable { message, .. }) => {
+            println!(
+                "Connected Devices: unavailable: {}; {RETRY}.",
+                one_line(&message)
+            );
+            4
+        }
+        Err(StepError::Failed { message, .. }) => {
+            println!(
+                "Connected Devices: couldn't rename this computer: {}; {RETRY}.",
+                one_line(&message)
+            );
+            1
+        }
+        Err(StepError::Invalid) => {
+            println!("Connected Devices: couldn't read the rename result; {RETRY}.");
+            1
+        }
     };
 
     Ok(match (account, devices) {
@@ -77,9 +98,10 @@ async fn rename_account(
 }
 
 fn report_account_failure(error: DevicesError) -> i32 {
+    let pause = Pause::from_error(&error);
     let (exit, message) = match error {
-        DevicesError::Client(ClientError::Api { status, code })
-        | DevicesError::Machine(MachineError::Client(ClientError::Api { status, code })) => {
+        DevicesError::Client(ClientError::Api { status, code, .. })
+        | DevicesError::Machine(MachineError::Client(ClientError::Api { status, code, .. })) => {
             let reason = match code.as_str() {
                 "invalid_request" => Some(
                     "Use a name with 1 to 64 UTF-8 bytes and no control characters or '|'.",
@@ -109,35 +131,10 @@ fn report_account_failure(error: DevicesError) -> i32 {
         "Account: couldn't rename this computer: {}; {RETRY}.",
         one_line(&message)
     );
-    exit
-}
-
-fn report_device_failure(error: StepError) -> i32 {
-    match error {
-        StepError::Terminal(terminal) => terminal.exit_code(),
-        StepError::Refused { message, .. } => {
-            println!("Connected Devices: rename refused: {}", one_line(&message));
-            3
-        }
-        StepError::Unavailable { message, .. } => {
-            println!(
-                "Connected Devices: unavailable: {}; {RETRY}.",
-                one_line(&message)
-            );
-            4
-        }
-        StepError::Failed { message, .. } => {
-            println!(
-                "Connected Devices: couldn't rename this computer: {}; {RETRY}.",
-                one_line(&message)
-            );
-            1
-        }
-        StepError::Invalid => {
-            println!("Connected Devices: couldn't read the rename result; {RETRY}.");
-            1
-        }
+    if let Some(pause) = pause {
+        println!("{pause}");
     }
+    exit
 }
 
 fn one_line(message: &str) -> String {

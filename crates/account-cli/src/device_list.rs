@@ -88,6 +88,8 @@ impl Readable<'_> {
 }
 
 struct Unreadable<'n> {
+    /// Its place among all notices.
+    place: usize,
     kind: &'n str,
     id: &'n str,
 }
@@ -179,22 +181,25 @@ impl<'a> View<'a> {
 pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
     let mut readable = Vec::new();
     let mut unreadable = Vec::new();
-    for notice in report.notices {
+    for (place, notice) in report.notices.iter().enumerate() {
         match notice {
             InboxNotice::Deletion(notice) if notice.valid() => {
                 readable.push(Readable::Deletion(&notice.notice_id, &notice.deletion));
             }
             InboxNotice::Deletion(notice) => unreadable.push(Unreadable {
+                place,
                 kind: notice.kind(),
                 id: &notice.notice_id,
             }),
             InboxNotice::Unknown(notice) => unreadable.push(Unreadable {
+                place,
                 kind: &notice.kind,
                 id: &notice.notice_id,
             }),
             InboxNotice::Machine(notice) => match notice.check() {
                 Ok(view) => readable.push(Readable::Machine(notice, view)),
                 Err(_) => unreadable.push(Unreadable {
+                    place,
                     kind: &notice.kind,
                     id: &notice.notice_id,
                 }),
@@ -202,8 +207,14 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
         }
     }
 
-    let words = Words::new(report);
     let operations = operations(report, &readable);
+    let words = Words {
+        deletion_waits: operations
+            .iter()
+            .any(|op| matches!(op.latest, View::Deletion(_)) && !op.latest.over()),
+        machine: report.machine,
+        jwt: report.jwt,
+    };
     let mut text = String::from("Computers in your account:\n");
     push_lines(&mut text, computers);
     let mut shown = Vec::new();
@@ -244,13 +255,15 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
                 words.step(view, ended.get(&view.key()) == Some(&true))
             })
             .collect();
-        lines.extend(unreadable.iter().map(|notice| {
-            format!(
+        // Every notice has one line, so inserted in order, each of these lands at its place.
+        for notice in &unreadable {
+            let line = format!(
                 "A notice this version cannot read ({}, {}). Update CortexKit to read it.",
                 display::text(notice.kind, NAME_CHARS),
                 display::text(notice.id, NAME_CHARS)
-            )
-        }));
+            );
+            lines.insert(notice.place, line);
+        }
         if lines.is_empty() {
             lines.push("No notices.".into());
         }
@@ -409,19 +422,18 @@ fn capital(text: &str) -> String {
 pub(crate) struct Words<'a> {
     machine: &'a Machine,
     jwt: &'a str,
+    /// A deletion of the account is waiting, so no other line may say that none is.
+    deletion_waits: bool,
 }
 
 impl<'a> Words<'a> {
-    fn new(report: &Report<'a>) -> Self {
-        Self {
-            machine: report.machine,
-            jwt: report.jwt,
-        }
-    }
-
     /// For a command that prints a single removal or merge outside the list.
     pub(crate) fn for_machine(machine: &'a Machine) -> Self {
-        Self { machine, jwt: "" }
+        Self {
+            machine,
+            jwt: "",
+            deletion_waits: false,
+        }
     }
 
     pub(crate) fn removal(&self, view: &RemovalView) -> Vec<String> {
@@ -640,6 +652,11 @@ impl<'a> Words<'a> {
                 }
             }
             // These sentences already name the day of the request.
+            View::Deletion(view)
+                if self.deletion_waits && matches!(view.state, State::Cancelled) =>
+            {
+                return view.cancelled_line();
+            }
             View::Deletion(view) => return view.lines().join(" "),
         };
         format!("{end} Requested on {}.", time(view.requested()))

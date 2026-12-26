@@ -63,6 +63,10 @@ impl Home {
     }
 
     fn login(&self, base: &str, args: &[&str], terminal: bool, input: &str) -> Run {
+        run(self.command(base, args, terminal), input)
+    }
+
+    fn command(&self, base: &str, args: &[&str], terminal: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
         command
             .args(["--base-url", base])
@@ -85,24 +89,7 @@ impl Home {
         if terminal {
             command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        Run {
-            status: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        command
     }
 
     fn browser_log(&self) -> Option<String> {
@@ -120,6 +107,27 @@ impl Home {
 
     fn account_file(&self, name: &str) -> PathBuf {
         self.path().join("state/cortexkit/account").join(name)
+    }
+}
+
+fn run(mut command: Command, input: &str) -> Run {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    Run {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
 
@@ -335,6 +343,49 @@ fn explicit_no_browser_with_paste_skips_the_open_question_and_never_launches() {
     assert!(run.has(&format!("{PRINTED_URL}{url}")));
     assert_eq!(home.browser_log(), None);
     ceremony.check_enrolled(&home);
+}
+
+/// The help says what another device needs, so it has to match what each command asks for.
+#[test]
+fn the_help_names_the_commands_whose_link_needs_paste_on_another_device() {
+    let login = "/v1/machine/enroll/start";
+    let token = "/v1/login/start";
+    for (args, path, handoff) in [
+        (
+            &["login", "--account", "Vector-Owner"][..],
+            login,
+            json!("loopback"),
+        ),
+        (
+            &["login", "--account", "Vector-Owner", "--paste"][..],
+            login,
+            json!("paste"),
+        ),
+        (
+            &["human-token", "--output", "token"][..],
+            token,
+            Value::Null,
+        ),
+    ] {
+        let server = standin::StandIn::new(vec![standin::Step::new("POST", path, Value::Null)
+            .refusal(503, "authentication_unavailable")
+            .expect(move |request| assert_eq!(request.body()["handoff_mode"], handoff))]);
+        let home = Home::new();
+        let mut command = home.command(&server.base, args, false);
+        // A Linux computer with a desktop session, where the page can return.
+        command.arg("--no-browser").env("DISPLAY", ":0");
+        let refused = run(command, "");
+        assert_eq!(refused.status, Some(1), "{args:?}: {}", refused.stderr);
+        server.finish();
+    }
+    let help = Home::new().login("http://127.0.0.1:1", &["--help"], false, "");
+    let help = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "For `login`, `devices remove` and `relay unbind`, the page returns to this computer. To open their link on another device, add --paste. All other links work on any device.",
+        "The page then doesn't return to this computer. Only for `login`, `devices remove` and `relay unbind`.",
+    ] {
+        assert!(help.contains(text), "{help}");
+    }
 }
 
 // The next two need the local redirect replaced by pasting, which only a Linux

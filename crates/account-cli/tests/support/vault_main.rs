@@ -182,6 +182,9 @@ fn publisher_grants(root: &Path, config: &Value) {
             ));
         }
     }
+    if let Some(others) = config["other_grants"].as_array() {
+        rows.extend(others.iter().map(|row| row.as_str().unwrap().to_owned()));
+    }
     if rows.is_empty() {
         println!("no grants");
     } else {

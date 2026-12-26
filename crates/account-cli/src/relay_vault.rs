@@ -119,48 +119,7 @@ fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
 }
 
 fn parse_grants(text: &str, id: &str) -> Result<bool, Error> {
-    if text.trim() == "no grants" {
-        return Ok(false);
-    }
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    if lines
-        .next()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        != Some(vec![
-            "KIND",
-            "PRINCIPAL",
-            "SELECTOR",
-            "KIND",
-            "SELECTOR",
-            "OP",
-            "REACHES",
-            "GRANTED",
-        ])
-    {
-        return Err(unrecognizable());
-    }
-    let mut found = false;
-    for line in lines {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        // Other modules' grants aren't read here, so a kind of row this version doesn't
-        // know (REACHES has already grown words such as `token`) can't hide this one.
-        if fields.get(..5) != Some(&["reserved", "plexus", "exact", id, "read"][..]) {
-            continue;
-        }
-        if fields.len() != 8
-            || fields[5].parse::<u64>().is_err()
-            || !valid_granted(fields[6], fields[7])
-        {
-            return Err(unrecognizable());
-        }
-        found = true;
-    }
-    Ok(found)
-}
-
-fn valid_granted(date: &str, time: &str) -> bool {
-    let wire = format!("{date}T{time}.000Z");
-    serde_json::from_value::<crate::relay_wire::Timestamp>(serde_json::Value::String(wire)).is_ok()
+    crate::vault_grants::granted(text, "plexus", id, "read").ok_or_else(unrecognizable)
 }
 
 #[cfg(test)]

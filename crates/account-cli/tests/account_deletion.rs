@@ -791,20 +791,21 @@ fn recorded_opt_in_inbox_shows_a_cancelled_deletion_once_and_both_notices_with_a
 #[test]
 fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
     let home = Home::enrolled(&[DELETED_KEY]);
-    let mut steps = exchange_steps();
-    // With no device approvals in force, the roster has no approval requests; the
-    // inbox still carries pending and cancelled deletion notices on the next pages.
-    let notice = |id, seq, state, reason, version| {
-        json!({
-            "notice_id":id, "server_seq":seq, "kind":"account-deletion-v1", "operation_id":DELETION_ID,
-            "state_version":version, "deletion":view(state, reason, (state == "pending").then_some("coverage_incomplete"))
-        })
-    };
-    // A second request after the cancellation is still pending and has to say so.
-    let mut requested_again = notice("01ARZ3NDEKTSV4RRFFQ69G5FAE", "3", "pending", None, "1");
-    requested_again["operation_id"] = json!(SECOND_DELETION_ID);
-    requested_again["deletion"]["deletion_id"] = json!(SECOND_DELETION_ID);
-    steps.extend([
+    for all in [false, true] {
+        let mut steps = exchange_steps();
+        // With no device approvals in force, the roster has no approval requests; the
+        // inbox still carries pending and cancelled deletion notices on the next pages.
+        let notice = |id, seq, state, reason, version| {
+            json!({
+                "notice_id":id, "server_seq":seq, "kind":"account-deletion-v1", "operation_id":DELETION_ID,
+                "state_version":version, "deletion":view(state, reason, (state == "pending").then_some("coverage_incomplete"))
+            })
+        };
+        // A second request after the cancellation is still pending and has to say so.
+        let mut requested_again = notice("01ARZ3NDEKTSV4RRFFQ69G5FAE", "3", "pending", None, "1");
+        requested_again["operation_id"] = json!(SECOND_DELETION_ID);
+        requested_again["deletion"]["deletion_id"] = json!(SECOND_DELETION_ID);
+        steps.extend([
         Step::new(
             "GET",
             "/v1/machine/approvals",
@@ -841,25 +842,40 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
         ),
         Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
     ]);
-    let server = StandIn::new(steps);
-    let out = home.run(&server, &["devices", "list"], false, "");
-    assert_exit(&out, 0);
-    assert_eq!(
-        text(&out)
-            .matches("Account deletion is pending (not before ")
-            .count(),
-        1
-    );
-    // The first request and its cancellation are one line, which tells the end.
-    assert!(!text(&out).contains("has been cancelled since."));
-    assert_line(&out, "time moves once the last hold clears");
-    assert_line(&out, "cancelled because you are the only admin");
-    assert_line(
-        &out,
-        "1 notice can't be read by this version. Update CortexKit to read it.",
-    );
-    assert_eq!(server.requests().len(), 9);
-    server.finish();
+        let server = StandIn::new(steps);
+        let args: &[&str] = if all {
+            &["devices", "list", "--all"]
+        } else {
+            &["devices", "list"]
+        };
+        let out = home.run(&server, args, false, "");
+        assert_exit(&out, 0);
+        assert_eq!(
+            text(&out)
+                .matches("Account deletion is pending (not before ")
+                .count(),
+            1
+        );
+        assert_line(&out, "ck account delete --cancel");
+        // The older cancellation says nothing about the request that waits now.
+        assert!(
+            !text(&out).contains("Nothing is pending."),
+            "{}",
+            text(&out)
+        );
+        // Without --all, the first request and its cancellation are one line, which tells the end.
+        assert_eq!(text(&out).contains("has been cancelled since."), all);
+        assert_line(&out, "time moves once the last hold clears");
+        assert_line(&out, "cancelled because you are the only admin");
+        if !all {
+            assert_line(
+                &out,
+                "1 notice can't be read by this version. Update CortexKit to read it.",
+            );
+        }
+        assert_eq!(server.requests().len(), 9);
+        server.finish();
+    }
 }
 
 fn deleted_challenge() -> Step {

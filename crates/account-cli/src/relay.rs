@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use crate::relay_wire::{Consumer, Installation, LastClose, Timestamp};
 use crate::{
-    client::AccountClient,
+    client::{AccountClient, Pause},
     flow::LoginMethod,
     helper::{self, Helper},
     login_choice,
@@ -108,7 +108,13 @@ pub enum Error {
     #[error("The machine token was refused. Retry with a fresh possession proof.")]
     Unauthorized,
     #[error("{message}")]
-    Machine { message: String },
+    Machine {
+        message: String,
+        /// Only for a person; the JSON replies don't have it.
+        #[serde(skip)]
+        #[source]
+        pause: Option<Pause>,
+    },
     #[error("{message}")]
     Refused { reason: String, message: String },
     #[error("{message}")]
@@ -572,9 +578,13 @@ impl Relay {
         let account =
             AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
         let account_jwt = if requested_method.is_none() {
-            self.worker_token(&account, &machine, machine::ACCOUNT_AUD)
+            match self
+                .worker_token(&account, &machine, machine::ACCOUNT_AUD)
                 .await
-                .ok()
+            {
+                Err(error) if error.terminal().is_some() => return Err(error),
+                token => token.ok(),
+            }
         } else {
             None
         };
@@ -918,6 +928,7 @@ fn machine_error(error: machine::Error) -> Error {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),
+            pause: None,
         };
     }
     if matches!(error, machine::Error::NotEnrolled) {
@@ -925,6 +936,7 @@ fn machine_error(error: machine::Error) -> Error {
     } else {
         Error::Machine {
             message: error.to_string(),
+            pause: Pause::from_error(&error),
         }
     }
 }
@@ -1035,13 +1047,16 @@ impl Relay {
             .as_ref()
             .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
         let mut installations = remote.installations.clone();
-        if live
-            && present
-            && granted
-            && (source == Source::GithubApps || !installations.is_empty())
-            && !options.rotate
-            && !options.add_repositories
-        {
+        // A saved attempt belongs to a page that the person may have closed. They then ask
+        // for a new one, also when the connection itself works.
+        let start_anew = options.restart
+            && state
+                .sources
+                .get(source_name)
+                .is_some_and(|s| s.attempt.is_some());
+        let authorize = source == Source::Github
+            && (installations.is_empty() || options.add_repositories || start_anew);
+        if live && present && granted && !authorize && !options.rotate {
             return connect_outcome(
                 source_name,
                 installations,
@@ -1049,7 +1064,7 @@ impl Relay {
             );
         }
 
-        if source == Source::Github && (installations.is_empty() || options.add_repositories) {
+        if authorize {
             let result = self
                 .authorize(&jwt, &mut state, options.restart, &mut progress)
                 .await?;
@@ -1843,6 +1858,7 @@ mod connect_refusal_code_tests {
             Error::Unauthorized,
             Error::Machine {
                 message: "machine".into(),
+                pause: None,
             },
             Error::Transport,
             Error::InvalidResponse,

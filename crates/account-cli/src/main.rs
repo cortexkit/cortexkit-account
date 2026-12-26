@@ -20,7 +20,9 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use cortexkit_account_cli::{
-    client::{AccountClient, ClientError, LinkPrepare, LinkResult, ACCOUNT_ORIGIN, RELAY_ORIGIN},
+    client::{
+        AccountClient, ClientError, LinkPrepare, LinkResult, Pause, ACCOUNT_ORIGIN, RELAY_ORIGIN,
+    },
     connected_devices::{ConnectedDevices, JoinSteps},
     deletion::{self, DeletionError, TerminalRefusal},
     devices::Devices,
@@ -34,7 +36,7 @@ use cortexkit_account_cli::{
     machine_signer::{MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
-    secret_file::{default_jwt_path, write_secret_atomic, SecretFileError},
+    secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
     status,
 };
 
@@ -88,13 +90,13 @@ struct Cli {
     #[cfg(feature = "test-seam")]
     #[arg(long, default_value = RELAY_ORIGIN, global = true)]
     relay_base_url: String,
-    /// Print browser links instead of opening them, for a computer without a browser. Open
-    /// the link on any device.
+    /// Print browser links instead of opening them. For `login`, `devices remove` and
+    /// `relay unbind`, the page returns to this computer. To open their link on another
+    /// device, add --paste. All other links work on any device.
     #[arg(long, global = true)]
     no_browser: bool,
-    /// Type the code from the browser page here instead of letting the page return to this
-    /// computer. Only for adding, approving and removing a computer; `human-token` always
-    /// works this way.
+    /// Type the code from the browser page here. The page then doesn't return to this
+    /// computer. Only for `login`, `devices remove` and `relay unbind`.
     #[arg(long, global = true)]
     paste: bool,
     #[command(subcommand)]
@@ -228,12 +230,13 @@ fn output_path(raw: &str) -> Result<PathBuf, String> {
     if raw == "-" {
         return Err("JWT output must be a file, not stdout".into());
     }
-    Ok(PathBuf::from(raw))
+    let path = PathBuf::from(raw);
+    check_names_file(&path).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // The `ck` dispatcher runs exactly `ck-account --ck-domain` and routes `ck account`
     // here only if that exits 0 within 2 seconds with one non-empty line, the headline
     // shown beside the domain in `ck --help`. Answer before parsing anything, so the
@@ -262,6 +265,9 @@ async fn main() {
                 eprintln!("ck account: {terminal}");
             } else {
                 eprintln!("ck account: {error}");
+                if let Some(pause) = Pause::from_error(&error) {
+                    eprintln!("ck account: {pause}");
+                }
             }
             std::process::exit(exit_code(&error));
         }
@@ -702,6 +708,7 @@ async fn login(
                     Err(machine::Error::Client(ClientError::Api {
                         status: reqwest::StatusCode::NOT_FOUND,
                         code,
+                        ..
                     })) if code == "enrollment_not_found" => None,
                     // A new sign-in follows, unless this run may not start one.
                     Err(machine::Error::EnrollmentCancelled) if !resume => None,

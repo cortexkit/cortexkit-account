@@ -283,10 +283,17 @@ fn finish_separates_service_transport_failure_from_refusal() {
     let server = StandIn::new(vec![
         replay.pending_poll().disconnect(),
         replay.pending_poll().refusal(403, "test_service_code"),
+        replay
+            .pending_poll()
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "37"),
         replay.pending_poll().disconnect(),
     ]);
     replay.store_pending(&server.base);
     run_quiet(&replay, &server, vec![], "unreachable");
+    run_quiet(&replay, &server, vec![], "failed");
+    // The pause that a rate limit asks for is not printed: programs run `login --finish`,
+    // and no person sees its output.
     run_quiet(&replay, &server, vec![], "failed");
     assert_sample(
         "status_unknown",

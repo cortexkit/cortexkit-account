@@ -587,7 +587,7 @@ fn definitive_refusal(error: &ClientError) -> bool {
 }
 
 fn auth_failed(error: &ClientError) -> bool {
-    matches!(error, ClientError::Api { status, code }
+    matches!(error, ClientError::Api { status, code, .. }
         if *status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed")
 }
 
@@ -595,7 +595,7 @@ fn auth_failed(error: &ClientError) -> bool {
 /// example because the account was full then. Later the service forgets the sign-in and
 /// answers `auth_failed`.
 fn sign_in_too_old(error: &ClientError) -> bool {
-    matches!(error, ClientError::Api { status, code }
+    matches!(error, ClientError::Api { status, code, .. }
         if *status == reqwest::StatusCode::FORBIDDEN && code == "signin_context_required")
 }
 
@@ -619,13 +619,15 @@ pub fn not_first_computer(error: &ClientError) -> bool {
 }
 
 fn label_invalid(error: &ClientError) -> bool {
-    matches!(error, ClientError::Api { status, code }
+    matches!(error, ClientError::Api { status, code, .. }
         if *status == reqwest::StatusCode::BAD_REQUEST && code == "label_invalid")
 }
 
 fn conflict_code(error: &ClientError) -> Option<&str> {
     match error {
-        ClientError::Api { status, code } if *status == reqwest::StatusCode::CONFLICT => Some(code),
+        ClientError::Api { status, code, .. } if *status == reqwest::StatusCode::CONFLICT => {
+            Some(code)
+        }
         _ => None,
     }
 }

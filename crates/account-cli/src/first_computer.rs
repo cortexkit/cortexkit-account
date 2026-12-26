@@ -18,7 +18,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    client::{api_error, AccountClient, ClientError},
+    client::{AccountClient, ClientError},
     machine::{self, Completed, ConfirmedEnrollment, Error},
 };
 
@@ -213,40 +213,32 @@ impl AppSignIn {
         });
         let mut retries = 0_usize;
         let completed: Completed = loop {
-            let reply = client
-                .machine_raw(
+            let error = match client
+                .machine_request(
                     reqwest::Method::POST,
                     ROUTE,
                     Some(&body),
                     Some(&self.account_jwt),
                     None,
                 )
-                .await;
-            let (status, retry_after, error) = match reply {
-                Ok(reply) if reply.status.is_success() => {
-                    break serde_json::from_slice::<Completed>(&reply.body)
-                        .map_err(ClientError::MalformedResponse)
-                        .map_err(FirstError::Service)?;
-                }
-                Ok(reply) => {
-                    let status = reply.status;
-                    let retry_after = reply.retry_after;
-                    (
-                        Some(status),
-                        retry_after,
-                        api_error(status, &reply.body, retry_after),
-                    )
-                }
-                Err(error) => (None, None, error),
+                .await
+            {
+                Ok(completed) => break completed,
+                Err(error) => error,
             };
-            let error = match (&error, status) {
-                (ClientError::Api { code, .. }, Some(status))
-                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        && code == "rate_limited" =>
-                {
-                    ClientError::RateLimited(retry_after)
+            let (status, retry_after) = match &error {
+                ClientError::Api { status, pause, .. } => {
+                    (Some(*status), pause.map(|pause| pause.0))
                 }
-                _ => error,
+                _ => (None, None),
+            };
+            let error = match error {
+                ClientError::Api {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    code,
+                    ..
+                } if code == "rate_limited" => ClientError::RateLimited(retry_after),
+                error => error,
             };
             if !may_be_lost(&error) || retries >= RETRY_WAITS.len() {
                 return Err(FirstError::Service(error));

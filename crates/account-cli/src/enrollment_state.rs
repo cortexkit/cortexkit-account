@@ -345,15 +345,7 @@ pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Error::Io(error)),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
-            return Err(Error::Invalid);
-        }
-    }
-    let meta = file.metadata()?;
+    let meta = check_owner(&file)?;
     let mut pending = read_pending(&file, meta.len())?;
     pending.validate()?;
     pending.loaded = Some(Arc::new(LoadedFile {
@@ -672,13 +664,14 @@ fn read_owner_only(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
     read_bounded(&file, file.metadata()?.len()).map(Some)
 }
 
+/// Refuses a file that isn't owner-only, and gives back the metadata it was checked by.
 #[cfg(unix)]
-fn check_owner(file: &fs::File) -> Result<(), Error> {
+fn check_owner(file: &fs::File) -> Result<fs::Metadata, Error> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return Err(Error::Invalid);
     }
-    Ok(())
+    Ok(meta)
 }
 
 /// Reads a whole saved file at once. `size` is the size the file reports: a buffer made for

@@ -96,15 +96,7 @@ fn adapt_reply(observation: &mut Value) {
                 reply = Value::Object(adapted);
             }
         }
-        "enroll:accepted" => {
-            reply = json!({
-                "status": "active",
-                "enrollment_id": "01MCC5RM006NDK01XD1WTB7Z1P",
-                "key_id": reply["key_id"],
-                "created_at_ms": reply["created_at_ms"],
-            });
-        }
-        "recover:accepted-disabled" => {
+        "enroll:accepted" | "recover:accepted-disabled" => {
             reply = json!({
                 "status": "active",
                 "enrollment_id": "01MCC5RM006NDK01XD1WTB7Z1P",
@@ -119,31 +111,9 @@ fn adapt_reply(observation: &mut Value) {
 pub fn body(v: &Value, side: &str) -> Value {
     serde_json::from_str(v[side]["body"].as_str().unwrap()).unwrap()
 }
+/// Reads one HTTP request that has to arrive.
 pub fn read_http(stream: &mut TcpStream) -> String {
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
-    let mut bytes = Vec::new();
-    let mut buf = [0; 1024];
-    loop {
-        let n = stream.read(&mut buf).unwrap();
-        assert!(n > 0);
-        bytes.extend_from_slice(&buf[..n]);
-        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            let headers = String::from_utf8_lossy(&bytes[..pos]);
-            let len = headers
-                .lines()
-                .filter_map(|l| l.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .map(|(_, v)| v.trim().parse::<usize>().unwrap())
-                .unwrap_or(0);
-            if bytes.len() >= pos + 4 + len {
-                break;
-            }
-        }
-    }
-    String::from_utf8(bytes).unwrap()
+    read_http_or_gone(stream).expect("the connection carries a request")
 }
 /// Reads one HTTP request, returning `None` when the peer went away before
 /// sending anything. A request abandoned at a client deadline can leave an
@@ -211,18 +181,6 @@ fn vault_signing_subprocess() {
     std::io::stdin().read_to_end(&mut payload).unwrap();
     println!("{}", sign_json(&payload));
 }
-// Signs the payload this process reads on stdin with the module's test machine key, the
-// way a real vault signs without exporting anything. Fake ck-auth scripts call it.
-// Windows signs directly in the native fixture, so it has no libtest dispatcher.
-#[cfg(unix)]
-#[test]
-#[ignore]
-fn sign_with_test_key() {
-    let mut payload = Vec::new();
-    std::io::stdin().read_to_end(&mut payload).unwrap();
-    println!("{}", sign_json(&payload));
-}
-
 pub fn signing_script() -> String {
     format!(
         r#"import subprocess

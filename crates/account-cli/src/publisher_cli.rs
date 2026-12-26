@@ -7,6 +7,7 @@ use cortexkit_account_cli::{
     flow::{authenticate, Binding, CatalogBinding, FlowError, LoginMethod},
     machine,
     machine_signer::{MachineSigner, VaultSigner},
+    vault_grants,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -76,18 +77,23 @@ fn org(value: &str) -> Result<String, &'static str> {
 struct Key {
     public_key: String,
     fingerprint: String,
-    // The catalog owns certificate validity, revocation and rotation metadata.
-    // The CLI needs only the public key and fingerprint for local key matching.
+    // The catalog owns the certificate and rotation metadata.
     #[serde(rename = "cert")]
     _cert: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "revocation")]
-    _revocation: Option<serde::de::IgnoredAny>,
+    revocation: Option<serde::de::IgnoredAny>,
     #[serde(rename = "rotation")]
     _rotation: Option<serde::de::IgnoredAny>,
     #[serde(rename = "valid_from")]
     _valid_from: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "valid_until")]
-    _valid_until: Option<serde::de::IgnoredAny>,
+    valid_until: Option<serde::de::IgnoredAny>,
+}
+
+impl Key {
+    /// Whether the scope still publishes with this key. The catalog keeps former keys in
+    /// its reply, and gives each an end or a revocation.
+    fn is_current(&self) -> bool {
+        self.valid_until.is_none() && self.revocation.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,6 +151,14 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
         let listed: ScopeReply = decode(&listed, StatusCode::OK, None)?;
         // A previous write may have succeeded even though the CLI never received its reply.
         if let Some(key) = listed.keys.iter().find(|key| key.public_key == public_key) {
+            if !key.is_current() {
+                return Err(Error::FormerKey {
+                    replaced: listed.keys.iter().any(Key::is_current),
+                    scope: scope.clone(),
+                    org: org.map(str::to_owned),
+                    key_id,
+                });
+            }
             return print_key(scope, &key_id, &key.fingerprint, None);
         }
         !listed.keys.is_empty()
@@ -441,62 +455,15 @@ fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
 }
 
 fn existing_entorhinal_grants(signer: &VaultSigner, key_id: &str) -> Result<(bool, bool), Error> {
+    let command = || "ck auth grants".to_owned();
+    let failed = || Error::EntorhinalGrant { command: command() };
     let table = signer
         .grants()
-        .map_err(|error| grant_error(error, "ck auth grants".into()))?;
-    parse_entorhinal_grants(&table, key_id)
-}
-
-fn parse_entorhinal_grants(text: &str, selector: &str) -> Result<(bool, bool), Error> {
-    // Same grants table format the vault prints: one `KIND PRINCIPAL SELECTOR KIND
-    // SELECTOR OP ...` header, then one row per grant where `reserved:entorhinal`
-    // prints as two columns. Other grants are ignored; a malformed table stops
-    // before the catalog.
-    if text.trim() == "no grants" {
-        return Ok((false, false));
-    }
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let header = lines.next().ok_or_else(|| Error::EntorhinalGrant {
-        command: "ck auth grants".into(),
-    })?;
-    if header.split_whitespace().collect::<Vec<_>>()
-        != [
-            "KIND",
-            "PRINCIPAL",
-            "SELECTOR",
-            "KIND",
-            "SELECTOR",
-            "OP",
-            "REACHES",
-            "GRANTED",
-        ]
-    {
-        return Err(Error::EntorhinalGrant {
-            command: "ck auth grants".into(),
-        });
-    }
-    let mut read = false;
-    let mut sign = false;
-    for line in lines {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 8 || (fields[5].parse::<u64>().is_err() && fields[5] != "token") {
-            return Err(Error::EntorhinalGrant {
-                command: "ck auth grants".into(),
-            });
-        }
-        if fields[0] == "reserved"
-            && fields[1] == "entorhinal"
-            && fields[2] == "exact"
-            && fields[3] == selector
-        {
-            if fields[4] == "read" {
-                read = true;
-            } else if fields[4] == "sign" {
-                sign = true;
-            }
-        }
-    }
-    Ok((read, sign))
+        .map_err(|error| grant_error(error, command()))?;
+    let granted = |operation| {
+        vault_grants::granted(&table, "entorhinal", key_id, operation).ok_or_else(failed)
+    };
+    Ok((granted("read")?, granted("sign")?))
 }
 
 fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Result<(), Error> {
@@ -511,6 +478,22 @@ fn grant_error(error: machine::Error, command: String) -> Error {
         machine::Error::Helper(_) => error.into(),
         _ => Error::EntorhinalGrant { command },
     }
+}
+
+/// The catalog never takes a former key back, so this computer needs a new one.
+fn former_key_text(replaced: bool, scope: &str, org: Option<&str>, key_id: &str) -> String {
+    let (reason, consequence) = if replaced {
+        (
+            "Another computer has replaced this computer's publisher key",
+            " The other computer can't publish after that.",
+        )
+    } else {
+        ("This computer's publisher key is no longer valid", "")
+    };
+    let org = org.map_or_else(String::new, |org| format!(" --org {org}"));
+    format!(
+        "{reason} for {scope}, so you can't publish from here. To publish from this computer again, run `ck auth remove --id {key_id}`, then `ck account publisher-key --scope {scope}{org}`.{consequence}"
+    )
 }
 
 #[derive(Debug, Error)]
@@ -529,6 +512,13 @@ pub enum Error {
     ClaimUrl,
     #[error("The catalog returned HTTP {0}. Run the command again to check the scope.")]
     UnexpectedStatus(StatusCode),
+    #[error("{}", former_key_text(*.replaced, .scope, .org.as_deref(), .key_id))]
+    FormerKey {
+        replaced: bool,
+        scope: String,
+        org: Option<String>,
+        key_id: String,
+    },
     #[error("The catalog refused the request ({code}). {next_step}")]
     Refused {
         code: &'static str,
@@ -547,30 +537,6 @@ mod tests {
         assert!(scope("@@studio-9").is_err());
         assert!(scope("@").is_err());
         assert!(scope("@cortexkit").is_err());
-    }
-
-    #[test]
-    fn entorhinal_grants_table_reports_each_operation() {
-        let selector = "signing:catalog-publisher:studio-9";
-        assert_eq!(
-            parse_entorhinal_grants("no grants\n", selector).unwrap(),
-            (false, false)
-        );
-        let header = "KIND      PRINCIPAL  SELECTOR KIND  SELECTOR      OP    REACHES  GRANTED";
-        let table = format!(
-            "{header}\nreserved  entorhinal  exact  {selector}  read  1  1970-01-01 00:00:00\n"
-        );
-        assert_eq!(
-            parse_entorhinal_grants(&table, selector).unwrap(),
-            (true, false)
-        );
-        let table = format!(
-            "{header}\nreserved  entorhinal  exact  {selector}  read  1  1970-01-01 00:00:00\nreserved  entorhinal  exact  {selector}  sign  1  1970-01-01 00:00:00\n"
-        );
-        assert_eq!(
-            parse_entorhinal_grants(&table, selector).unwrap(),
-            (true, true)
-        );
     }
 
     #[test]

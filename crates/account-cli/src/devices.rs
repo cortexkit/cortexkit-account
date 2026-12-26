@@ -9,10 +9,9 @@
 
 use std::{
     io::{self, IsTerminal},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
 
 use crate::{
@@ -20,7 +19,8 @@ use crate::{
         refusal_next_step, Action, ApprovalError, DeleteReply, Enrollment, EnrollmentStatus,
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
-    client::{AccountClient, ClientError, RawReply},
+    client::{AccountClient, ClientError, Pause, RawReply},
+    deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
@@ -30,8 +30,8 @@ use crate::{
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
-        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
-        MergeView, RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, MergeView,
+        RemovalView,
     },
     status::{self, MachineKey},
 };
@@ -113,6 +113,9 @@ pub enum DevicesError {
     Usage(String),
     #[error("{0}")]
     Pending(String),
+    /// A name that wasn't looked up says nothing about whether the computer exists.
+    #[error("The computer was not looked up, because the list of your computers can't be read now ({0}). Nothing was removed. Try again.")]
+    NotLookedUp(#[source] ClientError),
     #[error("this command needs an interactive terminal")]
     NeedsTerminal,
     #[error("refusing to approve: the retyped code does not match the code this computer computed for that request")]
@@ -127,7 +130,8 @@ pub fn pending_notice(error: &DevicesError) -> Option<String> {
     if let DevicesError::Pending(message) = error {
         return Some(message.clone());
     }
-    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { status, code })) = error
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { status, code, .. })) =
+        error
     else {
         return None;
     };
@@ -141,7 +145,8 @@ pub fn pending_notice(error: &DevicesError) -> Option<String> {
 }
 
 pub fn describe(error: &DevicesError) -> Option<String> {
-    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status })) = error
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status, .. })) =
+        error
     else {
         return None;
     };
@@ -332,8 +337,10 @@ impl Session {
         match Principal::new(client, machine, &self.signer).await {
             Ok(principal) => Ok(principal),
             Err(
-                ApprovalError::Client(ClientError::Api { status, code })
-                | ApprovalError::Machine(MachineError::Client(ClientError::Api { status, code })),
+                ApprovalError::Client(ClientError::Api { status, code, .. })
+                | ApprovalError::Machine(MachineError::Client(ClientError::Api {
+                    status, code, ..
+                })),
             ) if status == reqwest::StatusCode::FORBIDDEN && code == "device_pending" => {
                 Err(DevicePending {
                     message: pending_message(self.pending.as_ref(), Some(&self.machine)),
@@ -347,35 +354,14 @@ impl Session {
         }
     }
 
-    /// Reads the roster and the inbox through an active machine principal.
-    async fn roster(
-        &self,
-        client: &AccountClient,
-    ) -> Result<
-        (
-            Principal,
-            Vec<EnrollmentView>,
-            Vec<RemovalView>,
-            Vec<InboxNotice>,
-        ),
-        DevicesError,
-    > {
-        let principal =
-            self.principal_calling(client)
-                .await
-                .map_err(|refusal| match refusal.error {
-                    Some(error) => error,
-                    None => DevicesError::Pending(refusal.message),
-                })?;
-        let (enrollments, removals) = principal
-            .roster(client)
+    /// The active machine principal for a command that ends if there is none.
+    async fn principal(&self, client: &AccountClient) -> Result<Principal, DevicesError> {
+        self.principal_calling(client)
             .await
-            .map_err(DevicesError::Approval)?;
-        let notices = principal
-            .inbox(client)
-            .await
-            .map_err(DevicesError::Approval)?;
-        Ok((principal, enrollments, removals, notices))
+            .map_err(|refusal| match refusal.error {
+                Some(error) => error,
+                None => DevicesError::Pending(refusal.message),
+            })
     }
 }
 
@@ -662,14 +648,15 @@ impl Devices<'_> {
             }
             Collected::Nothing => {}
         }
-        let (principal, enrollments, removals, notices) = session.roster(self.client).await?;
-        let merges = principal
-            .merges(self.client)
-            .await
-            .map_err(DevicesError::Approval)?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
+        let removals = principal.removals(self.client).await?;
+        let notices = principal.inbox(self.client).await?;
+        let merges = principal.merges(self.client).await?;
         let own_key = session.machine.key_id.as_deref();
         let computers = match status::read_keys(self.client, &principal.jwt).await {
             Ok(keys) => computer_lines(&keys.keys, own_key, &principal.jwt),
+            Err(error @ ClientError::Terminal(_)) => return Err(error.into()),
             Err(_) => vec!["Could not read the computer list.".into()],
         };
         let page = device_list::page(
@@ -711,7 +698,8 @@ impl Devices<'_> {
         if let Collected::StillPending { .. } = session.reconcile(self.client, terminal).await? {
             return Err(DevicesError::NotCollected);
         }
-        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
         let view = enrollments
             .iter()
             .find(|v| v.enrollment_id == enrollment_id)
@@ -751,7 +739,8 @@ impl Devices<'_> {
     pub async fn cancel(&self, enrollment_id: &str) -> Result<(), DevicesError> {
         require_explicit_id(enrollment_id)?;
         let session = Session::load()?;
-        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
         let view = enrollments
             .iter()
             .find(|v| v.enrollment_id == enrollment_id)
@@ -810,17 +799,28 @@ impl Devices<'_> {
         if is_self {
             return self.self_revoke(&session, None).await;
         }
-        let jwt = session
+        let exchanged = session
             .machine
             .exchange(self.client, &session.signer, machine::ACCOUNT_AUD)
-            .await
-            .ok();
-        let keys = match &jwt {
-            Some(jwt) => status::read_keys(self.client, jwt).await.ok(),
-            None => None,
+            .await;
+        let (jwt, listed) = match exchanged {
+            Ok(jwt) => {
+                let listed = status::read_keys(self.client, &jwt).await;
+                (Some(jwt), listed.map_err(DevicesError::from))
+            }
+            Err(error) => (None, Err(error.into())),
+        };
+        let keys = match listed {
+            Ok(list) => list.keys,
+            // An exact key ID needs the list only for the computer's name, and an older
+            // service has no list.
+            Err(error) if is_key_id(target) && TerminalRefusal::from_error(&error).is_none() => {
+                Vec::new()
+            }
+            Err(error) => return Err(lookup_failed(error)),
         };
         let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
-        let keys = keys.as_ref().map_or(&[][..], |keys| keys.keys.as_slice());
+        let keys = keys.as_slice();
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
         if session.machine.key_id.as_deref() == Some(key_id) {
@@ -910,8 +910,12 @@ impl Devices<'_> {
             )
             .await
             .map_err(refuse)?;
-        if let Some((status, code, _)) = reply.refusal() {
-            let error = ClientError::Api { status, code };
+        if let Some((status, code, retry_after)) = reply.refusal() {
+            let error = ClientError::Api {
+                status,
+                code,
+                pause: retry_after.map(Pause),
+            };
             if self.already_removed(&error, worker_jwt, key_id).await {
                 println!("{subject} was already removed from your account.");
                 return Ok(());
@@ -1020,7 +1024,8 @@ impl Devices<'_> {
     pub async fn removal_cancel(&self, removal_id: &str) -> Result<(), DevicesError> {
         require_explicit_id(removal_id)?;
         let session = Session::load()?;
-        let (principal, _, removals, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let removals = principal.removals(self.client).await?;
         let view = removals
             .iter()
             .find(|r| r.removal_id == removal_id)
@@ -1058,13 +1063,7 @@ impl Devices<'_> {
         {
             return Err(DevicesError::NotCollected);
         }
-        let principal = session
-            .principal_calling(self.client)
-            .await
-            .map_err(|refusal| match refusal.error {
-                Some(error) => error,
-                None => DevicesError::Pending(refusal.message),
-            })?;
+        let principal = session.principal(self.client).await?;
         let view = principal
             .merge(self.client, merge_id)
             .await
@@ -1133,7 +1132,7 @@ fn resolve_computer<'a>(
 ) -> Result<Option<&'a MachineKey>, DevicesError> {
     let target = &machine::nfc_name(target);
     let mut keys = live_keys(keys, jwt);
-    if validate_ulid("key_id", target).is_ok() {
+    if is_key_id(target) {
         // The list is only used to add a name. An exact key ID works without it.
         return Ok(keys.find(|key| key.key_id == *target));
     }
@@ -1155,6 +1154,21 @@ fn resolve_computer<'a>(
         )));
     }
     Ok(Some(key))
+}
+
+fn is_key_id(target: &str) -> bool {
+    validate_ulid("key_id", target).is_ok()
+}
+
+fn lookup_failed(error: DevicesError) -> DevicesError {
+    match error {
+        DevicesError::Client(cause) | DevicesError::Machine(MachineError::Client(cause))
+            if !matches!(cause, ClientError::Terminal(_)) =>
+        {
+            DevicesError::NotLookedUp(cause)
+        }
+        error => error,
+    }
 }
 
 fn unknown_computer() -> DevicesError {
@@ -1275,32 +1289,6 @@ fn show_lines(lines: &[String]) {
     for line in lines {
         println!("{line}");
     }
-}
-
-/// The state folder used by tests and by the CLI, exposed so an integration test can
-/// point at a temporary one without touching a real account.
-pub fn enrollment_path() -> Result<PathBuf, DevicesError> {
-    Ok(enrollment_state::path()?)
-}
-
-/// Kept so `ck account login` and this module agree on where the token lives.
-pub fn stored_enrollment(path: &Path) -> Result<Option<enrollment_state::Pending>, DevicesError> {
-    Ok(enrollment_state::load(path)?)
-}
-
-/// Renders an enrollment token file's path without reading it, for messages.
-pub fn state_folder() -> Result<PathBuf, DevicesError> {
-    Ok(machine::state_path()?
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default())
-}
-
-/// The base64url form of a random 32-byte value, used by tests that need a nonce.
-pub fn test_nonce() -> String {
-    let mut bytes = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A status read for a request this computer started but has not yet stored (its

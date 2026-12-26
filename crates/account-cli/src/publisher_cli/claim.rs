@@ -11,6 +11,7 @@ use tokio::time::{sleep, timeout_at, Duration, Instant};
 use zeroize::Zeroizing;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const LONGEST_BACK_OFF: Duration = Duration::from_secs(60);
 // The catalog contract gives a claim attempt ten minutes plus two minutes to finish
 // an in-flight exchange. The account service issues the follow-up for five minutes.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(12 * 60);
@@ -103,14 +104,40 @@ fn valid_attempt_id(id: &str) -> bool {
         })
 }
 
+/// How long to wait before the claim's state is read again.
+#[derive(Default)]
+struct Pause {
+    refusals: u32,
+}
+
+impl Pause {
+    /// The catalog's `Retry-After` decides, but it is never less than a second, so a
+    /// catalog that keeps sending 0 isn't asked without a pause. Each further rate limit
+    /// in a row doubles the wait, up to a minute; a longer `Retry-After` still counts.
+    fn next(&mut self, rate_limited: bool, retry_after: Option<u64>) -> Duration {
+        let asked = retry_after
+            .map_or(POLL_INTERVAL, Duration::from_secs)
+            .max(Duration::from_secs(1));
+        if !rate_limited {
+            self.refusals = 0;
+            return asked;
+        }
+        let doubled = asked.saturating_mul(2_u32.saturating_pow(self.refusals));
+        self.refusals = self.refusals.saturating_add(1);
+        doubled.min(LONGEST_BACK_OFF).max(asked)
+    }
+}
+
 async fn poll(catalog: &AccountClient, attempt_id: &str) -> Result<(), Error> {
     let path = format!("/v1/claims/{attempt_id}");
+    let mut pause = Pause::default();
     loop {
         let reply = catalog
             .public_raw::<()>(Method::GET, &path, None)
             .await
             .map_err(Error::CatalogRequest)?;
-        if !has_refusal(&reply, StatusCode::TOO_MANY_REQUESTS, "rate_limited") {
+        let rate_limited = has_refusal(&reply, StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+        if !rate_limited {
             if has_refusal(&reply, StatusCode::CONFLICT, DELETION_PENDING) {
                 return Err(claim_refusal(DELETION_PENDING));
             }
@@ -124,7 +151,7 @@ async fn poll(catalog: &AccountClient, attempt_id: &str) -> Result<(), Error> {
                 ClaimState::Expired => return Err(claim_refusal("attempt_expired")),
             }
         }
-        sleep(reply.retry_after.map_or(POLL_INTERVAL, Duration::from_secs)).await;
+        sleep(pause.next(rate_limited, reply.retry_after)).await;
     }
 }
 
@@ -182,5 +209,41 @@ fn claim_refusal(reason: &str) -> Error {
     Error::Refused {
         code,
         next_step: next_step.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catalog_that_asks_for_no_pause_is_still_asked_slowly() {
+        let waits = |replies: &[(bool, Option<u64>)]| {
+            let mut pause = Pause::default();
+            replies
+                .iter()
+                .map(|&(rate_limited, hint)| pause.next(rate_limited, hint).as_secs())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waits(&[(false, Some(0)); 3]), [1, 1, 1]);
+        assert_eq!(
+            waits(&[(true, Some(0)); 8]),
+            [1, 2, 4, 8, 16, 32, 60, 60],
+            "each rate limit in a row waits longer"
+        );
+        assert_eq!(
+            waits(&[
+                (false, None),
+                (false, Some(7)),
+                (true, Some(90)),
+                (true, Some(90))
+            ]),
+            [5, 7, 90, 90]
+        );
+        assert_eq!(
+            waits(&[(true, None), (true, None), (false, None), (true, None)]),
+            [5, 10, 5, 5],
+            "an answer ends the row of refusals"
+        );
     }
 }

@@ -60,6 +60,7 @@ pub async fn run(base_url: &str) -> i32 {
         Ok(Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::CONFLICT,
             code,
+            ..
         }))) if code == "enrollment_cancelled" => Reply::Cancelled,
         Ok(Err(Error::Client(ClientError::Transport(_)))) => incomplete(),
         Ok(Err(_)) if Instant::now() >= deadline => incomplete(),

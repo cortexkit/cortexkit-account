@@ -2432,6 +2432,21 @@ fn unbind_binary_uses_authoritative_generation_human_step_up_and_bodyless_delete
 }
 
 #[test]
+fn unbind_ends_when_reading_the_methods_shows_that_the_account_is_deleted() {
+    // The steps after the relay's status: a token for the account, then its methods.
+    for refused in [3, 5] {
+        let mut steps = unbind_reads(unbind_status(), Some(json!([])));
+        steps.truncate(refused + 1);
+        steps[refused]["reply"]["status"] = json!(403);
+        steps[refused]["reply"]["body"] = json!(r#"{"error":"account_deleted"}"#);
+        let server = Server::new(steps);
+        let output = run_unbind(&server, dir().path(), None, false, "");
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        server.finish();
+    }
+}
+
+#[test]
 fn unbind_uses_the_accounts_passkey_for_both_sign_ins() {
     full_unbind_step_up(
         "passkey",
@@ -3361,6 +3376,7 @@ async fn a_second_refusal_after_the_wait_is_reported_and_not_retried_again() {
             Error::Client(ClientError::Api {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 code,
+                ..
             }) if code == "approval_unavailable"
         ),
         "{error}"
@@ -3422,7 +3438,11 @@ async fn key_request(
         )
         .await?;
     if let Some((status, code, _)) = reply.refusal() {
-        return Err(Error::Client(ClientError::Api { status, code }));
+        return Err(Error::Client(ClientError::Api {
+            status,
+            code,
+            pause: None,
+        }));
     }
     let result: Value = serde_json::from_slice(&reply.body).map_err(|_| Error::Invalid)?;
     finish(state, result, dir)

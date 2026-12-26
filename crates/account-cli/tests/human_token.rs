@@ -59,3 +59,43 @@ fn outputs_in_different_folders_are_refused_before_authentication() {
     assert!(stderr.contains(&context.display().to_string()), "{stderr}");
     assert!(!output.exists() && !context.exists());
 }
+
+#[test]
+fn an_output_that_asks_for_a_folder_is_refused_before_the_command_starts() {
+    let dir = platform::tempdir();
+    let file = dir.path().join("notes");
+    fs::write(&file, "keep").unwrap();
+    let separators: &[&str] = if cfg!(windows) { &["/", "\\"] } else { &["/"] };
+    for separator in separators {
+        for ending in [separator.to_string(), format!("{separator}.")] {
+            let folder = format!("{}{ending}", file.display());
+            for args in [
+                vec!["human-token", "--output", &folder],
+                vec![
+                    "human-token",
+                    "--output",
+                    "token",
+                    "--signin-context-output",
+                    &folder,
+                ],
+                vec!["link", "--output", &folder],
+            ] {
+                let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+                    .current_dir(dir.path())
+                    .args(["--base-url", "http://127.0.0.1:1"])
+                    .args(&args)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                // 2 is how a wrong argument ends, before anything is asked or sent.
+                assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+                assert!(
+                    stderr
+                        .contains("This path names a folder. Give the path of the file to write."),
+                    "{args:?}: {stderr}"
+                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+            }
+        }
+    }
+}

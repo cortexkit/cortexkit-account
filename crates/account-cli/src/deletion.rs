@@ -168,8 +168,21 @@ impl DeletionView {
         )
     }
 
+    /// The end of this one request. A newer request can still be waiting.
+    pub fn cancelled_line(&self) -> String {
+        let reason = match self.cancel_reason {
+            Some(CancelReason::OrgAdminRequired) => {
+                " because you are the only admin of an organization with other members"
+            }
+            _ => "",
+        };
+        format!(
+            "A deletion requested on {} was cancelled{reason}.",
+            shown_time(&self.created_at_ms)
+        )
+    }
+
     pub fn lines(&self) -> Vec<String> {
-        let shown = shown_time;
         let mut lines = match self.state {
             State::Pending => vec![format!(
                 "Account deletion is pending (not before {}).",
@@ -180,16 +193,7 @@ impl DeletionView {
             // Status shows this for days after the cancellation, so it must not read as if
             // something were still going on.
             State::Cancelled => {
-                let reason = match self.cancel_reason {
-                    Some(CancelReason::OrgAdminRequired) => {
-                        " because you are the only admin of an organization with other members"
-                    }
-                    _ => "",
-                };
-                return vec![format!(
-                    "A deletion requested on {} was cancelled{reason}. Nothing is pending.",
-                    shown(&self.created_at_ms)
-                )];
+                return vec![format!("{} Nothing is pending.", self.cancelled_line())];
             }
             State::Erasing => {
                 return vec!["The account was deleted at once. Erasure is underway.".into()]

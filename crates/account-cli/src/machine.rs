@@ -281,7 +281,9 @@ impl Machine {
         enrollment_path: &Path,
         terminal: &impl Terminal,
     ) -> Result<(), Error> {
-        if load_pending(enrollment_path)?.is_some_and(|pending| pending.pair.is_some()) {
+        if crate::enrollment_state::load(enrollment_path)?
+            .is_some_and(|pending| pending.pair.is_some())
+        {
             return Err(Error::ResumePair);
         }
         self.wait_for_join(
@@ -322,7 +324,7 @@ impl Machine {
         join: &impl crate::connected_devices::JoinSteps,
         quiet: Option<&Quiet>,
     ) -> Result<JoinOutcome, Error> {
-        let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
+        let pending = crate::enrollment_state::load(enrollment_path)?.ok_or(Error::NotEnrolled)?;
         pending.check_origin(client)?;
         if !crate::enrollment_state::belongs_to(&pending, self) {
             return Err(Error::EnrollmentIdentityMismatch);
@@ -467,6 +469,7 @@ impl Machine {
                         Err(ApprovalError::Client(ClientError::Api {
                             status: reqwest::StatusCode::CONFLICT,
                             code,
+                            ..
                         })) if code == "challenge_expired" || code == "challenge_spent" => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
                             if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
@@ -477,6 +480,7 @@ impl Machine {
                         Err(ApprovalError::Client(ClientError::Api {
                             status: reqwest::StatusCode::CONFLICT,
                             code,
+                            ..
                         })) if code == "enrollment_cancelled" => {
                             if quiet_view.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
@@ -613,7 +617,7 @@ impl Machine {
         enrollment_path: &Path,
         expected_account: Option<&str>,
     ) -> Result<EnrollmentOutcome, Error> {
-        let loaded_pending = load_pending(enrollment_path)?;
+        let loaded_pending = crate::enrollment_state::load(enrollment_path)?;
         if loaded_pending
             .as_ref()
             .is_some_and(|pending| pending.pair.is_some())
@@ -1116,10 +1120,6 @@ fn join_active(
     }
 }
 
-fn load_pending(path: &Path) -> Result<Option<crate::enrollment_state::Pending>, Error> {
-    crate::enrollment_state::load(path)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -1401,7 +1401,7 @@ where
     W: FnOnce(Duration) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let loaded_pending = load_pending(&paths.enrollment)?;
+    let loaded_pending = crate::enrollment_state::load(&paths.enrollment)?;
     let ConfirmedEnrollment {
         account,
         method,
@@ -1455,6 +1455,7 @@ where
         Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             code,
+            ..
         })) if code == "approval_unavailable" => {
             confirmation.confirmer.show(&format!(
                 "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
@@ -1747,25 +1748,28 @@ impl Handoff {
         }
         println!();
         println!("Approve in the browser only if the page shows this same code.");
-        let opened = if no_browser {
-            false
+        let opening = if no_browser {
+            crate::browser::Opening::settled(false)
         } else {
             if ask_before_opening
                 && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
             {
                 crate::flow::prompt("Press Enter to open your browser...")?;
             }
-            crate::flow::try_open_browser(&url)
+            crate::flow::start_browser(&url)
         };
-        if !opened {
-            println!("Open this page in a browser: {url}");
-        }
-        if self.listener.is_some() {
-            println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
-        }
+        let show_link = || println!("Open this page in a browser: {url}");
         if let Some(listener) = self.listener {
-            Self::wait_for_redirect(listener, start).await
+            opening
+                .during(show_link, async {
+                    println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
+                    Self::wait_for_redirect(listener, start).await
+                })
+                .await
         } else {
+            if !opening.opened() {
+                show_link();
+            }
             let code = crate::flow::prompt_secret(
                 "Paste the completion code from the confirmed browser page: ",
             )?;
@@ -2258,6 +2262,7 @@ pub async fn redeem_unbind(
         Err(ClientError::Api {
             status: reqwest::StatusCode::CONFLICT,
             code,
+            ..
         }) if code == "revocation_fence" => Err(Error::InstallationChanged),
         Err(e) => Err(e.into()),
     }
