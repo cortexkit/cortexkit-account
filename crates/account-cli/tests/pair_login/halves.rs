@@ -322,6 +322,36 @@ fn programs_learn_whether_an_unanswered_pair_can_still_go_on() {
     }
 }
 
+/// These commands only read the request, which doesn't tell whether the account key or
+/// Connected Devices still works. So they claim neither, and both say the same.
+#[test]
+fn the_commands_that_only_read_leave_open_which_half_works() {
+    let stderr = |output: std::process::Output| String::from_utf8(output.stderr).unwrap();
+    for (cancelled, sentence) in [
+        (true, "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left."),
+        (false, "This computer was approved, but hasn't finished joining yet. Run `ck account login --pair` to finish it, or to see what is missing."),
+    ] {
+        let (replay, server, _) = waiting(|replay| {
+            let view = if cancelled {
+                cancelled_view(replay)
+            } else {
+                replay.active_view()
+            };
+            vec![replay.poll(view.clone()), replay.poll(view)]
+        });
+        let status = output_of(replay.cli(&server.base).arg("status"));
+        assert_eq!(status.status.code(), Some(0), "{status:?}");
+        assert_eq!(
+            String::from_utf8(status.stdout).unwrap(),
+            format!("{sentence}\n")
+        );
+        let list = output_of(replay.cli(&server.base).args(["devices", "list"]));
+        assert_eq!(list.status.code(), Some(1), "{list:?}");
+        assert_eq!(stderr(list), format!("ck account: {sentence}\n"));
+        server.finish();
+    }
+}
+
 fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::process::Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay

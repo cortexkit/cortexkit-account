@@ -77,7 +77,7 @@ webhook relay (`hooks.cortexkit.io`).
   `--account` or the question to the person. Without a valid `account_id`, and with
   `--signed-in`, the run stops.
 - **`login --pair` with only the account key here:** the run is done only if Connected Devices is
-  in the same account. `join status` knows only joins that ran together with an account key, so
+  in the same account, also right after a sign-in that added the key. No answer is exit code 4. `join status` knows only joins that ran together with an account key, so
   another answer than `active` is checked with `join material`, which names the account of a
   computer that joined in another way; keys that it stages are dropped again. The service
   refuses a pair for an account key that it already has. A missing half therefore ends with

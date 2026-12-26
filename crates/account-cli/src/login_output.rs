@@ -16,7 +16,9 @@
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
-//!   Devices are both in that account.
+//!   Devices are both in that account. If Connected Devices gives no answer at the end, the run
+//!   ends with `connected_devices_unavailable`. The account key stays saved, and a new run asks
+//!   again.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
 //!
@@ -122,6 +124,8 @@ malformed_response, malformed_signin_context, service_refused, transport_error, 
 If Connected Devices is already signed in on this computer, only the account key is added. The events
 are the same. connected_devices_refused then means that it is in another account than the sign-in, or
 that this version of Connected Devices doesn't say which account it is in.
+If Connected Devices gives no answer at the end, the code is connected_devices_unavailable. The account
+key is saved then: run the command again to check Connected Devices.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
 

@@ -171,11 +171,16 @@ fn s_at(call: &Value, index: usize) -> &str {
 }
 
 /// The approval can take two days. Connected Devices can leave the account in that time, or
-/// join another one, and then the run must not say that both halves are there.
+/// join another one, and then the run must not say that both halves are there. Without an answer
+/// nobody knows it.
 #[test]
 fn connected_devices_that_left_before_the_end_is_noticed() {
     let elsewhere = "01K00000000000000000000F99";
-    for (gone, message) in [(false, ELSEWHERE), (true, OTHER_HALF_MISSING)] {
+    for (last, code, message, exit) in [
+        ("elsewhere", "connected_devices_refused", ELSEWHERE, 3),
+        ("gone", "connected_devices_refused", OTHER_HALF_MISSING, 3),
+        ("silent", "connected_devices_unavailable", NOT_AVAILABLE, 4),
+    ] {
         let replay = removed_from(ACCOUNT);
         let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
             "enrollment_token": "key.token", "retry_after_s": 1});
@@ -184,14 +189,27 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         let earlier = vec![key_is_revoked()];
         let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
         let mut script = joined_and_still(&replay, ACCOUNT, elsewhere);
-        if gone {
-            script.pop();
-            script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]);
+        match last {
+            "gone" => {
+                script.pop();
+                script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]);
+            }
+            "silent" => {
+                script.truncate(1);
+                script.push(join_error(
+                    "status",
+                    Value::Null,
+                    4,
+                    "not_running",
+                    "not running",
+                ));
+            }
+            _ => {}
         }
         let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
-        let mut stream = replay.stream(command);
+        let mut stream = replay.stream(without_a_usable_temp_folder(command));
         fresh.hand_back(&stream);
-        stream.finish(vec![refused("connected_devices_refused", message)], 3);
+        stream.finish(vec![refused(code, message)], exit);
         replay.finish_script();
         fresh.server.finish();
         // The account key was added all the same, and stays.

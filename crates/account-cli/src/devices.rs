@@ -247,10 +247,7 @@ impl Session {
             Ok(report) => report,
             Err(error) => return error.into(),
         };
-        match report.state {
-            JoiningState::Cancelled => MachineError::EnrollmentCancelled.into(),
-            _ => DevicesError::Pending(report.message),
-        }
+        DevicesError::Pending(report.message)
     }
 
     /// Why this computer can't use the account yet: it was never added, or its request
@@ -435,19 +432,19 @@ pub(crate) async fn joining(
             pending_message(Some(&pending), Some(machine))
         },
     };
-    // Once the account key was collected, only the Connected Devices half can have ended.
-    let key_collected = pending
-        .pair
-        .as_ref()
-        .is_some_and(|pair| pair.vault_collected || pair.collected_key_id.is_some());
-    let over = (
-        JoiningState::Cancelled,
-        if key_collected {
-            MachineError::OtherHalfEnded.to_string()
+    // Each half of a pair can leave the account by itself. Once the account may have given out
+    // the account key, this read alone doesn't tell which half still works.
+    let key_given_out = pending.pair.as_ref().is_some_and(|pair| {
+        pair.vault_collected || pair.collect_sent || pair.collected_key_id.is_some()
+    });
+    let over = |because: MachineError| {
+        let message = if key_given_out {
+            "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left.".into()
         } else {
-            MachineError::EnrollmentCancelled.to_string()
-        },
-    );
+            because.to_string()
+        };
+        (JoiningState::Cancelled, message)
+    };
     let enrollment = Enrollment::from_stored(pending, path.to_path_buf()).for_machine(machine);
     let status = match enrollment.status(client).await {
         Ok(status) => status,
@@ -466,6 +463,7 @@ pub(crate) async fn joining(
         "active" => (
             JoiningState::Approved,
             match view.projection_failure.as_deref() {
+                None if key_given_out => format!("This computer was approved, but hasn't finished joining yet. Run `{finish}` to finish it, or to see what is missing."),
                 None => format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with `{finish}`."),
                 Some(failure) => format!(
                     "This computer was approved, but could not be added, because {}. {} `{finish}`.",
@@ -478,7 +476,7 @@ pub(crate) async fn joining(
                 ),
             },
         ),
-        "cancelled" => over,
+        "cancelled" => over(MachineError::EnrollmentCancelled),
         _ => {
             report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view);
             let mut lines =

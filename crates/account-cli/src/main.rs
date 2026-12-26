@@ -303,8 +303,9 @@ fn retry_after_s(error: &AppError) -> Option<u64> {
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
 /// Devices refused its half) or when Connected Devices is in an account already
 /// and the account key can't be added there, or isn't in the account that the key is in,
-/// 4 when Connected Devices was unavailable before
-/// any sign-in started. Every other failure is 1, and running the command again
+/// 4 when Connected Devices was unavailable: before any sign-in started, or at the very end,
+/// when the account key is saved already and only its own half couldn't be confirmed.
+/// Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
 ///
 /// 3 is also the exit code if Connected Devices alone says that the join is over
@@ -726,16 +727,6 @@ async fn login(
         }
         Ok::<_, AppError>(account)
     };
-    // For the end of a sign-in that added only the account key. Connected Devices was asked
-    // before it, and can have left its account or joined another one since. If it doesn't
-    // answer now, what it said then still counts.
-    let still_both_halves =
-        |account: String, signer: &VaultSigner| match both_halves(account.clone(), signer) {
-            Err(AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. }))) => {
-                Ok(account)
-            }
-            result => result,
-        };
     let mut previous_account = None;
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -1049,13 +1040,15 @@ async fn login(
                      Ordinary commands will not ask you to log in again.",
                             state.account
                         ));
-                        still_both_halves(state.account, &signer)
+                        // Connected Devices can have left its account since it was asked, and
+                        // without an answer now nobody knows. The account key stays saved.
+                        both_halves(state.account, &signer)
                     }
                     machine::EnrollmentOutcome::Pending(_) => {
                         let account =
                             wait_for_approval(client, &signer, &path, &enrollment_path, output)
                                 .await?;
-                        still_both_halves(account, &signer)
+                        both_halves(account, &signer)
                     }
                 }
             }
