@@ -1434,6 +1434,40 @@ fn forget_clears_a_deleted_account_whose_key_went_with_the_vault() {
     }
 }
 
+/// A computer that only waited to join proves the deletion with its request, which needs no key.
+/// Without that proof, only a new sign-in helps.
+#[test]
+fn forget_clears_a_request_whose_key_went_with_the_vault_only_for_a_deleted_account() {
+    for (code, exit, line) in [
+        ("account_deleted", 0, "no vault record is removed"),
+        ("account_not_active", 1, "run `ck account login --pair`"),
+    ] {
+        let home = Home::enrolled(&[]);
+        let config = home.root.path().join("native-vault.json");
+        let mut vault: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        vault["only_its_keys"] = json!(true);
+        fs::write(&config, vault.to_string()).unwrap();
+        let state = home.account_dir().join("machine.json");
+        let enrollment = home.account_dir().join("enrollment.json");
+        let mut machine = support::machine();
+        machine.vault_key_id = Some(DELETED_KEY.into());
+        machine.key_id = None;
+        machine.save(&state).unwrap();
+
+        let route = format!("/v1/machine/enrollments/{NOTICE_ID}");
+        let read = Step::new("GET", route, Value::Null).refusal(403, code);
+        let server = StandIn::new(vec![read]);
+        let request = saved_request(&server.base, support::ACCOUNT, false);
+        enrollment_state::save(&enrollment, &request).unwrap();
+        let out = home.run(&server, &["forget"], true, "forget\n");
+        assert_exit(&out, exit);
+        assert_line(&out, line);
+        assert_eq!(state.exists(), exit != 0);
+        assert_eq!(enrollment.exists(), exit != 0);
+        server.finish();
+    }
+}
+
 #[test]
 fn forget_that_cannot_remove_a_file_can_be_run_again() {
     let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY]);
