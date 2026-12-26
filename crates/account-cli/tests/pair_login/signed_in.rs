@@ -485,23 +485,7 @@ fn a_computer_that_is_in_the_account_or_waits_there_never_asks_to_be_the_first()
     let mut steps = vec![replay.pending_poll()];
     steps.extend(replay.collect_steps());
     let key_id = s(&replay.registered()["enrollment"]["machine"], "key_id").to_owned();
-    let challenge = json!({"purpose": "worker_token", "account": ACCOUNT, "key_id": key_id,
-        "aud": machine::ACCOUNT_AUD});
-    let challenge = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(challenge.to_string()),
-        URL_SAFE_NO_PAD.encode([2; 32])
-    );
-    steps.push(Step::new(
-        "POST",
-        "/v1/machine/token/challenge",
-        json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 60_000}),
-    ));
-    steps.push(Step::new(
-        "POST",
-        "/v1/machine/token",
-        json!({"jwt": "worker.account.jwt"}),
-    ));
+    steps.extend(super::account_key::key_works(&key_id));
     let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
@@ -517,8 +501,9 @@ fn a_computer_that_is_in_the_account_or_waits_there_never_asks_to_be_the_first()
         .finish(vec![resumed(), code_event(), approval_wait(), done()], 0);
     replay.finish_script();
     replay
-        .stream(replay.command(&server.base, vec![], None))
+        .stream(replay.command(&server.base, vec![replay.status("active")], None))
         .finish(vec![done()], 0);
+    replay.finish_script();
     server.finish();
 }
 

@@ -270,7 +270,8 @@ async fn main() {
 /// Exit codes `ck setup` reads after `ck account login --pair`: 3 when the request
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
 /// Devices refused or ended its half) or when Connected Devices is in an account already
-/// and the account key can't be added there, 4 when Connected Devices was unavailable before
+/// and the account key can't be added there, or isn't in the account that the key is in,
+/// 4 when Connected Devices was unavailable before
 /// any sign-in started. Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
 fn exit_code(error: &AppError) -> i32 {
@@ -290,7 +291,12 @@ fn exit_code(error: &AppError) -> i32 {
             | machine::Error::JoinRefused { .. }
             | machine::Error::ConnectedDevicesElsewhere,
         ) => 3,
-        AppError::Pair(pair_login::PairError::AlreadyJoined { .. }) => 3,
+        AppError::Pair(
+            pair_login::PairError::AlreadyJoined { .. }
+            | pair_login::PairError::OtherHalfMissing
+            | pair_login::PairError::AccountNotNamed
+            | pair_login::PairError::Machine(machine::Error::ConnectedDevicesElsewhere),
+        ) => 3,
         AppError::Pair(pair_login::PairError::Step(StepError::Refused { .. })) => 3,
         AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. })) => 4,
         _ => 1,
@@ -659,6 +665,12 @@ async fn login(
             true
         }
     };
+    let both_halves = |account: String, signer: &VaultSigner| {
+        if pair {
+            pair_login::other_half(&join, signer.credential_id(), &account)?;
+        }
+        Ok::<_, AppError>(account)
+    };
     let mut previous_account = None;
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -679,14 +691,10 @@ async fn login(
                                 "This computer's request is still waiting for approval ({}).",
                                 pending.approval_fingerprint
                             ));
-                            return wait_for_approval(
-                                client,
-                                &signer,
-                                &path,
-                                &enrollment_path,
-                                output,
-                            )
-                            .await;
+                            let account =
+                                wait_for_approval(client, &signer, &path, &enrollment_path, output)
+                                    .await?;
+                            return both_halves(account, &signer);
                         }
                         Some(state)
                     }
@@ -728,11 +736,16 @@ async fn login(
                 }) {
                     enrollment_state::clear(&enrollment_path, &pending)?;
                 }
+                let account = match both_halves(state.account.clone(), &signer) {
+                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing)) if resume => {
+                        return Err(Refusal::NothingToResume.into());
+                    }
+                    account => account?,
+                };
                 output.human_line(format_args!(
-                    "This machine is already enrolled for account {}.",
-                    state.account
+                    "This machine is already enrolled for account {account}."
                 ));
-                return Ok(state.account.clone());
+                return Ok(account);
             }
             Err(machine::Error::Client(ClientError::Api { code, .. }))
                 if code == "device_pending" =>
@@ -744,7 +757,9 @@ async fn login(
                 if stored.is_none() {
                     return Err(Refusal::MissingEnrollmentToken.into());
                 }
-                return wait_for_approval(client, &signer, &path, &enrollment_path, output).await;
+                let account =
+                    wait_for_approval(client, &signer, &path, &enrollment_path, output).await?;
+                return both_halves(account, &signer);
             }
             Err(machine::Error::Client(ClientError::Api { code, .. }))
                 if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
