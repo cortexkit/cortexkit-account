@@ -276,11 +276,15 @@ async fn main() {
 
 /// Exit codes `ck setup` reads after `ck account login --pair`: 3 when the request
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
-/// Devices refused or ended its half) or when Connected Devices is in an account already
+/// Devices refused its half) or when Connected Devices is in an account already
 /// and the account key can't be added there, or isn't in the account that the key is in,
 /// 4 when Connected Devices was unavailable before
 /// any sign-in started. Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
+///
+/// 3 is also the exit code if Connected Devices alone says that the join is over
+/// (`join_ended`, `join_refused`). The request is then still saved, the message says so, and a
+/// new run goes on with it instead of starting a new one.
 fn exit_code(error: &AppError) -> i32 {
     use cortexkit_account_cli::connected_devices::StepError;
     if let Some(terminal) = TerminalRefusal::from_error(error) {

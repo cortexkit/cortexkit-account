@@ -25,6 +25,10 @@
 //! If only this computer's key is in the account, `connected_devices_refused` says how to
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
 //!
+//! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
+//! with the join while the account still has the request. The request stays saved, and a new
+//! run goes on with it, so an app must not call it a new start.
+//!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
 //! `unsupported_method`, `missing_machine_name`, `invalid_machine_name`,
@@ -112,6 +116,9 @@ are the same. connected_devices_refused then means that it is in another account
 that this version of Connected Devices doesn't say which account it is in.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
+
+join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join
+while the account still has the request. The request stays saved: run the command again to go on with it.
 
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a

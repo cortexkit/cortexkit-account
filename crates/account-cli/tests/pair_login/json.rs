@@ -1254,6 +1254,11 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
     }
 }
 
+/// The saved request is still alive, so nobody is told to start over.
+fn join_over(code: &str) -> String {
+    format!("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, cancel the request on another computer of yours: `ck account devices list` there shows it and the command for it.")
+}
+
 #[test]
 fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     let replay = PairReplay::new();
@@ -1276,7 +1281,7 @@ fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     Stream::start(&mut replay.command(&server.base, script, None)).finish(
         vec![
             json!({"event": "resumed"}),
-            refused("join_ended", "Connected Devices says this computer's join ended (join_cancelled): the join was cancelled"),
+            refused("join_ended", &join_over("join_cancelled")),
         ],
         3,
     );
@@ -1489,7 +1494,7 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 #[test]
 fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
     let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
-    let ended = refused("join_ended", "Connected Devices says this computer's join ended (ended): The request has ended. Start a new sign-in.");
+    let ended = refused("join_ended", &join_over("ended"));
     for answer in ["pending", "active", "lost", "busy", "deleted"] {
         let replay = PairReplay::new();
         let poll = match answer {

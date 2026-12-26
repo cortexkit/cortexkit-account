@@ -150,7 +150,7 @@ fn helper_refusal(code: &str) -> (&str, &'static str) {
         ),
         "already_waiting" => (code, "Another request of this computer is still waiting."),
         "no_machine_key" => (code, "The vault has no account key for this computer."),
-        "ended" => (code, "The request has ended. Start a new sign-in."),
+        "ended" => (code, "The request has ended."),
         _ if is_printable_code(code) => (code, UNKNOWN_REASON),
         _ => ("helper_refused", UNKNOWN_REASON),
     }

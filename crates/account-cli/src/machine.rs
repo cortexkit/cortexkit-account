@@ -76,11 +76,15 @@ pub enum Error {
     MissingGeneration,
     #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
     InstallationChanged,
-    #[error("Connected Devices refused this computer's half of the join ({code}): {message}. The request stays pending here.")]
+    /// The request is still saved, like for `JoinUnreadable` and `JoinEnded`: the next login goes
+    /// on with it. So none of them may tell the person to start over.
+    #[error("Connected Devices on this computer didn't take over its half of this join. The request stays saved here, so you don't need to start over. Run `ck account login --pair` again in a few minutes. The reason was ({code}): {message}")]
     JoinRefused { code: String, message: String },
     #[error("Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry.")]
     JoinUnreadable,
-    #[error("Connected Devices says this computer's join ended ({code}): {message}")]
+    /// Without the message of Connected Devices, which knows only its own half. The account
+    /// service was asked too, and didn't say that the request is over.
+    #[error("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, cancel the request on another computer of yours: `ck account devices list` there shows it and the command for it.")]
     JoinEnded { code: String, message: String },
     #[error(transparent)]
     Client(#[from] ClientError),
