@@ -702,7 +702,7 @@ async fn login(
                 // A cancelled computer may have been active before it was removed.
                 let saved = Machine::load(&path)?.vault_key_id;
                 let old = signer.for_machine(saved.as_deref())?;
-                use_next_key(&old, &path)?;
+                use_next_key(&old, &path, output)?;
                 if ended == pair_login::Ended::Cancelled {
                     retired_key_line(output, old.credential_id());
                 }
@@ -970,10 +970,19 @@ async fn login(
                 }
                 .await;
                 if let Err(error) = signed_up {
-                    if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
+                    let committed =
+                        matches!(&error, AppError::Pair(error) if error.may_be_committed());
+                    let error = replace_refused_key(error, &signer, &path, pair, output);
+                    // A request from an earlier run that may have arrived is still saved here
+                    // until a new one replaces it. The account gives it back only to the same keys.
+                    let earlier = !matches!(
+                        enrollment_state::load_registration(&registration_path),
+                        Ok(None)
+                    );
+                    if !committed && !earlier {
                         let _ = join.cancel();
                     }
-                    return Err(match replace_refused_key(error, &signer, &path, pair) {
+                    return Err(match error {
                         AppError::Pair(error) if started_again && error.is_auth_failed() => {
                             pair_login::PairError::RefusedAgain.into()
                         }
@@ -1033,7 +1042,7 @@ async fn login(
                     Ok::<_, AppError>(outcome)
                 }
                 .await
-                .map_err(|error| replace_refused_key(error, &signer, &path, pair))?;
+                .map_err(|error| replace_refused_key(error, &signer, &path, pair, output))?;
                 match outcome {
                     machine::EnrollmentOutcome::Active(state) => {
                         output.human_line(format_args!(
@@ -1139,13 +1148,35 @@ async fn resume_pair(
         .map(|saved| pair_login::Rendezvous::new(&saved.rendezvous_origin).map(|rdv| (saved, rdv)))
         .transpose()?;
     let pending = enrollment_state::load(&paths.enrollment)?;
+    // A pair request is saved for a computer without a key and without a recovery ID. So one of
+    // them, or a request without a pair, comes from a later sign-in without --pair, which
+    // replaced the pair request.
+    let replaced = |saved: &enrollment_state::PairRegistration| {
+        pending.as_ref().map_or_else(
+            || {
+                Machine::load(&paths.machine).is_ok_and(|state| {
+                    state.public_key_hex == saved.machine_ed25519_pubkey_hex
+                        && (state.key_id.is_some() || state.enrollment_jti.is_some())
+                })
+            },
+            |pending| pending.pair.is_none(),
+        )
+    };
+    let registration = match registration {
+        Some((saved, _)) if replaced(&saved) => {
+            enrollment_state::clear_registration(registration_path, &saved)?;
+            None
+        }
+        registration => registration,
+    };
     if registration.is_none() && pending.as_ref().is_none_or(|p| p.pair.is_none()) {
         return Ok(Resumed::Nothing);
     }
     // This comes before the check of --account: nothing is sent for a request that is
-    // too old, and the new sign-in checks the account it was given.
+    // too old, and the new sign-in checks the account it was given. The account can have accepted
+    // the request all the same, so it stays saved until the new sign-in has replaced it.
     if let (Some((registration, _)), None) = (&registration, &pending) {
-        if pair_login::drop_if_too_late(registration, registration_path)? {
+        if registration.is_too_late() {
             return Ok(Resumed::StartAgain(pair_login::Ended::Unknown));
         }
     }
@@ -1201,6 +1232,7 @@ async fn resume_pair(
                     &signer,
                     &paths.machine,
                     pair,
+                    output,
                 ));
             }
             // The reply can name another sign-in method than this run loaded.
@@ -1234,6 +1266,7 @@ fn replace_refused_key(
     signer: &VaultSigner,
     path: &std::path::Path,
     pair: bool,
+    output: &login_output::Output,
 ) -> AppError {
     // The route for an app's sign-in doesn't prove whether a key is known, so it never
     // reports a key as taken or retired; only the registration after it does.
@@ -1253,14 +1286,24 @@ fn replace_refused_key(
     } else {
         return error;
     };
-    let _ = use_next_key(signer, path);
+    let _ = use_next_key(signer, path, output);
     error
 }
 
 /// Creates the vault key after `current`, if needed, and records it as this computer's
 /// key for the next sign-in. The current key stays in the vault. Without saved machine
 /// state there is nothing to record: a sign-in then uses the newest key in the vault.
-fn use_next_key(current: &VaultSigner, path: &std::path::Path) -> Result<(), AppError> {
+/// The account has settled the current key, so a request that is still saved for it is over.
+fn use_next_key(
+    current: &VaultSigner,
+    path: &std::path::Path,
+    output: &login_output::Output,
+) -> Result<(), AppError> {
+    use cortexkit_account_cli::enrollment_state;
+    let registration_path = enrollment_state::registration_path()?;
+    if let Some(saved) = enrollment_state::load_registration(&registration_path)? {
+        enrollment_state::clear_registration(&registration_path, &saved)?;
+    }
     let next = current.next_machine()?;
     let public = next.ensure_key()?;
     let mut state = match Machine::load(path) {

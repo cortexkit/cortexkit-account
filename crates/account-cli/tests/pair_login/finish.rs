@@ -152,12 +152,10 @@ fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
     ]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
     status_json(&replay, &server, "status_unknown");
-    let login = replay
-        .command(&server.base, vec![cancel()], None)
-        .output()
-        .unwrap();
+    let login = replay.command(&server.base, vec![], None).output().unwrap();
     assert_eq!(login.status.code(), Some(6));
-    status_json(&replay, &server, "status_none");
+    // The deletion says nothing about the request, which got no answer before.
+    status_json(&replay, &server, "status_unknown");
     let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
     save_lost_request(&replay, &server.base, machine::now_ms() - day);
     status_json(&replay, &server, "status_none");

@@ -694,7 +694,7 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
 }
 
 #[tokio::test]
-async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
+async fn a_saved_registration_is_too_late_only_outside_its_24_hours() {
     let replay = Replay {
         flow: flow(),
         mode: "off",
@@ -713,7 +713,7 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
     server.finish();
     let now = machine::now_ms();
     let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
-    for (saved_at_ms, dropped) in [
+    for (saved_at_ms, too_late) in [
         (now, false),
         (now - day + 60_000, false),
         (now - day, true),
@@ -724,17 +724,7 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
             .unwrap()
             .unwrap();
         saved.saved_at_ms = saved_at_ms;
-        let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
-        assert_eq!(
-            pair_login::drop_if_too_late(&saved, &run.registration).unwrap(),
-            dropped
-        );
-        let kept = enrollment_state::load_registration(&run.registration).unwrap();
-        assert_eq!(kept.is_none(), dropped);
-        // The account gives an accepted request back only to the keys that are staged there.
-        assert_eq!(join.cancels.get(), 0);
-        // Put a dropped one back, so that every case starts with a saved registration.
-        enrollment_state::save_registration(&run.registration, saved).unwrap();
+        assert_eq!(saved.is_too_late(), too_late, "{saved_at_ms}");
     }
 }
 

@@ -51,13 +51,15 @@ webhook relay (`hooks.cortexkit.io`).
   "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
 - **`login --pair` after a lost reply:** the request is saved before it is sent, and a later
   login sends the same bytes again (`pair_login.rs`). The service answers a repeat of an
-  accepted request for 24 hours. If it refuses the repeat for good, or the 24 hours are over,
+  accepted request for 24 hours. If it refuses the repeat for good,
   the saved request is dropped and the same run starts one new sign-in, except where a sign-in
   can't help either, as with a full account or 429 `pending_limit`. A temporary fault (no
-  connection, 5xx, 429 `rate_limited`) keeps it. After 24 hours nobody can tell whether the
-  first try arrived. The new sign-in therefore uses the same vault key and the same Connected
-  Devices keys, because the service then goes on with the first request, if it has one.
-  `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+  connection, 5xx, 429 `rate_limited`) and an account whose deletion waits keep it. After
+  24 hours nobody can tell whether the first try arrived. The new sign-in therefore uses the same
+  vault key and the same Connected Devices keys, because the service then goes on with the first
+  request, if it has one. The saved request stays until the new one replaces it.
+  `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`. A cancelled request ends
+  the run: the next one starts the new sign-in.
 - **`login --pair` when one half left:** both halves are approved together, but each can be
   removed by itself, also between the collection of the account key and the end of the join.
   Before a collected key is dropped with its request, or called a success, the account service

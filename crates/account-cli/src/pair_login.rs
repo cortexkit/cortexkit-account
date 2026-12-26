@@ -282,7 +282,11 @@ pub enum PairError {
     #[error("This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived.")]
     ReplyLost,
     #[error("This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")]
-    ReplyUnconfirmed,
+    ReplyUnconfirmed(#[source] Option<Pause>),
+    /// The service says that the account is being deleted before it looks for this request. So
+    /// after a send without an answer nobody knows yet whether the account has it.
+    #[error("{0}")]
+    HeldByDeletion(#[source] TerminalRefusal),
     #[error("This computer is on the account already, or was there before. On another device, look for it with `ck account devices list` and with `ck callosum devices list`. If it is waiting for approval, run `ck account devices cancel <enrollment-id>`. If it is in the first list, run `ck account devices remove <name-or-key-id>`; if it is in the second, `ck callosum devices remove <device>`. Then, or if it is in neither list, sign in here again.")]
     AlreadyOnAccount,
     #[error("This computer is still in another CortexKit account. On a computer of that account, look for it with `ck account devices list` and with `ck callosum devices list`, and remove it from both. Then sign in here again.")]
@@ -314,7 +318,8 @@ impl PairError {
         matches!(
             self,
             Self::ReplyLost
-                | Self::ReplyUnconfirmed
+                | Self::ReplyUnconfirmed(_)
+                | Self::HeldByDeletion(_)
                 | Self::NotReady(_)
                 | Self::TooManyRequests(_)
                 | Self::UnknownConflict(_)
@@ -490,11 +495,20 @@ pub async fn register(
     };
     state.save(&paths.machine)?;
     let registration = crate::enrollment_state::save_registration(registration_path, registration)?;
-    match send_journal(client, rendezvous, &registration, paths, registration_path).await? {
+    let sent = send_journal(
+        client,
+        rendezvous,
+        &registration,
+        paths,
+        registration_path,
+        false,
+    )
+    .await?;
+    match sent {
         Sent::Registered(pending) => Ok(*pending),
         Sent::Refused(error) => {
             crate::enrollment_state::clear_registration(registration_path, &registration)
-                .map_err(|_| PairError::ReplyUnconfirmed)?;
+                .map_err(|_| PairError::ReplyUnconfirmed(None))?;
             Err(refusal(error))
         }
     }
@@ -503,8 +517,8 @@ pub async fn register(
 /// What resending a saved registration came to.
 pub enum Resent {
     Registered(Box<Pending>),
-    /// The request can never finish and its saved body is gone, so the person has to
-    /// sign in again.
+    /// The request can never finish, so the person has to sign in again. Its saved body is gone,
+    /// except for `Ended::Unknown`: a new sign-in replaces that one.
     StartAgain(Ended),
 }
 
@@ -524,7 +538,9 @@ pub enum Ended {
 
 /// Sends the body an earlier run saved, resending the same bytes once if the reply is
 /// lost, and stores the answer. The saved body is removed only after the pending
-/// enrollment that replaces it is on disk, or once the service has refused it for good.
+/// enrollment that replaces it is on disk, or once the service has refused it for good. If
+/// nobody can tell any more whether the account has it, it stays until a new sign-in
+/// has replaced it.
 pub async fn send_registration(
     client: &AccountClient,
     rendezvous: &Rendezvous,
@@ -533,15 +549,22 @@ pub async fn send_registration(
     paths: &Paths,
     registration_path: &std::path::Path,
 ) -> Result<Resent, PairError> {
-    let error =
-        match send_journal(client, rendezvous, registration, paths, registration_path).await? {
-            Sent::Registered(pending) => return Ok(Resent::Registered(pending)),
-            Sent::Refused(error) => error,
-        };
+    let sent = send_journal(
+        client,
+        rendezvous,
+        registration,
+        paths,
+        registration_path,
+        true,
+    )
+    .await?;
+    let error = match sent {
+        Sent::Registered(pending) => return Ok(Resent::Registered(pending)),
+        Sent::Refused(error) => error,
+    };
     // These two answers prove that nothing was accepted only while the request is young, and a
     // clock that was set back can't tell its age.
     if registration.age_ms().is_none() && (auth_failed(&error) || sign_in_too_old(&error)) {
-        crate::enrollment_state::clear_registration(registration_path, registration)?;
         return Ok(Resent::StartAgain(Ended::Unknown));
     }
     drop_registration(join, registration, registration_path)?;
@@ -593,20 +616,6 @@ pub(crate) fn retire_registration(
     enrollment_state::clear_registration(&path, &saved)
 }
 
-/// Drops a saved registration that is too old to be answered, and returns whether it
-/// did. The account can have accepted it all the same, and gives it back only to the same keys.
-/// So Connected Devices isn't told to drop the keys that it staged for it.
-pub fn drop_if_too_late(
-    registration: &PairRegistration,
-    registration_path: &std::path::Path,
-) -> Result<bool, PairError> {
-    let too_late = registration.is_too_late();
-    if too_late {
-        crate::enrollment_state::clear_registration(registration_path, registration)?;
-    }
-    Ok(too_late)
-}
-
 /// Connected Devices drops its keys first, so a run stopped in between still finds the
 /// saved registration and does both again. Its failure is ignored: a computer whose
 /// Connected Devices is stopped or gone must still get rid of the saved registration.
@@ -626,12 +635,14 @@ enum Sent {
     Refused(ClientError),
 }
 
+/// `unanswered` says that an earlier send of these bytes got no answer.
 async fn send_journal(
     client: &AccountClient,
     rendezvous: &Rendezvous,
     registration: &PairRegistration,
     paths: &Paths,
     registration_path: &std::path::Path,
+    mut unanswered: bool,
 ) -> Result<Sent, PairError> {
     if registration.service_origin != client.url("/")?.origin().ascii_serialization() {
         return Err(Error::Invalid.into());
@@ -657,12 +668,15 @@ async fn send_journal(
         {
             Ok(reply) => {
                 let pending = store_reply(registration, state, reply, paths)
-                    .map_err(|_| PairError::ReplyUnconfirmed)?;
+                    .map_err(|_| PairError::ReplyUnconfirmed(None))?;
                 crate::enrollment_state::clear_registration(registration_path, registration)
-                    .map_err(|_| PairError::ReplyUnconfirmed)?;
+                    .map_err(|_| PairError::ReplyUnconfirmed(None))?;
                 return Ok(Sent::Registered(Box::new(pending)));
             }
-            Err(ClientError::Transport(_)) => continue,
+            Err(ClientError::Transport(_)) => unanswered = true,
+            Err(ClientError::Terminal(held @ TerminalRefusal::Pending)) if unanswered => {
+                return Err(PairError::HeldByDeletion(held));
+            }
             Err(error) if definitive_refusal(&error) => return Ok(Sent::Refused(error)),
             Err(error) if conflict_code(&error).is_some() => {
                 return Err(PairError::UnknownConflict(error))
@@ -691,6 +705,8 @@ fn kept(error: ClientError) -> PairError {
 /// stored registration before it checks the challenge or the authorization, so within
 /// that time `auth_failed` and `signin_context_required` prove that no earlier send was
 /// accepted. The service also looks for an accepted request before it counts the waiting ones.
+/// Only a deletion that waits is told before that, so the callers don't ask here about a repeat
+/// that met one.
 pub(crate) fn definitive_refusal(error: &ClientError) -> bool {
     matches!(
         error,

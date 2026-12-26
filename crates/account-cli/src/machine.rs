@@ -857,13 +857,18 @@ impl Machine {
 
     /// After a clear refusal of a new key nothing is left that a later login could finish, so
     /// the saved recovery ID goes. It stays if the account may have the key. A limit on requests
-    /// can hit any of them, so after an earlier try (`repeated`) it says nothing about that one.
+    /// and a deletion that waits can hit any of them, so after an earlier try (`repeated`) they say
+    /// nothing about that one.
     fn end_refused(&mut self, path: &Path, error: Error, repeated: bool) -> Error {
         let Error::Client(refusal) = &error else {
             return error;
         };
-        let limited = matches!(refusal, ClientError::Api { code, .. } if code == "rate_limited");
-        if crate::pair_login::definitive_refusal(refusal) || (limited && !repeated) {
+        let settled = match refusal {
+            ClientError::Terminal(crate::deletion::TerminalRefusal::Pending) => !repeated,
+            ClientError::Api { code, .. } if code == "rate_limited" => !repeated,
+            refusal => crate::pair_login::definitive_refusal(refusal),
+        };
+        if settled {
             self.enrollment_jti = None;
             if let Err(error) = self.save(path) {
                 return error;

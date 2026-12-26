@@ -334,11 +334,13 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
-            PairError::ReplyUnconfirmed
+            PairError::ReplyUnconfirmed(_)
             | PairError::NotReady(_)
             | PairError::TooManyRequests(_)
             | PairError::UnknownConflict(_) => "pair_reply_unconfirmed",
-            PairError::AccountGone(terminal) => terminal_code(*terminal),
+            PairError::AccountGone(terminal) | PairError::HeldByDeletion(terminal) => {
+                terminal_code(*terminal)
+            }
             PairError::TooManyComputers | PairError::TooManyDevices => "account_full",
             PairError::AlreadyOnAccount
             | PairError::EnrolledElsewhere
