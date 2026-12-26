@@ -1091,6 +1091,8 @@ async fn resume_pair(
                     pair,
                 ));
             }
+            // The reply can name another sign-in method than this run loaded.
+            state = Machine::load(&paths.machine)?;
         }
     } else {
         output.resumed()?;
