@@ -180,10 +180,10 @@ fn a_hidden_question_before_the_browser_takes_no_line() {
     )
     .reply_with(move |request| {
         let base = format!("http://{}", request.header("host").unwrap());
-        // Nobody finishes this sign-in, so the run ends soon after it opened the page.
+        // Nobody finishes this sign-in.
         json!({"flow_id": flow_id, "open_token": token,
             "approval_url": approval_url(&base, &flow_id, &token),
-            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 3_000})
+            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 900_000})
     })]);
     let (mut person, mut terminal) = (-1, -1);
     // Both descriptors are initialized and owned after a successful openpty.
@@ -213,6 +213,7 @@ fn a_hidden_question_before_the_browser_takes_no_line() {
             s(replay.replay.computer(), "name"),
         )
         .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser)
+        .env("CK_ACCOUNT_TEST_SIGN_IN_MS", "5000")
         .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
         // Without a display, Linux would ask for the code instead of opening a page.
         .env("DISPLAY", ":0")
