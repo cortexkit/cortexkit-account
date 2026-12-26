@@ -363,8 +363,10 @@ pub enum PairError {
     TooManyDevices,
     #[error("Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again.")]
     TooManyWaiting(#[source] Option<Pause>),
-    /// The account service can give this answer also to a repeat of a request that it accepted.
-    #[error("CortexKit can't add a computer right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
+    /// `approval_unavailable` doesn't prove that the account has nothing of the request. The service
+    /// gives this answer also if a step after the acceptance failed, and to a repeat of a request
+    /// that it accepted. So the request stays saved, and a repeat finds out what became of it.
+    #[error("CortexKit can't add a computer to this account right now. This can be because two accounts are being linked to one, which can take up to 48 hours. This computer's request is kept. Run `ck account login --pair` again later.")]
     NotReady(#[source] Option<Pause>),
     #[error("CortexKit is getting too many requests right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
     TooManyRequests(#[source] Option<Pause>),

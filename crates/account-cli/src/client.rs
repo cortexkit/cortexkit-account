@@ -474,6 +474,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "device_pending" => "The device is awaiting approval.",
         "email_code_expired" => "The email confirmation code expired.",
         "email_code_locked" => "Too many email confirmation attempts.",
+        "email_undeliverable" => "This email address refuses our mail for good, so no code can reach it. Sign in another way, or use another email address.",
         "enrollment_cancelled" => "The enrollment was cancelled.",
         "enrollment_conflict" => "The enrollment conflicts with another request.",
         "enrollment_method_unsupported" => "This sign-in method is not enabled for enrollment.",
@@ -1063,6 +1064,16 @@ mod tests {
             assert!(!is_printable_code(code), "{}", code.escape_debug());
         }
         assert!(is_printable_code(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn an_address_that_refuses_mail_for_good_names_the_other_ways() {
+        let body = br#"{"error":"email_undeliverable"}"#;
+        let text = api_error(StatusCode::UNPROCESSABLE_ENTITY, body, None).to_string();
+        assert!(text.contains("refuses our mail for good"), "{text}");
+        assert!(text.contains("Sign in another way"), "{text}");
+        assert!(text.contains("another email address"), "{text}");
+        assert!(!text.contains(UNKNOWN_REASON), "{text}");
     }
 
     #[test]

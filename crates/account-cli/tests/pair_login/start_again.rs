@@ -651,6 +651,7 @@ fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
             "account_check_unavailable",
             PairError::ReplyUnconfirmed(None),
         ),
+        (503, "approval_unavailable", PairError::NotReady(None)),
     ] {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![repeat()
@@ -662,6 +663,13 @@ fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains(&error.to_string()), "{stderr}");
         assert_eq!(stderr.matches("wait 37 seconds").count(), 1, "{stderr}");
+        if code == "approval_unavailable" {
+            assert!(
+                stderr.contains("two accounts are being linked to one"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("may have been accepted"), "{stderr}");
+        }
         assert!(replay.run.registration.exists());
         server.finish();
     }
