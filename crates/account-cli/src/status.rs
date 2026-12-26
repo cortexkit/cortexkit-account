@@ -136,6 +136,10 @@ pub struct Report {
     /// Only for a person; the JSON object doesn't have it.
     #[serde(skip)]
     pause: Option<Pause>,
+    /// The service says that this computer's key is gone. Another refusal can carry the same
+    /// code, so the code alone doesn't tell.
+    #[serde(skip)]
+    key_removed: bool,
 }
 
 impl Report {
@@ -150,6 +154,7 @@ impl Report {
             error: None,
             joining: None,
             pause: None,
+            key_removed: false,
         }
     }
 
@@ -240,6 +245,7 @@ impl Report {
         if let Some(computer) = &mut self.computer {
             computer.revoked = code == "machine_revoked";
         }
+        self.key_removed = true;
         self.failure(code, message, true)
     }
 }
@@ -499,7 +505,7 @@ fn print_human(report: &Report) {
         return;
     }
     if let Some(error) = &report.error {
-        if matches!(error.code.as_str(), "machine_revoked" | "machine_not_found") {
+        if report.key_removed {
             println!("{}", error.message);
             return;
         }

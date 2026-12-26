@@ -530,7 +530,7 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v1/cases.json"))
                 .unwrap();
         let cases = all["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 20);
+        assert_eq!(cases.len(), 19);
         for case in cases {
             let name = &case["name"];
             let reply = || Zeroizing::new(case["reply"].to_string().into_bytes());

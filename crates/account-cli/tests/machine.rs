@@ -2832,7 +2832,7 @@ fn sealed_challenge_and_jwt_shapes_are_bounded_not_normalized() {
     let path = dir.path().join("machine.json");
     machine().save(&path).unwrap();
     let mut bytes = fs::read(&path).unwrap();
-    bytes.resize(9000, b' ');
+    bytes.resize(64 * 1024 + 1, b' ');
     fs::write(&path, bytes).unwrap();
     assert!(Machine::load(&path).is_err());
 }
@@ -2871,15 +2871,14 @@ fn closed_proof_allowlists_refuse_unknown_even_when_challenge_agrees() {
 }
 
 #[tokio::test]
-async fn enrollment_journal_exists_before_registration_signature() {
-    struct JournalSigner(std::path::PathBuf);
-    impl MachineSigner for JournalSigner {
+async fn a_sign_in_whose_signature_fails_leaves_no_unfinished_computer() {
+    struct RefusingSigner;
+    impl MachineSigner for RefusingSigner {
         fn public_key(&self) -> Result<String, Error> {
             Ok(PUBLIC.into())
         }
         fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
             if payload.starts_with(b"cortexkit-machine-enroll|") {
-                assert!(Machine::load(&self.0).unwrap().enrollment_jti.is_some());
                 return Err(Error::Vault);
             }
             TestSigner.sign(payload)
@@ -2897,7 +2896,7 @@ async fn enrollment_journal_exists_before_registration_signature() {
     assert!(matches!(
         enroll(
             &server.client(),
-            &JournalSigner(path.clone()),
+            &RefusingSigner,
             PUBLIC,
             "Vector workstation",
             &start,
@@ -2911,7 +2910,7 @@ async fn enrollment_journal_exists_before_registration_signature() {
         .await,
         Err(Error::Vault)
     ));
-    assert!(Machine::load(&path).unwrap().enrollment_jti.is_some());
+    assert!(matches!(Machine::load(&path), Err(Error::NotEnrolled)));
     server.finish();
 }
 

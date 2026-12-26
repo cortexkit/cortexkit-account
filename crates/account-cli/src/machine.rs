@@ -29,6 +29,18 @@ use zeroize::Zeroizing;
 /// How long the page of a sign-in can be used. The account service says so as a time of day, too,
 /// but this computer's clock can be wrong, so it is never compared with that.
 const LONGEST_SIGN_IN: Duration = Duration::from_secs(15 * 60);
+
+fn longest_sign_in() -> Duration {
+    // A test in which nobody finishes the sign-in doesn't wait for a quarter of an hour.
+    #[cfg(feature = "test-seam")]
+    if let Some(ms) = std::env::var("CK_ACCOUNT_TEST_SIGN_IN_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    LONGEST_SIGN_IN
+}
 /// How long the account service adds a computer with a finished sign-in.
 const SIGN_IN_ADDS_COMPUTERS: Duration = Duration::from_secs(5 * 60);
 
@@ -2232,7 +2244,7 @@ impl Handoff {
         read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
-        let deadline = now() + LONGEST_SIGN_IN;
+        let deadline = now() + longest_sign_in();
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
         // focus. Opening the browser at once hid it behind the new window.
@@ -2296,7 +2308,7 @@ impl Handoff {
     ) -> Result<Zeroizing<String>, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
-        let deadline = now() + LONGEST_SIGN_IN;
+        let deadline = now() + longest_sign_in();
         show_link(&url, &start.comparison_phrase)?;
         // A reader that takes its time to accept the link uses up the time of the sign-in.
         let left = still_open(deadline, now())?;
