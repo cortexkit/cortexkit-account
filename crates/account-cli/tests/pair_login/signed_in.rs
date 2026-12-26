@@ -709,6 +709,7 @@ fn vector_join_proofs(pair_case: &Value) -> crate::RecordedJoin {
         unavailable_first: Cell::new(false),
         states: Mutex::new(vec!["active"]),
         status_calls: Cell::new(0),
+        before_hand_over: Cell::new(None),
         cancels: Cell::new(0),
     }
 }
