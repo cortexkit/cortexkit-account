@@ -8,7 +8,7 @@ use cortexkit_account_cli::{
     machine_signer::VaultSigner,
 };
 
-const RETRY: &str = "run `ck account rename <name>` again with the same name to finish";
+const RETRY: &str = "run the same `ck account rename` command again to finish";
 
 pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
     let name = &machine::nfc_name(name);

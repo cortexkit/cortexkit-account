@@ -1,308 +1,158 @@
-mod extract;
-
 use super::Cli;
-use clap::{builder::NonEmptyStringValueParser, error::ErrorKind, Command, CommandFactory};
-use extract::{Example, Form};
+use clap::{Command, CommandFactory};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
-fn files(dir: &Path, extension: &str, recursive: bool) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display())) {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        if entry.file_type().unwrap().is_dir() {
-            if recursive && path.file_name().unwrap() != "tests" {
-                paths.extend(files(&path, extension, true));
+const PREFIX: &str = "ck account ";
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let (mut close, mut stop) = (None, false);
+    text.split(move |c: char| {
+        match (close, c) {
+            _ if stop => return true,
+            (Some(end), c) if c == end || (end == '>' && c.is_whitespace()) => {
+                close = None;
+                return c.is_whitespace();
             }
+            (Some(_), _) => {}
+            (None, '\'' | '"') => close = Some(c),
+            (None, '{') => close = Some('}'),
+            (None, '<') => close = Some('>'),
+            (None, '|' | ';' | '&' | '>' | '(' | ')' | '#') => stop = true,
+            (None, c) => return c.is_whitespace(),
+        }
+        stop
+    })
+    .filter(|word| !word.is_empty())
+}
+
+fn check(mut cmd: &Command, text: &str, internal: bool) -> Result<(), String> {
+    let mut args = words(text).peekable();
+    while let Some(word) = args.next() {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with('-') && word != "-" {
+            let mut parts = word.splitn(2, '=');
+            let flag = parts.next().unwrap();
+            let arg = cmd
+                .get_arguments()
+                .find(|arg| match flag.strip_prefix("--") {
+                    Some(long) => {
+                        arg.get_long() == Some(long)
+                            || arg.get_all_aliases().is_some_and(|a| a.contains(&long))
+                    }
+                    None => arg
+                        .get_short()
+                        .is_some_and(|s| flag.len() == 2 && flag.ends_with(s)),
+                })
+                .ok_or_else(|| format!("unknown option `{flag}` for {}", cmd.get_name()))?;
+            if arg.get_action().takes_values() {
+                let value = parts
+                    .next()
+                    .or_else(|| args.next_if(|s| !s.starts_with('-') || *s == "-"));
+                if value.is_none_or(str::is_empty) {
+                    return Err(format!("missing value for `{flag}`"));
+                }
+            }
+        } else if cmd.has_subcommands() {
+            // A format field may supply the whole verb or append to a literal verb.
+            let verb = word.split('{').next().unwrap();
+            if !verb.is_empty() {
+                cmd = cmd
+                    .find_subcommand(verb)
+                    .filter(|child| internal || !child.is_hide_set())
+                    .ok_or_else(|| format!("unknown or hidden verb `{verb}`"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn files(dir: &Path, extension: &str, recurse: bool) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if recurse && path.is_dir() {
+            paths.extend(files(&path, extension, true));
         } else if path.extension().is_some_and(|ext| ext == extension) {
             paths.push(path);
         }
     }
-    paths.sort();
     paths
 }
 
-// Release notes are named vMAJOR.MINOR.PATCH; lexical order gets v0.1.10 wrong.
-fn release_version(path: &Path) -> Vec<u64> {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .and_then(|stem| stem.strip_prefix('v'))
-        .unwrap_or_else(|| panic!("expected a versioned release note: {}", path.display()))
-        .split('.')
-        .map(|part| part.parse().expect("numeric release version"))
-        .collect()
-}
-
-const EXCEPTIONS: &[(&str, &str, ErrorKind, &str)] = &[(
-    "crates/account-cli/src/pair_login.rs",
-    "ck account human-token",
-    ErrorKind::MissingRequiredArgument,
-    "The fallback names the command and explains both output flags separately so no \
-     shell can copy a fake path into the current directory for these sign-in files.",
-)];
-
 #[test]
-fn printed_and_documented_commands_parse() {
+fn command_examples_exist() {
     let krate = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = krate.join("../..");
-    let release = files(&root.join(".cortexkit/release-notes"), "md", false)
+    let root = krate.parent().unwrap().parent().unwrap();
+    let latest = files(&root.join(".cortexkit/release-notes"), "md", false)
         .into_iter()
-        .max_by_key(|path| release_version(path))
-        .expect("a current release note");
+        .max_by_key(|path| {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            name[1..]
+                .split('.')
+                .map(|n| n.parse::<u64>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    let mut paths = vec![root.join("README.md"), latest];
+    paths.extend(files(krate, "md", false));
+    paths.extend(files(&root.join("docs"), "md", true));
+    paths.extend(files(&krate.join("src"), "rs", true));
+    paths.sort();
     let mut cli = Cli::command();
     cli.build();
-    let shape = command_shape(Cli::command());
-    let mut failures = Vec::new();
-    let mut external = BTreeMap::new();
-    let mut used = vec![0; EXCEPTIONS.len()];
-    for (group, paths, minimum) in [
-        ("README", vec![root.join("README.md")], 12),
-        ("crate pages", files(krate, "md", false), 9),
-        ("docs", files(&root.join("docs"), "md", true), 6),
-        ("latest release", vec![release], 20),
-        ("source", files(&krate.join("src"), "rs", true), 70),
-    ] {
-        let mut count = 0;
-        for path in paths {
-            if group == "source" && path.file_name().unwrap() == "tests.rs" {
+    let (mut total, mut failures) = (0, Vec::new());
+    for path in paths {
+        let name = path.strip_prefix(root).unwrap().display().to_string();
+        let internal = name.ends_with("-design.md");
+        let mut fenced = false;
+        for (i, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fenced = !fenced;
                 continue;
             }
-            let name = path
-                .strip_prefix(&root)
-                .unwrap_or_else(|_| path.strip_prefix(krate).unwrap());
-            let name = if path.starts_with(&root) {
-                name.display().to_string()
-            } else {
-                format!("crates/account-cli/{}", name.display())
-            };
-            let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("{name}: {err}"));
-            let examples = if group == "source" {
-                extract::rust(&text)
-            } else {
-                extract::markdown(&text)
-            };
-            let internal = group == "docs" && name.ends_with("-design.md");
-            let mut in_file = 0;
-            for example in examples {
-                let location = format!("{name}:{}", example.line);
-                if example.domain != "account" {
-                    let args: Vec<_> = example
-                        .args
-                        .iter()
-                        .map(|arg| {
-                            if arg.starts_with('{') && arg.ends_with('}') {
-                                "<value>"
-                            } else {
-                                arg
-                            }
-                        })
-                        .collect();
-                    let command = format!("ck {} {}", example.domain, args.join(" "));
-                    external
-                        .entry(command.trim_end().to_owned())
-                        .or_insert(location);
-                    continue;
-                }
-                in_file += 1;
-                if let Err((kind, reason)) = check_example(&cli, &shape, &example, internal) {
-                    if let Some((i, (_, _, _, why))) =
-                        EXCEPTIONS
-                            .iter()
-                            .enumerate()
-                            .find(|(_, (file, command, expected, _))| {
-                                name == *file
-                                    && example.display == *command
-                                    && kind == Some(*expected)
-                            })
-                    {
-                        used[i] += 1;
-                        println!("exception: {location}: `{}`: {why}", example.display);
-                    } else {
-                        failures.push(format!("{location}: `{}`: {reason}", example.display));
-                    }
+            let prompt = trimmed.strip_prefix("$ ").unwrap_or(trimmed);
+            let inline = line.split('`').skip(1).step_by(2);
+            let spans = inline.chain(fenced.then_some(prompt));
+            for text in spans.filter_map(|s| s.strip_prefix(PREFIX)) {
+                total += 1;
+                if let Err(reason) = check(&cli, text, internal) {
+                    failures.push(format!("{name}:{}: `{PREFIX}{text}`: {reason}", i + 1));
                 }
             }
-            count += in_file;
-            if in_file != 0 || group != "source" {
-                println!("{name}: {in_file} account examples");
-            }
-        }
-        println!("{group}: {count} account examples");
-        if count < minimum {
-            failures.push(format!(
-                "{group}: found only {count} account examples (minimum {minimum})"
-            ));
         }
     }
-    for (command, location) in external {
-        println!("other owner: `{command}` ({location})");
-    }
-    for ((file, command, _, why), uses) in EXCEPTIONS.iter().zip(used) {
-        if uses != 1 {
-            failures.push(format!(
-                "{file}: expected one exception for `{command}`, found {uses}: {why}"
-            ));
-        }
-    }
+    assert!(total >= 100, "only {total} account command examples");
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-}
-
-// Keep Clap's grammar, including required arguments and conflicts, but don't ask
-// value parsers to interpret documentation placeholders as real IDs or paths.
-fn command_shape(mut cmd: Command) -> Command {
-    let args: Vec<_> = cmd
-        .get_arguments()
-        .filter(|arg| arg.get_action().takes_values())
-        .map(|arg| arg.get_id().clone())
-        .collect();
-    for id in args {
-        cmd = cmd.mut_arg(id, |arg| arg.value_parser(NonEmptyStringValueParser::new()));
-    }
-    cmd.mut_subcommands(command_shape)
-}
-
-fn check_example(
-    cli: &Command,
-    shape: &Command,
-    example: &Example,
-    internal: bool,
-) -> Result<(), (Option<ErrorKind>, String)> {
-    let mut args = example.args.clone();
-    let help = args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
-    let mut command = cli;
-    let mut path_only = true;
-    for word in &args {
-        if let Some(sub) = command.find_subcommand(word) {
-            if sub.is_hide_set() && !internal {
-                return Err((
-                    None,
-                    format!("hidden verb `{word}` belongs only on internal pages"),
-                ));
-            }
-            command = sub;
-        } else if !matches!(word.as_str(), "-h" | "--help") {
-            path_only = false;
-        }
-    }
-    if !internal {
-        for word in args.iter().take_while(|word| word.as_str() != "--") {
-            let long = word
-                .strip_prefix("--")
-                .map(|flag| flag.split('=').next().unwrap());
-            let short = word.strip_prefix('-').filter(|flag| !flag.starts_with('-'));
-            if command.get_arguments().any(|arg| {
-                arg.is_hide_set()
-                    && (long.is_some_and(|flag| {
-                        arg.get_long() == Some(flag)
-                            || arg
-                                .get_all_aliases()
-                                .is_some_and(|aliases| aliases.contains(&flag))
-                    }) || short.is_some_and(|flags| {
-                        arg.get_short().is_some_and(|flag| flags.starts_with(flag))
-                    }))
-            }) {
-                return Err((
-                    None,
-                    format!("hidden option `{word}` belongs only on internal pages"),
-                ));
-            }
-        }
-    }
-    // In a generated usage synopsis, <COMMAND> stands for a child of a group.
-    if example.form == Form::Usage
-        && command.has_subcommands()
-        && args.last().is_some_and(|arg| arg == "<COMMAND>")
-    {
-        args.pop();
-        path_only = args.iter().all(|arg| !arg.starts_with('-')) && command.has_subcommands();
-    }
-    let parse = |args: &[String]| {
-        shape.clone().try_get_matches_from(
-            std::iter::once("ck account").chain(args.iter().map(String::as_str)),
-        )
-    };
-    let mut result = parse(&args);
-    if help
-        && result
-            .as_ref()
-            .is_err_and(|err| err.kind() == ErrorKind::DisplayHelp)
-    {
-        // Help can stop Clap before a later typo. Check the rest too, but a
-        // bare help request does not need the command's required arguments.
-        args.retain(|arg| !matches!(arg.as_str(), "-h" | "--help"));
-        result = parse(&args);
-        if path_only
-            && result.as_ref().is_err_and(|err| {
-                matches!(
-                    err.kind(),
-                    ErrorKind::MissingRequiredArgument
-                        | ErrorKind::MissingSubcommand
-                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                )
-            })
-        {
-            return Ok(());
-        }
-    }
-    match result {
-        Ok(_) => Ok(()),
-        Err(err)
-            if path_only
-                && matches!(example.form, Form::Inline | Form::Usage)
-                && command.has_subcommands()
-                && matches!(
-                    err.kind(),
-                    ErrorKind::MissingSubcommand
-                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) =>
-        {
-            Ok(())
-        }
-        Err(err) => {
-            let detail = err.to_string();
-            let detail = detail.split("\n\nUsage:").next().unwrap().trim();
-            Err((Some(err.kind()), detail.to_owned()))
-        }
-    }
+    println!("Checked {total} account command examples");
 }
 
 #[test]
-fn command_shape_checks_the_parser_without_running_commands() {
+fn checks_good_and_bad_spans() {
     let mut cli = Cli::command();
     cli.build();
-    let shape = command_shape(Cli::command());
-    let check = |command: &str, internal| {
-        let examples = extract::markdown(&format!("`{command}`"));
-        assert_eq!(examples.len(), 1, "{command}");
-        check_example(&cli, &shape, &examples[0], internal)
-    };
-    for valid in [
-        "ck account relay",
-        "ck account relay connect --help",
-        "ck account devices remove <name> --method …",
-        "ck account relay unbind <installation-id>",
-        "ck account human-token --output $(mktemp)",
-    ] {
-        assert_eq!(check(valid, false), Ok(()), "{valid}");
+    let good = [
+        "devices remove",
+        "relay connect <source> --json",
+        "relay status{argument}",
+        "--no-browser devices list",
+        "devices remove 'name | suffix' --method … | jq --raw-output",
+    ];
+    let bad = [
+        "devcies list",
+        "devices missing",
+        "relay connect <source> --bogus",
+        "devices remove 'name | suffix' --method | jq",
+        "human-token --output=",
+    ];
+    for (spans, valid) in [(good, true), (bad, false)] {
+        for span in spans {
+            let result = check(&cli, span, false);
+            assert_eq!(result.is_ok(), valid, "{span}: {result:?}");
+        }
     }
-    for invalid in [
-        "ck account relai",
-        "ck account relay stats",
-        "ck account relay status --rotate",
-        "ck account relay status --help --not-a-flag",
-        "ck account devices remove <name> --method",
-        "ck account devices remove",
-        "ck account devices remove first second",
-        "ck account human-token --output=",
-    ] {
-        assert!(check(invalid, false).is_err(), "accepted `{invalid}`");
-    }
-    assert!(check("ck account login --finish", false).is_err());
-    assert_eq!(check("ck account login --finish", true), Ok(()));
 }

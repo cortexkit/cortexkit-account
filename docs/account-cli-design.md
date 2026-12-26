@@ -22,18 +22,15 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ## 3. Machine login and explicit human tokens
 
 ```text
-ck account login [--method <method>] [--paste]
+ck account login [--method github|google|apple|passkey] [--paste]
                  [--no-browser] [--base-url URL]
-ck account login --pair [--resume] [--json]
-ck account login --pair --json --signed-in
-ck account human-token [--method <method>]
+                 [--pair [--resume] [--json [--signed-in]]]
+ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
                        [--no-browser] [--base-url URL]
 ```
 
-- The sign-in methods are `github`, `google`, `apple` and `passkey`; `human-token`
-  also accepts `email`.
 - `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
   and waits for device approval when necessary. It does not write a human JWT or accept
   `--email`, `--register-passkey`, or `--output`. By default, the browser returns its

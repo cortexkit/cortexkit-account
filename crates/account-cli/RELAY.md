@@ -77,7 +77,7 @@ computer that made it, and ends when that key is removed. Therefore:
   reports `connected` or `not_home`.
 - `disconnect` ends the events of all these computers. It revokes only this computer's own
   credentials.
-- `ck account devices remove <name-or-key-id>` looks, after another computer is removed, whether any other
+- `ck account devices remove` looks, after another computer is removed, whether any other
   credential is live for a source in this vault. If not, it names the command that connects it
   again. A failure of this look is silent and never changes the outcome.
 

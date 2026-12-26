@@ -503,12 +503,9 @@ fn former_key_text(replaced: bool, scope: &str, org: Option<&str>, key_id: &str)
     } else {
         ("This computer's publisher key is no longer valid", "")
     };
-    let command = match org {
-        Some(org) => format!("ck account publisher-key --scope {scope} --org {org}"),
-        None => format!("ck account publisher-key --scope {scope}"),
-    };
+    let org = org.map_or_else(String::new, |org| format!(" --org {org}"));
     format!(
-        "{reason} for {scope}, so you can't publish from here. To publish from this computer again, run `ck auth remove --id {key_id}`, then `{command}`.{consequence}"
+        "{reason} for {scope}, so you can't publish from here. To publish from this computer again, run `ck auth remove --id {key_id}`, then `ck account publisher-key --scope {scope}{org}`.{consequence}"
     )
 }
 

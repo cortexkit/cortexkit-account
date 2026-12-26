@@ -25,7 +25,7 @@ pub const FORGET_SUMMARY: &str = "Clear a deleted account from this computer";
 pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer, also if it was still waiting to join that account.\n\n\
 Requires a terminal, typed confirmation, and confirmation from the account service that this computer's account was deleted. Other vault credentials and local data are not removed. To sign in again, use `ck account login`. It clears a deleted account by itself, so you don't need this command first.";
 
-fn require_terminal(command: &str) -> Result<(), AppError> {
+fn require_terminal(verb: &str) -> Result<(), AppError> {
     #[cfg(feature = "test-seam")]
     if std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some() {
         return Ok(());
@@ -34,7 +34,7 @@ fn require_terminal(command: &str) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::Usage(format!(
-            "`{command}` requires a terminal for both input and output."
+            "`ck account {verb}` requires a terminal for both input and output."
         )))
     }
 }
@@ -168,7 +168,7 @@ async fn request_for(
     no_browser: bool,
     signed_in: &mut Option<String>,
 ) -> Result<(), AppError> {
-    require_terminal("ck account delete")?;
+    require_terminal("delete")?;
     println!("Account deletion normally waits 48 hours after notices go out, and you can cancel it until then. After the wait, your account and its hosted backups are erased; if the account has never had a device, computer or stored data, it can be deleted at once.");
     // Cloud backup keeps the older part of a long conversation only in the cloud, and a move or
     // an archive needs all of it.
@@ -466,7 +466,7 @@ impl OnThisComputer {
 }
 
 pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
-    require_terminal("ck account forget")?;
+    require_terminal("forget")?;
     let paths = machine::Paths {
         machine: machine::state_path()?,
         enrollment: enrollment_state::path()?,

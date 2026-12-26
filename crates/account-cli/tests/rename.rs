@@ -278,7 +278,7 @@ fn rename_replays_all_recorded_self_label_replies() {
         let (exit, account) = match recorded_refusal(&case) {
             None => (0, format!("Account: renamed to {name}")),
             Some(reason) => (3, format!(
-                "Account: couldn't rename this computer: {reason}; run `ck account rename <name>` again with the same name to finish."
+                "Account: couldn't rename this computer: {reason}; run the same `ck account rename` command again to finish."
             )),
         };
         assert_eq!(output.status.code(), Some(exit), "{case}: {output:?}");
@@ -377,7 +377,7 @@ fn device_unavailable_says_to_rerun_and_the_same_name_finishes() {
     );
     assert!(text.contains("Connected Devices is not running"), "{text}");
     assert!(
-        text.contains("run `ck account rename <name>` again with the same name to finish"),
+        text.contains("run the same `ck account rename` command again to finish"),
         "{text}"
     );
 
@@ -496,7 +496,7 @@ fn rename_does_not_echo_unrecognized_account_error_strings() {
     let output = fixture.run(&server, NAME, 0);
     assert_eq!(
         stdout(&output, 3),
-        "Account: couldn't rename this computer: the account service didn't accept the update (HTTP 401); run `ck account rename <name>` again with the same name to finish.\n\
+        "Account: couldn't rename this computer: the account service didn't accept the update (HTTP 401); run the same `ck account rename` command again to finish.\n\
          Connected Devices: renamed\n"
     );
     assert_eq!(output.stderr, b"");
