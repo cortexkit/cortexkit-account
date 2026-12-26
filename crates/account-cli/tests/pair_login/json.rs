@@ -1501,6 +1501,37 @@ fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
     }
 }
 
+/// The login holds this computer's lock while the vault works, so a vault that never answers
+/// must not keep it.
+#[test]
+fn a_vault_that_does_not_answer_ends_the_login() {
+    for verb in ["mint-signing-key", "grant"] {
+        let mut replay = PairReplay::new();
+        let root = replay.run._dir.path();
+        replay.ck = platform::native_vault(
+            root,
+            json!({"mode": "pair-login", "no_reply": verb,
+                "seed": replay.replay.computer()["machine_ed25519_seed_hex"]}),
+        );
+        if verb == "mint-signing-key" {
+            fs::write(root.join("key-present"), "[]").unwrap();
+        }
+        let server = StandIn::new(vec![]);
+        let mut command = replay.command(&server.base, vec![], None);
+        command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
+        Stream::start(&mut command).finish(
+            vec![refused("vault_error", &machine::Error::Vault.to_string())],
+            1,
+        );
+        let mark = replay.run._dir.path().join("waited-without-a-limit");
+        assert!(!mark.exists(), "{verb} outlived its limit");
+        assert!(!replay.run._dir.path().join("callosum-called").exists());
+        assert!(server.requests().is_empty());
+        enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap();
+        server.finish();
+    }
+}
+
 #[test]
 fn streams_paste_refusal_without_reading_stdin() {
     let replay = PairReplay::new();

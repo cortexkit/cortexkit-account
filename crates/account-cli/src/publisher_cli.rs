@@ -441,20 +441,10 @@ fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
 }
 
 fn existing_entorhinal_grants(signer: &VaultSigner, key_id: &str) -> Result<(bool, bool), Error> {
-    let output =
-        signer
-            .command()?
-            .args(["grants"])
-            .output()
-            .map_err(|_| Error::EntorhinalGrant {
-                command: "ck auth grants".into(),
-            })?;
-    if !output.status.success() {
-        return Err(Error::EntorhinalGrant {
-            command: "ck auth grants".into(),
-        });
-    }
-    parse_entorhinal_grants(&String::from_utf8_lossy(&output.stdout), key_id)
+    let table = signer
+        .grants()
+        .map_err(|error| grant_error(error, "ck auth grants".into()))?;
+    parse_entorhinal_grants(&table, key_id)
 }
 
 fn parse_entorhinal_grants(text: &str, selector: &str) -> Result<(bool, bool), Error> {
@@ -510,30 +500,17 @@ fn parse_entorhinal_grants(text: &str, selector: &str) -> Result<(bool, bool), E
 }
 
 fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Result<(), Error> {
-    let command = entorhinal_grant_command(key_id, operation);
-    let status = signer
-        .command()?
-        .args([
-            "grant",
-            "--principal",
-            ENTORHINAL_PRINCIPAL,
-            "--selector-kind",
-            "exact",
-            "--selector",
-            key_id,
-            "--operation",
-            operation,
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|_| Error::EntorhinalGrant {
-            command: command.clone(),
-        })?;
-    if !status.success() {
-        return Err(Error::EntorhinalGrant { command });
+    signer
+        .grant(ENTORHINAL_PRINCIPAL, operation, true)
+        .map_err(|error| grant_error(error, entorhinal_grant_command(key_id, operation)))
+}
+
+/// Names the command that a person can run by hand, unless `ck auth` itself is missing.
+fn grant_error(error: machine::Error, command: String) -> Error {
+    match error {
+        machine::Error::Helper(_) => error.into(),
+        _ => Error::EntorhinalGrant { command },
     }
-    Ok(())
 }
 
 #[derive(Debug, Error)]

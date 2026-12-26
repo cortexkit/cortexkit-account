@@ -109,6 +109,15 @@ fn main() {
     if matches!(config["mode"].as_str(), Some("machine" | "publisher")) {
         append(&root.join("argv.jsonl"), &argv_json(&args));
     }
+    if args
+        .first()
+        .is_some_and(|verb| config["no_reply"] == verb.as_str())
+    {
+        // A caller with a limit stops this process before it can leave its mark.
+        std::thread::park_timeout(std::time::Duration::from_secs(30));
+        fs::write(root.join("waited-without-a-limit"), "").unwrap();
+        std::process::exit(1);
+    }
     if args.first().is_some_and(|a| a == "sign") {
         sign(root, &config, &args);
     }

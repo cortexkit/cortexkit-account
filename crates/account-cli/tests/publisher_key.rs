@@ -102,6 +102,14 @@ impl Vault {
         fs::write(path, config.to_string()).unwrap();
     }
 
+    /// The vault never answers `verb`.
+    fn hang(&self, verb: &str) {
+        let path = self.root.path().join("native-vault.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["no_reply"] = json!(verb);
+        fs::write(path, config.to_string()).unwrap();
+    }
+
     fn grant_argv(&self, operation: &str) -> Value {
         json!([
             "grant",
@@ -134,6 +142,10 @@ impl Vault {
             .args(["--no-browser", "--base-url", &account.base, "publisher-key"])
             .args(["--catalog-base-url", &catalog.base])
             .args(args);
+        let config = fs::read_to_string(root.join("native-vault.json")).unwrap();
+        if config.contains("no_reply") {
+            command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
+        }
         let output = if let Some(input) = input {
             let mut child = command
                 .stdin(Stdio::piped())
@@ -617,6 +629,29 @@ fn entorhinal_failing_grant_stops_before_any_catalog_request() {
     );
     account.finish();
     catalog.finish();
+}
+
+#[test]
+fn a_vault_that_does_not_answer_stops_before_any_catalog_request() {
+    let read = "ck auth grant --principal reserved:entorhinal --selector-kind exact --selector signing:catalog-publisher:studio-9 --operation read";
+    for (verb, message) in [
+        ("mint-signing-key", "The Credential Vault didn't sign"),
+        ("grants", "Run `ck auth grants` by hand"),
+        ("grant", read),
+    ] {
+        let vault = Vault::new(false);
+        vault.hang(verb);
+        let account = StandIn::new(vec![]);
+        let catalog = StandIn::new(vec![]);
+        let output = vault.run(&account, &catalog, &["--scope", SCOPE], None);
+        assert_eq!(output.status.code(), Some(1), "{verb}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{verb}: {stderr}");
+        let mark = vault.root.path().join("waited-without-a-limit");
+        assert!(!mark.exists(), "{verb} outlived its limit");
+        account.finish();
+        catalog.finish();
+    }
 }
 
 #[test]

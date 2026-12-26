@@ -6,15 +6,21 @@ use std::{process::Command, time::Duration};
 use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_bounded, RunError},
+    helper_io::{run_bounded, run_bounded_with, Input, RunError},
     machine::{hex, unhex, Error},
     relay_vault::Vault,
 };
 
 pub const KEY_ID: &str = "signing:ck-account-machine:1";
+
+/// How long a vault command that may ask the person for confirmation can take.
+const PERSON_ANSWERS: Duration = Duration::from_secs(5 * 60);
+/// How long one that only reads can take.
+const VAULT_ANSWERS: Duration = Duration::from_secs(120);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,8 +144,54 @@ impl VaultSigner {
         }
     }
 
-    pub fn command(&self) -> Result<Command, Error> {
+    fn command(&self) -> Result<Command, Error> {
         Ok(self.helper.command()?)
+    }
+
+    /// Runs a vault command that isn't about signing, and returns what it printed. A vault that
+    /// doesn't answer must not hold this computer's login for good.
+    fn run(
+        &self,
+        args: &[&str],
+        input: Input<'_>,
+        limit: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut command = self.command()?;
+        command.args(args);
+        let (status, stdout) =
+            run_bounded_with(command, input, test_limit().unwrap_or(limit), self.deadline)
+                .map_err(|_| Error::Vault)?;
+        if !status.success() {
+            return Err(Error::Vault);
+        }
+        Ok(stdout)
+    }
+
+    /// Every grant of the vault, as the table that `ck auth grants` prints.
+    pub fn grants(&self) -> Result<String, Error> {
+        let table = self.run(&["grants"], Input::Closed, VAULT_ANSWERS)?;
+        Ok(String::from_utf8_lossy(&table).into_owned())
+    }
+
+    /// Lets `principal` use this key for one operation. With `ask`, the vault can read a
+    /// person's answer from this program's input.
+    pub fn grant(&self, principal: &str, operation: &str, ask: bool) -> Result<(), Error> {
+        self.run(
+            &[
+                "grant",
+                "--principal",
+                principal,
+                "--selector-kind",
+                "exact",
+                "--selector",
+                &self.id,
+                "--operation",
+                operation,
+            ],
+            if ask { Input::Inherited } else { Input::Closed },
+            PERSON_ANSWERS,
+        )?;
+        Ok(())
     }
 
     fn vault(&self) -> Vault<'_> {
@@ -163,46 +215,20 @@ impl VaultSigner {
     /// identical grant as already done, and read on a signing key serves only
     /// `credential.public_key`.
     pub fn grant_connected_devices_read(&self, noninteractive: bool) -> Result<(), Error> {
-        let mut command = self.command()?;
-        if noninteractive {
-            // The grant must not inherit the stream caller's input: this command
-            // suppresses the vault's output, so its prompts would be invisible.
-            command.stdin(std::process::Stdio::null());
-        }
-        let status = command
-            .args([
-                "grant",
-                "--principal",
-                "reserved:callosum",
-                "--selector-kind",
-                "exact",
-                "--selector",
-                &self.id,
-                "--operation",
-                "read",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|_| Error::Vault)?;
-        if !status.success() {
-            return Err(Error::Vault);
-        }
-        Ok(())
+        // The grant must not inherit the stream caller's input: this command doesn't show the
+        // vault's output, so its prompts would be invisible.
+        self.grant("reserved:callosum", "read", !noninteractive)
     }
 
     pub fn ensure_key(&self) -> Result<String, Error> {
         let present = self.vault().present(&self.id).map_err(vault_error)?;
         if !present {
-            let output = self
-                .command()?
-                .args(["mint-signing-key", "--id", &self.id, "--operator-sign"])
-                .output()
-                .map_err(|_| Error::Vault)?;
-            if !output.status.success() {
-                return Err(Error::Vault);
-            }
-            let text = std::str::from_utf8(&output.stdout).map_err(|_| Error::Vault)?;
+            let output = self.run(
+                &["mint-signing-key", "--id", &self.id, "--operator-sign"],
+                Input::Closed,
+                PERSON_ANSWERS,
+            )?;
+            let text = std::str::from_utf8(&output).map_err(|_| Error::Vault)?;
             let public = text
                 .lines()
                 .filter_map(|l| l.strip_prefix("public_key_hex "))
@@ -226,6 +252,15 @@ impl VaultSigner {
         }
         self.public_key()
     }
+}
+
+/// Tests of a vault that never answers don't wait for minutes.
+fn test_limit() -> Option<Duration> {
+    #[cfg(feature = "test-seam")]
+    if let Ok(ms) = std::env::var("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS") {
+        return ms.parse().ok().map(Duration::from_millis);
+    }
+    None
 }
 
 fn vault_error(error: crate::relay::Error) -> Error {
