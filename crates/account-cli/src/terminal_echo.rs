@@ -1,43 +1,116 @@
-#[cfg(unix)]
-use std::io;
+//! Hides what a person types at a prompt for a code. The terminal keeps its mode after this
+//! program ends, so its echo has to come back whichever way the prompt ends.
+
+use std::{io, sync::Mutex};
 
 #[cfg(unix)]
-pub(crate) struct Guard(libc::c_int, libc::termios);
+type Mode = (libc::c_int, libc::termios);
+/// The console handle, as a number because a raw pointer can't be shared, and its mode.
+#[cfg(windows)]
+type Mode = (usize, u32);
+
+/// The terminal's own mode while a prompt hides its input.
+static HIDDEN: Mutex<Option<Mode>> = Mutex::new(None);
+
+pub(crate) struct Guard;
+
+impl Guard {
+    pub(crate) fn disable() -> io::Result<Self> {
+        restore_on_interrupt();
+        #[cfg(unix)]
+        let terminal = libc::STDIN_FILENO;
+        #[cfg(windows)]
+        let terminal = windows::input();
+        Self::hide(terminal)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        restore();
+    }
+}
+
+fn restore() {
+    let mut hidden = HIDDEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(mode) = hidden.take() {
+        set_mode(&mode);
+    }
+}
 
 #[cfg(unix)]
 impl Guard {
-    pub(crate) fn disable() -> io::Result<Self> {
-        Self::disable_fd(libc::STDIN_FILENO)
-    }
-
-    fn disable_fd(fd: libc::c_int) -> io::Result<Self> {
+    fn hide(terminal: libc::c_int) -> io::Result<Self> {
         let mut mode = std::mem::MaybeUninit::uninit();
         // tcgetattr initializes mode on success; tcsetattr only reads the initialized copy.
         unsafe {
-            if libc::tcgetattr(fd, mode.as_mut_ptr()) != 0 {
+            if libc::tcgetattr(terminal, mode.as_mut_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             let original = mode.assume_init();
             let mut hidden = original;
             hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
-            if libc::tcsetattr(fd, libc::TCSANOW, &hidden) != 0 {
+            // Saved first, so that an interrupt right after the change can undo it.
+            *HIDDEN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((terminal, original));
+            let guard = Self;
+            if libc::tcsetattr(terminal, libc::TCSANOW, &hidden) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(fd, original))
+            Ok(guard)
         }
     }
 }
 
 #[cfg(unix)]
-impl Drop for Guard {
-    fn drop(&mut self) {
-        // Restore the original mode even if the bounded read failed.
-        unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &self.1) };
+fn set_mode((terminal, mode): &Mode) {
+    unsafe { libc::tcsetattr(*terminal, libc::TCSANOW, mode) };
+}
+
+/// Ctrl-C ends a program without running its destructors. From the first hidden prompt on,
+/// a task gives the echo back before the program ends the way it would have.
+fn restore_on_interrupt() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[cfg(unix)]
+        let interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+        #[cfg(windows)]
+        let interrupts = tokio::signal::windows::ctrl_c();
+        // Without a handler the prompt still works, so a failure isn't worth ending it.
+        let Ok(mut interrupts) = interrupts else {
+            return;
+        };
+        tokio::spawn(async move {
+            interrupts.recv().await;
+            restore();
+            println!();
+            end_by_interrupt();
+        });
+    });
+}
+
+#[cfg(unix)]
+fn end_by_interrupt() {
+    // With the default action back in place, the signal ends this process, and its parent
+    // sees that it was interrupted.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::raise(libc::SIGINT);
     }
 }
 
 #[cfg(windows)]
+fn end_by_interrupt() {
+    // STATUS_CONTROL_C_EXIT, with which Windows itself ends an interrupted program.
+    std::process::exit(0xC000_013A_u32 as i32);
+}
+
+#[cfg(windows)]
 mod windows {
+    use super::{Guard, HIDDEN};
     use std::{ffi::c_void, io};
 
     type Handle = *mut c_void;
@@ -51,69 +124,130 @@ mod windows {
         fn SetConsoleMode(handle: Handle, mode: u32) -> i32;
     }
 
-    pub(crate) struct Guard(Handle, u32);
+    /// The borrowed standard handle, which must not be closed.
+    pub(super) fn input() -> usize {
+        unsafe { GetStdHandle(STD_INPUT_HANDLE) as usize }
+    }
 
     impl Guard {
-        pub(crate) fn disable() -> io::Result<Self> {
-            // The console API validates the borrowed standard handle; it must not be closed.
+        pub(super) fn hide(console: usize) -> io::Result<Self> {
+            let handle = console as Handle;
+            let mut mode = 0;
+            // The console API validates the handle.
             unsafe {
-                let handle = GetStdHandle(STD_INPUT_HANDLE);
-                let mut mode = 0;
-                if GetConsoleMode(handle, &mut mode) == 0
-                    || SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0
-                {
+                if GetConsoleMode(handle, &mut mode) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(Self(handle, mode))
+                // Saved first, so that an interrupt right after the change can undo it.
+                *HIDDEN
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((console, mode));
+                let guard = Self;
+                if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(guard)
             }
         }
     }
 
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            unsafe { SetConsoleMode(self.0, self.1) };
-        }
+    pub(super) fn set_mode((console, mode): &(usize, u32)) {
+        unsafe { SetConsoleMode(*console as Handle, *mode) };
     }
 }
 
 #[cfg(windows)]
-pub(crate) use windows::Guard;
+use windows::set_mode;
 
 #[cfg(all(test, unix))]
-#[test]
-fn terminal_echo_is_disabled_only_while_the_secret_is_read() {
-    use std::{os::fd::FromRawFd, ptr};
+mod tests {
+    use super::*;
+    use std::{
+        io::Read,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::process::ExitStatusExt,
+        },
+        process::{Command, Stdio},
+    };
 
-    let (mut master, mut terminal) = (-1, -1);
-    // Both descriptors are initialized and owned after a successful openpty.
-    assert_eq!(
-        unsafe {
+    const PROMPT: &str = "Hidden prompt: ";
+
+    /// A terminal with its echo on: the side of the person, and the side of the program.
+    fn terminal() -> (OwnedFd, OwnedFd) {
+        let (mut master, mut terminal) = (-1, -1);
+        // Both descriptors are initialized and owned after a successful openpty.
+        let opened = unsafe {
             libc::openpty(
                 &mut master,
                 &mut terminal,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
-        },
-        0
-    );
-    let _master = unsafe { std::os::fd::OwnedFd::from_raw_fd(master) };
-    let _terminal = unsafe { std::os::fd::OwnedFd::from_raw_fd(terminal) };
-    let get_mode = || unsafe {
+        };
+        assert_eq!(opened, 0);
+        let sides = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(terminal)) };
+        let mut mode = mode(&sides.1);
+        mode.c_lflag |= libc::ECHO | libc::ECHONL;
+        set_mode(&(sides.1.as_raw_fd(), mode));
+        sides
+    }
+
+    fn mode(terminal: &OwnedFd) -> libc::termios {
         let mut mode = std::mem::MaybeUninit::uninit();
-        assert_eq!(libc::tcgetattr(terminal, mode.as_mut_ptr()), 0);
-        mode.assume_init()
-    };
-    let mut mode = get_mode();
-    mode.c_lflag |= libc::ECHO | libc::ECHONL;
-    assert_eq!(
-        unsafe { libc::tcsetattr(terminal, libc::TCSANOW, &mode) },
-        0
-    );
-    let original = get_mode().c_lflag;
-    let guard = Guard::disable_fd(terminal).unwrap();
-    assert_eq!(get_mode().c_lflag & (libc::ECHO | libc::ECHONL), 0);
-    drop(guard);
-    assert_eq!(get_mode().c_lflag, original);
+        unsafe {
+            assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), mode.as_mut_ptr()), 0);
+            mode.assume_init()
+        }
+    }
+
+    #[test]
+    fn terminal_echo_is_disabled_only_while_the_secret_is_read() {
+        let (_master, terminal) = terminal();
+        let original = mode(&terminal).c_lflag;
+        let guard = Guard::hide(terminal.as_raw_fd()).unwrap();
+        assert_eq!(mode(&terminal).c_lflag & (libc::ECHO | libc::ECHONL), 0);
+        drop(guard);
+        assert_eq!(mode(&terminal).c_lflag, original);
+    }
+
+    #[test]
+    fn an_interrupt_at_a_hidden_prompt_gives_the_echo_back() {
+        let (_master, terminal) = terminal();
+        let original = mode(&terminal).c_lflag;
+        let mut prompting = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "terminal_echo::tests::hidden_prompt_subprocess",
+                "--nocapture",
+            ])
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = prompting.stdout.take().unwrap();
+        let mut shown = Vec::new();
+        while !shown.ends_with(PROMPT.as_bytes()) {
+            let mut byte = [0];
+            output.read_exact(&mut byte).expect("the prompt appears");
+            shown.push(byte[0]);
+        }
+        assert_eq!(mode(&terminal).c_lflag & (libc::ECHO | libc::ECHONL), 0);
+        unsafe { libc::kill(prompting.id() as libc::pid_t, libc::SIGINT) };
+        let status = prompting.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+        assert_eq!(mode(&terminal).c_lflag, original);
+    }
+
+    /// Started by the test above, with a terminal as its stdin.
+    #[test]
+    #[ignore]
+    fn hidden_prompt_subprocess() {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async { crate::flow::prompt_secret(PROMPT).map(drop) })
+            .unwrap();
+    }
 }
