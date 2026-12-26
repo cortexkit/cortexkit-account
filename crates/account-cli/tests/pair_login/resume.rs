@@ -108,7 +108,7 @@ fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
 
 /// What `ck callosum join status` answers from the moment it knows that the join ended
 /// until somebody starts a new one: cancelled, refused and expired all read the same.
-fn join_is_over(replay: &PairReplay) -> Value {
+pub(super) fn join_is_over(replay: &PairReplay) -> Value {
     json!({"step": "status", "input": null, "exit": 3, "reply": {"error": {
         "code": "fed_join_refused",
         "message": "the join ended: cancelled",

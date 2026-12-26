@@ -2302,6 +2302,109 @@ async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
     server.finish();
 }
 
+/// Counts how often the person is told that the service gives no answer.
+struct Told(Scripted, Cell<usize>);
+
+impl Terminal for Told {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError> {
+        self.0.prompt(label)
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+    async fn wait(&self, seconds: u64) {
+        self.0.wait(seconds).await;
+    }
+    fn enrollment_progress(
+        &self,
+        progress: machine::EnrollmentProgress<'_>,
+    ) -> Result<(), machine::Error> {
+        if matches!(progress, machine::EnrollmentProgress::NoAnswer(_)) {
+            self.1.set(self.1.get() + 1);
+        }
+        Ok(())
+    }
+}
+
+/// A lost connection and an account that can't be used for a while say nothing about the
+/// request. The person hears of it once for each time that it happens, not on every try.
+#[tokio::test]
+async fn a_request_without_an_answer_goes_on_and_says_so_once() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = machine_state();
+    state.key_id = None;
+    state.save(&home.machine_path()).unwrap();
+    let read = |state| {
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, state), "retry_after_s": 60}),
+        )
+    };
+    let server = StandIn::new(vec![
+        read("pending").disconnect(),
+        read("pending").refusal(403, "account_not_active"),
+        read("pending"),
+        read("pending").refusal(403, "account_not_active"),
+        read("cancelled"),
+    ]);
+    bind_pending(&home, &server.client());
+    let terminal = Told(Scripted::new(&[]), Cell::new(0));
+    let error = state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &terminal,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert_eq!(terminal.1.get(), 2);
+    assert_eq!(terminal.0.waited()[..2], [ERROR_POLL_SECONDS; 2]);
+    server.finish();
+}
+
+/// An account that doesn't use device approval doesn't find a request for the account key
+/// alone, so that answer doesn't end it.
+#[tokio::test]
+async fn a_request_for_the_account_key_alone_stays_when_it_is_not_found() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = machine_state();
+    state.key_id = None;
+    state.save(&home.machine_path()).unwrap();
+    let route = format!("/v1/machine/enrollments/{ENROLLMENT_ID}");
+    let server = StandIn::new(vec![
+        Step::new("GET", route, Value::Null).refusal(404, "enrollment_not_found")
+    ]);
+    bind_pending(&home, &server.client());
+    let error = state
+        .wait_for_approval(
+            &server.client(),
+            &TestSigner,
+            &home.enrollment_path(),
+            &Scripted::new(&[]),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("[enrollment_not_found]"),
+        "{error}"
+    );
+    assert!(home.enrollment_path().exists());
+    server.finish();
+}
+
 /// The service knows best how long it needs to install the key.
 #[tokio::test]
 async fn collection_waits_as_long_as_the_service_asks_within_its_bounds() {

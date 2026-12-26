@@ -68,6 +68,7 @@ pub trait Terminal {
             EnrollmentProgress::Pending(view) => print_pending(view),
             EnrollmentProgress::Waiting => {}
             EnrollmentProgress::Notice(line) => println!("{line}"),
+            EnrollmentProgress::NoAnswer(cause) => println!("{}", no_answer_text(cause)),
             EnrollmentProgress::Approved { pair } => {
                 println!();
                 if pair {
@@ -78,6 +79,23 @@ pub trait Terminal {
             }
         }
         Ok(())
+    }
+}
+
+/// The request stays as it is while nothing is known about it, so a person who waits for the
+/// approval has nothing to do.
+fn no_answer_text(cause: &ClientError) -> String {
+    match cause {
+        ClientError::Transport(error) => {
+            let reason = crate::client::untrusted_certificate_host(error)
+                .map(|host| format!(" This computer doesn't trust the certificate of {host}."))
+                .or_else(|| {
+                    crate::client::proxy_fault_text(error).map(|text| format!(" {text}"))
+                })
+                .unwrap_or_default();
+            format!("There is no connection to CortexKit right now.{reason} Your request is safe, and this goes on by itself as soon as there is a connection.")
+        }
+        _ => "Your account can't be used right now. Your request is safe, and this goes on by itself as soon as the account works again.".into(),
     }
 }
 
@@ -411,12 +429,29 @@ pub(crate) async fn joining(
             pending_message(Some(&pending), Some(machine))
         },
     };
+    // Once the account key was collected, only the Connected Devices half can have ended.
+    let key_collected = pending
+        .pair
+        .as_ref()
+        .is_some_and(|pair| pair.vault_collected || pair.collected_key_id.is_some());
+    let over = (
+        JoiningState::Cancelled,
+        if key_collected {
+            MachineError::OtherHalfEnded.to_string()
+        } else {
+            MachineError::EnrollmentCancelled.to_string()
+        },
+    );
     let enrollment = Enrollment::from_stored(pending, path.to_path_buf()).for_machine(machine);
     let status = match enrollment.status(client).await {
         Ok(status) => status,
         Err(ApprovalError::Client(
             deleted @ ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted),
         )) => return Err(deleted),
+        Err(ApprovalError::Client(refusal)) if machine::refusal_ends_request(&refusal, pair) => {
+            (report.state, report.message) = over;
+            return Ok(report);
+        }
         Err(_) => return Ok(report),
     };
     let view = status.enrollment;
@@ -437,10 +472,7 @@ pub(crate) async fn joining(
                 ),
             },
         ),
-        "cancelled" => (
-            JoiningState::Cancelled,
-            MachineError::EnrollmentCancelled.to_string(),
-        ),
+        "cancelled" => over,
         _ => {
             report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view);
             let mut lines =

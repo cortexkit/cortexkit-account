@@ -23,7 +23,7 @@ use cortexkit_account_cli::{
     client::{
         AccountClient, ClientError, LinkPrepare, LinkResult, Pause, ACCOUNT_ORIGIN, RELAY_ORIGIN,
     },
-    connected_devices::{ConnectedDevices, JoinSteps},
+    connected_devices::{ConnectedDevices, JoinSteps, StepError},
     deletion::{self, DeletionError, TerminalRefusal},
     devices::Devices,
     first_computer::{AppSignIn, FirstError, InputError},
@@ -282,7 +282,6 @@ async fn main() {
 /// any sign-in started. Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
 fn exit_code(error: &AppError) -> i32 {
-    use cortexkit_account_cli::connected_devices::StepError;
     if let Some(terminal) = TerminalRefusal::from_error(error) {
         return terminal.exit_code();
     }
@@ -296,6 +295,7 @@ fn exit_code(error: &AppError) -> i32 {
             machine::Error::EnrollmentCancelled
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
+            | machine::Error::OtherHalfEnded
             | machine::Error::ConnectedDevicesElsewhere,
         ) => 3,
         AppError::Pair(
@@ -625,6 +625,8 @@ async fn login(
     // without --pair, so a plain login never starts a second request beside it. One
     // that can never finish is dropped, and this run goes on to a new sign-in.
     let mut got_new_key = false;
+    // Set if the account key of such a request works, but its Connected Devices half is over.
+    let mut lost_other_half = false;
     let started_again = match resume_pair(
         client,
         &join,
@@ -639,6 +641,13 @@ async fn login(
     {
         Resumed::Nothing => false,
         Resumed::Finished(account) => return Ok(account),
+        Resumed::OnlyAccountKey => {
+            if !pair {
+                output.human_line(format_args!("{}", machine::Error::OtherHalfEnded));
+            }
+            lost_other_half = true;
+            false
+        }
         Resumed::StartAgain(ended) => {
             if !resume {
                 output.human_line(format_args!(
@@ -678,6 +687,16 @@ async fn login(
         }
         Ok::<_, AppError>(account)
     };
+    // For the end of a sign-in that added only the account key. Connected Devices was asked
+    // before it, and can have left its account or joined another one since. If it doesn't
+    // answer now, what it said then still counts.
+    let still_both_halves =
+        |account: String, signer: &VaultSigner| match both_halves(account.clone(), signer) {
+            Err(AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. }))) => {
+                Ok(account)
+            }
+            result => result,
+        };
     let mut previous_account = None;
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -712,9 +731,7 @@ async fn login(
                     })) if code == "enrollment_not_found" => None,
                     // A new sign-in follows, unless this run may not start one.
                     Err(machine::Error::EnrollmentCancelled) if !resume => None,
-                    Err(machine::Error::Client(ClientError::Api { code, .. }))
-                        if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
-                    {
+                    Err(error) if machine::key_was_removed(&error) => {
                         previous_account = Some(state.account.clone());
                         signer = next_machine_signer(&signer, output)?;
                         None
@@ -745,7 +762,9 @@ async fn login(
                     enrollment_state::clear(&enrollment_path, &pending)?;
                 }
                 let account = match both_halves(state.account.clone(), &signer) {
-                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing)) if resume => {
+                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing))
+                        if resume && !lost_other_half =>
+                    {
                         return Err(Refusal::NothingToResume.into());
                     }
                     account => account?,
@@ -769,9 +788,7 @@ async fn login(
                     wait_for_approval(client, &signer, &path, &enrollment_path, output).await?;
                 return both_halves(account, &signer);
             }
-            Err(machine::Error::Client(ClientError::Api { code, .. }))
-                if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
-            {
+            Err(error) if machine::key_was_removed(&error) => {
                 previous_account = Some(state.account.clone());
                 signer = next_machine_signer(&signer, output)?;
             }
@@ -914,7 +931,13 @@ async fn login(
                 let mut state = Machine::load(&path)?;
                 state
                     .wait_for_join(client, &signer, &enrollment_path, output, &join)
-                    .await?;
+                    .await
+                    .map_err(|error| match error {
+                        machine::Error::OtherHalfEnded => {
+                            AppError::from(pair_login::PairError::OtherHalfMissing)
+                        }
+                        error => error.into(),
+                    })?;
                 if previous_account.as_deref() == Some(state.account.as_str()) {
                     output.human_line(format_args!("{BACK_IN_THE_ACCOUNT}"));
                 }
@@ -962,11 +985,13 @@ async fn login(
                      Ordinary commands will not ask you to log in again.",
                             state.account
                         ));
-                        Ok(state.account)
+                        still_both_halves(state.account, &signer)
                     }
-                    machine::EnrollmentOutcome::Pending(pending) => {
-                        let _ = pending;
-                        wait_for_approval(client, &signer, &path, &enrollment_path, output).await
+                    machine::EnrollmentOutcome::Pending(_) => {
+                        let account =
+                            wait_for_approval(client, &signer, &path, &enrollment_path, output)
+                                .await?;
+                        still_both_halves(account, &signer)
                     }
                 }
             }
@@ -1028,6 +1053,9 @@ enum Resumed {
     Nothing,
     /// The pair is finished, for this account.
     Finished(String),
+    /// Its Connected Devices half is over. The account key works and is saved, so this is now
+    /// a computer that lacks Connected Devices.
+    OnlyAccountKey,
     /// The request could never finish and is dropped, so a new sign-in is needed.
     StartAgain(pair_login::Ended),
 }
@@ -1122,10 +1150,19 @@ async fn resume_pair(
     } else {
         output.resumed()?;
     }
-    state
+    match state
         .wait_for_join(client, &signer, &paths.enrollment, output, join)
-        .await?;
-    Ok(Resumed::Finished(state.account))
+        .await
+    {
+        Ok(()) => Ok(Resumed::Finished(state.account)),
+        Err(machine::Error::OtherHalfEnded) => Ok(Resumed::OnlyAccountKey),
+        // The request is gone and its removed key is saved, so the login goes on as it does for
+        // every computer that was removed from the account.
+        Err(error) if machine::key_was_removed(&error) && state.key_id.is_some() => {
+            Ok(Resumed::Nothing)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// If the service refused this vault key because an account has or had it, makes the next

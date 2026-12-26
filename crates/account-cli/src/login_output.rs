@@ -7,6 +7,8 @@
 //!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
 //!   service has retired this computer's key and the sign-in has to use a new one.
+//!   They can follow `resumed` too, if this computer was approved and then removed from the
+//!   account before its earlier request was finished.
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
@@ -81,6 +83,7 @@ Events and their fields:
   waiting: for (sign_in or approval)
   resumed: no additional fields. If an earlier request can't be finished, link follows instead.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
+They also follow resumed, if this computer was removed from the account before it was done.
   done: account (account identifier)
   refused: code, message (human error message)
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
@@ -341,7 +344,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::JoinDeclined => "join_declined",
         Error::NeedsAccount => "needs_account",
         Error::AccountMismatch { .. } => "account_mismatch",
-        Error::ConnectedDevicesElsewhere => "connected_devices_refused",
+        Error::ConnectedDevicesElsewhere | Error::OtherHalfEnded => "connected_devices_refused",
         Error::UnprovenAccount => "unproven_account",
         Error::EnrollmentBusy => "enrollment_busy",
         Error::ResumePair => "resume_pair",

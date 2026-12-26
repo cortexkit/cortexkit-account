@@ -6,6 +6,8 @@
 mod account_key;
 #[path = "finish.rs"]
 mod finish;
+#[path = "halves.rs"]
+mod halves;
 #[path = "interactive.rs"]
 mod interactive;
 #[path = "resume.rs"]
@@ -1250,6 +1252,9 @@ fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     let mut steps = Vec::from(replay.collect_steps());
     // The request itself is still active, so it stays saved.
     steps.push(replay.poll(replay.active_view()));
+    // A later run asks whether the key that this one collected still works.
+    let key_id = replay.active_view()["machine"]["key_id"].clone();
+    steps.extend(account_key::key_works(key_id.as_str().unwrap()));
     let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let script = vec![
@@ -1271,12 +1276,11 @@ fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
         3,
     );
     replay.finish_script();
-    let base = server.base.clone();
-    server.finish();
-
-    Stream::start(&mut replay.command(&base, vec![replay.status("active")], None))
+    let script = vec![replay.status("active")];
+    Stream::start(&mut replay.command(&server.base, script, None))
         .finish(vec![json!({"event": "resumed"}), done()], 0);
     replay.finish_script();
+    server.finish();
 }
 
 #[test]

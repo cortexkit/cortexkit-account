@@ -119,13 +119,23 @@ fn assert_only_material_was_asked(replay: &PairReplay) {
     );
 }
 
+/// Connected Devices is in `account` before the sign-in, and in `later` when the key is added.
+/// It joined by itself, which only its answer to `material` says.
+fn joined_and_still(replay: &PairReplay, account: &str, later: &str) -> Vec<Value> {
+    vec![
+        joined_in(replay, account),
+        join_state(json!({"state": "none"})),
+        joined_in(replay, later),
+    ]
+}
+
 fn paths(server: &StandIn) -> Vec<String> {
     let requests = server.requests();
     requests.into_iter().map(|request| request.path).collect()
 }
 
 /// Runs `--pair --json` through the browser step and compares its recorded lines.
-fn run_json(replay: &PairReplay, fresh: &Fresh, joined: Value, lines: &str, exit: i32) {
+fn run_json(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>, lines: &str, exit: i32) {
     let mut lines = recorded(lines, &fresh.server.base);
     let after_the_sign_in = lines.split_off(2);
     // `hand_back` checks the link and the wait against these same values.
@@ -137,7 +147,7 @@ fn run_json(replay: &PairReplay, fresh: &Fresh, joined: Value, lines: &str, exit
             json!({"event": "waiting", "for": "sign_in"}),
         ]
     );
-    let command = replay.command(&fresh.server.base, vec![joined], Some(GITHUB_LOGIN));
+    let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
     let mut stream = replay.stream(command);
     fresh.hand_back(&stream);
     stream.finish(after_the_sign_in, exit);
@@ -151,7 +161,43 @@ fn assert_key_added(replay: &PairReplay) {
     assert_eq!(machine.vault_key_id.as_deref(), Some(replay.key_id));
     assert!(!replay.run.paths.enrollment.exists());
     assert!(!replay.run.registration.exists());
-    assert_only_material_was_asked(replay);
+    let calls = callosum_calls(replay);
+    let steps: Vec<_> = calls.iter().map(|call| s_at(call, 2)).collect();
+    assert_eq!(steps, ["material", "status", "material"]);
+}
+
+fn s_at(call: &Value, index: usize) -> &str {
+    call[index].as_str().unwrap()
+}
+
+/// The approval can take two days. Connected Devices can leave the account in that time, or
+/// join another one, and then the run must not say that both halves are there.
+#[test]
+fn connected_devices_that_left_before_the_end_is_noticed() {
+    let elsewhere = "01K00000000000000000000F99";
+    for (gone, message) in [(false, ELSEWHERE), (true, OTHER_HALF_MISSING)] {
+        let replay = removed_from(ACCOUNT);
+        let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
+            "enrollment_token": "key.token", "retry_after_s": 1});
+        let mut later = vec![keys_step(&replay, pending)];
+        later.extend(key_collected(&replay));
+        let earlier = vec![key_is_revoked()];
+        let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
+        let mut script = joined_and_still(&replay, ACCOUNT, elsewhere);
+        if gone {
+            script.pop();
+            script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]);
+        }
+        let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
+        let mut stream = replay.stream(command);
+        fresh.hand_back(&stream);
+        stream.finish(vec![refused("connected_devices_refused", message)], 3);
+        replay.finish_script();
+        fresh.server.finish();
+        // The account key was added all the same, and stays.
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        assert_eq!(machine.key_id.as_deref(), Some(NEW_KEY_ID));
+    }
 }
 
 #[test]
@@ -165,8 +211,8 @@ fn a_computer_that_removed_only_its_account_key_gets_a_new_one() {
         ACCOUNT,
         REDIRECT,
     );
-    let joined = joined_in(&replay, ACCOUNT);
-    run_json(&replay, &fresh, joined, "joined.jsonl", 0);
+    let script = joined_and_still(&replay, ACCOUNT, ACCOUNT);
+    run_json(&replay, &fresh, script, "joined.jsonl", 0);
     fresh.server.finish();
     assert_key_added(&replay);
 }
@@ -191,8 +237,8 @@ fn the_account_key_can_wait_for_approval() {
     later.extend(key_collected(&replay));
     let earlier = vec![key_is_revoked()];
     let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
-    let joined = joined_in(&replay, ACCOUNT);
-    run_json(&replay, &fresh, joined, "waiting-for-approval.jsonl", 0);
+    let script = joined_and_still(&replay, ACCOUNT, ACCOUNT);
+    run_json(&replay, &fresh, script, "waiting-for-approval.jsonl", 0);
     fresh.server.finish();
     assert_key_added(&replay);
 }
@@ -257,7 +303,7 @@ fn a_sign_in_to_another_account_registers_and_saves_nothing() {
         expected.extend([START.into(), "/v1/machine/complete/challenge".into()]);
         let fresh = Fresh::build_mode(&replay, earlier, false, vec![], ACCOUNT, REDIRECT);
         let refusal = material_step(&replay, 3, REFUSAL);
-        run_json(&replay, &fresh, refusal, "another-account.jsonl", 3);
+        run_json(&replay, &fresh, vec![refusal], "another-account.jsonl", 3);
         assert_eq!(paths(&fresh.server), expected);
         fresh.server.finish();
         assert_eq!(fs::read(&replay.run.paths.machine).ok(), before);
@@ -438,12 +484,12 @@ fn a_person_reads_what_is_added_before_signing_in() {
             vec![]
         };
         let fresh = Fresh::build_mode(&replay, earlier, same_account, later, ACCOUNT, PASTE);
-        let joined = if same_account {
-            joined_in(&replay, ACCOUNT)
+        let script = if same_account {
+            joined_and_still(&replay, ACCOUNT, ACCOUNT)
         } else {
-            material_step(&replay, 3, REFUSAL)
+            vec![material_step(&replay, 3, REFUSAL)]
         };
-        let output = run_for_a_person(&replay, &fresh, vec![joined]);
+        let output = run_for_a_person(&replay, &fresh, script);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stdout.matches(ONLY_ITS_KEY).count(), 1, "{stdout}");
@@ -530,7 +576,7 @@ fn the_recorded_lines_match_their_checksums() {
         .contains(&refused("connected_devices_refused", ELSEWHERE)));
 }
 
-const OTHER_HALF_MISSING: &str = "This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.";
+pub(super) const OTHER_HALF_MISSING: &str = "This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.";
 const NOT_AVAILABLE: &str =
     "Connected Devices is not available right now (not_running): Connected Devices is not running.";
 

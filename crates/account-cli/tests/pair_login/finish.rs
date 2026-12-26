@@ -5,7 +5,7 @@ use std::process::Output;
 const CASES: &str = include_str!("../fixtures/login-finish-v1/cases.json");
 const DUE: &str = "1800000000000";
 
-fn assert_sample(name: &str, output: Output) {
+pub(super) fn assert_sample(name: &str, output: Output) {
     let rows: Vec<Value> = serde_json::from_str(CASES).unwrap();
     let sample = rows.iter().find(|row| row["name"] == name).unwrap();
     assert_eq!(
@@ -21,7 +21,7 @@ fn assert_sample(name: &str, output: Output) {
     assert!(output.stderr.is_empty(), "{name}: {:?}", output);
 }
 
-fn quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Command {
+pub(super) fn quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Command {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut command = replay.cli(&server.base);
     command
@@ -35,7 +35,7 @@ fn quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Command {
     command
 }
 
-fn run_quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>, sample: &str) {
+pub(super) fn run_quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>, sample: &str) {
     let log = replay.run._dir.path().join("callosum-called");
     let expected_calls = script.len();
     let before = fs::read_to_string(&log).unwrap_or_default().lines().count();
@@ -124,7 +124,7 @@ fn finish_keeps_cancelled_enrollment_and_status_reports_it() {
     server.finish();
 }
 
-fn status_json(replay: &PairReplay, server: &StandIn, sample: &str) {
+pub(super) fn status_json(replay: &PairReplay, server: &StandIn, sample: &str) {
     let mut command = replay.cli(&server.base);
     assert_sample(sample, command.args(["status", "--json"]).output().unwrap());
 }
@@ -299,6 +299,12 @@ fn a_collected_account_key_proves_the_deletion_too() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(!replay.run.paths.enrollment.exists() && !replay.run.paths.machine.exists());
     server.finish();
+}
+
+/// The account accepts the key that this pair collects.
+pub(super) fn key_works(replay: &PairReplay) -> [Step; 2] {
+    let view = replay.active_view();
+    super::account_key::key_works(view["machine"]["key_id"].as_str().unwrap())
 }
 
 /// A run that ended after it collected the account key and before Connected Devices was done.
@@ -543,6 +549,7 @@ fn finish_waits_for_connected_devices_and_resumes_from_the_saved_collect() {
     let mut steps = replay.collect_steps().into_iter().collect::<Vec<_>>();
     steps.push(replay.poll(replay.active_view()));
     steps.push(replay.poll(replay.active_view()));
+    steps.extend(key_works(&replay));
     let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let mut hangs = replay.status("active");
@@ -602,7 +609,10 @@ fn finish_never_begins_a_pause_that_it_cannot_end() {
         let active = replay.status("active");
         let (steps, first, second, collected) = match reason {
             "still pending" => (
-                vec![poll, proof, collect, replay.poll(replay.active_view())],
+                [poll, proof, collect, replay.poll(replay.active_view())]
+                    .into_iter()
+                    .chain(key_works(&replay))
+                    .collect(),
                 vec![replay.adopt(), replay.status("pending")],
                 vec![active],
                 true,
@@ -668,7 +678,9 @@ fn finish_takes_a_short_pause_that_the_service_asks_for() {
 #[test]
 fn finish_recovers_when_machine_was_saved_but_enrollment_was_not_cleared() {
     let replay = PairReplay::new();
-    let server = StandIn::new(vec![replay.poll(replay.active_view())]);
+    let mut steps = vec![replay.poll(replay.active_view())];
+    steps.extend(key_works(&replay));
+    let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let path = &replay.run.paths.enrollment;
     let mut pending = enrollment_state::load(path).unwrap().unwrap();

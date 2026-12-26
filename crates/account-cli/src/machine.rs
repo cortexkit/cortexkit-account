@@ -82,6 +82,10 @@ pub enum Error {
     JoinUnreadable,
     #[error("Connected Devices says this computer's join ended ({code}): {message}")]
     JoinEnded { code: String, message: String },
+    /// Both halves of a pair can leave the account by themselves. The working account key is
+    /// saved as this computer's own before this error is returned.
+    #[error("This computer is in your account, but its Connected Devices isn't any more. Run `ck account login --pair` to see how to sign it in.")]
+    OtherHalfEnded,
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error(transparent)]
@@ -96,7 +100,12 @@ pub enum EnrollmentProgress<'a> {
     Pending(&'a crate::notice::EnrollmentView),
     Waiting,
     Notice(&'a str),
-    Approved { pair: bool },
+    /// The account service gave no answer about the request, which says nothing about the
+    /// request itself. Shown once, until there is an answer again.
+    NoAnswer(&'a ClientError),
+    Approved {
+        pair: bool,
+    },
 }
 
 pub(crate) enum JoinOutcome {
@@ -340,19 +349,24 @@ impl Machine {
             crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
                 .for_machine(self);
         let pair = enrollment.state.pair.is_some();
-        let mut transport_errors = 0_u32;
+        let mut told_no_answer = false;
         let mut told_unavailable = false;
+        // An account key can be removed while Connected Devices still has to finish. A key that
+        // was just collected works. After every pause, and for a key that an earlier run
+        // collected, the account service is asked before the key is dropped or called a success.
+        let mut key_is_fresh = false;
         // The person reads the request once, and again only when something in it changes.
         let mut shown = None;
         // `login --finish` must see approval before handing over the Connected Devices
         // credential or collecting the vault key. Keep that view for collection retries.
         let quiet_view = if let Some(quiet) = quiet {
-            refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
-            let view = enrollment
-                .status(client)
-                .await
-                .map_err(approval_error)?
-                .enrollment;
+            let view = match read_request(&mut enrollment, client, signer, terminal.now_ms()).await
+            {
+                Ok(status) => status.enrollment,
+                Err(error) if request_is_over(&error, pair) => return Ok(JoinOutcome::Cancelled),
+                Err(error) if account_is_paused(&error) => return Ok(JoinOutcome::Waiting(None)),
+                Err(error) => return Err(error),
+            };
             match view.state.as_str() {
                 "active" => {
                     quiet.approved.set(true);
@@ -384,31 +398,49 @@ impl Machine {
                             enrollment_path,
                             enrollment,
                             terminal,
+                            key_is_fresh,
                             error,
                         )
                         .await;
                 }
                 Err(error) => return Err(error),
             };
-            if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
-                pair.collected_key_id.clone().or_else(|| {
-                    if pair.vault_collected {
-                        self.key_id.clone()
-                    } else {
-                        None
-                    }
-                })
-            }) {
+            if let Some(key_id) = collected_key(&enrollment, self) {
                 if connected
                     || (quiet_view.is_some()
                         && handed_over
                         && join_active(&enrollment, join, terminal, &mut told_unavailable)?)
                 {
-                    self.key_id = Some(key_id);
-                    self.enrollment_jti = None;
-                    self.save(&enrollment_path.with_file_name("machine.json"))?;
-                    return self.finish_join(enrollment_path, &enrollment, terminal);
+                    let works = if key_is_fresh {
+                        Ok(())
+                    } else {
+                        self.try_key(client, signer, &key_id).await
+                    };
+                    match works {
+                        Ok(()) => {
+                            return self.finish_join(key_id, enrollment_path, &enrollment, terminal)
+                        }
+                        Err(error) if key_was_removed(&error) => {
+                            if quiet.is_some() {
+                                return Ok(JoinOutcome::Cancelled);
+                            }
+                            // From here on this is a removed computer like any other.
+                            self.keep_key(key_id, enrollment_path, &enrollment)?;
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            let Some(cause) = no_answer(&error) else {
+                                return Err(error);
+                            };
+                            if quiet.is_some() {
+                                return Ok(JoinOutcome::Unfinished);
+                            }
+                            wait_for_an_answer(terminal, &mut told_no_answer, cause).await?;
+                            continue;
+                        }
+                    }
                 }
+                key_is_fresh = false;
                 terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
                 if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
                     return Ok(JoinOutcome::Unfinished);
@@ -418,27 +450,21 @@ impl Machine {
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
                 (view.clone(), 0)
             } else {
-                refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
-                match enrollment.status(client).await {
+                match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
                     Ok(status) => {
-                        transport_errors = 0;
+                        told_no_answer = false;
                         (status.enrollment, status.retry_after_s)
                     }
-                    Err(ApprovalError::Client(ClientError::Transport(_))) => {
-                        // A network failure proves nothing about the request, so it stays
-                        // pending and the wait gets longer instead of giving up.
-                        transport_errors = transport_errors.saturating_add(1);
-                        let delay = crate::devices::next_poll_seconds(
-                            crate::devices::LOGIN_POLL_SECONDS,
-                            0,
-                            transport_errors,
-                            terminal.now_ms(),
-                        );
-                        terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                        terminal.wait(delay).await;
+                    Err(error) if request_is_over(&error, pair) => {
+                        return self.cancelled_enrollment(enrollment_path, &enrollment);
+                    }
+                    Err(error) => {
+                        let Some(cause) = no_answer(&error) else {
+                            return Err(error);
+                        };
+                        wait_for_an_answer(terminal, &mut told_no_answer, cause).await?;
                         continue;
                     }
-                    Err(error) => return Err(approval_error(error)),
                 }
             };
             match view.state.as_str() {
@@ -477,18 +503,30 @@ impl Machine {
                             }
                             continue;
                         }
-                        Err(ApprovalError::Client(ClientError::Api {
-                            status: reqwest::StatusCode::CONFLICT,
-                            code,
-                            ..
-                        })) if code == "enrollment_cancelled" => {
-                            if quiet_view.is_some() {
-                                return Ok(JoinOutcome::Cancelled);
+                        Err(error) => {
+                            let error = approval_error(error);
+                            if request_is_over(&error, pair) {
+                                if quiet.is_some() {
+                                    return Ok(JoinOutcome::Cancelled);
+                                }
+                                return self.cancelled_enrollment(enrollment_path, &enrollment);
                             }
-                            return self.cancelled_enrollment(enrollment_path, &enrollment);
+                            // A lost reply ends the run instead: the key may be installed now,
+                            // and the next run gets the same answer with a fresh proof.
+                            match no_answer(&error) {
+                                Some(cause) if account_is_paused(&error) => {
+                                    if quiet.is_some() {
+                                        return Ok(JoinOutcome::Unfinished);
+                                    }
+                                    wait_for_an_answer(terminal, &mut told_no_answer, cause)
+                                        .await?;
+                                    continue;
+                                }
+                                _ => return Err(error),
+                            }
                         }
-                        Err(error) => return Err(approval_error(error)),
                     };
+                    key_is_fresh = true;
                     if let Some(pair) = enrollment.state.pair.as_mut() {
                         // Collect is idempotent for this enrollment. If the reply is lost
                         // before this write, a fresh proof returns the same installed key.
@@ -511,10 +549,7 @@ impl Machine {
                             &enrollment.state,
                         )?;
                     }
-                    self.key_id = Some(key_id);
-                    self.enrollment_jti = None;
-                    self.save(&enrollment_path.with_file_name("machine.json"))?;
-                    return self.finish_join(enrollment_path, &enrollment, terminal);
+                    return self.finish_join(key_id, enrollment_path, &enrollment, terminal);
                 }
                 "cancelled" => {
                     return self.cancelled_enrollment(enrollment_path, &enrollment);
@@ -540,22 +575,42 @@ impl Machine {
     }
 
     fn finish_join(
-        &self,
+        &mut self,
+        key_id: String,
         enrollment_path: &Path,
         enrollment: &crate::approval::Enrollment,
         terminal: &impl Terminal,
     ) -> Result<JoinOutcome, Error> {
-        crate::enrollment_state::clear(enrollment_path, &enrollment.state)?;
+        self.keep_key(key_id, enrollment_path, enrollment)?;
         terminal.enrollment_progress(EnrollmentProgress::Approved {
             pair: enrollment.state.pair.is_some(),
         })?;
         Ok(JoinOutcome::Finished)
     }
 
+    /// Saves the account key that a request brought as this computer's own, and only then drops
+    /// the request, which until then is the only place that names the key.
+    fn keep_key(
+        &mut self,
+        key_id: String,
+        enrollment_path: &Path,
+        enrollment: &crate::approval::Enrollment,
+    ) -> Result<(), Error> {
+        self.key_id = Some(key_id);
+        self.enrollment_jti = None;
+        self.save(&enrollment_path.with_file_name("machine.json"))?;
+        crate::enrollment_state::clear(enrollment_path, &enrollment.state)
+    }
+
     /// Connected Devices has no join that this request can finish with. It can learn of a
     /// cancellation before this computer's own status read does, and then says so on every
     /// run. Only the account service knows what became of the request, so the saved request
     /// is dropped on its word alone, and otherwise the run ends with `error`.
+    ///
+    /// A key that was collected already stands for itself: the account keeps it when only the
+    /// Connected Devices half was removed, and can have removed it when that half is still
+    /// there. So the service is asked about the key before the request goes.
+    #[allow(clippy::too_many_arguments)]
     async fn ended_by_connected_devices(
         &mut self,
         client: &AccountClient,
@@ -563,27 +618,33 @@ impl Machine {
         enrollment_path: &Path,
         mut enrollment: crate::approval::Enrollment,
         terminal: &impl Terminal,
+        key_is_fresh: bool,
         error: Error,
     ) -> Result<JoinOutcome, Error> {
-        let asked =
-            match refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await {
-                Ok(()) => enrollment.status(client).await.map_err(approval_error),
-                Err(error) => Err(error),
-            };
-        match asked {
-            Ok(status) if status.enrollment.state == "cancelled" => {
-                self.cancelled_enrollment(enrollment_path, &enrollment)
+        let collected = collected_key(&enrollment, self);
+        if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
+            match self.try_key(client, signer, key_id).await {
+                Ok(()) => {}
+                Err(removed) if key_was_removed(&removed) => {
+                    self.keep_key(key_id.clone(), enrollment_path, &enrollment)?;
+                    return Err(removed);
+                }
+                Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
+                Err(_) => return Err(error),
             }
-            Err(Error::Client(ClientError::Api { code, .. }))
-                if matches!(
-                    code.as_str(),
-                    "enrollment_cancelled" | "enrollment_not_found"
-                ) =>
-            {
-                self.cancelled_enrollment(enrollment_path, &enrollment)
+        }
+        let over = match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
+            Ok(status) => status.enrollment.state == "cancelled",
+            Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
+            Err(asked) => request_is_over(&asked, true),
+        };
+        match collected {
+            _ if !over => Err(error),
+            Some(key_id) => {
+                self.keep_key(key_id, enrollment_path, &enrollment)?;
+                Err(Error::OtherHalfEnded)
             }
-            Err(ended @ Error::Client(ClientError::Terminal(_))) => Err(ended),
-            _ => Err(error),
+            None => self.cancelled_enrollment(enrollment_path, &enrollment),
         }
     }
 
@@ -592,10 +653,19 @@ impl Machine {
         path: &Path,
         enrollment: &crate::approval::Enrollment,
     ) -> Result<JoinOutcome, Error> {
+        self.drop_request(path, enrollment)?;
+        Err(Error::EnrollmentCancelled)
+    }
+
+    /// Forgets a request that is over for good, and that never brought an account key.
+    pub(crate) fn drop_request(
+        &mut self,
+        path: &Path,
+        enrollment: &crate::approval::Enrollment,
+    ) -> Result<(), Error> {
         self.enrollment_jti = None;
         self.save(&path.with_file_name("machine.json"))?;
-        crate::enrollment_state::clear(path, &enrollment.state)?;
-        Err(Error::EnrollmentCancelled)
+        crate::enrollment_state::clear(path, &enrollment.state)
     }
 
     pub async fn recover(
@@ -686,14 +756,9 @@ impl Machine {
             let mut enrollment =
                 crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
                     .for_machine(self);
-            match refresh_join_token(&mut enrollment, client, signer, now_ms()).await {
-                Ok(()) => enrollment
-                    .status(client)
-                    .await
-                    .map(|_| ())
-                    .map_err(approval_error),
-                Err(error) => Err(error),
-            }
+            read_request(&mut enrollment, client, signer, now_ms())
+                .await
+                .map(|_| ())
         } else {
             self.ask_for_recovery(client, signer, None)
                 .await
@@ -1020,6 +1085,83 @@ async fn refresh_join_token(
             .map_err(approval_error)?;
     }
     Ok(())
+}
+
+/// Reads where the request stands, with a token that is renewed first if it is about to expire.
+pub(crate) async fn read_request(
+    enrollment: &mut crate::approval::Enrollment,
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    now_ms: u64,
+) -> Result<crate::approval::EnrollmentStatus, Error> {
+    refresh_join_token(enrollment, client, signer, now_ms).await?;
+    enrollment.status(client).await.map_err(approval_error)
+}
+
+/// Whether the refusal says that the request is over for good. Reading its state reports a
+/// cancellation as a state, but renewing the token refuses it. An account that doesn't use device
+/// approval doesn't find a request for the account key alone, so only a pair is over when it
+/// isn't found.
+pub(crate) fn refusal_ends_request(refusal: &ClientError, pair: bool) -> bool {
+    let ClientError::Api { status, code, .. } = refusal else {
+        return false;
+    };
+    match code.as_str() {
+        "enrollment_cancelled" => *status == reqwest::StatusCode::CONFLICT,
+        "enrollment_not_found" => pair && *status == reqwest::StatusCode::NOT_FOUND,
+        _ => false,
+    }
+}
+
+pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
+    matches!(error, Error::Client(refusal) if refusal_ends_request(refusal, pair))
+}
+
+/// The account isn't usable at the moment, but can be again. The service says so in another
+/// way when the account was deleted.
+fn account_is_paused(error: &Error) -> bool {
+    matches!(error, Error::Client(ClientError::Api { status, code, .. })
+        if *status == reqwest::StatusCode::FORBIDDEN && code == "account_not_active")
+}
+
+/// The failure, if it says nothing about the request and can pass by itself.
+fn no_answer(error: &Error) -> Option<&ClientError> {
+    match error {
+        Error::Client(cause @ ClientError::Transport(_)) => Some(cause),
+        Error::Client(cause) if account_is_paused(error) => Some(cause),
+        _ => None,
+    }
+}
+
+/// Keeps the request and waits before asking again. The person is told once why.
+async fn wait_for_an_answer(
+    terminal: &impl Terminal,
+    told: &mut bool,
+    cause: &ClientError,
+) -> Result<(), Error> {
+    if !std::mem::replace(told, true) {
+        terminal.enrollment_progress(EnrollmentProgress::NoAnswer(cause))?;
+    }
+    terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
+    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+    Ok(())
+}
+
+/// Whether the account service refused an account key because the computer was removed.
+pub fn key_was_removed(error: &Error) -> bool {
+    matches!(error, Error::Client(ClientError::Api { code, .. })
+        if matches!(code.as_str(), "machine_revoked" | "machine_not_found"))
+}
+
+/// The account key that a pair collected while its Connected Devices half wasn't done yet.
+fn collected_key(enrollment: &crate::approval::Enrollment, machine: &Machine) -> Option<String> {
+    let pair = enrollment.state.pair.as_ref()?;
+    let saved_before = || {
+        pair.vault_collected
+            .then(|| machine.key_id.clone())
+            .flatten()
+    };
+    pair.collected_key_id.clone().or_else(saved_before)
 }
 
 /// Whether the error says that Connected Devices can't finish the join it was asked about.
