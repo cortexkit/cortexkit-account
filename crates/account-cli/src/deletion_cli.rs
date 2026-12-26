@@ -3,9 +3,11 @@ use std::io::{self, IsTerminal};
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError},
     connected_devices::ConnectedDevices,
-    deletion::{self, AppleRevocation, DeletionError, DeletionView, State, TerminalRefusal},
+    deletion::{
+        self, AppleRevocation, DeletionError, DeletionView, PersonReply, State, TerminalRefusal,
+    },
     devices::Session,
-    enrollment_state,
+    display, enrollment_state,
     flow::{authenticate, prompt, Authenticated, Binding, FlowError, LoginMethod},
     machine::{self, Machine},
     machine_signer::{MachineSigner, VaultSigner},
@@ -15,8 +17,8 @@ use cortexkit_account_cli::{
 use crate::{choose_method, AppError};
 
 pub const DELETE_SUMMARY: &str = "Request or cancel deletion of your account";
-pub const DELETE_HELP: &str = "Request deletion of your account with a fresh sign-in and typed confirmation.\n\n\
-You normally have 48 hours after notices are delivered to cancel. Run `ck account delete --cancel` on a connected computer, or use the link in your notice email. An account that has never had a device, computer or stored data can be deleted at once. After deletion starts, the account and its hosted backups are erased.\n\n\
+pub const DELETE_HELP: &str = "Request deletion of the account that you sign in to. After the sign-in you see which account it is, and nothing is deleted until you type delete. It works on any computer, also on one that is in another account or in none.\n\n\
+You normally have 48 hours after notices are delivered to cancel. Run `ck account delete --cancel` on a computer that is in the same account, or use the link in your notice email. An account that has never had a device, computer or stored data can be deleted at once. After deletion starts, the account and its hosted backups are erased.\n\n\
 Use `ck account status` to see the current state. Cancelling uses this computer's connection and does not ask you to sign in again.";
 pub const FORGET_SUMMARY: &str = "Clear a deleted account from this computer";
 pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer, also if it was still waiting to join that account.\n\n\
@@ -36,10 +38,88 @@ fn require_terminal(verb: &str) -> Result<(), AppError> {
     }
 }
 
-fn print_view(view: &DeletionView) {
-    for line in view.lines() {
-        println!("{line}");
+/// The account that this computer is in, from its own files alone. A computer that still waits
+/// to join an account is in none.
+struct ThisComputer(Result<Option<String>, machine::Error>);
+
+impl ThisComputer {
+    fn read() -> Self {
+        Self(
+            match machine::state_path().and_then(|path| Machine::load(&path)) {
+                Ok(machine) => Ok(machine.key_id.is_some().then_some(machine.account)),
+                Err(machine::Error::NotEnrolled) => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
     }
+
+    fn is_in(&self, account: &str) -> bool {
+        matches!(&self.0, Ok(Some(own)) if own == account)
+    }
+
+    /// Whether the account that is about to be deleted is this computer's own. Files that
+    /// can't be read say nothing about that, and they don't stop the deletion.
+    fn compared_to(&self, account: &str) -> Option<String> {
+        match &self.0 {
+            Ok(Some(own)) if own == account => Some("This computer is in this account.".into()),
+            Ok(Some(own)) => Some(format!(
+                "This computer is in ANOTHER account: {own}. That account is not deleted. If you want to delete that one, press Enter to stop, then start again and sign in to it."
+            )),
+            Ok(None) => Some("This computer isn't signed in to any account.".into()),
+            Err(_) => None,
+        }
+    }
+
+    fn print_view(&self, view: &DeletionView) {
+        println!("Account {}:", view.account);
+        let cancel = if self.is_in(&view.account) {
+            "To cancel, run `ck account delete --cancel` on this computer."
+        } else {
+            "To cancel, use the link in the email about this deletion, or run `ck account delete --cancel` on a computer that is in this account."
+        };
+        for line in view.lines_with(cancel) {
+            println!("{line}");
+        }
+    }
+
+    /// The Apple step belongs to one deletion, and that one is over. `now` is what the
+    /// account has instead, if anything.
+    fn print_apple_step_stopped(&self, now: Option<&DeletionView>) {
+        if let Some(view) = now {
+            self.print_view(view);
+        }
+        println!("The deletion that you asked for isn't waiting any more, for example because it was cancelled. So the Apple step was stopped. It started no new deletion.");
+        if now.is_some_and(|view| view.state == State::Pending) {
+            println!("The deletion shown above is another one.");
+        } else {
+            println!("If you still want to delete the account, run `ck account delete` again.");
+        }
+    }
+}
+
+/// How the person signed in. The account service names no user name or address in its reply
+/// to this sign-in, so only an address typed here can be shown.
+fn sign_in_name(method: LoginMethod, email: Option<&str>) -> String {
+    match method {
+        LoginMethod::Github => "GitHub".into(),
+        LoginMethod::Google => "Google".into(),
+        LoginMethod::Apple => "Apple".into(),
+        LoginMethod::Passkey => "a passkey".into(),
+        LoginMethod::Email => match email {
+            Some(email) => format!("the email address {}", display::text(email, 254)),
+            None => "an email code".into(),
+        },
+    }
+}
+
+/// The account that the service signed the person in to. Without it nobody could say what is
+/// about to be deleted, so nothing is.
+fn signed_in_account(token: &str) -> Result<String, AppError> {
+    let account = machine::jwt_claims(token)
+        .ok()
+        .and_then(|claims| claims["account_id"].as_str().map(str::to_owned))
+        .filter(|account| machine::ulid(account).is_ok());
+    Ok(account.ok_or(FlowError::MalformedToken)?)
 }
 
 pub async fn request(
@@ -49,14 +129,15 @@ pub async fn request(
     no_browser: bool,
 ) -> Result<(), AppError> {
     require_terminal("delete")?;
-    println!("Account deletion normally waits 48 hours after notices go out, and you can cancel with `ck account delete --cancel`. After the wait, your account and its hosted backups are erased; if the account has never had a device, computer or stored data, it can be deleted at once.");
-    if prompt("Type delete to continue: ")? != "delete" {
-        return Err(AppError::Usage(
-            "Account deletion was not confirmed.".into(),
-        ));
-    }
+    println!("Account deletion normally waits 48 hours after notices go out, and you can cancel it until then. After the wait, your account and its hosted backups are erased; if the account has never had a device, computer or stored data, it can be deleted at once.");
+    println!("First sign in to the account that you want to delete. You then see which account it is. Nothing is deleted until you type delete.");
     deletion::check_route(client).await?;
     let method = choose_method(method, "Sign-in method")?;
+    let typed = match email {
+        None if method == LoginMethod::Email => Some(prompt("Email address: ")?),
+        _ => None,
+    };
+    let email = email.or(typed.as_deref());
     let Authenticated {
         token,
         deletion_attestation,
@@ -71,20 +152,38 @@ pub async fn request(
     )
     .await?;
     let attestation = deletion_attestation.ok_or(FlowError::MissingExpectedToken)?;
-    let first = match deletion::post(client, &token, &attestation).await {
-        Err(error) if error.lost_reply() => deletion::post(client, &token, &attestation).await?,
+
+    // The sign-in decides which account is deleted, and it can be another one than the account
+    // of this computer. So the question comes after it and names the account.
+    let account = signed_in_account(&token)?;
+    let this_computer = ThisComputer::read();
+    println!();
+    println!(
+        "You signed in with {}. This deletes account {account}.",
+        sign_in_name(method, email)
+    );
+    if let Some(line) = this_computer.compared_to(&account) {
+        println!("{line}");
+    }
+    if prompt("Type delete to continue: ")? != "delete" {
+        return Err(AppError::Usage(
+            "Account deletion was not confirmed. Nothing was deleted.".into(),
+        ));
+    }
+    let first = match deletion::request(client, &token, &attestation).await {
+        Err(error) if error.lost_reply() => deletion::request(client, &token, &attestation).await?,
         result => result?,
     };
     drop(attestation);
 
     if first.status == State::Erasing || first.apple_revocation != AppleRevocation::Offered {
-        print_view(&first.deletion);
+        this_computer.print_view(&first.deletion);
         return Ok(());
     }
     if !prompt("Sign in with Apple to remove the Apple link automatically? [y/N]: ")?
         .eq_ignore_ascii_case("y")
     {
-        print_view(&first.deletion);
+        this_computer.print_view(&first.deletion);
         println!("The last email explains how to remove CortexKit in your Apple ID settings.");
         return Ok(());
     }
@@ -104,23 +203,61 @@ pub async fn request(
             .ok_or(FlowError::MissingExpectedToken)?,
         Err(error) if TerminalRefusal::from_error(&error).is_some() => return Err(error.into()),
         Err(_) => {
-            print_view(&first.deletion);
+            this_computer.print_view(&first.deletion);
             println!("Apple sign-in did not finish. The last email explains how to remove CortexKit in your Apple ID settings.");
             return Ok(());
         }
     };
-    let result = deletion::post(client, &token, &apple).await;
+    // The person agreed to remove the Apple link, not to ask for the deletion again. It can
+    // have been cancelled during the Apple sign-in, and the service would then start a new one.
+    let asked_for = first.deletion.deletion_id.clone();
+    let result = match deletion::read_person(client, &token).await {
+        Ok(PersonReply {
+            deletion: Some(now),
+            ..
+        }) if now.still_waits(&asked_for) => {
+            deletion::attach_apple(client, &token, &apple, &asked_for).await
+        }
+        Ok(now) => {
+            this_computer.print_apple_step_stopped(now.deletion.as_ref());
+            return Ok(());
+        }
+        Err(DeletionError::AccountDeleted) => return Err(DeletionError::AccountDeleted.into()),
+        Err(_) => {
+            this_computer.print_view(&first.deletion);
+            println!("The account service didn't confirm that this deletion still waits, so the Apple step was stopped. The last email explains how to remove CortexKit in your Apple ID settings.");
+            return Ok(());
+        }
+    };
     drop(apple);
     let (view, revocation) = match result {
-        Ok(attached) => (Some(attached.deletion), Some(attached.apple_revocation)),
+        Ok(attached) => (attached.deletion, Some(attached.apple_revocation)),
+        Err(DeletionError::NotPending) => {
+            let now = deletion::read_person(client, &token).await;
+            let now = now.ok().and_then(|now| now.deletion);
+            this_computer.print_apple_step_stopped(now.as_ref());
+            return Ok(());
+        }
         Err(error) if error.lost_reply() => match deletion::read_person(client, &token).await {
-            Ok(current) => (current.deletion, Some(current.apple_revocation)),
+            Ok(PersonReply {
+                deletion: Some(now),
+                apple_revocation,
+            }) if now.still_waits(&asked_for) => (now, Some(apple_revocation)),
+            // The lost call may have done something, so nothing is said about that here.
+            Ok(PersonReply {
+                deletion: Some(now),
+                ..
+            }) => (now, None),
+            Ok(PersonReply { deletion: None, .. }) => {
+                println!("No deletion of account {account} is waiting any more.");
+                return Ok(());
+            }
             Err(DeletionError::AccountDeleted) => return Err(DeletionError::AccountDeleted.into()),
-            Err(_) => (None, None),
+            Err(_) => (first.deletion, None),
         },
         Err(error) => {
             if !matches!(error, DeletionError::AccountDeleted) {
-                print_view(&first.deletion);
+                this_computer.print_view(&first.deletion);
                 println!(
                     "The last email explains how to remove CortexKit in your Apple ID settings."
                 );
@@ -128,8 +265,10 @@ pub async fn request(
             return Err(error.into());
         }
     };
-    let view = view.as_ref().unwrap_or(&first.deletion);
-    print_view(view);
+    this_computer.print_view(&view);
+    if view.state == State::Pending && view.deletion_id != asked_for {
+        println!("The deletion that you asked for first ended during the Apple step, and this step started this new one. Cancel it if you want to keep the account.");
+    }
     if view.state == State::Pending {
         match revocation {
             Some(AppleRevocation::Ready) => println!("The Apple link will be removed automatically when deletion starts."),
@@ -146,10 +285,18 @@ pub async fn cancel(client: &AccountClient) -> Result<(), AppError> {
         .machine
         .exchange(client, &session.signer, machine::ACCOUNT_AUD)
         .await?;
+    // Said before the answer, because "nothing to cancel" can mean that the deletion is in
+    // another account than this computer.
+    println!(
+        "This computer is in account {}. Cancelling the deletion of that account.",
+        session.machine.account
+    );
     let view = deletion::computer(client, &token, true)
         .await?
         .ok_or(DeletionError::NotFound)?;
-    print_view(&view);
+    for line in view.lines() {
+        println!("{line}");
+    }
     Ok(())
 }
 

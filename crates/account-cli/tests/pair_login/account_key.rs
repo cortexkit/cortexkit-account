@@ -316,21 +316,34 @@ fn a_sign_in_to_another_account_registers_and_saves_nothing() {
 /// `--account` decides where to sign in, and Connected Devices' account never replaces it.
 #[test]
 fn the_account_of_connected_devices_does_not_stand_in_for_the_persons_choice() {
-    for (named, code) in [
-        (None, "needs_account"),
-        (Some("01K00000000000000000000F99"), "account_mismatch"),
-    ] {
-        let replay = with_two_keys(MACHINE_KEY_ID);
-        let fresh = Fresh::build_mode(&replay, vec![], false, vec![], ACCOUNT, REDIRECT);
-        let script = vec![joined_in(&replay, ACCOUNT)];
-        let mut stream = replay.stream(replay.command(&fresh.server.base, script, named));
-        fresh.hand_back(&stream);
-        let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["code"], code);
-        stream.finish(vec![], 1);
-        fresh.server.finish();
-        assert!(!replay.run.paths.machine.exists());
-    }
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let fresh = Fresh::build_mode(&replay, vec![], false, vec![], ACCOUNT, REDIRECT);
+    let script = vec![joined_in(&replay, ACCOUNT)];
+    let another = Some("01K00000000000000000000F99");
+    let mut stream = replay.stream(replay.command(&fresh.server.base, script, another));
+    fresh.hand_back(&stream);
+    let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    let line: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(line["code"], "account_mismatch");
+    stream.finish(vec![], 1);
+    fresh.server.finish();
+    assert!(!replay.run.paths.machine.exists());
+
+    // Without a choice nothing starts, so Connected Devices isn't even asked.
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let server = StandIn::new(vec![]);
+    replay
+        .stream(replay.command(&server.base, vec![], None))
+        .finish(
+            vec![refused(
+                "needs_account",
+                &machine::Error::NeedsAccount.to_string(),
+            )],
+            1,
+        );
+    replay.finish_script();
+    server.finish();
+    assert!(!replay.run.paths.machine.exists());
 }
 
 /// A run that ends with Connected Devices' answer to the first step, `ck callosum join
@@ -473,6 +486,54 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
     output
 }
 
+/// This program shows nothing of what the vault prints, so the vault must not get the person's
+/// next answer. Here the first thing to read is the completion code, and the stand-in vault
+/// fails if its grant reads anything.
+#[test]
+fn the_vault_is_announced_and_never_reads_the_persons_input() {
+    let mut replay = with_two_keys(MACHINE_KEY_ID);
+    replay.active = true;
+    let asked = Asked {
+        pair: true,
+        paste: true,
+    };
+    let later = join_steps(&replay);
+    let fresh = Fresh::build_mode(&replay, vec![], true, later, ACCOUNT, asked);
+    let script = json!([
+        replay.material(&fresh.server.base),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("active"),
+    ]);
+    fs::write(replay.script_path(), script.to_string()).unwrap();
+    let mut child = replay
+        .cli(&fresh.server.base)
+        .args(["login", "--pair", "--account", ACCOUNT])
+        .args(["--method", "github", "--paste", "--no-browser"])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", fresh.completion_code).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let told = stdout.find("in its own window on this computer's screen");
+    assert!(
+        told.is_some() && told < stdout.find("Your code:"),
+        "{stdout}"
+    );
+    fresh.server.finish();
+}
+
 #[test]
 fn a_person_reads_what_is_added_before_signing_in() {
     for same_account in [true, false] {
@@ -576,7 +637,21 @@ fn the_recorded_lines_match_their_checksums() {
         .contains(&refused("connected_devices_refused", ELSEWHERE)));
 }
 
-pub(super) const OTHER_HALF_MISSING: &str = "This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.";
+/// The advice for a computer that joined with GitHub and whose temporary folder has a name too
+/// long for the message.
+pub(super) const OTHER_HALF_MISSING: &str = "This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use a new private folder in your own temporary folder as DIR. Run `ck account human-token --method github --output \"DIR/token\" --signin-context-output \"DIR/context\"` and sign in to the same account. Within 5 minutes, run `ck callosum enroll --account-file \"DIR/token\" --signin-context-file \"DIR/context\"`. Delete the folder, also if a step failed: its files can sign in as you.";
+
+/// The advice otherwise names a new folder, with another name in every run.
+pub(super) fn without_a_usable_temp_folder(
+    mut command: std::process::Command,
+) -> std::process::Command {
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        let long = std::env::temp_dir().join("x".repeat(200));
+        command.env(name, long);
+    }
+    command
+}
+
 const NOT_AVAILABLE: &str =
     "Connected Devices is not available right now (not_running): Connected Devices is not running.";
 
@@ -680,7 +755,8 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         with_the_account_key(&replay);
         let saved = fs::read(&replay.run.paths.machine).unwrap();
         let server = StandIn::new(key_works(NEW_KEY_ID).into());
-        let mut command = replay.command(&server.base, script, None);
+        let command = replay.command(&server.base, script, None);
+        let mut command = without_a_usable_temp_folder(command);
         if resume {
             command.arg("--resume");
         }
@@ -690,6 +766,54 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), saved);
         assert!(!replay.run.registration.exists());
     }
+}
+
+/// The two files can sign in as the person. They go into a new folder of their own, which
+/// `ck account human-token` accepts and makes private, never into the current one. The sign-in is
+/// the one that this computer joined with.
+#[cfg(unix)]
+#[test]
+fn the_missing_half_is_signed_in_through_a_new_private_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let replay = PairReplay::new();
+    with_the_account_key(&replay);
+    let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.signin_method = Some("google".into());
+    machine.save(&replay.run.paths.machine).unwrap();
+    let server = StandIn::new(key_works(NEW_KEY_ID).into());
+    let script = vec![
+        join_state(json!({"state": "none"})),
+        replay.material("https://rdv.cortexkit.io"),
+        cancel(),
+    ];
+    let output = replay
+        .command(&server.base, script, None)
+        .env("TMPDIR", "/tmp")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let message = s(&line, "message");
+    assert!(
+        message.contains("human-token --method google "),
+        "{message}"
+    );
+    // Longer messages are cut off.
+    assert!(
+        message.ends_with("its files can sign in as you."),
+        "{message}"
+    );
+    let (_, rest) = message.split_once("the new folder ").unwrap();
+    let folder = Path::new(rest.split_once(" as DIR").unwrap().0);
+    assert_eq!(folder.parent(), Some(&*fs::canonicalize("/tmp").unwrap()));
+    assert!(!folder.exists());
+    let files = [folder.join("token"), folder.join("context")];
+    cortexkit_account_cli::secret_file::OutputPair::prepare(&files[0], &files[1]).unwrap();
+    let mode = fs::metadata(folder).unwrap().permissions().mode();
+    fs::remove_dir_all(folder).unwrap();
+    assert_eq!(mode & 0o777, 0o700);
+    replay.finish_script();
+    server.finish();
 }
 
 /// The request came from `ck account login` without --pair, and this run finishes it.
@@ -730,8 +854,9 @@ fn an_account_key_that_waited_is_not_done_without_connected_devices() {
             let last = refused("connected_devices_refused", OTHER_HALF_MISSING);
             (vec![none, material, cancel()], last, 3)
         };
+        let command = replay.command(&server.base, script, None);
         replay
-            .stream(replay.command(&server.base, script, None))
+            .stream(without_a_usable_temp_folder(command))
             .finish(vec![super::start_again::resumed(), last], exit);
         replay.finish_script();
         server.finish();

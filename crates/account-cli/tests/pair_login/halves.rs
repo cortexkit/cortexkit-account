@@ -2,7 +2,7 @@
 //! run that already collected the account key must not lose a key that works, and must not call
 //! a key a success that was removed.
 
-use super::account_key::OTHER_HALF_MISSING;
+use super::account_key::{without_a_usable_temp_folder, OTHER_HALF_MISSING};
 use super::finish::{assert_sample, collected, key_works, quiet, run_quiet, status_json};
 use super::resume::join_is_over;
 use super::start_again::{resumed, vault_keys};
@@ -53,7 +53,7 @@ fn a_working_key_is_kept_when_only_connected_devices_was_removed() {
             replay.material("https://rdv.cortexkit.io"),
             cancel(),
         ];
-        let mut command = replay.command(&server.base, script, None);
+        let mut command = without_a_usable_temp_folder(replay.command(&server.base, script, None));
         if resume {
             command.arg("--resume");
         }

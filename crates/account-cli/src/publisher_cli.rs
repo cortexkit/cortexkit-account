@@ -6,7 +6,7 @@ use cortexkit_account_cli::{
     deletion::{TerminalRefusal, ACCOUNT_DELETED},
     flow::{authenticate, Binding, CatalogBinding, FlowError, LoginMethod},
     machine,
-    machine_signer::{MachineSigner, VaultSigner},
+    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
     vault_grants,
 };
 use reqwest::{Method, StatusCode};
@@ -445,6 +445,7 @@ fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
     if have_read && have_sign {
         return Ok(true);
     }
+    println!("{VAULT_MAY_ASK}");
     if !have_read {
         grant_entorhinal(signer, &key_id, "read")?;
     }
@@ -468,7 +469,7 @@ fn existing_entorhinal_grants(signer: &VaultSigner, key_id: &str) -> Result<(boo
 
 fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Result<(), Error> {
     signer
-        .grant(ENTORHINAL_PRINCIPAL, operation, true)
+        .grant(ENTORHINAL_PRINCIPAL, operation)
         .map_err(|error| grant_error(error, entorhinal_grant_command(key_id, operation)))
 }
 

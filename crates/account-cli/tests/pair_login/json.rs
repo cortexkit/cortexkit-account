@@ -829,11 +829,21 @@ fn streams_resume_without_signing_in_again() {
 }
 
 #[test]
-fn streams_missing_expected_account_instead_of_prompting_for_consent() {
+fn a_new_sign_in_without_an_account_is_refused_before_any_link() {
     let replay = PairReplay::new();
-    Fresh::new(&replay, false, vec![]).run(&replay, vec![cancel()], None,
-        vec![refused("needs_account", "Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")], 1);
+    let server = StandIn::new(vec![]);
+    Stream::start(&mut replay.command(&server.base, vec![], None)).finish(
+        vec![refused(
+            "needs_account",
+            &machine::Error::NeedsAccount.to_string(),
+        )],
+        1,
+    );
+    replay.finish_script();
+    assert!(server.requests().is_empty());
+    assert!(!replay.run._dir.path().join("callosum-called").exists());
     assert!(!replay.run.paths.machine.exists());
+    server.finish();
 }
 
 #[test]
@@ -1129,7 +1139,7 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
         ),
         (
             Some(with("state", "cancelled")),
-            "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.".into(),
+            "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.".into(),
         ),
         // The service doesn't answer as expected, so nothing is known about the request.
         (
@@ -1246,6 +1256,11 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
     }
 }
 
+/// The saved request is still alive, so nobody is told to start over.
+fn join_over(code: &str) -> String {
+    format!("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, withdraw the request with `ck account devices cancel`.")
+}
+
 #[test]
 fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     let replay = PairReplay::new();
@@ -1271,7 +1286,7 @@ fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     Stream::start(&mut replay.command(&server.base, script, None)).finish(
         vec![
             json!({"event": "resumed"}),
-            refused("join_ended", "Connected Devices says this computer's join ended (join_cancelled): the join was cancelled"),
+            refused("join_ended", &join_over("join_cancelled")),
         ],
         3,
     );
@@ -1322,7 +1337,12 @@ fn device_reconciliation_leaves_pair_state_owned_by_login() {
             let out = replay.cli(&server.base).args(&args).output().unwrap();
             let text = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{args:?}");
-            assert!(text.contains("ck account login --pair"), "{args:?}: {text}");
+            let next = if lock_held {
+                "press Ctrl-C in its terminal, or cancel it in the app that started it"
+            } else {
+                "ck account login --pair"
+            };
+            assert!(text.contains(next), "{args:?}: {text}");
             assert_eq!(fs::read(path).unwrap(), saved, "{args:?}");
         }
         server.finish();
@@ -1390,7 +1410,7 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
             "blocked",
             "fixture refusal",
         )];
-        Stream::start(&mut replay.command(&server.base, script, None))
+        Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
             .finish(vec![refused(code, message)], exit);
         replay.finish_script();
         server.finish();
@@ -1407,7 +1427,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request."),
+        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."),
     ], 3);
     replay.finish_script();
     server.finish();
@@ -1466,7 +1486,8 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 
             // The next run is free to sign in again.
             let script = vec![replay.material(&server.base), cancel()];
-            let output = replay.command(&server.base, script, None).output().unwrap();
+            let mut again = replay.command(&server.base, script, Some(ACCOUNT));
+            let output = again.output().unwrap();
             assert!(!String::from_utf8_lossy(&output.stdout).contains("resumed"));
             replay.finish_script();
             server.finish();
@@ -1477,7 +1498,7 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 #[test]
 fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
     let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
-    let ended = refused("join_ended", "Connected Devices says this computer's join ended (ended): The request has ended. Start a new sign-in.");
+    let ended = refused("join_ended", &join_over("ended"));
     for answer in ["pending", "active", "lost", "busy", "deleted"] {
         let replay = PairReplay::new();
         let poll = match answer {
@@ -1522,7 +1543,7 @@ fn a_vault_that_does_not_answer_ends_the_login() {
             fs::write(root.join("key-present"), "[]").unwrap();
         }
         let server = StandIn::new(vec![]);
-        let mut command = replay.command(&server.base, vec![], None);
+        let mut command = replay.command(&server.base, vec![], Some(ACCOUNT));
         command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
         Stream::start(&mut command).finish(
             vec![refused("vault_error", &machine::Error::Vault.to_string())],

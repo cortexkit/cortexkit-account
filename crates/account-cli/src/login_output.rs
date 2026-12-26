@@ -2,7 +2,10 @@
 //! - `link`: `url`, `comparison_phrase`, `sensitive: true`. Compare the phrase with
 //!   the one in the sign-in page before confirming.
 //! - `code`: `code`, `sensitive: true`. Enter this code on an approving device.
-//! - `waiting`: `for` is `sign_in` or `approval`.
+//! - `waiting`: `for` is `sign_in` or `approval`. If the person cancels the sign-in in the
+//!   browser, or the page ends with an error, the run doesn't hear of it and waits until the
+//!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
+//!   another try ends the first run before it starts the next one.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
 //!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
@@ -16,11 +19,18 @@
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
 //!
+//! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
+//! `needs_account` before any `link`. An earlier request goes on without them.
+//!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
 //! person signs in to another account, or if Connected Devices doesn't name its account.
 //! If only this computer's key is in the account, `connected_devices_refused` says how to
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
+//!
+//! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
+//! with the join while the account still has the request. The request stays saved, and a new
+//! run goes on with it, so an app must not call it a new start.
 //!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
@@ -76,12 +86,18 @@ Without a terminal nothing is asked, and GitHub is the default.
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
 Open the link yourself and compare the phrase shown by the sign-in page before confirming.
-Sign-in returns via the local redirect; --paste is refused. New sign-ins need a matching --account.
+Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
+without it, refused has the code needs_account before any link. An earlier request goes on without it.
+
+Before the link, the Credential Vault may ask the person to confirm in its own window on this
+computer's screen. The run waits up to 5 minutes for that and then ends with vault_error.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)
-  waiting: for (sign_in or approval)
+  waiting: for (sign_in or approval). A sign-in that ended in the browser with an error or was cancelled
+    there is still waited for, for up to 15 minutes. End this run before you start another one, which
+    is otherwise refused with enrollment_busy.
   resumed: no additional fields. If an earlier request can't be finished, link follows instead.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
 They also follow resumed, if this computer was removed from the account before it was done.
@@ -105,6 +121,9 @@ are the same. connected_devices_refused then means that it is in another account
 that this version of Connected Devices doesn't say which account it is in.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
+
+join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join
+while the account still has the request. The request stays saved: run the command again to go on with it.
 
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
@@ -288,6 +307,10 @@ pub enum Refusal {
     MissingEnrollmentToken,
     #[error("This computer has no request to go on with. Run `ck account login` to sign in.")]
     NothingToResume,
+    /// The request was cancelled before this computer ever waited for it, and this computer has
+    /// a new key since. The account makes only the old key wait after a cancellation.
+    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    CancelledBeforeItWaited,
 }
 
 fn refusal_code(error: &AppError) -> &'static str {
@@ -302,10 +325,11 @@ fn refusal_code(error: &AppError) -> &'static str {
             Refusal::InvalidMachineName => "invalid_machine_name",
             Refusal::MissingEnrollmentToken => "missing_enrollment_token",
             Refusal::NothingToResume => "nothing_to_resume",
+            Refusal::CancelledBeforeItWaited => "enrollment_cancelled",
         },
         AppError::Pair(pair) => match pair {
             PairError::AlreadyJoined { .. }
-            | PairError::OtherHalfMissing
+            | PairError::OtherHalfMissing(_)
             | PairError::AccountNotNamed => "connected_devices_refused",
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",

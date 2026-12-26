@@ -159,6 +159,11 @@ impl DeletionView {
         self.valid() && matches!(self.state, State::Pending | State::Cancelled)
     }
 
+    /// Whether this is the deletion `deletion_id` and it still waits.
+    pub fn still_waits(&self, deletion_id: &str) -> bool {
+        self.state == State::Pending && self.deletion_id == deletion_id
+    }
+
     /// The request, once the deletion was cancelled. The complete list prints it above its
     /// cancellation, where the request alone would say that the account is about to be deleted.
     pub fn ended_line(&self) -> String {
@@ -182,7 +187,14 @@ impl DeletionView {
         )
     }
 
+    /// For a computer that is in this account.
     pub fn lines(&self) -> Vec<String> {
+        self.lines_with("To cancel, run `ck account delete --cancel`.")
+    }
+
+    /// `cancel` is the line about cancelling. It depends on where the person reads it,
+    /// because `ck account delete --cancel` works only on a computer of the same account.
+    pub fn lines_with(&self, cancel: &str) -> Vec<String> {
         let mut lines = match self.state {
             State::Pending => vec![format!(
                 "Account deletion is pending (not before {}).",
@@ -216,7 +228,7 @@ impl DeletionView {
                     "{reason} The deletion time moves once the last hold clears."
                 ));
             }
-            lines.push("To cancel, run `ck account delete --cancel`.".into());
+            lines.push(cancel.into());
         }
         lines
     }
@@ -302,6 +314,7 @@ enum Refusal {
         orgs: Vec<String>,
     },
     DeletionNotFound {},
+    DeletionNotPending {},
     NotFound {},
     AccountDeleted {},
     AccountDeletionPending {},
@@ -360,6 +373,8 @@ pub enum DeletionError {
     OrgAdminRequired(String),
     #[error("There is no pending deletion to cancel.")]
     NotFound,
+    #[error("The deletion isn't waiting any more. Nothing was changed.")]
+    NotPending,
     #[error("Account deletion isn't available on the account service yet. Nothing was changed.")]
     NotSupported,
     #[error("{DELETED_MESSAGE}")]
@@ -398,7 +413,7 @@ impl DeletionError {
             Self::Unavailable(_) => 11,
             Self::RateLimited(_) => 12,
             Self::NotSupported => 13,
-            Self::DevicePending | Self::Invalid | Self::Client(_) => 1,
+            Self::NotPending | Self::DevicePending | Self::Invalid | Self::Client(_) => 1,
         }
     }
 
@@ -420,6 +435,7 @@ fn decode<T: DeserializeOwned>(reply: RawReply) -> Result<T, DeletionError> {
             E::OrgAdminRequired(orgs.join(", ").replace(char::is_control, "�"))
         }
         (S::NOT_FOUND, Refusal::DeletionNotFound {}) => E::NotFound,
+        (S::CONFLICT, Refusal::DeletionNotPending {}) => E::NotPending,
         (S::NOT_FOUND, Refusal::NotFound {}) => E::NotSupported,
         (S::FORBIDDEN, Refusal::AccountDeleted {}) => E::AccountDeleted,
         (S::FORBIDDEN, Refusal::DevicePending {}) => E::DevicePending,
@@ -445,17 +461,42 @@ pub async fn check_route(client: &AccountClient) -> Result<(), DeletionError> {
     Ok(())
 }
 
-pub async fn post(
+/// Requests the deletion of the bearer's account.
+pub async fn request(
     client: &AccountClient,
     bearer: &str,
     attestation: &str,
+) -> Result<CreateReply, DeletionError> {
+    post(client, bearer, attestation, &json!({})).await
+}
+
+/// Adds an Apple sign-in to the deletion `deletion_id`, so that the service can remove the
+/// Apple link. The caller checks right before this that the deletion still waits.
+pub async fn attach_apple(
+    client: &AccountClient,
+    bearer: &str,
+    apple_attestation: &str,
+    _deletion_id: &str,
+) -> Result<CreateReply, DeletionError> {
+    // TODO: send {"attach_to": deletion_id} here as soon as the account service accepts that
+    // member; today it refuses any member with 400. With the empty object the service starts a
+    // new deletion if this one is cancelled between the caller's check and this call. With the
+    // member it answers 409 `deletion_not_pending` instead, which is already handled.
+    post(client, bearer, apple_attestation, &json!({})).await
+}
+
+async fn post(
+    client: &AccountClient,
+    bearer: &str,
+    attestation: &str,
+    body: &serde_json::Value,
 ) -> Result<CreateReply, DeletionError> {
     let reply: CreateReply = decode(
         client
             .machine_raw(
                 Method::POST,
                 PERSON_ROUTE,
-                Some(&json!({})),
+                Some(body),
                 Some(bearer),
                 Some(attestation),
             )

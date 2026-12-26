@@ -32,27 +32,11 @@ enum Done {
     Stderr,
 }
 
-/// What the helper reads as its standard input.
-pub(crate) enum Input<'a> {
-    Closed,
-    /// This program's own input, for a helper that may ask the person something.
-    Inherited,
-    Bytes(&'a [u8]),
-}
-
+/// Without `input` the helper reads nothing. It never gets this program's own input: its output
+/// isn't shown, so it would wait for an answer to a question that nobody sees.
 pub(crate) fn run_bounded(
-    command: Command,
-    input: Option<&[u8]>,
-    timeout: Duration,
-    deadline: Option<Instant>,
-) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), RunError> {
-    let input = input.map_or(Input::Closed, Input::Bytes);
-    run_bounded_with(command, input, timeout, deadline)
-}
-
-pub(crate) fn run_bounded_with(
     mut command: Command,
-    input: Input<'_>,
+    input: Option<&[u8]>,
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), RunError> {
@@ -63,20 +47,16 @@ pub(crate) fn run_bounded_with(
         return Err(RunError::Timeout);
     }
     let mut child = command
-        .stdin(match input {
-            Input::Closed => Stdio::null(),
-            Input::Inherited => Stdio::inherit(),
-            Input::Bytes(_) => Stdio::piped(),
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| RunError::Spawn)?;
 
-    let input = match input {
-        Input::Bytes(bytes) => Some(bytes),
-        Input::Closed | Input::Inherited => None,
-    };
     // Drain both streams while writing: a helper can fill its output pipes before it reads stdin.
     let (send, receive) = mpsc::channel();
     if let Some((mut stdin, input)) = child.stdin.take().zip(input) {

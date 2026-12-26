@@ -26,7 +26,7 @@ installation, after checking their ownership and permissions, and never searches
 | `ck-account status` | Show the signed-in account and this computer. |
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
 | `ck-account devices cancel [<id>]` | Cancel the request of a device that wants to join your account, also after it was approved, until it has finished joining. Without an id, withdraw the request that this computer itself waits with. |
-| `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. |
+| `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. For this very computer, use `this-computer`. |
 | `ck-account rename <name>` | Rename this computer. |
 | `ck-account link` | Add another way to sign in to your account, or merge a second account into it. |
 | `ck-account relay connect github` | Connect GitHub event delivery. |
@@ -42,8 +42,8 @@ to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without openi
 browser itself; never log the `link` URL. `relay status` and `relay disconnect`
 with `--json` print one object whose `outcome` carries `state` and `installations`.
 
-For fresh sign-in, choose a method from your account or give `--method` with `github`,
-`google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
+To confirm a removal or an unbind, choose a method from your account or give `--method` with
+`github`, `google`, `apple` or `passkey`. An email code can't confirm them. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
 
 Removing this very computer with `ck account devices remove` takes only its account key.

@@ -35,13 +35,18 @@ pub enum Command {
     },
     /// Remove a computer by its exact name or key ID. Removing another computer needs a fresh sign-in.
     ///
+    /// To remove this very computer, use `this-computer` or its key ID. A name that turns out
+    /// to be this computer asks first, and without a terminal it is refused.
+    ///
     /// Removing this very computer takes only its account key. Connected Devices stays signed
     /// in here; to remove that, too, run `ck callosum devices remove this-computer`.
     Remove {
-        /// A name or key ID from `ck account devices list`, or this computer's public key.
+        /// A name or key ID from `ck account devices list`, `this-computer`, or this computer's
+        /// public key.
         device: String,
-        /// Use this sign-in method to confirm. Otherwise, choose from your account's methods.
-        #[arg(long, value_enum)]
+        /// Use this sign-in method to confirm: github, google, apple or passkey. Otherwise, choose
+        /// from your account's methods.
+        #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
     },
     /// Cancel a pending device removal.
@@ -73,7 +78,7 @@ pub async fn run(
                 .cancel_or_withdraw(enrollment_id.as_deref(), &terminal)
                 .await
         }
-        Command::Remove { device, method } => devices.remove(&device, method).await,
+        Command::Remove { device, method } => devices.remove(&device, method, &terminal).await,
         Command::RemovalCancel { removal_id } => devices.removal_cancel(&removal_id).await,
     };
     if let Err(error) = &result {

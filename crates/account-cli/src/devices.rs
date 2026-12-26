@@ -143,6 +143,8 @@ pub enum DevicesError {
     NotLookedUp(#[source] ClientError),
     #[error("this command needs an interactive terminal")]
     NeedsTerminal,
+    #[error("{computer} is this very computer{}. Nothing was removed. To remove this computer from your account, run `ck account devices remove this-computer`.", if *.last { ", and the last one in your account" } else { "" })]
+    NameIsThisComputer { computer: String, last: bool },
     #[error("refusing to approve: the retyped code does not match the code this computer computed for that request")]
     CodeMismatch,
     #[error("this computer is waiting for approval and has not been collected yet")]
@@ -673,6 +675,10 @@ fn bounded_name(name: &str) -> String {
 /// leaves the account with its own key.
 const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Connected Devices stays signed in here; to remove that, too, run `ck callosum devices remove this-computer`.";
 
+/// The word that names the computer that runs the command, as in
+/// `ck callosum devices remove this-computer`.
+const THIS_COMPUTER: &str = "this-computer";
+
 pub struct Devices<'a> {
     pub client: &'a AccountClient,
     pub base_url: &'a str,
@@ -829,7 +835,7 @@ impl Devices<'_> {
         let finish = resume_command(pending.pair.is_some());
         let already_in = || {
             DevicesError::Usage(format!(
-                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove <name>` with this computer's name."
+                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove this-computer`."
             ))
         };
         let pair = pending.pair.is_some();
@@ -988,13 +994,18 @@ impl Devices<'_> {
     /// another device asks the account for a protected removal with a fresh human
     /// sign-in and its exact-target step-up, and then shows the removal's state: it is
     /// never called removed while it is still pending.
+    ///
+    /// A name can turn out to be this very computer, for example when the other computer with
+    /// that name is gone already. This computer is then removed only if the person agrees.
     pub async fn remove(
         &self,
         target: &str,
         requested_method: Option<LoginMethod>,
+        terminal: &impl Terminal,
     ) -> Result<(), DevicesError> {
         let session = Session::load()?;
-        let is_self = target == session.machine.public_key_hex
+        let is_self = target == THIS_COMPUTER
+            || target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
             return self.self_revoke(&session, None).await;
@@ -1023,10 +1034,12 @@ impl Devices<'_> {
         let keys = keys.as_slice();
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
+        let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
         if session.machine.key_id.as_deref() == Some(key_id) {
+            let last = live_keys(keys, worker_jwt).count() == 1;
+            confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
             return self.self_revoke(&session, jwt).await;
         }
-        let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
         let subject = name.as_deref().unwrap_or("The other computer").to_owned();
         if keys
             .iter()
@@ -1378,6 +1391,33 @@ fn resolve_computer<'a>(
         )));
     }
     Ok(Some(key))
+}
+
+/// Asks before a name removes the computer that the person is using.
+fn confirm_this_computer(
+    name: &str,
+    last: bool,
+    terminal: &impl Terminal,
+) -> Result<(), DevicesError> {
+    let computer = format!("\"{name}\"");
+    if !terminal.interactive() {
+        return Err(DevicesError::NameIsThisComputer { computer, last });
+    }
+    let last = if last {
+        " It is also the last computer in your account."
+    } else {
+        ""
+    };
+    let answer = terminal.prompt(&format!(
+        "{computer} is this very computer, the one that you are using now.{last}\nRemove this computer from your account? [y/N]: "
+    ))?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage(
+            "Nothing was removed. To see your computers and their key IDs, run `ck account devices list`.".into(),
+        ))
+    }
 }
 
 fn is_key_id(target: &str) -> bool {

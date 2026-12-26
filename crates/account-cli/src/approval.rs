@@ -49,14 +49,14 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
             "This computer is still waiting for approval, so it cannot use account services yet."
         }
         "enrollment_cancelled" => {
-            "This request was cancelled, and cancellation is final. Start `ck account login` again to request a new device."
+            "This request was cancelled, and cancellation is final. The account accepts a new one from the same computer only 24 hours after the cancellation. Run `ck account login` on that computer then."
         }
         "enrollment_already_active" => {
             "This device was already approved and turned on, so it can no longer be cancelled. Remove it with `ck account devices remove` instead."
         }
         "enrollment_conflict" => "The request changed on the server. Run the command again to read its current state.",
         "enrollment_cooldown" => {
-            "A cancellation for this key was made less than 24 hours ago. Wait for the cooldown, then start `ck account login` again."
+            "A request of this computer was cancelled less than 24 hours ago. The account accepts a new one only 24 hours after the cancellation. Run `ck account login` again then."
         }
         "pending_limit" => {
             "This account already has five device requests waiting. Approve or cancel one before adding another."

@@ -33,7 +33,7 @@ use cortexkit_account_cli::{
     login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
-    machine_signer::{MachineSigner, VaultSigner},
+    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
     secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
@@ -301,11 +301,15 @@ fn retry_after_s(error: &AppError) -> Option<u64> {
 
 /// Exit codes `ck setup` reads after `ck account login --pair`: 3 when the request
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
-/// Devices refused or ended its half) or when Connected Devices is in an account already
+/// Devices refused its half) or when Connected Devices is in an account already
 /// and the account key can't be added there, or isn't in the account that the key is in,
 /// 4 when Connected Devices was unavailable before
 /// any sign-in started. Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
+///
+/// 3 is also the exit code if Connected Devices alone says that the join is over
+/// (`join_ended`, `join_refused`). The request is then still saved, the message says so, and a
+/// new run goes on with it instead of starting a new one.
 fn exit_code(error: &AppError) -> i32 {
     if let Some(terminal) = TerminalRefusal::from_error(error) {
         return terminal.exit_code();
@@ -313,6 +317,7 @@ fn exit_code(error: &AppError) -> i32 {
     match error {
         AppError::Deletion(error) => error.exit_code(),
         AppError::ForgetRefused => deletion::EXIT_FORGET_REFUSED,
+        AppError::LoginRefusal(login_output::Refusal::CancelledBeforeItWaited) => 3,
         AppError::Relay(error) if error.terminal().is_some() => {
             error.terminal().expect("terminal refusal").exit_code()
         }
@@ -325,7 +330,7 @@ fn exit_code(error: &AppError) -> i32 {
         ) => 3,
         AppError::Pair(
             pair_login::PairError::AlreadyJoined { .. }
-            | pair_login::PairError::OtherHalfMissing
+            | pair_login::PairError::OtherHalfMissing(_)
             | pair_login::PairError::AccountNotNamed
             | pair_login::PairError::Machine(machine::Error::ConnectedDevicesElsewhere),
         ) => 3,
@@ -706,7 +711,7 @@ async fn login(
             // Only now, so that the next sign-in already has the key it needs.
             if resume {
                 return Err(match ended {
-                    pair_login::Ended::Cancelled => machine::Error::EnrollmentCancelled.into(),
+                    pair_login::Ended::Cancelled => Refusal::CancelledBeforeItWaited.into(),
                     _ => Refusal::NothingToResume.into(),
                 });
             }
@@ -715,7 +720,8 @@ async fn login(
     };
     let both_halves = |account: String, signer: &VaultSigner| {
         if pair {
-            pair_login::other_half(&join, signer.credential_id(), &account)?;
+            let method = Machine::load(&path)?.signin_method;
+            pair_login::other_half(&join, signer.credential_id(), &account, method.as_deref())?;
         }
         Ok::<_, AppError>(account)
     };
@@ -802,7 +808,7 @@ async fn login(
                     enrollment_state::clear(&enrollment_path, &pending)?;
                 }
                 let account = match both_halves(state.account.clone(), &signer) {
-                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing))
+                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing(_)))
                         if resume && !lost_other_half =>
                     {
                         return Err(Refusal::NothingToResume.into());
@@ -850,6 +856,13 @@ async fn login(
         return Err(Refusal::InvalidMachineName.into());
     }
     let label = label.as_str();
+    // Somebody has to say which account this computer joins: `--account` now, or a person at
+    // the terminal after the sign-in. With neither, the sign-in could only be refused at its
+    // end, so it doesn't start.
+    let interactive = login_choice::interactive(output.is_json());
+    if expected_account.is_none() && !interactive {
+        return Err(machine::Error::NeedsAccount.into());
+    }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
     // have run, but the questions come before any new key, Connected Devices step,
@@ -865,7 +878,7 @@ async fn login(
             paste,
             no_browser,
         },
-        login_choice::interactive(output.is_json()),
+        interactive,
         &mut login_choice::LiveTerminal,
     )
     .map_err(|error| match error {
@@ -880,7 +893,8 @@ async fn login(
             let public = signer.ensure_key()?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
-                signer.grant_connected_devices_read(output.is_json())?;
+                output.human_line(format_args!("{VAULT_MAY_ASK}"));
+                signer.grant_connected_devices_read()?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
                 match pair_login::Staged::fetch_anew(&join, signer.credential_id(), &public) {
@@ -974,7 +988,9 @@ async fn login(
                     .await
                     .map_err(|error| match error {
                         machine::Error::OtherHalfEnded => {
-                            AppError::from(pair_login::PairError::OtherHalfMissing)
+                            AppError::from(pair_login::PairError::OtherHalfMissing(
+                                pair_login::sign_in_the_other_half(state.signin_method.as_deref()),
+                            ))
                         }
                         error => error.into(),
                     })?;

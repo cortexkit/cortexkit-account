@@ -34,7 +34,7 @@ pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
     EnrollmentCancelled,
     #[error("Invalid machine proof or server response.")]
     Invalid,
@@ -48,7 +48,7 @@ pub enum Error {
     EnrollmentIdentityMismatch,
     #[error("No computer was joined. If you did not expect this account, someone else may have opened the link. Run `ck account login` again.")]
     JoinDeclined,
-    #[error("Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")]
+    #[error("This computer was not joined, because nobody can confirm the account here. Run `ck account login` in a terminal, or add `--account` with your GitHub name, your email address or your account ID.")]
     NeedsAccount,
     #[error(
         "Account mismatch: expected {}, but the sign-in used {}; refusing to sign.", crate::display::text(.expected, 254), crate::display::text(.actual, 254)
@@ -58,7 +58,7 @@ pub enum Error {
     ConnectedDevicesElsewhere,
     #[error("Saved enrollment cannot verify that --account names this account. Use the account ID with --account to resume or confirm the existing enrollment.")]
     UnprovenAccount,
-    #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
+    #[error("Another command is still working on this computer's sign-in, so this one changed nothing. Let it finish. If that sign-in ended in the browser with an error, its command still waits: press Ctrl-C in its terminal, or cancel it in the app that started it. Then try again.")]
     EnrollmentBusy,
     #[error(
         "This computer isn't on your account yet. Run `ck account login --pair` to see its code and how long it takes, or to finish if it was approved."
@@ -76,11 +76,15 @@ pub enum Error {
     MissingGeneration,
     #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
     InstallationChanged,
-    #[error("Connected Devices refused this computer's half of the join ({code}): {message}. The request stays pending here.")]
+    /// The request is still saved, like for `JoinUnreadable` and `JoinEnded`: the next login goes
+    /// on with it. So none of them may tell the person to start over.
+    #[error("Connected Devices on this computer didn't take over its half of this join. The request stays saved here, so you don't need to start over. Run `ck account login --pair` again in a few minutes. The reason was ({code}): {message}")]
     JoinRefused { code: String, message: String },
     #[error("Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry.")]
     JoinUnreadable,
-    #[error("Connected Devices says this computer's join ended ({code}): {message}")]
+    /// Without the message of Connected Devices, which knows only its own half. The account
+    /// service was asked too, and didn't say that the request is over.
+    #[error("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, withdraw the request with `ck account devices cancel`.")]
     JoinEnded { code: String, message: String },
     /// The refusal came before this computer had anything of that account, so there is nothing
     /// that `ck account forget` could clear.
@@ -1959,7 +1963,7 @@ impl Handoff {
         if let Some(listener) = self.listener {
             opening
                 .during(show_link, async {
-                    println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
+                    println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
                     Self::wait_for_redirect(listener, start).await
                 })
                 .await
@@ -1967,6 +1971,7 @@ impl Handoff {
             if !opening.opened() {
                 show_link();
             }
+            println!("If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.");
             let code = crate::flow::prompt_secret(
                 "Paste the completion code from the confirmed browser page: ",
             )?;
