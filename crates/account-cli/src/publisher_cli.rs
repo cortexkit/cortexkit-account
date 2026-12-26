@@ -165,6 +165,11 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
             }
             return print_key(scope, &key_id, &key.fingerprint, None);
         }
+        // Recovery ends every current key of the scope, also one that still works elsewhere.
+        // The person can stop here: nothing happens before they have signed in.
+        if listed.keys.iter().any(Key::is_current) {
+            println!("{scope} already has a publisher key that isn't on this computer. Going on makes a new key here and ends the other one: whoever uses it, on another computer or in your organization, can't publish any more. To leave everything as it is, press Ctrl-C now.");
+        }
         !listed.keys.is_empty()
     };
 

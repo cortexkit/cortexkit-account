@@ -458,6 +458,12 @@ fn lost_key_skips_github_claim_on_scope_taken_and_recovers_in_one_sign_in() {
         ORGANIZATION,
         &vault.key_id,
     );
+    // The person learns what goes on to end before the sign-in, while they can still stop.
+    let warned = stdout.find("ends the other one").expect("a warning");
+    assert!(
+        warned < stdout.find("Open this URL manually").unwrap(),
+        "{stdout}"
+    );
     assert!(!stdout.contains("Authorize the scope claim with GitHub"));
     vault.assert_calls(true);
     assert_eq!(account.requests().len(), 2);
