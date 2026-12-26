@@ -187,6 +187,36 @@ pub fn other_half(
     }
 }
 
+/// Stops the join that Connected Devices keeps for the request `pending`, and no other one.
+/// Until Connected Devices has taken over its half it can't name the request. A join without a
+/// name then counts as this one, because the caller holds the lock that every login needs.
+/// A failure is ignored: the next sign-in with `--pair` drops a join that is left over.
+pub fn stop_join(join: &impl JoinSteps, pending: &Pending) {
+    let Some(pair) = &pending.pair else {
+        return;
+    };
+    let (request, account) = match join.status() {
+        Ok(status) if status.state == "active" => return,
+        Ok(status) => (status.enrollment_id, status.account),
+        Err(StepError::Refused { detail, .. }) => (
+            detail
+                .as_ref()
+                .and_then(|detail| detail.get("enrollment_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            None,
+        ),
+        Err(_) => return,
+    };
+    let same_request = match request {
+        Some(id) => id == pending.device_id,
+        None => pair.handoff.is_some(),
+    };
+    if same_request && account.is_none_or(|account| account == pending.account) {
+        let _ = join.cancel();
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
     #[error(transparent)]

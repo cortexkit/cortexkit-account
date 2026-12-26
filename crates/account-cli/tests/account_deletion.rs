@@ -984,6 +984,45 @@ fn forget_that_cannot_remove_a_file_can_be_run_again() {
     server.finish();
 }
 
+/// The last two files are the proof of the deletion. If one of them can't be removed, the
+/// message must not send the person to a second `forget`, which could prove nothing.
+#[test]
+fn forget_that_cannot_remove_its_proof_names_the_steps_that_are_left() {
+    let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY]);
+    let state = home.account_dir();
+    fs::create_dir(state.join("enrollment.json")).unwrap();
+    let server = StandIn::new(vec![deleted_challenge()]);
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 1);
+    assert_line(
+        &out,
+        "Delete enrollment.json and machine.json in that folder yourself.",
+    );
+    assert_line(&out, &format!("ck auth remove --id {DELETED_KEY}"));
+    assert!(!text(&out).contains("ck account forget"), "{}", text(&out));
+    assert_eq!(home.keys(), json!([DELETED_KEY, OLDER_KEY]));
+    server.finish();
+}
+
+/// Another program can be finishing this computer's request at the same moment.
+#[test]
+fn forget_beside_another_login_asks_and_changes_nothing() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let state = home.account_dir().join("machine.json");
+    let before = fs::read(&state).unwrap();
+    let _other = cortexkit_account_cli::enrollment_state::TransitionLock::acquire(
+        &home.account_dir().join("enrollment.json"),
+    )
+    .unwrap();
+    let server = StandIn::new(vec![]);
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 1);
+    assert_line(&out, "A login is already changing enrollment state.");
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert_eq!(home.keys(), json!([DELETED_KEY]));
+    server.finish();
+}
+
 /// A computer without a key ID proves the deletion only with a request that it still has.
 #[test]
 fn forget_clears_an_enrollment_whose_reply_was_lost() {

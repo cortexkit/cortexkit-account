@@ -669,16 +669,20 @@ impl Machine {
     }
 
     /// Whether the service says that the account of this computer's unfinished request was
-    /// deleted. Without such a request, and with any other answer, there is no proof.
+    /// deleted. Without such a request, and with any other answer, there is no proof. A pair
+    /// whose account key was collected already can also prove it with that key.
     pub async fn unfinished_request_was_deleted(
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
         enrollment_path: &Path,
     ) -> Result<bool, Error> {
-        let pending = load_pending(enrollment_path)?
+        let pending = crate::enrollment_state::load(enrollment_path)?
             .filter(|pending| crate::enrollment_state::belongs_to(pending, self));
-        let answer = if let Some(pending) = pending {
+        let collected = pending
+            .as_ref()
+            .and_then(|pending| pending.pair.as_ref()?.collected_key_id.clone());
+        let mut answer = if let Some(pending) = pending {
             let mut enrollment =
                 crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
                     .for_machine(self);
@@ -695,12 +699,34 @@ impl Machine {
                 .await
                 .map(|_| ())
         };
-        Ok(matches!(
-            answer,
-            Err(Error::Client(ClientError::Terminal(
-                crate::deletion::TerminalRefusal::Deleted
-            )))
-        ))
+        let deleted = |answer: &Result<(), Error>| {
+            matches!(
+                answer,
+                Err(Error::Client(ClientError::Terminal(
+                    crate::deletion::TerminalRefusal::Deleted
+                )))
+            )
+        };
+        if let Some(key_id) = collected.filter(|_| !deleted(&answer)) {
+            answer = self.try_key(client, signer, &key_id).await;
+        }
+        Ok(deleted(&answer))
+    }
+
+    /// Asks the account service for a token with the account key `key_id`, which this computer
+    /// has collected but may not have saved as its own yet. The token itself isn't needed.
+    async fn try_key(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        key_id: &str,
+    ) -> Result<(), Error> {
+        let mut machine = self.clone();
+        machine.key_id = Some(key_id.to_owned());
+        machine
+            .exchange(client, signer, ACCOUNT_AUD)
+            .await
+            .map(|_| ())
     }
 }
 
