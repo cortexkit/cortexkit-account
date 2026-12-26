@@ -265,7 +265,7 @@ fn forget(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Output {
 }
 
 /// Connected Devices can have started another join since. Clearing the deleted account must
-/// not stop that one.
+/// not stop that one, nor one that doesn't say which it is. The person then reads how to end it.
 #[test]
 fn forget_stops_only_the_join_of_the_deleted_account() {
     let replay = PairReplay::new();
@@ -277,15 +277,42 @@ fn forget_stops_only_the_join_of_the_deleted_account() {
         )
     };
     let own = replay.registered()["enrollment"]["enrollment_id"].clone();
-    for (status, stopped) in [
-        (replay.status("pending"), true),
-        (step("status", Value::Null, json!({"state": "none"})), true),
-        (replay.status("active"), false),
-        (foreign(json!("01K00000000000000000000F98"), ACCOUNT), false),
-        (foreign(own, "01K00000000000000000000F99"), false),
+    let refused = |detail: Value| {
+        let mut answer = join_error("status", Value::Null, 3, "fed_join_refused", "over");
+        answer["reply"]["error"]["detail"] = detail;
+        answer
+    };
+    let another = "01K00000000000000000000F99";
+    for (status, stopped, left) in [
+        (replay.status("pending"), true, false),
+        (refused(json!({"enrollment_id": own})), true, false),
+        (
+            step("status", Value::Null, json!({"state": "none"})),
+            false,
+            false,
+        ),
+        (replay.status("active"), false, false),
+        (
+            foreign(json!("01K00000000000000000000F98"), ACCOUNT),
+            false,
+            true,
+        ),
+        (foreign(own.clone(), another), false, true),
+        (
+            step("status", Value::Null, json!({"state": "pending"})),
+            false,
+            true,
+        ),
+        (refused(json!({"reason": "ended"})), false, true),
+        (
+            refused(json!({"enrollment_id": own, "account_id": another})),
+            false,
+            true,
+        ),
         (
             join_error("status", Value::Null, 4, "not_running", "not running"),
             false,
+            true,
         ),
     ] {
         let replay = PairReplay::new();
@@ -298,6 +325,8 @@ fn forget_stops_only_the_join_of_the_deleted_account() {
         let output = forget(&replay, &server, script);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(!replay.run.paths.enrollment.exists());
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(shown.contains("`ck callosum join cancel`"), left, "{shown}");
         server.finish();
     }
 }

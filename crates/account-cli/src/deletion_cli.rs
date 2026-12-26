@@ -349,13 +349,21 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     }
     // Connected Devices keeps its own record of an unfinished join and refuses a new one
     // while it has it. The account's files are cleared also if Connected Devices is stopped.
-    if let Ok(Some(pending)) = enrollment_state::load(&enrollment_path) {
-        if enrollment_state::belongs_to(&pending, &saved) {
-            pair_login::stop_join(&ConnectedDevices::default(), &pending);
-        }
-    }
-    if !signer.is_key(&saved.public_key_hex)? || !deletion::remove_account_files(&path, &saved)? {
+    let join_left = enrollment_state::load(&enrollment_path)
+        .ok()
+        .flatten()
+        .filter(|pending| enrollment_state::belongs_to(pending, &saved))
+        .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending));
+    if !signer.is_key(&saved.public_key_hex)? {
         return Err(AppError::ForgetRefused);
+    }
+    let kept_requests =
+        deletion::remove_account_files(&path, &saved)?.ok_or(AppError::ForgetRefused)?;
+    for name in kept_requests {
+        println!("Kept {}, because it belongs to another account or key. If the next `ck account login` fails, delete that file and try again.", path.with_file_name(name).display());
+    }
+    if let Some(line) = join_left {
+        println!("{line}");
     }
     let removed = signer.remove_machine_record();
     for kept in inventory

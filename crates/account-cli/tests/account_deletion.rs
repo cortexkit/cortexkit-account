@@ -9,7 +9,12 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use cortexkit_account_cli::{deletion::DeletionView, secret_file::write_secret_atomic};
+use cortexkit_account_cli::{
+    deletion::DeletionView,
+    device_transcript::{MachineApprovalFingerprint, PairApprovalFingerprint},
+    enrollment_state::{self, PairPending, PairRegistration, Pending},
+    secret_file::write_secret_atomic,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use support::{
@@ -1234,6 +1239,145 @@ fn forget_beside_another_login_asks_and_changes_nothing() {
     assert_eq!(fs::read(&state).unwrap(), before);
     assert_eq!(home.keys(), json!([DELETED_KEY]));
     server.finish();
+}
+
+const ENROLLMENT_TOKEN: &str = "fixture-enrollment-token";
+
+/// The request `NOTICE_ID` of this test computer's key to join `account`, alone or as a pair.
+fn saved_request(origin: &str, account: &str, pair: bool) -> Pending {
+    let device = |seed: u8| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+    let hex = cortexkit_account_cli::machine::hex;
+    let pair = pair.then(|| PairPending {
+        x25519_pubkey_hex: hex(device(9).to_montgomery().as_bytes()),
+        ed25519_pubkey_hex: hex(device(8).as_bytes()),
+        handoff: None,
+        vault_collected: false,
+        collect_sent: false,
+        collected_key_id: None,
+        registration_id: None,
+    });
+    Pending {
+        service_origin: Some(origin.into()),
+        loaded: None,
+        write_id: None,
+        account: account.into(),
+        device_id: NOTICE_ID.into(),
+        target_machine_key_id: None,
+        ed25519_pubkey_hex: support::PUBLIC.into(),
+        approval_fingerprint: match &pair {
+            None => MachineApprovalFingerprint::from_ed25519_hex(support::PUBLIC)
+                .unwrap()
+                .to_hex(),
+            Some(pair) => PairApprovalFingerprint::from_public_keys_hex(
+                support::PUBLIC,
+                &pair.x25519_pubkey_hex,
+                &pair.ed25519_pubkey_hex,
+            )
+            .unwrap()
+            .to_hex(),
+        },
+        enrollment_token: ENROLLMENT_TOKEN.to_owned().into(),
+        token_expires_at_ms: None,
+        pair,
+    }
+}
+
+/// Such a computer has no key that could prove the deletion. The service says it to the token of
+/// the request, also to one that has expired, on each route of the request.
+#[test]
+fn a_computer_that_never_got_a_key_learns_that_the_account_is_deleted_and_can_forget_it() {
+    for (pair, expired) in [(false, false), (false, true), (true, false), (true, true)] {
+        let home = Home::enrolled(&[DELETED_KEY]);
+        let state = home.account_dir().join("machine.json");
+        let enrollment = home.account_dir().join("enrollment.json");
+        let mut machine = support::machine();
+        machine.vault_key_id = Some(DELETED_KEY.into());
+        machine.key_id = None;
+        machine.save(&state).unwrap();
+        let route = format!("/v1/machine/enrollments/{NOTICE_ID}");
+        let deleted = |step: Step| {
+            step.refusal(403, "account_deleted")
+                .expect(|request| assert_eq!(request.bearer(), Some(ENROLLMENT_TOKEN)))
+        };
+        let read = || deleted(Step::new("GET", &route, Value::Null));
+        // An expired token is renewed before it is used, except where nothing may be changed.
+        let read_or_renew = || {
+            if expired {
+                let path = format!("{route}/proof/challenge");
+                deleted(Step::new("POST", path, Value::Null))
+            } else {
+                read()
+            }
+        };
+        let list = if pair { read() } else { read_or_renew() };
+        let server = StandIn::new(vec![read(), list, read_or_renew()]);
+        let mut request = saved_request(&server.base, support::ACCOUNT, pair);
+        request.token_expires_at_ms = expired.then_some(1);
+        enrollment_state::save(&enrollment, &request).unwrap();
+
+        for args in [["status", "--json"], ["devices", "list"]] {
+            let out = home.run(&server, &args, false, "");
+            assert_exit(&out, 5);
+            assert_line(
+                &out,
+                "This account no longer exists. Run `ck account forget`",
+            );
+            assert!(state.exists() && enrollment.exists());
+        }
+        let out = home.run(&server, &["forget"], true, "forget\n");
+        assert_exit(&out, 0);
+        assert!(!state.exists() && !enrollment.exists());
+        assert_eq!(home.keys(), json!([]));
+        // No Connected Devices answers here, so its half of a pair can be left.
+        assert_eq!(
+            text(&out).contains("end that with `ck callosum join cancel`"),
+            pair,
+            "{}",
+            text(&out)
+        );
+        server.finish();
+    }
+}
+
+/// A saved request can be from another account than the deleted one. Nobody else could finish
+/// or withdraw it.
+#[test]
+fn forget_keeps_the_saved_requests_of_another_account() {
+    for own in [true, false] {
+        let home = Home::enrolled(&[DELETED_KEY]);
+        let server = StandIn::new(vec![deleted_challenge()]);
+        let account = if own { support::ACCOUNT } else { EMAIL_ACCOUNT };
+        let enrollment = home.account_dir().join("enrollment.json");
+        let registration = home.account_dir().join("pair-registration.json");
+        enrollment_state::save(&enrollment, &saved_request(&server.base, account, false)).unwrap();
+        enrollment_state::save_registration(
+            &registration,
+            PairRegistration {
+                write_id: String::new(),
+                saved_at_ms: 1,
+                rendezvous_origin: server.base.clone(),
+                service_origin: server.base.clone(),
+                account: account.into(),
+                challenge_id: NOTICE_ID.into(),
+                machine_ed25519_pubkey_hex: support::PUBLIC.into(),
+                x25519_pubkey_hex: "00".repeat(32),
+                ed25519_pubkey_hex: "00".repeat(32),
+                body: "fixture-registration-body".to_owned().into(),
+            },
+        )
+        .unwrap();
+        let out = home.run(&server, &["forget"], true, "forget\n");
+        assert_exit(&out, 0);
+        assert!(!home.account_dir().join("machine.json").exists());
+        assert_eq!(home.keys(), json!([]));
+        for file in [enrollment, registration] {
+            assert_eq!(file.exists(), !own, "{}", file.display());
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let kept = format!("{name}, because it belongs to another account or key.");
+            assert_eq!(text(&out).contains(&kept), !own, "{}", text(&out));
+        }
+        server.finish();
+    }
 }
 
 /// A computer without a key ID proves the deletion only with a request that it still has.

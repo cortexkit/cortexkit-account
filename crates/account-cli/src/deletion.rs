@@ -555,12 +555,40 @@ pub async fn computer(
     Ok(reply.deletion)
 }
 
-/// Remove only the fixed files owned by this CLI, never files from --output or other tools.
+/// The saved requests beside `machine_path` that belong to another account or another key than
+/// `machine`. One that can't be read names neither, so it isn't in the list: it is removed,
+/// because it would stop every later sign-in.
+fn foreign_requests(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<&'static str> {
+    use crate::enrollment_state::{load, load_registration};
+    let foreign =
+        |account: &str, key: &str| account != machine.account || key != machine.public_key_hex;
+    let (enrollment, registration) = ("enrollment.json", "pair-registration.json");
+    let mut found = Vec::new();
+    if let Ok(Some(saved)) = load(&machine_path.with_file_name(enrollment)) {
+        if foreign(&saved.account, &saved.ed25519_pubkey_hex) {
+            found.push(enrollment);
+        }
+    }
+    if let Ok(Some(saved)) = load_registration(&machine_path.with_file_name(registration)) {
+        if foreign(&saved.account, &saved.machine_ed25519_pubkey_hex) {
+            found.push(registration);
+        }
+    }
+    found
+}
+
+/// Remove only the fixed files owned by this CLI, never files from --output or other tools. A
+/// saved request of another account or key stays, and the returned list names it. `None` means
+/// that this computer's record isn't `expected` any more, so nothing was removed.
+/// The caller holds the `TransitionLock`, so no login changes a saved request meanwhile.
 pub fn remove_account_files(
     machine_path: &Path,
     expected: &crate::machine::Machine,
-) -> Result<bool, crate::machine::Error> {
+) -> Result<Option<Vec<&'static str>>, crate::machine::Error> {
     use crate::machine::Machine;
+
+    // Before the folder is locked below, because reading these files can take the same lock.
+    let kept = foreign_requests(machine_path, expected);
 
     #[cfg(unix)]
     let (parent, machine_leaf) = crate::secret_file::open_existing_parent(machine_path)?;
@@ -577,7 +605,7 @@ pub fn remove_account_files(
 
     // Login may have replaced the saved account while the confirmation was on screen.
     if Machine::load_opened(file)? != *expected {
-        return Ok(false);
+        return Ok(None);
     }
 
     // `enrollment.json` and `machine.json` let the service confirm that this computer's
@@ -591,7 +619,10 @@ pub fn remove_account_files(
         "computer-name.json",
         "enrollment.json",
         "machine.json",
-    ] {
+    ]
+    .into_iter()
+    .filter(|name| !kept.contains(name))
+    {
         #[cfg(unix)]
         let result = {
             use std::{ffi::CString, os::fd::AsRawFd};
@@ -625,7 +656,7 @@ pub fn remove_account_files(
             _ => {}
         }
     }
-    Ok(true)
+    Ok(Some(kept))
 }
 
 /// What is left to do for a person when `files`, the last ones, have to be deleted by hand.

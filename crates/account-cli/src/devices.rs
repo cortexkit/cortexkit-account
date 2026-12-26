@@ -890,7 +890,7 @@ impl Devices<'_> {
                 }
             }
         };
-        pair_login::stop_join(&ConnectedDevices::default(), &enrollment.state);
+        let join_left = pair_login::stop_join(&ConnectedDevices::default(), &enrollment.state);
         // A copy of the request that is still saved from before its answer came would be sent
         // again by the next login, and refused as cancelled.
         let _ = pair_login::retire_registration(self.client, &enrollment);
@@ -909,6 +909,9 @@ impl Devices<'_> {
             println!("This computer's request was over already. Nothing waits any more.");
         } else {
             println!("The request is withdrawn. This computer won't join the account.");
+        }
+        if let Some(line) = join_left {
+            println!("{line}");
         }
         println!("To ask again, run `{finish}`. The account can make you wait up to 24 hours before it accepts a new request.");
         Ok(())
