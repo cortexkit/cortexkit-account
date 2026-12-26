@@ -254,7 +254,7 @@ fn forget(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Output {
         .unwrap();
     // A run that refuses early may not read this.
     let _ = child.stdin.take().unwrap().write_all(b"forget\n");
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     replay.finish_script();
     output
 }
@@ -414,10 +414,8 @@ fn finish_bounds_a_service_status_that_does_not_answer() {
         })
         .disconnect()]);
     replay.store_pending(&server.base);
-    let output = quiet(&replay, &server, vec![])
-        .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500")
-        .output()
-        .unwrap();
+    let output =
+        output_of(quiet(&replay, &server, vec![]).env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500"));
     release.send(()).expect("the server let go first");
     assert_sample("unreachable", output);
     assert!(replay.run.paths.enrollment.exists());
@@ -534,10 +532,9 @@ fn finish_retries_handoff_after_connected_devices_saves_but_does_not_reply() {
     replay.store_pending(&server.base);
     let mut hangs = replay.adopt();
     hangs["no_reply"] = json!(true);
-    let output = quiet(&replay, &server, vec![hangs])
-        .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500")
-        .output()
-        .unwrap();
+    let output = output_of(
+        quiet(&replay, &server, vec![hangs]).env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500"),
+    );
     assert_sample("unfinished", output);
     replay.finish_script();
     let mark = replay.run._dir.path().join("waited-without-a-limit");
@@ -562,17 +559,22 @@ fn finish_retries_handoff_after_connected_devices_saves_but_does_not_reply() {
 fn finish_waits_for_connected_devices_and_resumes_from_the_saved_collect() {
     let replay = PairReplay::new();
     let mut steps = replay.collect_steps().into_iter().collect::<Vec<_>>();
-    steps.push(replay.poll(replay.active_view()));
-    steps.push(replay.poll(replay.active_view()));
+    for _ in 0..3 {
+        steps.push(replay.poll(replay.active_view()));
+    }
     steps.extend(key_works(&replay));
     let server = StandIn::new(steps);
     replay.store_pending(&server.base);
+    // This run has all the time that it needs for the collection. It ends by itself, because
+    // the next look at Connected Devices would come too late.
+    let script = vec![replay.adopt(), replay.status("pending")];
+    run_quiet(&replay, &server, script, "unfinished");
+    // So little is left to do before the step that hangs that the short limit is enough for it.
     let mut hangs = replay.status("active");
     hangs["no_reply"] = json!(true);
-    let output = quiet(&replay, &server, vec![replay.adopt(), hangs])
-        .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500")
-        .output()
-        .unwrap();
+    let output = output_of(
+        quiet(&replay, &server, vec![hangs]).env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "1500"),
+    );
     assert_sample("unfinished", output);
     replay.finish_script();
     let mark = replay.run._dir.path().join("waited-without-a-limit");

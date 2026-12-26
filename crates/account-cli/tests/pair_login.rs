@@ -14,8 +14,12 @@ use std::{
     cell::Cell,
     net::TcpListener,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
+    time::Duration,
 };
 
 use cortexkit_account_cli::{
@@ -209,19 +213,37 @@ impl Terminal for Reader {
 }
 
 /// A stand-in serving recorded replies in order and checking each request against its
-/// recording: method and path, the bearer when one was recorded, and the JSON body.
+/// recording: method and path, the bearer when one was recorded, and the JSON body or at
+/// least the account key that it asks about.
 struct Recorded {
     base: String,
+    stopped: Arc<AtomicBool>,
     task: thread::JoinHandle<()>,
 }
 
 impl Recorded {
     fn new(steps: Vec<(Value, Option<(u16, String)>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stopped);
         let task = thread::spawn(move || {
             for (step, replacement) in steps {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                !stopping.load(Ordering::SeqCst),
+                                "nobody asked for {}",
+                                step["name"]
+                            );
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
                 let request = read_http(&mut stream);
                 let request_line = request.lines().next().unwrap();
                 assert_eq!(
@@ -258,6 +280,11 @@ impl Recorded {
                         );
                     }
                 }
+                if let Some(key_id) = step["request"]["key_id"].as_str() {
+                    let actual = request.split_once("\r\n\r\n").unwrap().1;
+                    let actual: Value = serde_json::from_str(actual).unwrap();
+                    assert_eq!(actual["key_id"], key_id, "{}", step["name"]);
+                }
                 let (status, text) = replacement.unwrap_or_else(|| {
                     (
                         step["reply"]["status"].as_u64().unwrap() as u16,
@@ -271,10 +298,16 @@ impl Recorded {
                 }
             }
         });
-        Self { base, task }
+        Self {
+            base,
+            stopped,
+            task,
+        }
     }
 
+    /// Fails for a step that nobody asked for.
     fn finish(self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.task.join().unwrap();
     }
 }
@@ -298,12 +331,13 @@ fn status_step(enrollment_id: &str, token: &str, view: &Value) -> (Value, Option
     )
 }
 
-/// A step of the exchange that shows whether an account key works.
-fn exchange_step(path: &str, reply: Value) -> (Value, Option<(u16, String)>) {
+/// A step of the exchange that shows whether the account key `key_id` works.
+fn exchange_step(path: &str, key_id: &Value, reply: Value) -> (Value, Option<(u16, String)>) {
     (
         json!({
             "name": path,
-            "request": {"method": "POST", "path": path, "authorization": null, "body": null}
+            "request": {"method": "POST", "path": path, "authorization": null, "body": null,
+                "key_id": key_id}
         }),
         Some((200, reply.to_string())),
     )
@@ -320,6 +354,7 @@ fn token_challenge_step(view: &Value) -> (Value, Option<(u16, String)>) {
     );
     exchange_step(
         "/v1/machine/token/challenge",
+        &view["machine"]["key_id"],
         json!({"challenge": sealed, "expires_at_ms": machine::now_ms() + 60_000}),
     )
 }

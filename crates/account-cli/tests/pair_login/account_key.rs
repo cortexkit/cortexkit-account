@@ -295,7 +295,7 @@ fn not_prepared(replay: &PairReplay, retry_after: &str) -> Step {
 
 #[tokio::test]
 async fn an_account_that_is_being_prepared_is_asked_again_after_the_wait_that_it_names() {
-    for (seconds, said) in [(1, "in 1 second."), (37, "in 37 seconds.")] {
+    for (seconds, said) in [(1_u64, "in 1 second."), (37, "in 37 seconds.")] {
         let replay = PairReplay::new();
         let answers = vec![
             not_prepared(&replay, &seconds.to_string()),
@@ -623,7 +623,7 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
     let mut stdin = child.stdin.take().unwrap();
     write!(stdin, "2\n1\n{}\n", fresh.completion_code).unwrap();
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     let left = fs::read_to_string(replay.script_path()).unwrap();
     assert_eq!(left, "[]", "{output:?}");
     output
@@ -666,7 +666,7 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "{}", fresh.completion_code).unwrap();
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let told = stdout.find("in its own window on this computer's screen");

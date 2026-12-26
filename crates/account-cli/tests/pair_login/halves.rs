@@ -436,7 +436,7 @@ fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::p
         .unwrap();
     // A run that refuses early may not read this.
     let _ = child.stdin.take().unwrap().write_all(b"y\n");
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     replay.finish_script();
     output
 }

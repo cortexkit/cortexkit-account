@@ -778,9 +778,13 @@ impl From<reqwest::Error> for ClientError {
 /// What to tell a person when this computer refused the certificate of the other side and the
 /// reason is one that they can do something about.
 pub(crate) fn certificate_fault_text(error: &reqwest::Error) -> Option<String> {
-    use rustls::CertificateError as Reason;
     let host = error.url().and_then(|url| url.host_str())?;
-    match refused_certificate(error)? {
+    refused_certificate_text(host, refused_certificate(error)?)
+}
+
+fn refused_certificate_text(host: &str, reason: &rustls::CertificateError) -> Option<String> {
+    use rustls::CertificateError as Reason;
+    match reason {
         Reason::UnknownIssuer => Some(format!(
             "This computer doesn't trust the certificate of {host}."
         )),
@@ -888,6 +892,47 @@ mod tests {
         }
         let other = std::io::Error::other(rustls::Error::DecryptError);
         assert_eq!(refused_certificate(&other), None);
+    }
+
+    #[test]
+    fn a_wrong_clock_and_an_unknown_issuer_are_named_and_other_reasons_are_not() {
+        use rustls::{pki_types::UnixTime, CertificateError as Reason};
+        let time = |seconds| UnixTime::since_unix_epoch(Duration::from_secs(seconds));
+        for (reason, named) in [
+            (
+                Reason::UnknownIssuer,
+                Some("doesn't trust the certificate of host.example."),
+            ),
+            (
+                Reason::Expired,
+                Some("Check the date, the time and the time zone"),
+            ),
+            (
+                Reason::ExpiredContext {
+                    time: time(2),
+                    not_after: time(1),
+                },
+                Some("Check the date, the time and the time zone"),
+            ),
+            (
+                Reason::NotValidYet,
+                Some("Check the date, the time and the time zone"),
+            ),
+            (
+                Reason::NotValidYetContext {
+                    time: time(1),
+                    not_before: time(2),
+                },
+                Some("Check the date, the time and the time zone"),
+            ),
+            (Reason::NotValidForName, None),
+        ] {
+            let text = refused_certificate_text("host.example", &reason);
+            match named {
+                Some(named) => assert!(text.unwrap().contains(named), "{reason:?}"),
+                None => assert_eq!(text, None),
+            }
+        }
     }
 
     #[test]
