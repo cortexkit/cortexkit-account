@@ -510,7 +510,7 @@ pub async fn register(
     let service_origin = client.url("/")?.origin().ascii_serialization();
     // An earlier request with the same keys that is still saved can have arrived, and an answer
     // to this one doesn't always tell. This one then takes over its age, so that the next run
-    // doesn't take a refused repeat for a proof that the account has neither.
+    // doesn't take the refusal of a repeat as a proof that the account never got the earlier one.
     let unsettled = enrollment_state::load_registration(registration_path)?.filter(|earlier| {
         enrollment_state::registration_belongs_to(earlier, &account, public)
             && earlier.service_origin == service_origin
