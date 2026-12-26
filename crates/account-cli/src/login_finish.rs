@@ -187,17 +187,9 @@ impl Terminal for QuietTerminal {
     }
 
     async fn wait(&self, seconds: u64) {
-        // Tests read here which waits a run began.
+        // The quiet command still sleeps for the full delay when a test records the wait.
         #[cfg(feature = "test-seam")]
-        if let Some(log) = std::env::var_os("CK_ACCOUNT_TEST_WAIT_LOG") {
-            use std::io::Write;
-            let mut log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log)
-                .expect("the wait log opens");
-            writeln!(log, "{seconds}").expect("the wait log is written");
-        }
+        crate::devices::record_test_wait(seconds);
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
 

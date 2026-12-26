@@ -524,15 +524,21 @@ fn a_waiting_request_survives_ctrl_c_and_goes_on_without_a_new_sign_in() {
         assert!(file.exists());
     }
 
-    // This run waits for real, which takes about a minute.
+    // Keep the interruptible waits above real. On the final run, record the delay
+    // before the second status request rather than spending that minute in CI.
     let server = account_with([]);
     let script = vec![
         answer("status_while_it_waits"),
         answer("status_after_the_approval"),
     ];
-    let (exit, stdout, stderr) = run(&mut person(&replay, &server, script), "");
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = person(&replay, &server, script);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    let (exit, stdout, stderr) = run(&mut command, "");
     assert_eq!(exit, Some(0), "{stdout}\n{stderr}");
     assert!(stdout.ends_with(FINAL_WORDS), "{stdout}");
+    let seconds: u64 = fs::read_to_string(waits).unwrap().trim().parse().unwrap();
+    assert!((48..=72).contains(&seconds), "one minute with jitter");
     replay.finish_script();
     server.finish();
     assert!(!file.exists());

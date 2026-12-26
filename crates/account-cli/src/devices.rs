@@ -111,8 +111,28 @@ impl Terminal for LiveTerminal {
     }
 
     async fn wait(&self, seconds: u64) {
+        // A terminal replay can check the requested delay instead of sleeping through it.
+        #[cfg(feature = "test-seam")]
+        if record_test_wait(seconds) {
+            return;
+        }
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
     }
+}
+
+#[cfg(feature = "test-seam")]
+pub(crate) fn record_test_wait(seconds: u64) -> bool {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("CK_ACCOUNT_TEST_WAIT_LOG") else {
+        return false;
+    };
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("the wait log opens");
+    writeln!(log, "{seconds}").expect("the wait log is written");
+    true
 }
 
 #[derive(Debug, thiserror::Error)]
