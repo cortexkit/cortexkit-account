@@ -325,16 +325,18 @@ impl Session {
         }
         .await;
         // The state names a cancellation, but the renewal of the token refuses it.
-        let cancelled = match &read {
-            Ok(status) => status.enrollment.state == "cancelled",
+        let ended = match &read {
+            Ok(status) => (status.enrollment.state == "cancelled")
+                .then_some(MachineError::EnrollmentCancelled),
             Err(error) => refusal_behind(error)
-                .is_some_and(|refusal| machine::refusal_ends_request(refusal, false)),
+                .filter(|refusal| machine::refusal_ends_request(refusal, false))
+                .map(machine::what_ended_request),
         };
-        if cancelled {
+        if let Some(ended) = ended {
             self.machine
                 .drop_request(&self.enrollment_path, &enrollment)?;
             self.pending = None;
-            println!("{}", MachineError::EnrollmentCancelled);
+            println!("{ended}");
             return Ok(Collected::Nothing);
         }
         let status = read.map_err(DevicesError::Approval)?;
@@ -932,7 +934,12 @@ impl Devices<'_> {
             Ok(_) => false,
             Err(error) => {
                 let refusal = refusal_behind(&error);
-                if refusal.is_some_and(|refusal| machine::refusal_ends_request(refusal, pair)) {
+                if let Some(refusal) =
+                    refusal.filter(|refusal| machine::refusal_ends_request(refusal, pair))
+                {
+                    if matches!(refusal, ClientError::Terminal(_)) {
+                        println!("{}", machine::what_ended_request(refusal));
+                    }
                     true
                 } else if matches!(refusal, Some(ClientError::Api { code, .. })
                     if code == "enrollment_already_active")

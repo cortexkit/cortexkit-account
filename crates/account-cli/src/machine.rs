@@ -103,6 +103,10 @@ pub enum Error {
     /// that `ck account forget` could clear.
     #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login`.")]
     AccountGone(#[source] crate::deletion::TerminalRefusal),
+    /// The account service said that the account of this computer's own request is deleted. The
+    /// saved request is dropped before this error is returned, or its caller drops it.
+    #[error("The account that this computer asked to join was deleted, so its request is over and nothing waits any more. To join another account, run `ck account login`.")]
+    RequestAccountGone(#[source] crate::deletion::TerminalRefusal),
     /// Both halves of a pair can leave the account by themselves. The working account key is
     /// saved as this computer's own before this error is returned.
     #[error("This computer is in your account, but its Connected Devices isn't any more. Run `ck account login --pair` to see how to sign it in.")]
@@ -469,11 +473,12 @@ impl Machine {
                             return self.finish_join(key_id, enrollment_path, &enrollment, terminal)
                         }
                         Ok(()) => told_no_answer = None,
-                        Err(error) if key_was_removed(&error) => {
+                        Err(error) if key_was_removed(&error) || account_was_deleted(&error) => {
                             if quiet.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
                             }
-                            // From here on this is a removed computer like any other.
+                            // From here on this is a removed computer, or one of a deleted
+                            // account, like any other. The key proves that from now on.
                             self.keep_key(key_id, enrollment_path, &enrollment)?;
                             return Err(error);
                         }
@@ -684,7 +689,8 @@ impl Machine {
     ///
     /// An account key that works stands for itself, whatever became of the request. The saved
     /// request is of no use any more once Connected Devices says that it has no such join, so the
-    /// key is kept as this computer's own.
+    /// key is kept as this computer's own. So is one that was removed or whose account is deleted,
+    /// because the next login then goes on as for every such computer.
     ///
     /// Returns only if Connected Devices says that and the account has approved the request. The
     /// caller then collects the key.
@@ -703,9 +709,9 @@ impl Machine {
         if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
             match self.try_key(client, signer, key_id).await {
                 Ok(()) => {}
-                Err(removed) if key_was_removed(&removed) => {
+                Err(over) if key_was_removed(&over) || account_was_deleted(&over) => {
                     self.keep_key(key_id.clone(), enrollment_path, enrollment)?;
-                    return Err(removed);
+                    return Err(over);
                 }
                 Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(_) => return Err(error),
@@ -728,9 +734,12 @@ impl Machine {
                     "active" if has_no_join => return Ok(()),
                     _ => return Err(error),
                 },
-                Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(asked) => match end_of_request(&asked, true) {
                     Some(ended) => Some(ended),
+                    // The account waits for its deletion.
+                    None if matches!(asked, Error::Client(ClientError::Terminal(_))) => {
+                        return Err(asked)
+                    }
                     None => return Err(error),
                 },
             };
@@ -778,7 +787,7 @@ impl Machine {
         };
         match self.try_key(client, signer, key_id).await {
             Ok(()) => Ok(Some(key_id.to_owned())),
-            Err(missing) if key_was_removed(&missing) => Ok(None),
+            Err(missing) if key_was_removed(&missing) || account_was_deleted(&missing) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -866,6 +875,26 @@ impl Machine {
             .await?)
     }
 
+    /// Whether the account of this computer's saved request was deleted. This only reads, and signs
+    /// nothing, so it can also be asked while the person wants to join another account. Any other
+    /// answer, and none, says no.
+    pub async fn asked_to_join_a_deleted_account(
+        &self,
+        client: &AccountClient,
+        enrollment_path: &Path,
+    ) -> Result<bool, Error> {
+        let Some(pending) = crate::enrollment_state::load(enrollment_path)?
+            .filter(|pending| crate::enrollment_state::belongs_to(pending, self))
+        else {
+            return Ok(false);
+        };
+        let enrollment =
+            crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
+                .for_machine(self);
+        let answer = enrollment.status(client).await.map_err(approval_error);
+        Ok(answer.is_err_and(|error| account_was_deleted(&error)))
+    }
+
     /// Whether the service says that the account of this computer's unfinished request was
     /// deleted. Without such a request, and with any other answer, there is no proof. A pair
     /// that has its account key already, or that asked for it without getting an answer, can
@@ -893,14 +922,8 @@ impl Machine {
                 .await
                 .map(|_| ())
         };
-        let deleted = |answer: &Result<(), Error>| {
-            matches!(
-                answer,
-                Err(Error::Client(ClientError::Terminal(
-                    crate::deletion::TerminalRefusal::Deleted
-                )))
-            )
-        };
+        let deleted =
+            |answer: &Result<(), Error>| matches!(answer, Err(error) if account_was_deleted(error));
         if let Some(key_id) = key_id.filter(|_| !deleted(&answer)) {
             answer = self.try_key(client, signer, &key_id).await;
         }
@@ -1257,10 +1280,11 @@ pub(crate) async fn read_request(
 /// Whether the refusal says that the request is over for good. Reading its state reports a
 /// cancellation as a state, but renewing the token refuses it. An account that doesn't use device
 /// approval doesn't find a request for the account key alone, so only a pair is over when it
-/// isn't found.
+/// isn't found. A deleted account refuses all its requests for good. One that only waits for its
+/// deletion can still be kept.
 pub(crate) fn refusal_ends_request(refusal: &ClientError, pair: bool) -> bool {
     let ClientError::Api { status, code, .. } = refusal else {
-        return false;
+        return is_deletion(refusal);
     };
     match code.as_str() {
         "enrollment_cancelled" => *status == reqwest::StatusCode::CONFLICT,
@@ -1286,9 +1310,23 @@ fn end_of_request(error: &Error, pair: bool) -> Option<Error> {
 /// The same, for a refusal that is known to end the request.
 pub(crate) fn what_ended_request(refusal: &ClientError) -> Error {
     match refusal {
+        ClientError::Terminal(gone) => Error::RequestAccountGone(*gone),
         ClientError::Api { code, .. } if code == "enrollment_not_found" => Error::EnrollmentMissing,
         _ => Error::EnrollmentCancelled,
     }
+}
+
+fn is_deletion(refusal: &ClientError) -> bool {
+    matches!(
+        refusal,
+        ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted)
+    )
+}
+
+/// Whether the account service refused an account key or a request because its account was
+/// deleted, which is final. A deletion that only waits doesn't count.
+pub fn account_was_deleted(error: &Error) -> bool {
+    matches!(error, Error::Client(refusal) if is_deletion(refusal))
 }
 
 /// The account isn't usable at the moment, but can be again. The service says so in another
@@ -1370,12 +1408,13 @@ fn collected_key(enrollment: &crate::approval::Enrollment, machine: &Machine) ->
     pair.collected_key_id.clone().or_else(saved_before)
 }
 
-/// Whether the error says that Connected Devices can't finish the join it was asked about.
+/// Whether the error says that Connected Devices can't finish the join it was asked about. It can
+/// also hear of the account's deletion first.
 fn ends_the_join(error: &Error) -> bool {
     matches!(
         error,
         Error::JoinEnded { .. } | Error::JoinRefused { .. } | Error::JoinUnreadable
-    )
+    ) || account_was_deleted(error)
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns

@@ -617,6 +617,8 @@ pub enum Ended {
     Cancelled,
     /// Its vault key was removed from an account, and the service never accepts it again.
     KeyRetired,
+    /// Its account was deleted.
+    AccountDeleted,
 }
 
 /// Sends the body an earlier run saved, resending the same bytes once if the reply is
@@ -661,6 +663,8 @@ pub async fn send_registration(
         Ok(Resent::StartAgain(Ended::Cancelled))
     } else if key_retired(&error) {
         Ok(Resent::StartAgain(Ended::KeyRetired))
+    } else if matches!(error, ClientError::Terminal(TerminalRefusal::Deleted)) {
+        Ok(Resent::StartAgain(Ended::AccountDeleted))
     } else {
         Err(refusal(error))
     }
