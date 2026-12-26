@@ -597,17 +597,6 @@ async fn login(
     let mut app_sign_in = signed_in.then(AppSignIn::from_stdin).transpose()?;
     let app_account = app_sign_in.as_ref().map(|s| s.account().to_owned());
     let expected_account = app_account.as_deref().or(expected_account);
-    // The account and the approving devices show this computer by its name, so the
-    // person never types one: a name given on this computer first, else the system's
-    // name. A name the account cannot store refuses before any sign-in starts, and
-    // is not echoed, because it may hold terminal controls.
-    let label = machine::saved_computer_name()
-        .or_else(machine::system_name)
-        .ok_or(Refusal::MissingMachineName)?;
-    if machine::label_hash(&label).is_err() {
-        return Err(Refusal::InvalidMachineName.into());
-    }
-    let label = label.as_str();
     let path = machine::state_path()?;
     use cortexkit_account_cli::enrollment_state;
     let enrollment_path = enrollment_state::path()?;
@@ -769,6 +758,18 @@ async fn login(
     if resume {
         return Err(Refusal::NothingToResume.into());
     }
+    // The account and the approving devices show this computer by its name, so the
+    // person never types one: a name given on this computer first, else the system's
+    // name. A name the account cannot store refuses before any sign-in starts, and
+    // is not echoed, because it may hold terminal controls. An earlier request keeps the
+    // name it was made with, so everything above goes on without today's name.
+    let label = machine::saved_computer_name()
+        .or_else(machine::system_name)
+        .ok_or(Refusal::MissingMachineName)?;
+    if machine::label_hash(&label).is_err() {
+        return Err(Refusal::InvalidMachineName.into());
+    }
+    let label = label.as_str();
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
     // have run, but the questions come before any new key, Connected Devices step,
