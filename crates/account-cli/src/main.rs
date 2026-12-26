@@ -1170,8 +1170,12 @@ async fn resume_pair(
                     &state.public_key_hex,
                 );
             let later_waits = pending.as_ref().is_some_and(|later| {
+                // Older versions saved no origin.
                 later.pair.is_none()
-                    && later.service_origin.as_deref() == Some(origin.as_str())
+                    && later
+                        .service_origin
+                        .as_deref()
+                        .is_none_or(|saved| saved == origin)
                     && enrollment_state::belongs_to(later, &state)
             });
             if later_waits || (pending.is_none() && state.key_id.is_some()) {
