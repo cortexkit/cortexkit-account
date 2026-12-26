@@ -385,6 +385,44 @@ fn scope_with_other_keys(scope: &str) -> Step {
     listed_scope(format!("/v1/scopes/{scope}"), scope_reply["keys"].clone())
 }
 
+/// The recorded reply after a recovery lists the former key first and the current one
+/// after it. This computer's key takes the place of one of them.
+fn scope_with_this_key_at(scope: &str, index: usize) -> Step {
+    let reply = &recovery_sample("scope-after-recover-personal")["reply"];
+    let mut keys = serde_json::from_str::<Value>(body(reply)).unwrap()["keys"].take();
+    keys[index]["public_key"] = json!(PUBLIC);
+    keys[index]["fingerprint"] =
+        json!(cortexkit_account_cli::machine::fingerprint(PUBLIC).unwrap());
+    listed_scope(format!("/v1/scopes/{scope}"), keys)
+}
+
+#[test]
+fn a_key_that_another_computer_replaced_is_not_reported_as_registered() {
+    let vault = Vault::for_scope(PERSONAL, true);
+    let account = StandIn::new(vec![]);
+    let catalog = StandIn::new(vec![
+        scope_with_this_key_at(PERSONAL, 0),
+        scope_with_this_key_at(PERSONAL, 1),
+    ]);
+
+    let output = vault.run(&account, &catalog, &args(PERSONAL, None), None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Fingerprint:"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for text in [
+        "Another computer has replaced this computer's publisher key",
+        &format!("`ck auth remove --id {}`", vault.key_id),
+        &format!("`ck account publisher-key --scope {PERSONAL}`"),
+    ] {
+        assert!(stderr.contains(text), "{stderr}");
+    }
+
+    let output = vault.run(&account, &catalog, &args(PERSONAL, None), None);
+    success_for(output, PERSONAL, &vault.key_id);
+    account.finish();
+    catalog.finish();
+}
+
 fn recover_post(
     scope: &str,
     org: Option<&'static str>,

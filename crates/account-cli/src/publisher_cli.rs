@@ -77,18 +77,23 @@ fn org(value: &str) -> Result<String, &'static str> {
 struct Key {
     public_key: String,
     fingerprint: String,
-    // The catalog owns certificate validity, revocation and rotation metadata.
-    // The CLI needs only the public key and fingerprint for local key matching.
+    // The catalog owns the certificate and rotation metadata.
     #[serde(rename = "cert")]
     _cert: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "revocation")]
-    _revocation: Option<serde::de::IgnoredAny>,
+    revocation: Option<serde::de::IgnoredAny>,
     #[serde(rename = "rotation")]
     _rotation: Option<serde::de::IgnoredAny>,
     #[serde(rename = "valid_from")]
     _valid_from: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "valid_until")]
-    _valid_until: Option<serde::de::IgnoredAny>,
+    valid_until: Option<serde::de::IgnoredAny>,
+}
+
+impl Key {
+    /// Whether the scope still publishes with this key. The catalog keeps former keys in
+    /// its reply, and gives each an end or a revocation.
+    fn is_current(&self) -> bool {
+        self.valid_until.is_none() && self.revocation.is_none()
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,6 +151,14 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
         let listed: ScopeReply = decode(&listed, StatusCode::OK, None)?;
         // A previous write may have succeeded even though the CLI never received its reply.
         if let Some(key) = listed.keys.iter().find(|key| key.public_key == public_key) {
+            if !key.is_current() {
+                return Err(Error::FormerKey {
+                    replaced: listed.keys.iter().any(Key::is_current),
+                    scope: scope.clone(),
+                    org: org.map(str::to_owned),
+                    key_id,
+                });
+            }
             return print_key(scope, &key_id, &key.fingerprint, None);
         }
         !listed.keys.is_empty()
@@ -487,6 +500,22 @@ fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Resu
     Ok(())
 }
 
+/// The catalog never takes a former key back, so this computer needs a new one.
+fn former_key_text(replaced: bool, scope: &str, org: Option<&str>, key_id: &str) -> String {
+    let (reason, consequence) = if replaced {
+        (
+            "Another computer has replaced this computer's publisher key",
+            " The other computer can't publish after that.",
+        )
+    } else {
+        ("This computer's publisher key is no longer valid", "")
+    };
+    let org = org.map_or_else(String::new, |org| format!(" --org {org}"));
+    format!(
+        "{reason} for {scope}, so you can't publish from here. To publish from this computer again, run `ck auth remove --id {key_id}`, then `ck account publisher-key --scope {scope}{org}`.{consequence}"
+    )
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -503,6 +532,13 @@ pub enum Error {
     ClaimUrl,
     #[error("The catalog returned HTTP {0}. Run the command again to check the scope.")]
     UnexpectedStatus(StatusCode),
+    #[error("{}", former_key_text(*.replaced, .scope, .org.as_deref(), .key_id))]
+    FormerKey {
+        replaced: bool,
+        scope: String,
+        org: Option<String>,
+        key_id: String,
+    },
     #[error("The catalog refused the request ({code}). {next_step}")]
     Refused {
         code: &'static str,
