@@ -189,18 +189,6 @@ fn vault_signing_subprocess() {
     std::io::stdin().read_to_end(&mut payload).unwrap();
     println!("{}", sign_json(&payload));
 }
-// Signs the payload this process reads on stdin with the module's test machine key, the
-// way a real vault signs without exporting anything. Fake ck-auth scripts call it.
-// Windows signs directly in the native fixture, so it has no libtest dispatcher.
-#[cfg(unix)]
-#[test]
-#[ignore]
-fn sign_with_test_key() {
-    let mut payload = Vec::new();
-    std::io::stdin().read_to_end(&mut payload).unwrap();
-    println!("{}", sign_json(&payload));
-}
-
 pub fn signing_script() -> String {
     format!(
         r#"import subprocess

@@ -281,10 +281,6 @@ pub fn message_refusal(code: &str) -> Value {
     json!({ "error": code })
 }
 
-pub fn retryable_refusal(code: &str, retry_after_s: u64) -> Value {
-    json!({ "error": code, "retry_after_s": retry_after_s })
-}
-
 pub struct StandIn {
     pub base: String,
     pub seen: Arc<Mutex<Vec<Request>>>,
