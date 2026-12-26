@@ -22,7 +22,7 @@ use crate::{
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
     device_scalar::decimal_value,
     helper::Helper,
-    helper_io::{run_bounded, RunError},
+    helper_io::{run_bounded, run_checking_diagnostic, RunError},
     machine::ulid,
 };
 
@@ -337,14 +337,32 @@ impl JoinSteps for ConnectedDevices {
     fn cancel_request(&self, enrollment_id: &str) -> Result<(), StepError> {
         let mut command = Helper::Ck.command().map_err(|_| not_located())?;
         command.args(["callosum", "join", "cancel", "--enrollment", enrollment_id]);
-        let (status, stdout) = run_bounded(command, None, STEP_TIME, self.deadline)
-            .map_err(|_| unavailable(NOT_COMPLETED))?;
-        match status.code() {
+        // Only the argument parser of Connected Devices 0.1.0 proves no cancel was sent.
+        // A launcher failure or a lost reply must never cause a second, unnamed cancel.
+        let reply = run_checking_diagnostic(
+            command,
+            None,
+            STEP_TIME,
+            self.deadline,
+            Some("ck-callosum: unexpected argument \"--enrollment\""),
+        )
+        .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match reply.status.code() {
             Some(0) => Ok(()),
-            Some(code @ (3 | 4)) => Err(error_reply(code, &stdout)),
-            // A version without the option refuses it as a usage error, before it does anything.
-            Some(_) => self.cancel(),
-            None => Err(unavailable(ENDED_UNEXPECTEDLY)),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &reply.stdout)),
+            Some(1) if reply.stdout.is_empty() && reply.matched => {
+                use crate::join_enroll::{ask, State};
+                match ask(self)? {
+                    State::Nothing => Ok(()),
+                    State::Waits { request } | State::Over { request, .. }
+                        if request.as_deref() == Some(enrollment_id) =>
+                    {
+                        self.cancel()
+                    }
+                    _ => Err(StepError::Invalid),
+                }
+            }
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
         }
     }
 }

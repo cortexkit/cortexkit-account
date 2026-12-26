@@ -810,15 +810,29 @@ fn only_the_named_request_is_stopped_and_an_older_connected_devices_still_works(
         }
         step
     };
-    let mut unknown_option = cancel_request(&json!(REQUEST));
-    unknown_option["usage_error"] = json!(true);
-    unknown_option["exit"] = json!(1);
+    let old = |exit: i32, stdout: Option<&str>, diagnostic: &str| {
+        json!({"step": "cancel", "enrollment": REQUEST, "usage_error": true,
+               "exit": exit, "stdout": stdout, "stderr": diagnostic})
+    };
+    let usage = "ck-callosum: unexpected argument \"--enrollment\"\nRun 'ck callosum join cancel --help' for usage.";
+    let waits = || answer("status_while_it_waits");
+    let mut another = waits();
+    another["raw_reply"] = json!(another["raw_reply"]
+        .as_str()
+        .unwrap()
+        .replace(REQUEST, OTHER_REQUEST));
+    let uncertain = Some("may still wait to join");
     let mut unavailable = join_error("cancel", Value::Null, 4, "not_running", "stopped");
     unavailable["enrollment"] = json!(REQUEST);
     for (stop, left) in [
         (vec![recorded("this_join_waits")], None),
         (vec![recorded("none_waits")], None),
-        (vec![unknown_option], None),
+        (vec![old(1, None, usage), waits(), cancel()], None),
+        (vec![old(1, None, usage), another], uncertain),
+        (vec![old(1, None, "ck: broken pipe")], uncertain),
+        (vec![old(1, Some("{}"), usage)], uncertain),
+        (vec![old(2, None, usage)], uncertain),
+        (vec![old(101, None, "panic")], uncertain),
         (
             vec![recorded("another_join_waits")],
             Some("that one was left alone"),
@@ -832,14 +846,14 @@ fn only_the_named_request_is_stopped_and_an_older_connected_devices_still_works(
         let replay = in_the_account();
         save_request(&replay, ACCOUNT, DUE);
         let server = StandIn::new(vec![]);
-        let waits = || answer("status_while_it_waits");
         let mut script = vec![waits(), waits()];
-        let older = stop[0]["usage_error"] == true;
         script.extend(stop);
-        if older {
-            script.push(cancel());
-        }
+        let expected_calls = script.len();
         let output = super::halves::withdraw(&replay, &server, script);
+        assert_eq!(
+            super::account_key::callosum_calls(&replay).len(),
+            expected_calls
+        );
         assert_eq!(output.status.success(), left.is_none(), "{output:?}");
         let shown = String::from_utf8_lossy(&output.stderr);
         assert!(left.is_none_or(|left| shown.contains(left)), "{shown}");

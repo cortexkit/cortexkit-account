@@ -155,7 +155,15 @@ fn callosum(root: &Path, args: &[String]) {
     if step["usage_error"] == true {
         // Connected Devices doesn't know the step, so it doesn't read the input either.
         fs::write(path, json!(steps).to_string()).unwrap();
-        eprintln!("ck-callosum: unknown join step");
+        if let Some(reply) = step["stdout"].as_str() {
+            println!("{reply}");
+        }
+        eprintln!(
+            "{}",
+            step["stderr"]
+                .as_str()
+                .unwrap_or("ck-callosum: unknown join step")
+        );
         std::process::exit(step["exit"].as_i64().unwrap() as i32);
     }
     let mut payload = Vec::new();

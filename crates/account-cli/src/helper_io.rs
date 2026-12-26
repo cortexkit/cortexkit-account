@@ -29,17 +29,36 @@ pub enum RunError {
 enum Done {
     Input,
     Stdout(Zeroizing<Vec<u8>>),
-    Stderr,
+    Stderr(bool),
 }
 
 /// Without `input` the helper reads nothing. It never gets this program's own input: its output
 /// isn't shown, so it would wait for an answer to a question that nobody sees.
 pub(crate) fn run_bounded(
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), RunError> {
+    let reply = run_checking_diagnostic(command, input, timeout, deadline, None)?;
+    Ok((reply.status, reply.stdout))
+}
+
+pub(crate) struct CheckedReply {
+    pub status: ExitStatus,
+    pub stdout: Zeroizing<Vec<u8>>,
+    pub matched: bool,
+}
+
+/// Compare an older helper's first error line without passing its diagnostics to the caller.
+/// The byte limit and the deadline apply even when the first line matches.
+pub(crate) fn run_checking_diagnostic(
+    mut command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    first_line: Option<&'static str>,
+) -> Result<CheckedReply, RunError> {
     let now = Instant::now();
     let own_deadline = now + timeout;
     let deadline = deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
@@ -84,8 +103,20 @@ pub(crate) fn run_bounded(
     });
     let stderr = child.stderr.take().expect("piped stderr");
     thread::spawn(move || {
-        let result = match io::copy(&mut stderr.take(STDERR_LIMIT + 1), &mut io::sink()) {
-            Ok(n) if n <= STDERR_LIMIT => Ok(Done::Stderr),
+        let mut reader = stderr.take(STDERR_LIMIT + 1);
+        let mut bytes = Zeroizing::new(Vec::new());
+        let drained = if first_line.is_some() {
+            reader.read_to_end(&mut bytes).map(|n| n as u64)
+        } else {
+            io::copy(&mut reader, &mut io::sink())
+        };
+        let result = match drained {
+            Ok(n) if n <= STDERR_LIMIT => Ok(Done::Stderr(first_line.is_some_and(|expected| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| s.lines().next())
+                    == Some(expected)
+            }))),
             Ok(_) => Err(RunError::OutputLimit("stderr")),
             Err(_) => Err(RunError::Output),
         };
@@ -95,12 +126,15 @@ pub(crate) fn run_bounded(
     let result = (|| {
         let mut pending = 2 + usize::from(input.is_some());
         let mut stdout = Zeroizing::new(Vec::new());
+        let mut matched = false;
         while pending > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match receive.recv_timeout(remaining) {
                 Ok(event) => {
-                    if let Done::Stdout(bytes) = event? {
-                        stdout = bytes;
+                    match event? {
+                        Done::Input => {}
+                        Done::Stdout(bytes) => stdout = bytes,
+                        Done::Stderr(found) => matched = found,
                     }
                     pending -= 1;
                 }
@@ -114,7 +148,11 @@ pub(crate) fn run_bounded(
                 return Err(RunError::Timeout);
             }
             if let Some(status) = child.try_wait().map_err(|_| RunError::Output)? {
-                return Ok((status, stdout));
+                return Ok(CheckedReply {
+                    status,
+                    stdout,
+                    matched,
+                });
             }
             thread::sleep(remaining.min(EXIT_CHECK_INTERVAL));
         }
