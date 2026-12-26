@@ -1985,7 +1985,7 @@ async fn missing_session_and_api_errors_are_plain_and_secret_free() {
     for (code, body, message) in [
         (401,json!({"error":"unauthorized"}),"The machine token was refused. Retry with a fresh possession proof."),
         (403,json!({"error":"account_inactive"}),"Your CortexKit account is inactive."),
-        (409,json!({"error":"credential_limit"}),"Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
+        (409,json!({"error":"credential_limit"}),"Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
         (503,json!({"error":"consent_unavailable"}),"The account service is temporarily unavailable. Please try again shortly."),
          (404,json!({"error":"unknown_source","message":"That source is not supported yet."}),"This relay source is not supported yet."),
     ] {
@@ -2568,7 +2568,7 @@ async fn relay_defense_requires_public_grammar_and_uses_a_fixed_close_reason() {
 #[tokio::test]
 async fn relay_defense_mint_refusals_preserve_reason_and_guidance() {
     for (code, reason, expected) in [
-        (409, "credential_limit", "Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
+        (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
         (503, "exchange_disabled", "Credential issuance is disabled. Retry after the stated delay; no new login is needed."),
         (503, "relay_security_unavailable", "The relay security service is unavailable. Retry after the stated delay; no new login is needed."),
     ] {

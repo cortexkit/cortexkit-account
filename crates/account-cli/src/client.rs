@@ -1037,7 +1037,9 @@ mod tests {
         );
         reads::<PasskeyPrepare>(json!({"login_handle": "h", "mode": "authenticate",
             "browser_url": "https://account.cortexkit.io/login/passkey#h", "expires_in": 600}));
-        reads::<LinkPrepare>(json!({"link_handle": "h", "expires_in": 600}));
+        for seconds in [600, 1800] {
+            reads::<LinkPrepare>(json!({"link_handle": "h", "expires_in": seconds}));
+        }
         reads::<FlowResult>(json!({"status": "pending", "retry_after": 5}));
         reads::<VerifyResult>(json!({"status": "complete", "account_jwt": "t"}));
     }

@@ -329,7 +329,7 @@ pub(crate) fn refusal_text(reason: &str) -> (&'static str, &'static str) {
         "exchange_disabled" => ("exchange_disabled", "Credential issuance is disabled. Retry after the stated delay; no new login is needed."),
         "relay_security_unavailable" => ("relay_security_unavailable", "The relay security service is unavailable. Retry after the stated delay; no new login is needed."),
         "unknown_source" => ("unknown_source", "This relay source is not supported yet."),
-        "credential_limit" => ("credential_limit", "Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
+        "credential_limit" => ("credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
         "account_inactive" => ("account_inactive", "Your CortexKit account is inactive."),
         "account_unavailable" => ("account_unavailable", "The account service is temporarily unavailable. Please try again shortly."),
         "account_status_unavailable" => ("account_status_unavailable", "The account service is temporarily unavailable. Please try again shortly."),
