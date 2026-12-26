@@ -3138,3 +3138,175 @@ async fn reply_withdraw_completion_requires_matching_enrolling_key_and_cancelled
         server.finish();
     }
 }
+
+/// Runs `ck account devices cancel` as a person who answers `answers`.
+async fn cancel_or_withdraw(
+    server: &StandIn,
+    id: Option<&str>,
+    answers: &[&str],
+) -> Result<(), DevicesError> {
+    let client = server.client();
+    devices(server, &client)
+        .cancel_or_withdraw(id, &Scripted::new(answers))
+        .await
+}
+
+fn waiting_home(client: &cortexkit_account_cli::client::AccountClient) -> StateHome {
+    let home = StateHome::without_machine();
+    let mut machine = machine_state();
+    machine.key_id = None;
+    machine.enrollment_jti = Some(NOTICE_ID.into());
+    machine.save(&home.machine_path()).unwrap();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("own.token", None),
+    )
+    .unwrap();
+    bind_pending(&home, client);
+    home
+}
+
+fn withdraw_challenge() -> Step {
+    Step::new(
+        "POST",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge"),
+        possession("withdraw"),
+    )
+    .expect(|request| assert_eq!(request.body(), &json!({"purpose": "withdraw"})))
+}
+
+fn withdraw_step() -> Step {
+    Step::new(
+        "POST",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}/cancel"),
+        json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "cancelled")}),
+    )
+}
+
+/// Somebody who changes their mind on a borrowed computer has only that computer at hand.
+#[tokio::test]
+async fn a_waiting_computer_withdraws_its_own_request() {
+    for id in [None, Some(ENROLLMENT_ID)] {
+        let server = StandIn::new(vec![withdraw_challenge(), withdraw_step()]);
+        let home = waiting_home(&server.client());
+        cancel_or_withdraw(&server, id, &["y"]).await.unwrap();
+        assert!(!home.enrollment_path().exists());
+        let machine = Machine::load(&home.machine_path()).unwrap();
+        assert!(machine.key_id.is_none() && machine.enrollment_jti.is_none());
+        // Nothing is left that a login or a second withdrawal could go on with.
+        let error = cancel_or_withdraw(&server, None, &["y"]).await.unwrap_err();
+        assert!(
+            error.to_string().contains("no request that waits"),
+            "{error}"
+        );
+        server.finish();
+    }
+}
+
+#[tokio::test]
+async fn a_request_stays_until_its_withdrawal_is_confirmed() {
+    let already_in = || withdraw_challenge().refusal(409, "enrollment_already_active");
+    for (answer, steps, text) in [
+        ("n", vec![], "Nothing was withdrawn."),
+        (
+            "y",
+            vec![withdraw_challenge(), withdraw_step().disconnect()],
+            "unconfirmed",
+        ),
+        ("y", vec![already_in()], "was let in already"),
+    ] {
+        let server = StandIn::new(steps);
+        let home = waiting_home(&server.client());
+        let saved = fs::read(home.enrollment_path()).unwrap();
+        let error = cancel_or_withdraw(&server, None, &[answer])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(text), "{error}");
+        assert_eq!(fs::read(home.enrollment_path()).unwrap(), saved);
+        server.finish();
+    }
+
+    // The first try did arrive, so the second one finds that the request is over.
+    let over = withdraw_challenge().refusal(409, "enrollment_cancelled");
+    let server = StandIn::new(vec![over]);
+    let home = waiting_home(&server.client());
+    cancel_or_withdraw(&server, None, &["y"]).await.unwrap();
+    assert!(!home.enrollment_path().exists());
+    server.finish();
+}
+
+#[tokio::test]
+async fn a_waiting_computer_cannot_cancel_another_request_or_disturb_a_login() {
+    let pending = machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "pending");
+    let server = StandIn::new(vec![Step::new(
+        "GET",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+        json!({"enrollment": pending, "retry_after_s": 60}),
+    )]);
+    let home = waiting_home(&server.client());
+    let saved = fs::read(home.enrollment_path()).unwrap();
+    let error = cancel_or_withdraw(&server, Some(REMOVAL_ID), &["y"])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("waits for approval"), "{error}");
+
+    let _login =
+        cortexkit_account_cli::enrollment_state::TransitionLock::acquire(&home.enrollment_path())
+            .unwrap();
+    let error = cancel_or_withdraw(&server, None, &["y"]).await.unwrap_err();
+    assert!(error.to_string().contains("press Ctrl-C there"), "{error}");
+    assert_eq!(fs::read(home.enrollment_path()).unwrap(), saved);
+    server.finish();
+}
+
+/// The service lists a request only until it is approved. Until the new computer has its key,
+/// the owner can still stop it with the id from the list of this computer.
+#[tokio::test]
+async fn an_approved_request_can_still_be_cancelled() {
+    for installed in [false, true] {
+        let _home = StateHome::with_machine();
+        let challenge = reply_vector("A", Some("cancel"));
+        let id = challenge["enrollment_id"].as_str().unwrap().to_owned();
+        let mut approved = reply_enrollment(&challenge, "active");
+        approved["installation_acknowledged"] = json!(false);
+        approved["access_ready"] = json!(false);
+        let version = approved["state_version"].as_str().unwrap().to_owned();
+        let mut steps = token_steps();
+        steps.push(Step::new(
+            "GET",
+            "/v1/machine/approvals",
+            json!({"enrollments": [], "cursor": null}),
+        ));
+        steps.push(Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices": [notice("device-approval-v1", approved.clone(), &id, &version)],
+                "cursor": null}),
+        ));
+        let ask = Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{id}/challenge"),
+            challenge.clone(),
+        );
+        if installed {
+            steps.push(ask.refusal(409, "enrollment_already_active"));
+        } else {
+            let mut cancelled = approved.clone();
+            cancelled["state"] = json!("cancelled");
+            steps.push(ask);
+            steps.push(Step::new(
+                "POST",
+                format!("/v1/machine/approvals/{id}/cancel"),
+                json!({"enrollment": cancelled}),
+            ));
+        }
+        let server = StandIn::new(steps);
+        let outcome = cancel_or_withdraw(&server, Some(&id), &[]).await;
+        assert_eq!(outcome.is_ok(), !installed, "{outcome:?}");
+        if let Err(error) = outcome {
+            let advice = cortexkit_account_cli::devices::describe(&error).unwrap();
+            assert!(advice.contains("ck account devices remove"), "{advice}");
+        }
+        server.finish();
+    }
+}

@@ -32,7 +32,9 @@ webhook relay (`hooks.cortexkit.io`).
   duplicate keys and unknown variants where the contract is closed.
 - **Device approval.** On an account that enforces it, a new computer stays pending until an
   existing device approves it or 48 hours pass. `ck account devices` lists requests and
-  approves, cancels or removes a computer, or cancels a pending removal; each signed action
+  approves, cancels or removes a computer, or cancels a pending removal. An approved request can
+  be cancelled until its computer has collected its key; the list knows that from the key list.
+  On a computer that waits itself, `devices cancel` withdraws its own request. Each signed action
   shows a verification code derived from the keys involved, for the person to compare.
 
 ## Flows

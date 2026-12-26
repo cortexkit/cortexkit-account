@@ -1095,7 +1095,7 @@ fn approval_error(error: ApprovalError) -> Error {
     }
 }
 
-async fn refresh_join_token(
+pub(crate) async fn refresh_join_token(
     enrollment: &mut crate::approval::Enrollment,
     client: &AccountClient,
     signer: &impl MachineSigner,

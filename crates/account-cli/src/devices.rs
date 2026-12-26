@@ -20,6 +20,7 @@ use crate::{
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, Pause, RawReply},
+    connected_devices::ConnectedDevices,
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
@@ -30,9 +31,10 @@ use crate::{
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
-        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, MergeView,
-        RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        MergeView, NoticeView, RemovalView,
     },
+    pair_login,
     status::{self, MachineKey},
 };
 
@@ -112,6 +114,11 @@ impl Terminal for LiveTerminal {
 
     async fn wait(&self, seconds: u64) {
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    }
+
+    #[cfg(feature = "test-seam")]
+    fn interactive(&self) -> bool {
+        std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some() || io::stdin().is_terminal()
     }
 }
 
@@ -217,10 +224,9 @@ impl Session {
     }
 
     fn is_pending(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| {
-            (self.machine.key_id.is_none() || p.pair.is_some())
-                && enrollment_state::belongs_to(p, &self.machine)
-        })
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| waits_with(pending, &self.machine))
     }
 
     /// Like [`Self::not_enrolled`], with what the account service says about a waiting
@@ -479,6 +485,7 @@ pub(crate) async fn joining(
                 vec!["This computer waits for approval on another device of yours.".to_owned()];
             lines.extend(timer_lines("It turns on", &view));
             lines.push(format!("Run `{finish}` to see its code."));
+            lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
             (JoiningState::Waiting, lines.join(" "))
         }
     };
@@ -571,6 +578,7 @@ pub fn pending_text(enrollment: &EnrollmentView) -> String {
         ));
     }
     lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost.".into());
+    lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
     lines.join("\n")
 }
 
@@ -632,8 +640,12 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
         "  Name this device reports: {}",
         bounded_name(&view.device_name)
     );
-    for line in timer_lines("It turns on", view) {
-        println!("  {line}");
+    if view.state == "pending" {
+        for line in timer_lines("It turns on", view) {
+            println!("  {line}");
+        }
+    } else {
+        println!("  It was let in already, but hasn't finished joining yet.");
     }
     if let Some(failure) = &view.projection_failure {
         println!("  The server could not install this device ({failure}).");
@@ -688,10 +700,14 @@ impl Devices<'_> {
         let notices = principal.inbox(self.client).await?;
         let merges = principal.merges(self.client).await?;
         let own_key = session.machine.key_id.as_deref();
-        let computers = match status::read_keys(self.client, &principal.jwt).await {
-            Ok(keys) => computer_lines(&keys.keys, own_key, &principal.jwt),
+        let keys = match status::read_keys(self.client, &principal.jwt).await {
+            Ok(list) => Some(list.keys),
             Err(error @ ClientError::Terminal(_)) => return Err(error.into()),
-            Err(_) => vec!["Could not read the computer list.".into()],
+            Err(_) => None,
+        };
+        let computers = match &keys {
+            Some(keys) => computer_lines(keys, own_key, &principal.jwt),
+            None => vec!["Could not read the computer list.".into()],
         };
         let page = device_list::page(
             &Report {
@@ -699,6 +715,7 @@ impl Devices<'_> {
                 removals: &removals,
                 merges: &merges,
                 notices: &notices,
+                keys: keys.as_deref(),
                 machine: &session.machine,
                 jwt: &principal.jwt,
                 now_ms: terminal.now_ms(),
@@ -770,15 +787,164 @@ impl Devices<'_> {
         Ok(())
     }
 
+    /// `ck account devices cancel`. A computer that waits to join an account can't use the
+    /// account yet, but it can withdraw its own request: without an id, or with that request's.
+    pub async fn cancel_or_withdraw(
+        &self,
+        enrollment_id: Option<&str>,
+        terminal: &impl Terminal,
+    ) -> Result<(), DevicesError> {
+        if let Some(id) = enrollment_id {
+            require_explicit_id(id)?;
+        }
+        let own = own_waiting_request()?
+            .is_some_and(|own| enrollment_id.is_none_or(|id| id == own.device_id));
+        match enrollment_id {
+            _ if own => self.withdraw(terminal).await,
+            Some(id) => self.cancel(id).await,
+            None => Err(nothing_to_withdraw()),
+        }
+    }
+
+    /// Asks once, then withdraws the request that this computer waits with. The saved request
+    /// stays until the service has confirmed that it is over.
+    async fn withdraw(&self, terminal: &impl Terminal) -> Result<(), DevicesError> {
+        if !terminal.interactive() {
+            return Err(DevicesError::NeedsTerminal);
+        }
+        let path = enrollment_state::path()?;
+        let _transition = enrollment_state::TransitionLock::acquire(&path).map_err(|error| {
+            match error {
+                MachineError::EnrollmentBusy => DevicesError::Usage(
+                    "Another program is using this computer's request. If `ck account login` still waits in another window, press Ctrl-C there. Then run this command again.".into(),
+                ),
+                error => error.into(),
+            }
+        })?;
+        // Another program may have finished or replaced the request before this one got the lock.
+        let session = Session::load()?;
+        let Some(pending) = session.pending.clone().filter(|_| session.is_pending()) else {
+            return Err(nothing_to_withdraw());
+        };
+        let finish = resume_command(pending.pair.is_some());
+        let already_in = || {
+            DevicesError::Usage(format!(
+                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove <name>` with this computer's name."
+            ))
+        };
+        let pair = pending.pair.is_some();
+        if pending
+            .pair
+            .as_ref()
+            .is_some_and(|pair| pair.vault_collected || pair.collected_key_id.is_some())
+        {
+            return Err(already_in());
+        }
+        println!(
+            "This computer waits to join account {}. If you withdraw the request, it won't join.",
+            pending.account
+        );
+        let answer = terminal.prompt("Withdraw the request? [y/N]: ")?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(DevicesError::Usage(
+                "Nothing was withdrawn. The request still waits.".into(),
+            ));
+        }
+        let mut enrollment =
+            Enrollment::from_stored(pending, path.clone()).for_machine(&session.machine);
+        let withdrawn = match machine::refresh_join_token(
+            &mut enrollment,
+            self.client,
+            &session.signer,
+            terminal.now_ms(),
+        )
+        .await
+        {
+            Ok(()) => enrollment.cancel(self.client, &session.signer).await,
+            Err(error) => Err(ApprovalError::Machine(error)),
+        };
+        let was_over = match withdrawn {
+            Ok(_) => false,
+            Err(error) => {
+                let refusal = match &error {
+                    ApprovalError::Client(refusal)
+                    | ApprovalError::Machine(MachineError::Client(refusal)) => Some(refusal),
+                    _ => None,
+                };
+                if refusal.is_some_and(|refusal| machine::refusal_ends_request(refusal, pair)) {
+                    true
+                } else if matches!(refusal, Some(ClientError::Api { code, .. })
+                    if code == "enrollment_already_active")
+                {
+                    return Err(already_in());
+                } else {
+                    return Err(operation_reply_error(error));
+                }
+            }
+        };
+        pair_login::stop_join(&ConnectedDevices::default(), &enrollment.state);
+        // A copy of the request that is still saved from before its answer came would be sent
+        // again by the next login, and refused as cancelled.
+        let _ = pair_login::retire_registration(self.client, &enrollment);
+        let mut machine = session.machine.clone();
+        machine.drop_request(&path, &enrollment)?;
+        if was_over {
+            println!("This computer's request was over already. Nothing waits any more.");
+        } else {
+            println!("The request is withdrawn. This computer won't join the account.");
+        }
+        println!("To ask again, run `{finish}`. The account can make you wait up to 24 hours before it accepts a new request.");
+        Ok(())
+    }
+
+    /// The newest state of an approved request, from this computer's notices. The service lists
+    /// only requests that still wait for an approval, but an approved one can be cancelled until
+    /// its computer has collected its access.
+    async fn approved_request(
+        &self,
+        principal: &Principal,
+        enrollment_id: &str,
+    ) -> Result<Option<EnrollmentView>, DevicesError> {
+        let notices = principal.inbox(self.client).await?;
+        Ok(notices
+            .iter()
+            .filter_map(|notice| match notice {
+                InboxNotice::Machine(notice) => notice.check().ok(),
+                _ => None,
+            })
+            .filter_map(|view| match view {
+                NoticeView::Enrollment(view)
+                    if view.enrollment_id == enrollment_id
+                        && view.account == principal.machine.account =>
+                {
+                    Some(*view)
+                }
+                _ => None,
+            })
+            .max_by_key(|view| {
+                crate::device_scalar::decimal_value("state_version", &view.state_version)
+                    .unwrap_or(0)
+            })
+            .filter(|view| view.state == "active"))
+    }
+
     pub async fn cancel(&self, enrollment_id: &str) -> Result<(), DevicesError> {
         require_explicit_id(enrollment_id)?;
         let session = Session::load()?;
         let principal = session.principal(self.client).await?;
-        let enrollments = principal.enrollments(self.client).await?;
-        let view = enrollments
-            .iter()
-            .find(|v| v.enrollment_id == enrollment_id)
-            .ok_or_else(|| approval_refusal("enrollment_not_found"))?;
+        let waiting = principal
+            .enrollments(self.client)
+            .await?
+            .into_iter()
+            .find(|v| v.enrollment_id == enrollment_id);
+        let view = match waiting {
+            Some(view) => view,
+            None => self
+                .approved_request(&principal, enrollment_id)
+                .await?
+                .ok_or_else(|| approval_refusal("enrollment_not_found"))?,
+        };
+        let view = &view;
         if view.installation_acknowledged {
             return Err(approval_refusal("enrollment_already_active"));
         }
@@ -1119,6 +1285,30 @@ impl Devices<'_> {
         println!("The merge was vetoed, so the two accounts stay separate.");
         Ok(())
     }
+}
+
+/// The request that this computer itself waits with, read without the vault.
+fn own_waiting_request() -> Result<Option<enrollment_state::Pending>, DevicesError> {
+    let machine = match Machine::load(&machine::state_path()?) {
+        Ok(machine) => machine,
+        Err(MachineError::NotEnrolled) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(enrollment_state::load(&enrollment_state::path()?)?
+        .filter(|pending| waits_with(pending, &machine)))
+}
+
+/// A computer that has its own account key waits only if the other half of a pair is missing.
+fn waits_with(pending: &enrollment_state::Pending, machine: &Machine) -> bool {
+    (machine.key_id.is_none() || pending.pair.is_some())
+        && enrollment_state::belongs_to(pending, machine)
+}
+
+fn nothing_to_withdraw() -> DevicesError {
+    DevicesError::Usage(
+        "This computer has no request that waits. To cancel the request of another device, add its id from `ck account devices list`."
+            .into(),
+    )
 }
 
 fn live_keys<'a: 'j, 'j>(

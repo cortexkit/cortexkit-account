@@ -246,3 +246,69 @@ fn programs_learn_whether_an_unanswered_pair_can_still_go_on() {
         server.finish();
     }
 }
+
+fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::process::Output {
+    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    let mut child = replay
+        .cli(&server.base)
+        .args(["devices", "cancel"])
+        .env("CK_BIN", &replay.ck)
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A run that refuses early may not read this.
+    let _ = child.stdin.take().unwrap().write_all(b"y\n");
+    let output = child.wait_with_output().unwrap();
+    replay.finish_script();
+    output
+}
+
+/// A pair is withdrawn whole, and Connected Devices drops the join that belongs to it.
+#[test]
+fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
+    let replay = PairReplay::new();
+    let name = "after approval: machine collect challenge";
+    let recorded = replay.replay.case(name);
+    // The recorded proof was asked for a collection. Only its purpose differs here.
+    let challenge = s(&recorded["reply"], "body").replace("collect", "withdraw");
+    let mut view = replay.registered()["enrollment"].clone();
+    view["state"] = json!("cancelled");
+    let route = format!("/v1/machine/enrollments/{}", s(&view, "enrollment_id"));
+    let server = StandIn::new(vec![
+        Step::new("POST", format!("{route}/proof/challenge"), Value::Null)
+            .raw_reply(challenge)
+            .expect(|request| assert_eq!(request.body(), &json!({"purpose": "withdraw"}))),
+        Step::new(
+            "POST",
+            format!("{route}/cancel"),
+            json!({"enrollment": view}),
+        ),
+    ]);
+    replay.store_pending(&server.base);
+    let script = vec![replay.status("pending"), cancel()];
+    let output = withdraw(&replay, &server, script);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("The request is withdrawn."), "{shown}");
+    assert!(!replay.run.paths.enrollment.exists());
+    Stream::start(replay.command(&server.base, vec![], None).arg("--resume"))
+        .finish(vec![refused("nothing_to_resume", NOTHING)], 1);
+    server.finish();
+}
+
+/// The account key is in the account already, so nothing is left to withdraw, and the saved
+/// request is the only place that names that key.
+#[test]
+fn a_pair_that_was_let_in_is_not_withdrawn() {
+    let (replay, server, _) = waiting(|_| vec![]);
+    let saved = fs::read(&replay.run.paths.enrollment).unwrap();
+    let output = withdraw(&replay, &server, vec![]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(shown.contains("was let in already"), "{shown}");
+    assert_eq!(fs::read(&replay.run.paths.enrollment).unwrap(), saved);
+    server.finish();
+}

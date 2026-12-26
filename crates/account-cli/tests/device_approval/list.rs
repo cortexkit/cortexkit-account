@@ -41,6 +41,7 @@ fn request(n: u8, name: &str, state: &str, requested: u64) -> Value {
     view["device_name"] = json!(name);
     view["state"] = json!(state);
     view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
+    view["installation_acknowledged"] = json!(state == "active");
     set_times(&mut view, requested, "activate_after_ms");
     view
 }
@@ -212,6 +213,7 @@ async fn age_never_hides_what_is_waiting_or_in_progress() {
     let long_ago = NOW - 400 * DAY;
     let mut failed = request(2, "Failed laptop", "active", long_ago);
     failed["projection_failure"] = json!("enroll_limit");
+    failed["installation_acknowledged"] = json!(false);
     let told_request = request(3, "Told laptop", "pending", long_ago);
     let told_removal = removal(4, "Told server", "pending", long_ago);
     let told_merge = merge(5, "pending", long_ago);
@@ -338,6 +340,56 @@ async fn each_state_has_one_sentence_that_is_true_in_it() {
             text.contains("Nothing is waiting for approval, removal or linking."),
             !matches!(state.as_str(), "pending" | "retiring" | "closing"),
             "{state}: {text}"
+        );
+    }
+}
+
+/// The service says nothing more after an approval, so only the computer's key shows that it
+/// came in. Until then the request can still be cancelled, and the list says how.
+#[tokio::test]
+async fn an_approved_computer_can_be_cancelled_until_it_has_its_key() {
+    let long_ago = NOW - 400 * DAY;
+    let mut approved = request(1, "Closed laptop", "active", long_ago);
+    approved["installation_acknowledged"] = json!(false);
+    let key_id = approved["machine"]["key_id"].as_str().unwrap().to_owned();
+    let command = format!(
+        "ck account devices cancel {}",
+        approved["enrollment_id"].as_str().unwrap()
+    );
+    let start = request(1, "Closed laptop", "pending", long_ago);
+    let notices = vec![told(1, &start, long_ago), told(2, &approved, long_ago)];
+    let mut left = removal(3, "Closed laptop", "removed", NOW - DAY);
+    left["target_device_id"] = json!(key_id);
+    let mut removed = live_key(&key_id, "Closed laptop", None);
+    removed["revoked_at_ms"] = json!(NOW);
+    for (computers, removals, open) in [
+        (vec![live_key(KEY_ID, "Here", None)], vec![], true),
+        (
+            vec![live_key(&key_id, "Closed laptop", None)],
+            vec![],
+            false,
+        ),
+        (vec![removed], vec![], false),
+        (vec![], vec![left], false),
+    ] {
+        let inbox = Inbox {
+            notices: notices.clone(),
+            computers,
+            removals,
+            ..Inbox::default()
+        };
+        let text = inbox.list(false, if open { &[1, 2] } else { &[] }).await;
+        assert_eq!(lines_with(&text, &command), usize::from(open), "{text}");
+        assert_eq!(
+            text.contains("was let into your account, but hasn't finished joining yet."),
+            open,
+            "{text}"
+        );
+        let all = inbox.list(true, &[1, 2]).await;
+        assert_eq!(
+            lines_with(&all, "\"Closed laptop\" joined your account."),
+            usize::from(!open),
+            "{all}"
         );
     }
 }
