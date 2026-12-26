@@ -471,18 +471,16 @@ pub async fn request(
 }
 
 /// Adds an Apple sign-in to the deletion `deletion_id`, so that the service can remove the
-/// Apple link. The caller checks right before this that the deletion still waits.
+/// Apple link. The request names the deletion: without that, the service would start a new one
+/// if this one was cancelled a moment ago. It answers `deletion_not_pending` instead.
 pub async fn attach_apple(
     client: &AccountClient,
     bearer: &str,
     apple_attestation: &str,
-    _deletion_id: &str,
+    deletion_id: &str,
 ) -> Result<CreateReply, DeletionError> {
-    // TODO: send {"attach_to": deletion_id} here as soon as the account service accepts that
-    // member; today it refuses any member with 400. With the empty object the service starts a
-    // new deletion if this one is cancelled between the caller's check and this call. With the
-    // member it answers 409 `deletion_not_pending` instead, which is already handled.
-    post(client, bearer, apple_attestation, &json!({})).await
+    let body = json!({"attach_to": deletion_id});
+    post(client, bearer, apple_attestation, &body).await
 }
 
 async fn post(

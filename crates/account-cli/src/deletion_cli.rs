@@ -209,7 +209,7 @@ pub async fn request(
         }
     };
     // The person agreed to remove the Apple link, not to ask for the deletion again. It can
-    // have been cancelled during the Apple sign-in, and the service would then start a new one.
+    // have been cancelled during the Apple sign-in.
     let asked_for = first.deletion.deletion_id.clone();
     let result = match deletion::read_person(client, &token).await {
         Ok(PersonReply {
@@ -267,7 +267,7 @@ pub async fn request(
     };
     this_computer.print_view(&view);
     if view.state == State::Pending && view.deletion_id != asked_for {
-        println!("The deletion that you asked for first ended during the Apple step, and this step started this new one. Cancel it if you want to keep the account.");
+        println!("The deletion that you asked for first isn't waiting any more. The one shown above is another one. Cancel it if you want to keep the account.");
     }
     if view.state == State::Pending {
         match revocation {

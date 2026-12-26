@@ -221,16 +221,26 @@ fn email_post() -> Step {
 }
 
 fn apple_post() -> Step {
-    deletion_post(
+    // The recorded call is from before the service took this member.
+    deletion_call(
         (
             completed_credentials("completed-verify").0,
             APPLE_ATTESTATION.into(),
         ),
+        json!({"attach_to": RECORDED_DELETION_ID}),
         Value::Null,
     )
 }
 
-fn deletion_post((bearer, attestation): (String, String), reply: Value) -> Step {
+fn deletion_post(credentials: (String, String), reply: Value) -> Step {
+    assert_eq!(
+        sample("request-pending").request.body.as_deref(),
+        Some("{}")
+    );
+    deletion_call(credentials, json!({}), reply)
+}
+
+fn deletion_call((bearer, attestation): (String, String), body: Value, reply: Value) -> Step {
     Step::new("POST", "/v1/account/deletion", reply).expect(move |r| {
         assert!(r.bearer() == Some(&bearer), "wrong deletion bearer");
         assert!(
@@ -238,11 +248,7 @@ fn deletion_post((bearer, attestation): (String, String), reply: Value) -> Step 
             "wrong deletion attestation"
         );
         assert_eq!(r.header("content-type"), Some("application/json"));
-        assert_eq!(r.raw_body, "{}");
-        assert_eq!(
-            Some(r.raw_body.as_str()),
-            sample("request-pending").request.body.as_deref()
-        );
+        assert_eq!(r.raw_body, body.to_string());
     })
 }
 
@@ -694,20 +700,15 @@ fn a_deletion_that_ended_just_before_the_apple_call_is_explained() {
     assert_line(&out, "Nothing is pending.");
     server.finish();
 
-    // A service that can't refuse that call yet starts a new deletion instead.
+    // A service that doesn't know the member refuses the whole call. The deletion still waits.
     let mut steps = up_to_the_apple_step();
     steps.push(person_read(still_waits(), "offered"));
-    steps.push(deletion_post(
-        (
-            completed_credentials("completed-verify").0,
-            APPLE_ATTESTATION.into(),
-        ),
-        create_reply("pending", "ready", None),
-    ));
+    steps.push(apple_post().refusal(400, "invalid_request"));
     let server = StandIn::new(steps);
     let out = email_delete(&home, &server, WITH_APPLE);
-    assert_exit(&out, 0);
-    assert_line(&out, "Cancel it if you want to keep the account.");
+    assert_exit(&out, 1);
+    assert_line(&out, "Account deletion is pending");
+    assert_line(&out, "last email explains");
     server.finish();
 }
 
