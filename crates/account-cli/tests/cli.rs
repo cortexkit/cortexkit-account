@@ -732,6 +732,8 @@ fn run_link_with_status(
             output_path.to_str().unwrap(),
         ])
         .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        // Before the date in the recorded link.
+        .env("CK_ACCOUNT_TEST_NOW_MS", "1800000000000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -933,7 +935,7 @@ fn a_link_that_waits_says_when_it_happens_and_how_to_stop_it() {
     let (success, stdout, _) = run("pending", &merge);
     assert!(success);
     assert!(
-        stdout.contains("One of your devices never showed a warning, so this can't finish by itself. Write to help@cortexkit.io."),
+        stdout.contains("This can't finish by itself yet, because one of your computers hasn't fetched the warning. Run `ck account devices list` on each of your computers."),
         "{stdout}"
     );
     assert!(!stdout.contains("by themselves"), "{stdout}");

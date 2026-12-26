@@ -4,6 +4,8 @@ use std::process::Output;
 
 const CASES: &str = include_str!("../fixtures/login-finish-v1/cases.json");
 const DUE: &str = "1800000000000";
+/// A clock before `DUE`, for the programs that read whether that time has passed.
+const BEFORE_DUE: &str = "1790000000000";
 
 pub(super) fn assert_sample(name: &str, output: Output) {
     let rows: Vec<Value> = serde_json::from_str(CASES).unwrap();
@@ -31,7 +33,8 @@ pub(super) fn quiet(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -
         .env(
             "CK_ACCOUNT_TEST_BROWSER_LOG",
             replay.run._dir.path().join("browser-opened"),
-        );
+        )
+        .env("CK_ACCOUNT_TEST_NOW_MS", BEFORE_DUE);
     command
 }
 
@@ -364,6 +367,7 @@ fn finish_reads_waiting_once_and_omits_times_for_permanent_holds() {
             replay
                 .cli(&server.base)
                 .args(["status", "--json"])
+                .env("CK_ACCOUNT_TEST_NOW_MS", BEFORE_DUE)
                 .output()
                 .unwrap(),
         );

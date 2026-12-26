@@ -5,7 +5,6 @@
 use super::*;
 use cortexkit_account_cli::notice::{local_moment, local_time};
 
-const NOW: u64 = 1_800_000_000_000;
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// The id the service would give something it makes at `ms`: the time, then `n`.
@@ -256,6 +255,9 @@ async fn age_never_hides_what_is_waiting_or_in_progress() {
     ] {
         assert_eq!(lines_with(&text, part), 1, "{part}: {text}");
     }
+    // Their time passed long ago, and nothing holds them back.
+    let now = "It joins by itself any moment now unless cancelled.";
+    assert_eq!(lines_with(&text, now), 2, "{text}");
     for view in [&inbox.requests[0], &told_request] {
         let id = view["enrollment_id"].as_str().unwrap();
         for command in ["approve", "cancel"] {

@@ -198,7 +198,10 @@ impl Terminal for Reader {
         progress: machine::EnrollmentProgress<'_>,
     ) -> Result<(), machine::Error> {
         if let machine::EnrollmentProgress::Pending(view) = progress {
-            self.0.lock().unwrap().push(pending_text(view));
+            self.0
+                .lock()
+                .unwrap()
+                .push(pending_text(view, self.now_ms()));
         }
         Ok(())
     }

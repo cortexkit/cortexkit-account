@@ -50,6 +50,12 @@ impl MachineSigner for TestSigner {
     }
 }
 
+/// The time on the clock of every test here. The recorded times belong to this day, so no test
+/// compares them with the real clock.
+const NOW: u64 = 1_800_000_000_000;
+/// When a challenge for the key of a waiting computer ends: later than any test here waits.
+const EXPIRES: u64 = NOW + 2 * 60 * 60 * 1000;
+
 /// A terminal with no person at it: answers are queued, waits are recorded rather
 /// than slept, and the clock advances by each recorded wait.
 struct Scripted {
@@ -65,7 +71,7 @@ impl Scripted {
         Self {
             answers: Mutex::new(answers.iter().map(|a| (*a).to_owned()).collect()),
             waited: Mutex::new(Vec::new()),
-            now: Cell::new(1_800_000_000_000),
+            now: Cell::new(NOW),
             shown: Mutex::new(String::new()),
             asked: Mutex::new(Vec::new()),
         }
@@ -258,7 +264,7 @@ fn possession(purpose: &str) -> Value {
         "purpose": purpose,
         "challenge_id": CHALLENGE_ID,
         "nonce": NONCE,
-        "expires_at_ms": "1800000300000",
+        "expires_at_ms": EXPIRES.to_string(),
         "account": ACCOUNT,
         "lifecycle_generation": "0",
         "enrollment_id": ENROLLMENT_ID,
@@ -270,7 +276,7 @@ fn possession(purpose: &str) -> Value {
         "target_approval_fingerprint": fingerprint(&public_key(SEED)),
         "ed25519_pubkey_hex": public_key(SEED),
         "transcript": format!(
-            "cortexkit-machine-{purpose}|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+            "cortexkit-machine-{purpose}|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
             fingerprint(&public_key(SEED))
         )
     })
@@ -1986,7 +1992,7 @@ async fn pending_login_collects_on_approval_and_deletes_the_token() {
         .expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             let expected = format!(
-                "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
                 fingerprint(&public_key(SEED))
             );
             verify(
@@ -2116,7 +2122,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
         })).expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             assert_eq!(request.bearer(), Some("wait.token"));
-            let expected = format!("cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000", fingerprint(COMPUTER_PUBLIC));
+            let expected = format!("cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}", fingerprint(COMPUTER_PUBLIC));
             verify(expected.into_bytes(), request.body()["sig_hex"].as_str().unwrap(), COMPUTER_PUBLIC);
         }),
     ]);
@@ -2199,11 +2205,11 @@ async fn pending_bearers_are_not_sent_to_another_or_unknown_origin() {
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.refresh(&server.client(), &TestSigner).await,
+            enrollment.refresh(&server.client(), &TestSigner, NOW).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.collect(&server.client(), &TestSigner).await,
+            enrollment.collect(&server.client(), &TestSigner, NOW).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
     }
@@ -2268,7 +2274,7 @@ async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
         .expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             let expected = format!(
-                "cortexkit-machine-refresh|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                "cortexkit-machine-refresh|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
                 fingerprint(&public_key(SEED))
             );
             verify(
@@ -2299,6 +2305,8 @@ async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
     server.finish();
 }
 
+// Only a test build has the clock that this sets.
+#[cfg(feature = "test-seam")]
 #[test]
 fn quiet_finish_refreshes_then_collects_a_machine_only_request() {
     let home = StateHome::without_machine();
@@ -2335,6 +2343,7 @@ fn quiet_finish_refreshes_then_collects_a_machine_only_request() {
     let cli = || {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"));
         cmd.args(["--base-url", &server.base]);
+        cmd.env("CK_ACCOUNT_TEST_NOW_MS", NOW.to_string());
         cmd.stdin(std::process::Stdio::null());
         cmd
     };
@@ -3264,7 +3273,7 @@ async fn reply_withdraw_completion_requires_matching_enrolling_key_and_cancelled
             pending,
             home.enrollment_path(),
         );
-        let outcome = enrollment.cancel(&server.client(), &TestSigner).await;
+        let outcome = enrollment.cancel(&server.client(), &TestSigner, NOW).await;
         if mismatch == "matching" {
             assert!(outcome.is_ok(), "{outcome:?}");
         } else {

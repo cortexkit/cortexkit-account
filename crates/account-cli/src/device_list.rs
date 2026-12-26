@@ -15,8 +15,8 @@ use crate::{
     enrollment_state::view_machine_key_id,
     machine::Machine,
     notice::{
-        by_itself_lines, local_moment, local_time, platform_label, signin_label, EnrollmentView,
-        InboxNotice, MachineNotice, MergeView, NoticeView, RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        MachineNotice, MergeView, NoticeView, RemovalView,
     },
     status::MachineKey,
 };
@@ -239,6 +239,7 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
             .any(|op| matches!(op.latest, View::Deletion(_)) && !op.latest.over()),
         machine: report.machine,
         jwt: report.jwt,
+        now_ms: report.now_ms,
     };
     let mut text = String::from("Computers in your account:\n");
     push_lines(&mut text, computers);
@@ -435,11 +436,6 @@ fn time(ms: &str) -> String {
     number(ms).map_or_else(|| ms.to_owned(), local_time)
 }
 
-/// A time that a person waits for.
-fn moment(ms: &str) -> String {
-    number(ms).map_or_else(|| ms.to_owned(), local_moment)
-}
-
 pub(crate) fn failure_reason(failure: &str) -> &'static str {
     match failure {
         "enroll_limit" => "your account is at its device limit",
@@ -463,6 +459,7 @@ pub(crate) struct Words<'a> {
     jwt: &'a str,
     /// A deletion of the account is waiting, so no other line may say that none is.
     deletion_waits: bool,
+    now_ms: u64,
 }
 
 impl<'a> Words<'a> {
@@ -472,6 +469,7 @@ impl<'a> Words<'a> {
             machine,
             jwt: "",
             deletion_waits: false,
+            now_ms: crate::machine::now_ms(),
         }
     }
 
@@ -545,13 +543,11 @@ impl<'a> Words<'a> {
         ];
         if pending {
             lines.extend(by_itself_lines(
-                &format!(
-                    "It joins by itself at {} unless cancelled.",
-                    moment(&view.activate_after_ms)
-                ),
+                |when| format!("It joins by itself {when} unless cancelled."),
                 &view.activate_after_ms,
                 view.automatic_hold.as_deref(),
                 true,
+                self.now_ms,
             ));
             commands.push(format!(
                 "If you know it, run this and type the code from its screen: ck account devices approve {id}"
@@ -592,11 +588,10 @@ impl<'a> Words<'a> {
             };
             return vec![subject, requested, progress.into()];
         }
-        let due = moment(&view.execute_after_ms);
         let (subject, what_happens, command) = if rotates {
             (
                 format!("The access key of {device} is going to be replaced."),
-                format!("The old key stops working at {due} unless cancelled."),
+                "The old key stops working",
                 "To keep the old key",
             )
         } else {
@@ -605,16 +600,17 @@ impl<'a> Words<'a> {
                     "{} is going to be removed from your {place}.",
                     capital(&device)
                 ),
-                format!("It loses access at {due} unless cancelled."),
+                "It loses access",
                 "To keep it",
             )
         };
         let mut lines = vec![subject, requested];
         lines.extend(by_itself_lines(
-            &what_happens,
+            |when| format!("{what_happens} {when} unless cancelled."),
             &view.execute_after_ms,
             view.automatic_hold.as_deref(),
             false,
+            self.now_ms,
         ));
         commands.push(format!(
             "{command}, run: ck account devices removal-cancel {}",
@@ -647,13 +643,11 @@ impl<'a> Words<'a> {
             requested,
         ];
         lines.extend(by_itself_lines(
-            &format!(
-                "It happens at {} unless cancelled.",
-                moment(&view.execute_after_ms)
-            ),
+            |when| format!("It happens {when} unless cancelled."),
             &view.execute_after_ms,
             view.automatic_hold.as_deref(),
             false,
+            self.now_ms,
         ));
         commands.push(format!(
             "To stop it, run: ck account link cancel {}",

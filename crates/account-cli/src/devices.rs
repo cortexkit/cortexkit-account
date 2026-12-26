@@ -67,7 +67,7 @@ pub trait Terminal {
     ) -> Result<(), machine::Error> {
         use machine::EnrollmentProgress;
         match progress {
-            EnrollmentProgress::Pending(view) => print_pending(view),
+            EnrollmentProgress::Pending(view) => print_pending(view, self.now_ms()),
             EnrollmentProgress::Waiting => {}
             EnrollmentProgress::Notice(line) => println!("{line}"),
             EnrollmentProgress::NoAnswer(cause) => println!("{}", no_answer_text(cause)),
@@ -309,7 +309,7 @@ impl Session {
             .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
         {
             enrollment
-                .refresh(client, &self.signer)
+                .refresh(client, &self.signer, terminal.now_ms())
                 .await
                 .map_err(DevicesError::Approval)?;
         }
@@ -321,7 +321,7 @@ impl Session {
             "active" => {
                 enrollment.remember_target(&status.enrollment);
                 let key_id = enrollment
-                    .collect(client, &self.signer)
+                    .collect(client, &self.signer, terminal.now_ms())
                     .await
                     .map_err(DevicesError::Approval)?;
                 self.machine.key_id = Some(key_id.clone());
@@ -480,10 +480,11 @@ pub(crate) async fn joining(
         ),
         "cancelled" => over,
         _ => {
-            report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view);
+            let now_ms = machine::now_ms();
+            report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view, now_ms);
             let mut lines =
                 vec!["This computer waits for approval on another device of yours.".to_owned()];
-            lines.extend(timer_lines("It turns on", &view));
+            lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
             (JoiningState::Waiting, lines.join(" "))
@@ -559,12 +560,12 @@ pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, j
 
 /// The facts a person needs while a request waits: the locally computed code, and whether
 /// and when the computer joins without an approval.
-pub fn pending_text(enrollment: &EnrollmentView) -> String {
+pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
     let mut lines = vec!["Approve this computer on another device of yours.".to_owned()];
     if let Ok(target) = enrollment.target() {
         lines.push(format!("  Code: {}", target.code));
     }
-    let mut timer = timer_lines("It turns on", enrollment).into_iter();
+    let mut timer = timer_lines(enrollment, now_ms).into_iter();
     lines.extend(
         timer
             .next()
@@ -582,8 +583,8 @@ pub fn pending_text(enrollment: &EnrollmentView) -> String {
     lines.join("\n")
 }
 
-pub fn print_pending(enrollment: &EnrollmentView) {
-    println!("\n{}\n", pending_text(enrollment));
+pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
+    println!("\n{}\n", pending_text(enrollment, now_ms));
 }
 
 /// The command that finishes a request of this computer, also hours after it was approved:
@@ -596,22 +597,14 @@ fn resume_command(pair: bool) -> &'static str {
     }
 }
 
-fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
+fn timer_lines(enrollment: &EnrollmentView, now_ms: u64) -> Vec<String> {
     by_itself_lines(
-        &format!(
-            "{what} by itself at {} unless cancelled.",
-            activate_text(enrollment)
-        ),
+        |when| format!("It turns on by itself {when} unless cancelled."),
         &enrollment.activate_after_ms,
         enrollment.automatic_hold.as_deref(),
         true,
+        now_ms,
     )
-}
-
-fn activate_text(enrollment: &EnrollmentView) -> String {
-    crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms)
-        .map(crate::notice::local_moment)
-        .unwrap_or_else(|_| enrollment.activate_after_ms.clone())
 }
 
 /// Print one approval card. An approver never prints a join's code:
@@ -641,7 +634,7 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
         bounded_name(&view.device_name)
     );
     if view.state == "pending" {
-        for line in timer_lines("It turns on", view) {
+        for line in timer_lines(view, machine::now_ms()) {
             println!("  {line}");
         }
     } else {
@@ -692,7 +685,7 @@ impl Devices<'_> {
         match session.reconcile(self.client, terminal).await? {
             Collected::Now => println!("This computer was approved and is now enrolled."),
             Collected::StillPending { enrollment, .. } => {
-                print_pending(&enrollment);
+                print_pending(&enrollment, terminal.now_ms());
                 println!("Run this command again once it is approved to see your devices.");
                 return Ok(());
             }
@@ -864,7 +857,11 @@ impl Devices<'_> {
         )
         .await
         {
-            Ok(()) => enrollment.cancel(self.client, &session.signer).await,
+            Ok(()) => {
+                enrollment
+                    .cancel(self.client, &session.signer, terminal.now_ms())
+                    .await
+            }
             Err(error) => Err(ApprovalError::Machine(error)),
         };
         let was_over = match withdrawn {

@@ -1058,6 +1058,7 @@ impl Enrollment {
         client: &AccountClient,
         signer: &impl MachineSigner,
         purpose: &str,
+        now_ms: u64,
     ) -> Result<SignedPossession> {
         self.state.check_origin(client)?;
         let challenge: PossessionChallenge = client
@@ -1083,8 +1084,7 @@ impl Enrollment {
         {
             return Err(ApprovalError::Invalid);
         }
-        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, crate::machine::now_ms())
-        {
+        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, now_ms) {
             return Err(ApprovalError::Machine(crate::machine::Error::WrongClock));
         }
         let target_machine_key_id = match (&self.state.pair, &challenge.machine) {
@@ -1126,8 +1126,9 @@ impl Enrollment {
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<()> {
-        let signed = self.possession(client, signer, "refresh").await?;
+        let signed = self.possession(client, signer, "refresh", now_ms).await?;
         let reply: RefreshReply = client
             .machine_request(
                 Method::POST,
@@ -1152,8 +1153,9 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<String> {
-        let signed = self.possession(client, signer, "collect").await?;
+        let signed = self.possession(client, signer, "collect", now_ms).await?;
         let reply = client
             .machine_raw(
                 Method::POST,
@@ -1196,8 +1198,9 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<EnrollmentView> {
-        let signed = self.possession(client, signer, "withdraw").await?;
+        let signed = self.possession(client, signer, "withdraw", now_ms).await?;
         let reply: EnrollmentReply = client
             .machine_request(
                 Method::POST,
