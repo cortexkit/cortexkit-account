@@ -11,6 +11,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Line tables keep file and line in a panic's backtrace; the rest of the debug info only
+  # serves an interactive debugger. Release builds don't use this profile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   cli:
     name: Account CLI (ubuntu)
@@ -26,7 +31,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/tests
 
       # A pinned compiler, so that a new Rust release can't fail the checks on its own day.
-      # Raise it here, in the macOS job and in release.yml together.
+      # Raise it here, in the other jobs and in release.yml together.
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -35,11 +40,24 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --features test-seam -- -D warnings
-
       - name: Test
-        run: cargo test --workspace --features test-seam
+        run: cargo test --locked --workspace --features test-seam
+
+  # Beside the tests instead of after them: the two share no build.
+  cli-release:
+    name: Account CLI (ubuntu, lints and release build)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --features test-seam -- -D warnings
 
       - name: Build and verify the release account CLI without test seams
         run: |
