@@ -9,9 +9,10 @@ use crate::support::standin;
 use cortexkit_account_cli::{
     client::Pause,
     machine_identity::{Confirmation, Confirmer},
+    machine_signer::{MachineSigner, Signature},
 };
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Output};
+use std::{cell::Cell, path::Path, process::Output};
 
 /// The refusal as Connected Devices sends it, byte for byte. The account is made up.
 const REFUSAL: &str = r#"{"error":{"code":"fed_join_refused","message":"this computer has already joined an account","detail":{"account_id":"01MAMKB8F6N8PXEQ1VVQQ8JTQS","reason":"already_joined"}}}"#;
@@ -109,7 +110,7 @@ fn recorded(name: &str, base: &str) -> Vec<Value> {
 }
 
 /// Every step that Connected Devices was asked for, also those whose failure is ignored.
-fn callosum_calls(replay: &PairReplay) -> Vec<Value> {
+pub(super) fn callosum_calls(replay: &PairReplay) -> Vec<Value> {
     fs::read_to_string(replay.run._dir.path().join("callosum-called"))
         .unwrap()
         .lines()
@@ -171,7 +172,7 @@ fn assert_key_added(replay: &PairReplay) {
     assert_eq!(steps, ["material", "status", "material"]);
 }
 
-fn s_at(call: &Value, index: usize) -> &str {
+pub(super) fn s_at(call: &Value, index: usize) -> &str {
     call[index].as_str().unwrap()
 }
 
@@ -246,9 +247,16 @@ async fn enrolls(
     replay: &PairReplay,
     answers: Vec<Step>,
 ) -> (Result<(), machine::Error>, Vec<Duration>, String) {
+    enrolls_with(replay, answers, crate::VectorSigner(replay.key())).await
+}
+
+async fn enrolls_with(
+    replay: &PairReplay,
+    answers: Vec<Step>,
+    signer: impl MachineSigner,
+) -> (Result<(), machine::Error>, Vec<Duration>, String) {
     let fresh = Fresh::build_plain(replay, vec![], answers);
     let client = fresh.server.client();
-    let signer = crate::VectorSigner(replay.key());
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
     let label = s(replay.replay.computer(), "name");
     let start: machine::Start = client
@@ -287,6 +295,32 @@ async fn enrolls(
     (result.map(|_| ()), waits.into_inner().unwrap(), said)
 }
 
+/// A vault that signs only so many times.
+struct SignsOnly(Cell<u32>, crate::VectorSigner);
+
+impl MachineSigner for SignsOnly {
+    fn public_key(&self) -> Result<String, machine::Error> {
+        self.1.public_key()
+    }
+    fn sign(&self, payload: &[u8]) -> Result<Signature, machine::Error> {
+        let left = self.0.get();
+        self.0
+            .set(left.checked_sub(1).ok_or(machine::Error::Vault)?);
+        self.1.sign(payload)
+    }
+}
+
+/// The vault signs the end of the sign-in, and then not the request for the account key. No
+/// request goes out, so nothing may say that one is unfinished.
+#[tokio::test]
+async fn a_missing_signature_leaves_no_unfinished_request() {
+    let replay = PairReplay::new();
+    let signer = SignsOnly(Cell::new(1), crate::VectorSigner(replay.key()));
+    let (result, _, _) = enrolls_with(&replay, vec![], signer).await;
+    assert!(matches!(result, Err(machine::Error::Vault)));
+    assert!(!replay.run.paths.machine.exists());
+}
+
 fn not_prepared(replay: &PairReplay, retry_after: &str) -> Step {
     keys_step(replay, Value::Null)
         .refusal(503, "approval_unavailable")
@@ -316,6 +350,23 @@ async fn an_account_that_is_being_prepared_is_asked_again_after_the_wait_that_it
     assert!(waits.is_empty());
     assert!(!shown.contains("Retrying"), "{shown}");
     assert!(recovery_is_saved(&replay));
+    // The wait is told beside the error, which names no other time.
+    assert!(!error.to_string().contains("in a minute"), "{error}");
+
+    // Without the header, the wait in the body counts. It decides about the repeat, too.
+    let named_in_body = |replay: &PairReplay, seconds: u64| {
+        let body = json!({"error": "approval_unavailable", "retry_after_s": seconds});
+        keys_step(replay, body).status(503)
+    };
+    let replay = PairReplay::new();
+    let answers = vec![named_in_body(&replay, 37), keys_step(&replay, key_added())];
+    let (result, waits, _) = enrolls(&replay, answers).await;
+    result.unwrap();
+    assert_eq!(waits, [Duration::from_secs(37)]);
+    let replay = PairReplay::new();
+    let (result, waits, _) = enrolls(&replay, vec![named_in_body(&replay, 300)]).await;
+    assert_eq!(Pause::from_error(&result.unwrap_err()), Some(Pause(300)));
+    assert!(waits.is_empty());
 }
 
 fn recovery_is_saved(replay: &PairReplay) -> bool {
@@ -783,6 +834,54 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
     }
 }
 
+/// Connected Devices loses the join while the new sign-in waits for it. By then it can have
+/// joined in another way, which only its answer to `material` says. The run says the same as one
+/// that starts at this point.
+#[test]
+fn a_new_pair_that_loses_its_join_asks_where_connected_devices_is() {
+    let elsewhere = "01K00000000000000000000F99";
+    for (joined, last, exit) in [
+        (Some(ACCOUNT), done(), 0),
+        (
+            Some(elsewhere),
+            refused("connected_devices_refused", ELSEWHERE),
+            3,
+        ),
+        (
+            None,
+            refused("connected_devices_refused", OTHER_HALF_MISSING),
+            3,
+        ),
+    ] {
+        let mut replay = PairReplay::new();
+        replay.active = true;
+        let fresh = Fresh::new(&replay, true, join_steps(&replay));
+        let none = || join_state(json!({"state": "none"}));
+        let mut script = vec![
+            replay.material(&fresh.server.base),
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            none(),
+            none(),
+        ];
+        match joined {
+            Some(account) => script.push(joined_in(&replay, account)),
+            None => script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]),
+        }
+        let command = replay.command(&fresh.server.base, script, Some(ACCOUNT));
+        let mut stream = replay.stream(without_a_usable_temp_folder(command));
+        fresh.hand_back(&stream);
+        stream.finish(vec![last], exit);
+        replay.finish_script();
+        fresh.server.finish();
+        // The account key stays, whatever Connected Devices says.
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        assert!(machine.key_id.is_some());
+        assert!(!replay.run.paths.enrollment.exists());
+    }
+}
+
 #[test]
 fn the_recorded_lines_match_their_checksums() {
     let dir =
@@ -1001,24 +1100,21 @@ fn an_account_key_that_waited_is_not_done_without_connected_devices() {
         ];
         steps.extend(key_collected(&replay));
         let server = StandIn::new(steps);
-        let view = waiting_view(&replay, "pending");
-        enrollment_state::save(
-            &replay.run.paths.enrollment,
-            &Pending {
-                service_origin: Some(server.base.clone()),
-                loaded: None,
-                write_id: None,
-                account: ACCOUNT.into(),
-                device_id: s(&view, "enrollment_id").into(),
-                target_machine_key_id: Some(NEW_KEY_ID.into()),
-                ed25519_pubkey_hex: s(&view, "ed25519_pubkey_hex").into(),
-                approval_fingerprint: s(&view, "fingerprint").into(),
-                enrollment_token: Zeroizing::new("key.token".into()),
-                token_expires_at_ms: None,
-                pair: None,
-            },
-        )
-        .unwrap();
+        save_waiting_key(&replay, &server);
+        // An earlier pair request for this key is replaced by now. One that belongs to another
+        // account isn't this computer's to clear.
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        super::start_again::save_lost_request(&replay, &server.base, machine::now_ms());
+        machine.save(&replay.run.paths.machine).unwrap();
+        let earlier = &replay.run.registration;
+        if !joined {
+            let mut foreign = enrollment_state::load_registration(earlier)
+                .unwrap()
+                .unwrap();
+            foreign.account = "01K00000000000000000000F99".into();
+            enrollment_state::save_registration(earlier, foreign).unwrap();
+        }
+        let saved = fs::read(earlier).unwrap();
         let none = join_state(json!({"state": "none"}));
         let (script, last, exit) = if joined {
             (vec![none, joined_in(&replay, ACCOUNT)], done(), 0)
@@ -1034,5 +1130,28 @@ fn an_account_key_that_waited_is_not_done_without_connected_devices() {
         replay.finish_script();
         server.finish();
         assert!(!replay.run.paths.enrollment.exists());
+        assert_eq!(fs::read(earlier).ok(), (!joined).then_some(saved));
     }
+}
+
+/// The request for the account key alone, which this computer waits with.
+fn save_waiting_key(replay: &PairReplay, server: &StandIn) {
+    let view = waiting_view(replay, "pending");
+    enrollment_state::save(
+        &replay.run.paths.enrollment,
+        &Pending {
+            service_origin: Some(server.base.clone()),
+            loaded: None,
+            write_id: None,
+            account: ACCOUNT.into(),
+            device_id: s(&view, "enrollment_id").into(),
+            target_machine_key_id: Some(NEW_KEY_ID.into()),
+            ed25519_pubkey_hex: s(&view, "ed25519_pubkey_hex").into(),
+            approval_fingerprint: s(&view, "fingerprint").into(),
+            enrollment_token: Zeroizing::new("key.token".into()),
+            token_expires_at_ms: None,
+            pair: None,
+        },
+    )
+    .unwrap();
 }

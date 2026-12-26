@@ -323,7 +323,8 @@ impl PairReplay {
         command
             .args(["--base-url", base])
             .env(platform::STATE_ENV, self.run._dir.path())
-            .env("CK_AUTH_BIN", &self.ck);
+            .env("CK_AUTH_BIN", &self.ck)
+            .env("CK_BIN", &self.ck);
         command
     }
 
@@ -1249,9 +1250,12 @@ fn expired_possession_challenge_does_not_send_collect() {
     let mut challenge = body(replay.replay.case(name), "reply");
     challenge["expires_at_ms"] = json!((machine::now_ms() - 60_000).to_string());
     let [poll, _, _] = replay.collect_steps();
+    let mut cancelled = replay.registered()["enrollment"].clone();
+    cancelled["state"] = json!("cancelled");
     let server = StandIn::new(vec![
         poll,
         replay.recorded_post(name).raw_reply(challenge.to_string()),
+        replay.poll(cancelled),
     ]);
     replay.store_pending(&server.base);
     Stream::start(&mut replay.command(
@@ -1270,6 +1274,23 @@ fn expired_possession_challenge_does_not_send_collect() {
         1,
     );
     replay.finish_script();
+    let saved = enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .unwrap();
+    assert!(!saved.pair.unwrap().collect_sent);
+
+    // So the account can't have given out the key, and the next run doesn't ask for it.
+    let ended = machine::Error::EnrollmentCancelled.to_string();
+    let script = vec![replay.status("pending")];
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused("enrollment_cancelled", &ended),
+        ],
+        3,
+    );
+    replay.finish_script();
+    assert!(!replay.run.paths.enrollment.exists());
     server.finish();
 }
 
@@ -1400,6 +1421,59 @@ fn a_join_lost_after_the_approval_still_brings_the_account_key() {
     script.extend(has_no_other_half(&replay));
     ends_with_only_the_account_key(&replay, &server, script);
     server.finish();
+}
+
+/// Connected Devices refuses for a reason that doesn't end this join, or answers about another
+/// one. The account approved the request, so neither may close it without Connected Devices.
+#[test]
+fn only_a_known_end_of_this_very_join_ends_it() {
+    let own = PairReplay::new().registered()["enrollment"]["enrollment_id"].clone();
+    for (detail, code, exit) in [
+        (json!({"reason": "blocked"}), "join_refused", 3),
+        (
+            json!({"reason": "blocked", "enrollment_id": own}),
+            "join_refused",
+            3,
+        ),
+        (
+            json!({"reason": "ended", "enrollment_id": "01K00000000000000000000F98"}),
+            "join_unreadable",
+            1,
+        ),
+        (
+            json!({"reason": "ended", "account_id": "01K00000000000000000000F99"}),
+            "join_unreadable",
+            1,
+        ),
+    ] {
+        for has_key in [false, true] {
+            let replay = PairReplay::new();
+            let mut steps = vec![];
+            if has_key {
+                steps.extend(finish::key_works(&replay));
+            }
+            steps.push(replay.poll(replay.active_view()));
+            let server = StandIn::new(steps);
+            replay.store_pending(&server.base);
+            let mut answer = join_error("status", Value::Null, 3, "fed_join_refused", "refused");
+            answer["reply"]["error"]["detail"] = detail.clone();
+            let mut script = vec![answer];
+            if has_key {
+                finish::collected(&replay);
+            } else {
+                script.insert(0, replay.adopt());
+            }
+            let output = output_of(&mut replay.command(&server.base, script, None));
+            replay.finish_script();
+            server.finish();
+            let shown = String::from_utf8(output.stdout).unwrap();
+            assert!(shown.contains(&format!("{code:?}")), "{shown}");
+            assert_eq!(output.status.code(), Some(exit), "{shown}");
+            let machine = Machine::load(&replay.run.paths.machine).unwrap();
+            assert_eq!(machine.key_id, None);
+            assert!(replay.run.paths.enrollment.exists());
+        }
+    }
 }
 
 /// An answer that can't be used says nothing about the join, so an approved request waits.
@@ -1710,7 +1784,8 @@ fn a_vault_that_does_not_answer_ends_the_login() {
         assert!(!mark.exists(), "{verb} outlived its limit");
         assert!(!replay.run._dir.path().join("callosum-called").exists());
         assert!(server.requests().is_empty());
-        enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap();
+        // The login has given the lock back.
+        drop(enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap());
         server.finish();
     }
 }

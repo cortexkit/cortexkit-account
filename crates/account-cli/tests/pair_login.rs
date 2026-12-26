@@ -15,7 +15,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -171,8 +171,21 @@ impl JoinSteps for RecordedJoin {
     }
 }
 
+/// No wait here takes any time. A run that would wait without an end, for example because a
+/// recording is over, has to fail instead of hanging the check.
+fn count_wait(waits: &AtomicUsize) {
+    let before = waits.fetch_add(1, Ordering::SeqCst);
+    assert!(before < 50, "the run waits without an end");
+}
+
 /// Uses the real clock, because the stored enrollment token's expiry is stamped from it.
-struct Patient(Mutex<Vec<u64>>);
+struct Patient(Mutex<Vec<u64>>, AtomicUsize);
+
+impl Patient {
+    fn new() -> Self {
+        Self(Mutex::new(Vec::new()), AtomicUsize::new(0))
+    }
+}
 
 impl Terminal for Patient {
     fn prompt(&self, _: &str) -> Result<String, DevicesError> {
@@ -182,6 +195,7 @@ impl Terminal for Patient {
         machine::now_ms()
     }
     async fn wait(&self, seconds: u64) {
+        count_wait(&self.1);
         self.0.lock().unwrap().push(seconds);
     }
     fn interactive(&self) -> bool {
@@ -191,7 +205,7 @@ impl Terminal for Patient {
 
 /// Keeps what a person reads about a waiting request.
 #[derive(Default)]
-struct Reader(Mutex<Vec<String>>);
+struct Reader(Mutex<Vec<String>>, AtomicUsize);
 
 impl Terminal for Reader {
     fn prompt(&self, _: &str) -> Result<String, DevicesError> {
@@ -200,7 +214,9 @@ impl Terminal for Reader {
     fn now_ms(&self) -> u64 {
         machine::now_ms()
     }
-    async fn wait(&self, _: u64) {}
+    async fn wait(&self, _: u64) {
+        count_wait(&self.1);
+    }
     fn enrollment_progress(
         &self,
         progress: machine::EnrollmentProgress<'_>,
@@ -533,7 +549,7 @@ async fn an_enforced_account_registers_waits_hands_over_and_collects() {
             .as_str()
             .unwrap(),
     ));
-    let terminal = Patient(Mutex::new(Vec::new()));
+    let terminal = Patient::new();
     Machine::load(&run.paths.machine)
         .unwrap()
         .wait_for_join(&client, &signer, &run.paths.enrollment, &terminal, &join)
@@ -654,7 +670,7 @@ async fn an_active_pair_waits_for_connected_devices_before_the_vault_key_collect
             &client,
             &signer,
             &run.paths.enrollment,
-            &Patient(Mutex::new(Vec::new())),
+            &Patient::new(),
             &join,
         )
         .await
@@ -770,6 +786,121 @@ async fn a_saved_registration_is_too_late_only_outside_its_24_hours() {
     }
 }
 
+/// The first two sends of the registration lose their reply. `later` answers what comes after.
+async fn lost_request(
+    replay: &Replay,
+    later: Vec<(Value, Option<(u16, String)>)>,
+) -> (Run, Recorded, RecordedJoin) {
+    let mut steps = vec![
+        (replay.case("pair challenge").clone(), None),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+        (replay.case("pair").clone(), Some((0, String::new()))),
+    ];
+    steps.extend(later);
+    let server = Recorded::new(steps);
+    let run = run_dir();
+    let join = replay.join(false, vec!["pending"]);
+    let error = register(replay, &server.base, &join, &run)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.may_be_committed(), "{error}");
+    (run, server, join)
+}
+
+/// Makes the saved registration `age_ms` old.
+fn saved_before(run: &Run, age_ms: u64) -> enrollment_state::PairRegistration {
+    let mut saved = enrollment_state::load_registration(&run.registration)
+        .unwrap()
+        .unwrap();
+    saved.saved_at_ms = machine::now_ms() - age_ms;
+    enrollment_state::save_registration(&run.registration, saved).unwrap()
+}
+
+fn refusal_step(replay: &Replay, status: u16, code: &str) -> (Value, Option<(u16, String)>) {
+    let body = json!({"error": code}).to_string();
+    (replay.case("pair").clone(), Some((status, body)))
+}
+
+/// The service forgets an answer after 24 hours, and that time can end while the repeat is on its
+/// way. Its refusal then proves nothing, so the request stays, together with its keys.
+#[tokio::test]
+async fn a_refusal_that_is_read_after_the_24_hours_proves_nothing() {
+    for (status, code) in [(401, "auth_failed"), (403, "signin_context_required")] {
+        for late in [true, false] {
+            let replay = Replay {
+                flow: flow(),
+                mode: "off",
+            };
+            let refusal = refusal_step(&replay, status, code);
+            let (run, server, join) = lost_request(&replay, vec![refusal]).await;
+            let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
+            let saved = saved_before(&run, if late { day } else { 0 });
+            let sent = pair_login::send_registration(
+                &AccountClient::new(&server.base).unwrap(),
+                &pair_login::Rendezvous::new(&server.base).unwrap(),
+                &join,
+                &saved,
+                &run.paths,
+                &run.registration,
+            )
+            .await
+            .unwrap();
+            server.finish();
+            let Resent::StartAgain(ended) = sent else {
+                panic!("{code}: the refusal is final for this request");
+            };
+            let expected = if late {
+                pair_login::Ended::Unknown
+            } else {
+                pair_login::Ended::NotReceived
+            };
+            assert_eq!(ended, expected, "{code}");
+            assert_eq!(run.registration.exists(), late, "{code}");
+            assert_eq!(join.cancels.get(), usize::from(!late), "{code}");
+        }
+    }
+}
+
+/// An earlier request with the same keys can be in the account although its answer never came.
+/// A refusal that is only about the new sign-in doesn't settle that one, so the keys stay needed.
+#[tokio::test]
+async fn a_new_request_settles_an_earlier_one_only_if_the_answer_is_about_the_keys() {
+    for (status, code, settled) in [
+        (409, "account_deletion_pending", false),
+        (401, "auth_failed", false),
+        (409, "enroll_conflict", true),
+        (409, "key_limit", true),
+        (403, "account_deleted", true),
+    ] {
+        let replay = Replay {
+            flow: flow(),
+            mode: "off",
+        };
+        let again = vec![
+            (replay.case("pair challenge").clone(), None),
+            refusal_step(&replay, status, code),
+        ];
+        let (run, server, join) = lost_request(&replay, again).await;
+        let earlier = saved_before(&run, enrollment_state::PAIR_RETRY_WINDOW_MS);
+        let error = register(&replay, &server.base, &join, &run)
+            .await
+            .err()
+            .unwrap();
+        server.finish();
+        let held = code == "account_deletion_pending";
+        assert_eq!(error.may_be_committed(), held, "{code}: {error}");
+        let left = enrollment_state::load_registration(&run.registration).unwrap();
+        assert_eq!(left.is_none(), settled, "{code}");
+        if let Some(left) = left {
+            // The new request is saved in its place, but no younger than the earlier one.
+            assert_ne!(left.write_id, earlier.write_id);
+            assert_eq!(left.saved_at_ms, earlier.saved_at_ms);
+            assert!(left.is_too_late());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_challenge_for_other_keys_is_refused_before_the_vault_key_signs() {
     let replay = Replay {
@@ -834,7 +965,7 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
             &client,
             &signer,
             &run.paths.enrollment,
-            &Patient(Mutex::new(Vec::new())),
+            &Patient::new(),
             &join,
         )
         .await
@@ -866,7 +997,7 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
             &client,
             &signer,
             &run.paths.enrollment,
-            &Patient(Mutex::new(Vec::new())),
+            &Patient::new(),
             &later,
         )
         .await
@@ -967,7 +1098,7 @@ async fn a_status_for_another_account_is_not_taken_as_this_pair_finishing() {
             &AccountClient::new(&server.base).unwrap(),
             &signer,
             &run.paths.enrollment,
-            &Patient(Mutex::new(Vec::new())),
+            &Patient::new(),
             &join,
         )
         .await
@@ -1008,7 +1139,7 @@ async fn an_active_status_naming_no_enrollment_is_not_taken_as_this_pair_finishi
             &AccountClient::new(&server.base).unwrap(),
             &signer,
             &run.paths.enrollment,
-            &Patient(Mutex::new(Vec::new())),
+            &Patient::new(),
             &join,
         )
         .await

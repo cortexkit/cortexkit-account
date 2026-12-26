@@ -1153,8 +1153,15 @@ async fn resume_pair(
     // A pair request is saved for a computer without a key and without a recovery ID. So one of
     // them, or a request without a pair, comes from a later sign-in without --pair. That one
     // replaced the pair request if the account has answered it, and if both are for the same
-    // account and key. A saved request of another account or key is left alone.
+    // account and key. A saved request of another account or key is left alone, and a computer that
+    // has or waits with an account key of its own doesn't need it.
     let registration = match (registration, Machine::load(&paths.machine)) {
+        // `ck account forget` leaves the requests of other accounts, and no record of its own.
+        (Some(_), Err(machine::Error::NotEnrolled))
+            if pending.as_ref().is_none_or(|p| p.pair.is_none()) =>
+        {
+            return Ok(Resumed::Nothing);
+        }
         (Some((saved, rendezvous)), Ok(state)) => {
             let own = saved.service_origin == origin
                 && enrollment_state::registration_belongs_to(
@@ -1167,10 +1174,10 @@ async fn resume_pair(
                     && later.service_origin.as_deref() == Some(origin.as_str())
                     && enrollment_state::belongs_to(later, &state)
             });
-            if own && (later_waits || (pending.is_none() && state.key_id.is_some())) {
-                enrollment_state::clear_registration(registration_path, &saved)?;
-                None
-            } else if later_waits {
+            if later_waits || (pending.is_none() && state.key_id.is_some()) {
+                if own {
+                    enrollment_state::clear_registration(registration_path, &saved)?;
+                }
                 None
             } else if own && pending.is_none() && state.enrollment_jti.is_some() {
                 // The later sign-in got no answer. The login asks for that one first.
@@ -1192,11 +1199,7 @@ async fn resume_pair(
             return Ok(Resumed::StartAgain(pair_login::Ended::Unknown));
         }
     }
-    let mut state = Machine::load(&paths.machine).map_err(|error| match error {
-        // The saved request is then of an account that this computer has left.
-        machine::Error::NotEnrolled => machine::Error::EnrollmentIdentityMismatch,
-        error => error,
-    })?;
+    let mut state = Machine::load(&paths.machine)?;
     machine_identity::require_saved_account(expected_account, &state.account)?;
     let signer = signer.for_machine(state.vault_key_id.as_deref())?;
     if let Some(pending) = &pending {

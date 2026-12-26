@@ -347,6 +347,7 @@ struct StateHome {
     _environment: MutexGuard<'static, ()>,
     old_state_home: Option<OsString>,
     old_auth_bin: Option<OsString>,
+    old_ck_bin: Option<OsString>,
 }
 
 static STATE_ENVIRONMENT: Mutex<()> = Mutex::new(());
@@ -366,15 +367,19 @@ impl StateHome {
             .unwrap_or_else(|poison| poison.into_inner());
         let old_state_home = std::env::var_os(platform::STATE_ENV);
         let old_auth_bin = std::env::var_os("CK_AUTH_BIN");
+        let old_ck_bin = std::env::var_os("CK_BIN");
         let dir = temp_state_home();
         let vault = fake_vault(dir.path());
         std::env::set_var(platform::STATE_ENV, dir.path());
         std::env::set_var("CK_AUTH_BIN", vault);
+        // No test here needs Connected Devices, and none may ask the real one.
+        std::env::set_var("CK_BIN", dir.path().join("absent-ck"));
         Self {
             _dir: dir,
             _environment: environment,
             old_state_home,
             old_auth_bin,
+            old_ck_bin,
         }
     }
 
@@ -392,6 +397,7 @@ impl Drop for StateHome {
         for (name, old) in [
             (platform::STATE_ENV, &self.old_state_home),
             ("CK_AUTH_BIN", &self.old_auth_bin),
+            ("CK_BIN", &self.old_ck_bin),
         ] {
             match old {
                 Some(value) => std::env::set_var(name, value),
@@ -1813,6 +1819,9 @@ fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
     const NOT_FOUND: &str = "Computer not found.";
     const NOT_LOOKED_UP: &str = "The computer was not looked up";
     const DELETED: &str = "This account no longer exists.";
+    let removed = |step: Step| step.refusal(401, "machine_revoked");
+    let waits = |step: Step| step.refusal(403, "device_pending");
+    const OWN: &str = "this-computer";
     for (steps, target, code, text) in [
         (list(|step| step), "Work laptop", 1, NOT_FOUND),
         (challenge(unavailable), "Work laptop", 1, NOT_LOOKED_UP),
@@ -1821,6 +1830,15 @@ fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
         (challenge(deleted), "Work laptop", 5, DELETED),
         (list(deleted), "Work laptop", 5, DELETED),
         (list(deleted), OTHER_KEY_ID, 5, DELETED),
+        // Another computer can have this very name, so nothing is removed without the list, also
+        // if the account answers again right afterwards.
+        (challenge(unavailable), OWN, 1, NOT_LOOKED_UP),
+        (challenge(Step::disconnect), OWN, 1, NOT_LOOKED_UP),
+        (list(unavailable), OWN, 1, NOT_LOOKED_UP),
+        // These answers are about this computer's own key.
+        (challenge(removed), OWN, 1, "machine_revoked"),
+        (challenge(waits), OWN, 1, "is waiting for approval"),
+        (challenge(deleted), OWN, 5, DELETED),
     ] {
         let requests = steps.len();
         let server = StandIn::new(steps);
@@ -3380,6 +3398,103 @@ async fn a_request_stays_until_its_withdrawal_is_confirmed() {
     cancel_or_withdraw(&server, None, &["y"]).await.unwrap();
     assert!(!home.enrollment_path().exists());
     server.finish();
+}
+
+/// The ID of the account key can be saved while its request still waits. Login says then that the
+/// computer waits and how to withdraw the request, so that has to work, too.
+#[tokio::test]
+async fn a_computer_whose_saved_key_still_waits_can_withdraw_its_request() {
+    use cortexkit_account_cli::{devices::Session, enrollment_state};
+    let with_key = |server: &StandIn| {
+        let home = waiting_home(&server.client());
+        machine_state().save(&home.machine_path()).unwrap();
+        let mut pending = enrollment_state::load(&home.enrollment_path())
+            .unwrap()
+            .unwrap();
+        pending.target_machine_key_id = Some(KEY_ID.into());
+        enrollment_state::save(&home.enrollment_path(), &pending).unwrap();
+        home
+    };
+    let waits = || token_steps().remove(0).refusal(403, "device_pending");
+    let server = StandIn::new(vec![
+        waits(),
+        waits(),
+        waits(),
+        withdraw_challenge(),
+        withdraw_step(),
+    ]);
+    let home = with_key(&server);
+    let client = server.client();
+    let error = devices(&server, &client)
+        .list(&Scripted::new(&[]), false)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("is waiting for approval"),
+        "{error}"
+    );
+    assert!(home.enrollment_path().exists());
+    cancel_or_withdraw(&server, None, &["y"]).await.unwrap();
+    assert!(!home.enrollment_path().exists());
+    // The next login starts anew instead of waiting with a key that never worked.
+    assert_eq!(Machine::load(&home.machine_path()).unwrap().key_id, None);
+    server.finish();
+    drop(home);
+
+    // With a key that works, the saved request is only a leftover.
+    let mut steps = token_steps();
+    steps.extend(token_steps());
+    let server = StandIn::new(steps);
+    let home = with_key(&server);
+    let error = cancel_or_withdraw(&server, None, &[]).await.unwrap_err();
+    assert!(error.to_string().contains("was let in already"), "{error}");
+    assert!(home.enrollment_path().exists());
+    let mut session = Session::load().unwrap();
+    session
+        .reconcile(&server.client(), &Scripted::new(&[]))
+        .await
+        .unwrap();
+    assert!(!home.enrollment_path().exists());
+    assert_eq!(
+        Machine::load(&home.machine_path())
+            .unwrap()
+            .key_id
+            .as_deref(),
+        Some(KEY_ID)
+    );
+    server.finish();
+}
+
+/// Reading the request shows a cancellation as its state, but a token that has to be renewed
+/// first is refused. The list drops the request in both cases, and only then.
+#[tokio::test]
+async fn a_cancellation_that_only_the_renewal_names_clears_the_request() {
+    use cortexkit_account_cli::{devices::Session, enrollment_state};
+    for (status, code, over) in [
+        (409, "enrollment_cancelled", true),
+        (404, "enrollment_not_found", false),
+        (503, "enrollment_cancelled", false),
+    ] {
+        let path = format!("/v1/machine/enrollments/{ENROLLMENT_ID}/proof/challenge");
+        let server = StandIn::new(vec![
+            Step::new("POST", path, Value::Null).refusal(status, code)
+        ]);
+        let home = waiting_home(&server.client());
+        let mut pending = enrollment_state::load(&home.enrollment_path())
+            .unwrap()
+            .unwrap();
+        pending.token_expires_at_ms = Some(NOW);
+        enrollment_state::save(&home.enrollment_path(), &pending).unwrap();
+        let mut session = Session::load().unwrap();
+        let outcome = session
+            .reconcile(&server.client(), &Scripted::new(&[]))
+            .await;
+        assert_eq!(outcome.is_ok(), over, "{code}");
+        assert_eq!(home.enrollment_path().exists(), !over, "{code}");
+        let machine = Machine::load(&home.machine_path()).unwrap();
+        assert_eq!(machine.enrollment_jti.is_none(), over, "{code}");
+        server.finish();
+    }
 }
 
 #[tokio::test]

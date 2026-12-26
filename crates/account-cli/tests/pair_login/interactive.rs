@@ -134,6 +134,78 @@ fn a_join_without_its_account_half_is_dropped_and_the_new_sign_in_starts() {
     server.finish();
 }
 
+/// The output goes to a file while the input is still a terminal, so nobody sees the question to
+/// press Enter. The next line that the person types must not answer it.
+#[cfg(unix)]
+#[test]
+fn a_hidden_question_before_the_browser_takes_no_line() {
+    use std::{
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd},
+    };
+    let replay = PairReplay::new();
+    let flow_id = replay.replay.flow_id();
+    let token = URL_SAFE_NO_PAD.encode([33; 32]);
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .reply_with(move |request| {
+        let base = format!("http://{}", request.header("host").unwrap());
+        // Nobody finishes this sign-in, so the run ends soon after it opened the page.
+        json!({"flow_id": flow_id, "open_token": token,
+            "approval_url": approval_url(&base, &flow_id, &token),
+            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 3_000})
+    })]);
+    let (mut person, mut terminal) = (-1, -1);
+    // Both descriptors are initialized and owned after a successful openpty.
+    let opened = unsafe {
+        libc::openpty(
+            &mut person,
+            &mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    let (mut person, mut terminal) = unsafe {
+        (
+            fs::File::from_raw_fd(person),
+            fs::File::from_raw_fd(terminal),
+        )
+    };
+    person.write_all(b"y\n").unwrap();
+    let browser = replay.run._dir.path().join("browser.log");
+    let output = replay
+        .cli(&server.base)
+        .args(["login", "--method", "github", "--account", ACCOUNT])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser)
+        .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
+        // Without a display, Linux would ask for the code instead of opening a page.
+        .env("DISPLAY", ":0")
+        .stdin(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(!shown.contains("Press Enter"), "{shown}");
+    assert!(browser.exists(), "{shown}");
+
+    // The typed line is still there. If it isn't, this read fails and doesn't wait.
+    let set = unsafe { libc::fcntl(terminal.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_eq!(set, 0);
+    let mut typed = [0; 2];
+    terminal.read_exact(&mut typed).unwrap();
+    assert_eq!(&typed, b"y\n");
+    server.finish();
+}
+
 #[test]
 fn resuming_a_pair_request_asks_nothing() {
     let replay = PairReplay::new();

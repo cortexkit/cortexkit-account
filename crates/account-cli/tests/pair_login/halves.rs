@@ -11,6 +11,7 @@ use cortexkit_account_cli::{
     client::ClientError,
     devices::{DevicesError, Terminal},
 };
+use std::sync::atomic::AtomicUsize;
 
 const NOTHING: &str =
     "This computer has no request to go on with. Run `ck account login` to sign in.";
@@ -91,13 +92,13 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
         let [poll, proof, collect] = replay.collect_steps();
         (replay, vec![poll, proof, collect.disconnect()])
     };
-    let after = |installed: Option<bool>| {
+    let after = |answer: &str| {
         let (replay, mut steps) = lost();
         steps.push(replay.poll(cancelled_view(&replay)));
         // A key that works is asked for once more, before Connected Devices is asked.
         let mut script = vec![replay.status("active")];
-        match installed {
-            Some(true) => {
+        match answer {
+            "works" => {
                 steps.extend(key_works(&replay));
                 steps.extend(key_works(&replay));
                 script.extend([
@@ -106,8 +107,9 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
                     cancel(),
                 ]);
             }
-            Some(false) => steps.push(key_is("machine_not_found")),
-            None => steps.push(key_is("machine_not_found").disconnect()),
+            "gone" => steps.push(key_is("machine_not_found")),
+            "silent" => steps.push(key_is("machine_not_found").disconnect()),
+            _ => steps.push(key_is("machine_not_found").status(500)),
         }
         let server = StandIn::new(steps);
         replay.store_pending(&server.base);
@@ -125,24 +127,27 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
         )
     };
 
-    let (lines, key_id, waits) = after(Some(true));
+    let (lines, key_id, waits) = after("works");
     assert!(lines.contains("connected_devices_refused"), "{lines}");
     assert!(key_id.is_some() && !waits);
 
-    let (lines, key_id, waits) = after(Some(false));
+    let (lines, key_id, waits) = after("gone");
     assert!(lines.contains("enrollment_cancelled"), "{lines}");
     assert!(key_id.is_none() && !waits);
 
-    let (_, key_id, waits) = after(None);
-    assert!(
-        key_id.is_none() && waits,
-        "nobody knows whether the key works"
-    );
+    // The code alone, in the answer of a service that failed, isn't the service's word.
+    for answer in ["silent", "failed"] {
+        let (lines, key_id, waits) = after(answer);
+        assert!(
+            key_id.is_none() && waits,
+            "nobody knows whether the key works: {answer}: {lines}"
+        );
+    }
 }
 
 /// Takes no time to wait, and keeps why the person was told that there is no answer.
 #[derive(Default)]
-struct Reasons(Mutex<Vec<&'static str>>);
+struct Reasons(Mutex<Vec<&'static str>>, AtomicUsize);
 
 impl Terminal for Reasons {
     fn prompt(&self, _: &str) -> Result<String, DevicesError> {
@@ -151,7 +156,9 @@ impl Terminal for Reasons {
     fn now_ms(&self) -> u64 {
         machine::now_ms()
     }
-    async fn wait(&self, _: u64) {}
+    async fn wait(&self, _: u64) {
+        crate::count_wait(&self.1);
+    }
     fn enrollment_progress(
         &self,
         progress: machine::EnrollmentProgress<'_>,
@@ -204,6 +211,81 @@ async fn a_missing_answer_is_told_once_for_each_reason() {
         *reasons.0.lock().unwrap(),
         ["account paused", "no connection", "account paused"]
     );
+}
+
+/// A login in the foreground waits for Connected Devices without an end. It keeps this computer's
+/// lock meanwhile, so it has to notice by itself that there is nothing left to wait for.
+#[tokio::test]
+async fn a_wait_for_connected_devices_ends_when_the_key_or_the_account_is_gone() {
+    for resumed in [false, true] {
+        for deleted in [false, true] {
+            let replay = PairReplay::new();
+            let mut steps = vec![];
+            if !resumed {
+                steps.extend(replay.collect_steps());
+            }
+            // After the first pause the key still works, after the second it doesn't.
+            steps.extend(key_works(&replay));
+            steps.push(if deleted {
+                key_is("account_deleted").status(403)
+            } else {
+                key_is("machine_revoked")
+            });
+            let server = StandIn::new(steps);
+            replay.store_pending(&server.base);
+            let join = replay.replay.join(false, vec!["pending"]);
+            if resumed {
+                collected(&replay);
+                join.adopted.lock().unwrap().push(replay.handoff());
+            }
+            let error = Machine::load(&replay.run.paths.machine)
+                .unwrap()
+                .wait_for_join(
+                    &server.client(),
+                    &crate::VectorSigner(replay.key()),
+                    &replay.run.paths.enrollment,
+                    &Reasons::default(),
+                    &join,
+                )
+                .await
+                .unwrap_err();
+            server.finish();
+            let gone = deletion::TerminalRefusal::from_error(&error);
+            assert_eq!(gone.is_some(), deleted, "{error}");
+            assert_eq!(machine::key_was_removed(&error), !deleted, "{error}");
+            // A deleted account still needs the request as the proof for `forget`.
+            assert_eq!(replay.run.paths.enrollment.exists(), deleted);
+        }
+    }
+}
+
+/// The service refused the first question for the account key, so it gave out none. When the
+/// request is over then, that is final without asking for a key.
+#[tokio::test]
+async fn a_refused_collection_leaves_no_doubt_about_the_key() {
+    let replay = PairReplay::new();
+    let [poll, proof, collect] = replay.collect_steps();
+    let refused = Step::new("POST", collect.path, Value::Null).refusal(403, "account_not_active");
+    let over = replay.poll(cancelled_view(&replay));
+    let server = StandIn::new(vec![poll, proof, refused, over]);
+    replay.store_pending(&server.base);
+    let error = Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &server.client(),
+            &crate::VectorSigner(replay.key()),
+            &replay.run.paths.enrollment,
+            &Reasons::default(),
+            &replay.replay.join(false, vec!["pending"]),
+        )
+        .await
+        .unwrap_err();
+    server.finish();
+    assert!(
+        matches!(error, machine::Error::EnrollmentCancelled),
+        "{error}"
+    );
+    assert!(!replay.run.paths.enrollment.exists());
 }
 
 /// Connected Devices is there, but the account key was removed. That is a removed computer,
@@ -397,17 +479,22 @@ fn programs_learn_whether_an_unanswered_pair_can_still_go_on() {
 #[test]
 fn the_commands_that_only_read_leave_open_which_half_works() {
     let stderr = |output: std::process::Output| String::from_utf8(output.stderr).unwrap();
-    for (cancelled, sentence) in [
-        (true, "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left."),
-        (false, "This computer was approved, but hasn't finished joining yet. Run `ck account login --pair` to finish it, or to see what is missing."),
+    for (view, sentence) in [
+        ("cancelled", "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left."),
+        ("active", "This computer was approved, but hasn't finished joining yet. Run `ck account login --pair` to finish it, or to see what is missing."),
+        ("none", "The request of this computer couldn't be checked now. A part of it may work already. Run `ck account login --pair` to see which parts work, and to finish the rest."),
     ] {
         let (replay, server, _) = waiting(|replay| {
-            let view = if cancelled {
-                cancelled_view(replay)
-            } else {
-                replay.active_view()
+            let answer = || match view {
+                "cancelled" => replay.poll(cancelled_view(replay)),
+                "active" => replay.poll(replay.active_view()),
+                _ => replay.pending_poll().refusal(500, "internal_error"),
             };
-            vec![replay.poll(view.clone()), replay.poll(view)]
+            let mut answers = vec![answer(), answer()];
+            if view == "none" {
+                answers.push(answer());
+            }
+            answers
         });
         let status = output_of(replay.cli(&server.base).arg("status"));
         assert_eq!(status.status.code(), Some(0), "{status:?}");
@@ -418,6 +505,9 @@ fn the_commands_that_only_read_leave_open_which_half_works() {
         let list = output_of(replay.cli(&server.base).args(["devices", "list"]));
         assert_eq!(list.status.code(), Some(1), "{list:?}");
         assert_eq!(stderr(list), format!("ck account: {sentence}\n"));
+        if view == "none" {
+            status_json(&replay, &server, "status_unknown");
+        }
         server.finish();
     }
 }

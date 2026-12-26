@@ -316,6 +316,7 @@ fn forget_stops_only_the_join_of_the_deleted_account() {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![replay.pending_poll().refusal(403, "account_deleted")]);
         replay.store_pending(&server.base);
+        let active = status["reply"]["state"] == "active";
         let mut script = vec![status];
         if stopped {
             script.push(cancel());
@@ -325,27 +326,52 @@ fn forget_stops_only_the_join_of_the_deleted_account() {
         assert!(!replay.run.paths.enrollment.exists());
         let shown = String::from_utf8_lossy(&output.stdout);
         assert_eq!(shown.contains("`ck callosum join cancel`"), left, "{shown}");
+        // The question can finish an approved join. Then Connected Devices is signed in, and
+        // the person reads how to sign it out.
+        let finished = "has finished joining with this request. To sign it out, run `ck callosum devices remove this-computer`.";
+        assert_eq!(shown.contains(finished), active, "{shown}");
         server.finish();
     }
 }
 
 /// The request itself gives no proof, but the account key of this computer was collected
-/// already and can give it.
+/// already, or asked for without an answer, and can give it. Only the service's own word for the
+/// deletion counts: a key that it doesn't know proves nothing.
 #[test]
-fn a_collected_account_key_proves_the_deletion_too() {
-    let replay = PairReplay::new();
-    let server = StandIn::new(vec![
-        replay.pending_poll().refusal(403, "account_not_active"),
-        Step::new("POST", "/v1/machine/token/challenge", Value::Null)
-            .refusal(403, "account_deleted"),
-    ]);
-    replay.store_pending(&server.base);
-    collected(&replay);
-    let script = vec![replay.status("pending"), cancel()];
-    let output = forget(&replay, &server, script);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(!replay.run.paths.enrollment.exists() && !replay.run.paths.machine.exists());
-    server.finish();
+fn an_account_key_that_was_asked_for_proves_the_deletion_too() {
+    for (answered, status, code) in [
+        (true, 403, "account_deleted"),
+        (false, 403, "account_deleted"),
+        (false, 401, "machine_not_found"),
+    ] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![
+            replay.pending_poll().refusal(403, "account_not_active"),
+            Step::new("POST", "/v1/machine/token/challenge", Value::Null).refusal(status, code),
+        ]);
+        replay.store_pending(&server.base);
+        collected(&replay);
+        if !answered {
+            let path = &replay.run.paths.enrollment;
+            let mut pending = enrollment_state::load(path).unwrap().unwrap();
+            let pair = pending.pair.as_mut().unwrap();
+            pair.collected_key_id = None;
+            pair.collect_sent = true;
+            enrollment_state::save(path, &pending).unwrap();
+        }
+        let deleted = code == "account_deleted";
+        let script = if deleted {
+            vec![replay.status("pending"), cancel()]
+        } else {
+            vec![]
+        };
+        let output = forget(&replay, &server, script);
+        let exit = if deleted { 0 } else { 7 };
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        assert_eq!(replay.run.paths.enrollment.exists(), !deleted);
+        assert_eq!(replay.run.paths.machine.exists(), !deleted);
+        server.finish();
+    }
 }
 
 /// The account accepts the key that this pair collects.
