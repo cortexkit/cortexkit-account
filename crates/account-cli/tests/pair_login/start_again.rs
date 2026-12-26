@@ -203,7 +203,8 @@ fn a_request_from_the_future_is_sent_again() {
     assert_joined(&replay);
 }
 
-/// Nobody can say after a day what became of the first try, so the text doesn't.
+/// Nobody can say after a day what became of the first try, so the person isn't told that it
+/// failed.
 #[test]
 fn a_person_reads_that_an_old_first_try_may_have_arrived() {
     let replay = PairReplay::new();

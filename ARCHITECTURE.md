@@ -56,7 +56,7 @@ webhook relay (`hooks.cortexkit.io`).
   can't help either, as with a full account or 429 `pending_limit`. A temporary fault (no
   connection, 5xx, 429 `rate_limited`) keeps it. After 24 hours nobody can tell whether the
   first try arrived. The new sign-in therefore uses the same vault key and the same Connected
-  Devices keys, because the service then gives the computer its first request back.
+  Devices keys, because the service then goes on with the first request, if it has one.
   `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
 - **`login --pair` when one half left:** both halves are approved together, but each can be
   removed by itself, also between the collection of the account key and the end of the join.

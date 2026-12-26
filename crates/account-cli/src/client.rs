@@ -747,8 +747,8 @@ pub enum ClientError {
     Api {
         status: StatusCode,
         code: String,
-        /// Not part of the message: the command shows it to a person, and an app gets it as a
-        /// member of its own.
+        /// Not part of the message: the command shows it to a person on a line of its own, and
+        /// an app finds it as `retry_after_s` beside the message.
         #[source]
         pause: Option<Pause>,
     },

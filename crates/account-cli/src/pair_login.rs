@@ -189,8 +189,9 @@ pub fn other_half(
 }
 
 /// Stops the join that Connected Devices keeps for the request `pending`, and no other one.
-/// Until Connected Devices has taken over its half it can't name the request. A join without a
-/// name then counts as this one, because the caller holds the lock that every login needs.
+/// Connected Devices learns the id of the request only when this computer hands it the answer to
+/// the registration. Before that, a join without an id counts as this one, because the caller
+/// holds the lock that every login needs.
 /// A failure is ignored: the next sign-in with `--pair` drops a join that is left over.
 pub fn stop_join(join: &impl JoinSteps, pending: &Pending) {
     let Some(pair) = &pending.pair else {
