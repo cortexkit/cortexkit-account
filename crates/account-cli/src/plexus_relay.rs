@@ -13,12 +13,8 @@ use crate::relay::Source as RelaySource;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Ask once as an operator, with one deadline covering connection and both replies.
-pub async fn status() -> Status {
-    status_for_source(RelaySource::Github.as_str()).await
-}
-
-/// Read the selected socket rather than using the GitHub socket for both sources.
+/// Ask once as an operator, with one deadline covering connection and both replies. Read
+/// the selected socket rather than using the GitHub socket for both sources.
 pub async fn status_for_source(source: &str) -> Status {
     let Some(source) = RelaySource::parse(source) else {
         return Status::unavailable(UnavailableReason::RequestFailed);

@@ -9,10 +9,9 @@
 
 use std::{
     io::{self, IsTerminal},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
 
 use crate::{
@@ -1255,32 +1254,6 @@ fn show_lines(lines: &[String]) {
     for line in lines {
         println!("{line}");
     }
-}
-
-/// The state folder used by tests and by the CLI, exposed so an integration test can
-/// point at a temporary one without touching a real account.
-pub fn enrollment_path() -> Result<PathBuf, DevicesError> {
-    Ok(enrollment_state::path()?)
-}
-
-/// Kept so `ck account login` and this module agree on where the token lives.
-pub fn stored_enrollment(path: &Path) -> Result<Option<enrollment_state::Pending>, DevicesError> {
-    Ok(enrollment_state::load(path)?)
-}
-
-/// Renders an enrollment token file's path without reading it, for messages.
-pub fn state_folder() -> Result<PathBuf, DevicesError> {
-    Ok(machine::state_path()?
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default())
-}
-
-/// The base64url form of a random 32-byte value, used by tests that need a nonce.
-pub fn test_nonce() -> String {
-    let mut bytes = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A status read for a request this computer started but has not yet stored (its
