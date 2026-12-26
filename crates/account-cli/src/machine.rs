@@ -2122,11 +2122,35 @@ impl Handoff {
         no_browser: bool,
         ask_before_opening: bool,
     ) -> Result<Zeroizing<String>, Error> {
+        self.receive_with(
+            client,
+            start,
+            no_browser,
+            ask_before_opening,
+            Instant::now,
+            crate::flow::prompt_secret,
+        )
+        .await
+    }
+
+    /// `receive_after` with its clock and the reading of the pasted code supplied by the caller,
+    /// so a test can let the time pass without waiting for it.
+    async fn receive_with(
+        self,
+        client: &AccountClient,
+        start: &Start,
+        no_browser: bool,
+        ask_before_opening: bool,
+        now: impl Fn() -> Instant,
+        read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
+    ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
-        let redirect = match self.listener {
-            Some(listener) => Some((listener, time_left(start.expires_at_ms)?)),
-            None => None,
+        let limit = match time_left(start.expires_at_ms) {
+            // The service checks a pasted code itself, so that works with a wrong clock, too.
+            Err(Error::WrongClock) if self.listener.is_none() => LONGEST_SIGN_IN,
+            limit => limit?,
         };
+        let deadline = now() + limit;
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
         // focus. Opening the browser at once hid it behind the new window.
@@ -2137,22 +2161,26 @@ impl Handoff {
         }
         println!();
         println!("Approve in the browser only if the page shows this same code.");
+        if !no_browser
+            && ask_before_opening
+            && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
+        {
+            crate::flow::prompt("Press Enter to open your browser...")?;
+        }
+        // The person can take any time to press Enter. A page that has ended isn't opened.
+        still_open(deadline, now())?;
         let opening = if no_browser {
             crate::browser::Opening::settled(false)
         } else {
-            if ask_before_opening
-                && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
-            {
-                crate::flow::prompt("Press Enter to open your browser...")?;
-            }
             crate::flow::start_browser(&url)
         };
         let show_link = || println!("Open this page in a browser: {url}");
-        if let Some((listener, limit)) = redirect {
+        if let Some(listener) = self.listener {
+            let left = still_open(deadline, now())?;
             opening
                 .during(show_link, async {
                     println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
-                    Self::wait_for_redirect(listener, start, limit).await
+                    Self::wait_for_redirect(listener, start, left).await
                 })
                 .await
         } else {
@@ -2160,10 +2188,9 @@ impl Handoff {
                 show_link();
             }
             println!("If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.");
-            let code = crate::flow::prompt_secret(
-                "Paste the completion code from the confirmed browser page: ",
-            )?;
+            let code = read_code("Paste the completion code from the confirmed browser page: ")?;
             raw_secret(&code)?;
+            still_open(deadline, now())?;
             Ok(code)
         }
     }
@@ -2176,11 +2203,24 @@ impl Handoff {
         start: &Start,
         show_link: impl FnOnce(&reqwest::Url, &str) -> Result<(), Error>,
     ) -> Result<Zeroizing<String>, Error> {
+        self.receive_loopback_with(client, start, show_link, Instant::now)
+            .await
+    }
+
+    async fn receive_loopback_with(
+        self,
+        client: &AccountClient,
+        start: &Start,
+        show_link: impl FnOnce(&reqwest::Url, &str) -> Result<(), Error>,
+        now: impl Fn() -> Instant,
+    ) -> Result<Zeroizing<String>, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
-        let limit = time_left(start.expires_at_ms)?;
+        let deadline = now() + time_left(start.expires_at_ms)?;
         show_link(&url, &start.comparison_phrase)?;
-        Self::wait_for_redirect(listener, start, limit).await
+        // A reader that takes its time to accept the link uses up the time of the sign-in.
+        let left = still_open(deadline, now())?;
+        Self::wait_for_redirect(listener, start, left).await
     }
 
     async fn wait_for_redirect(
@@ -2195,12 +2235,21 @@ impl Handoff {
     }
 }
 
-/// How long to wait for the browser. The sign-in is new, so if it has ended already by this
-/// computer's clock, the clock is wrong. That is said before a page opens in vain.
+/// How long a sign-in that has just been started can be finished. If it has ended already by
+/// this computer's clock, the clock is wrong. That is said before a page opens in vain.
 fn time_left(expires_at_ms: u64) -> Result<Duration, Error> {
     match expires_at_ms.saturating_sub(now_ms()) {
         0 => Err(Error::WrongClock),
-        left => Ok(Duration::from_millis(left).min(Duration::from_secs(900))),
+        left => Ok(Duration::from_millis(left).min(LONGEST_SIGN_IN)),
+    }
+}
+
+/// What is left of a sign-in that ends at `deadline`. A change of this computer's clock while
+/// the person signs in doesn't matter here.
+fn still_open(deadline: Instant, now: Instant) -> Result<Duration, Error> {
+    match deadline.saturating_duration_since(now) {
+        Duration::ZERO => Err(Error::Timeout),
+        left => Ok(left),
     }
 }
 
@@ -2903,5 +2952,142 @@ mod computer_name_tests {
         // A clock that is far behind doesn't make the wait any longer.
         let year = now_ms() + 365 * 24 * 60 * 60 * 1000;
         assert_eq!(time_left(year).unwrap(), Duration::from_secs(900));
+    }
+
+    const FLOW: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+    /// A sign-in that ends in ten minutes, on a clock that the test moves.
+    fn started(paste: bool) -> (AccountClient, Start, Handoff) {
+        let token = URL_SAFE_NO_PAD.encode([1; 32]);
+        let client = AccountClient::new("https://account.example").unwrap();
+        let start = Start {
+            flow_id: FLOW.into(),
+            approval_url: Zeroizing::new(format!(
+                "https://account.example/v1/machine/enroll?flow_id={FLOW}&open_token={token}"
+            )),
+            open_token: Zeroizing::new(token),
+            comparison_phrase: Zeroizing::new("0123-4567-89ab".into()),
+            paste_user_code: paste.then(|| Zeroizing::new("ABCD-EFGH".into())),
+            expires_at_ms: now_ms() + 600_000,
+        };
+        let handoff = Handoff {
+            listener: (!paste).then(|| Loopback::bind().unwrap()),
+        };
+        (client, start, handoff)
+    }
+
+    /// What `work` gives without any waiting, or `None` if it begins to wait.
+    fn at_once<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
+        use std::future::Future as _;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(work).poll(&mut context) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_ended_before_the_link_was_taken_is_not_waited_for() {
+        let start_time = Instant::now();
+        for (minutes, waits) in [(9, true), (11, false)] {
+            let (client, start, handoff) = started(false);
+            let passed = Cell::new(Duration::ZERO);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _inside = runtime.enter();
+            let result = at_once(handoff.receive_loopback_with(
+                &client,
+                &start,
+                |_, _| {
+                    passed.set(Duration::from_secs(minutes * 60));
+                    Ok(())
+                },
+                || start_time + passed.get(),
+            ));
+            assert_eq!(result.is_none(), waits, "{minutes} minutes");
+            assert!(waits || matches!(result, Some(Err(Error::Timeout))));
+        }
+    }
+
+    /// The first look at the clock is when the sign-in starts, the second when the person has
+    /// pressed Enter.
+    #[test]
+    fn a_page_that_ended_before_the_person_was_ready_is_not_opened() {
+        let start_time = Instant::now();
+        let looks = Cell::new(0);
+        let (client, start, handoff) = started(false);
+        let result = at_once(handoff.receive_with(
+            &client,
+            &start,
+            true,
+            false,
+            || start_time + Duration::from_secs(660 * looks.replace(looks.get() + 1)),
+            |_| panic!("nothing is pasted here"),
+        ));
+        assert!(matches!(result, Some(Err(Error::Timeout))));
+        assert_eq!(looks.get(), 2, "it ended before the browser step");
+
+        // A clock that is far ahead is named before anything is shown.
+        let (client, mut start, handoff) = started(false);
+        start.expires_at_ms = now_ms() - 1;
+        let result = at_once(handoff.receive_with(
+            &client,
+            &start,
+            true,
+            false,
+            || panic!("no step of the sign-in begins"),
+            |_| panic!("nothing is pasted here"),
+        ));
+        assert!(matches!(result, Some(Err(Error::WrongClock))));
+    }
+
+    #[test]
+    fn a_pasted_code_is_used_only_while_the_sign_in_is_open() {
+        let start_time = Instant::now();
+        let secret = URL_SAFE_NO_PAD.encode([2; 32]);
+        // A clock that is far ahead calls the sign-in over at once. The code still works then.
+        for (minutes, clock_ahead, used) in [
+            (9, false, true),
+            (11, false, false),
+            (14, true, true),
+            (16, true, false),
+        ] {
+            let (client, mut start, handoff) = started(true);
+            if clock_ahead {
+                start.expires_at_ms = now_ms() - 3_600_000;
+            }
+            let passed = Cell::new(Duration::ZERO);
+            let result = at_once(handoff.receive_with(
+                &client,
+                &start,
+                true,
+                false,
+                || start_time + passed.get(),
+                |_| {
+                    passed.set(Duration::from_secs(minutes * 60));
+                    Ok(Zeroizing::new(secret.clone()))
+                },
+            ));
+            match result.expect("nothing to wait for") {
+                Ok(code) => assert!(used && *code == secret, "{minutes} minutes"),
+                Err(error) => assert!(!used && matches!(error, Error::Timeout), "{error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_rest_of_the_sign_in_is_waited_for() {
+        let now = Instant::now();
+        let left = |passed| still_open(now + Duration::from_secs(900), now + passed);
+        assert_eq!(
+            left(Duration::from_secs(840)).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert!(matches!(
+            left(Duration::from_secs(900)),
+            Err(Error::Timeout)
+        ));
     }
 }
