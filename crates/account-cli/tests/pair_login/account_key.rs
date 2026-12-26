@@ -838,13 +838,21 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
 }
 
 /// A fresh start of CortexKit moves the vault away, but not the files of this command. They then
-/// name a key that nobody has any more, of an account that this computer was in, or of a request
-/// that got no answer. With a restored vault, another key can have the same id.
+/// name a key that nobody has any more, of an account that this computer was in, of a request
+/// that waits, or of one that got no answer. With a restored vault, another key can have the same
+/// id.
 #[test]
 fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
     const LOST: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault.";
     const THIRD_KEY_ID: &str = "signing:ck-account-machine:3";
-    for (was_in, restored) in [(true, false), (false, false), (true, true), (false, true)] {
+    for (was_in, waits, restored) in [
+        (true, false, false),
+        (true, false, true),
+        (false, true, false),
+        (false, true, true),
+        (false, false, false),
+        (false, false, true),
+    ] {
         let mut replay = removed_from(ACCOUNT);
         replay.active = true;
         let root = replay.run._dir.path().to_owned();
@@ -891,6 +899,8 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
                 message.ends_with("run `ck account login --pair`."),
                 "{status}"
             );
+        } else if waits {
+            replay.store_pending(&fresh.server.base);
         } else {
             save_lost_request(&replay, &fresh.server.base, machine::now_ms());
         }

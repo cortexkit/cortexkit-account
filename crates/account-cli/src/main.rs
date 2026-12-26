@@ -1382,6 +1382,14 @@ async fn resume_pair(
             state = Machine::load(&paths.machine)?;
         }
     } else {
+        // Without its key this computer can never finish the request. Any other trouble with the
+        // vault doesn't stop the wait, which needs the key only at its end.
+        if matches!(
+            signer.is_key(&state.public_key_hex),
+            Ok(false) | Err(machine::Error::VaultKeyGone)
+        ) {
+            return Err(machine::Error::VaultKeyGone.into());
+        }
         output.resumed()?;
     }
     match state
