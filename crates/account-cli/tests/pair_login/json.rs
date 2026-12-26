@@ -1248,8 +1248,8 @@ fn saved_pair_identity_and_issuer_are_checked_before_adoption() {
     }
 }
 
-/// By a clock that is an hour ahead, the sign-in, the challenge of the join and the one of the
-/// collection have all ended. Only the service decides that, so the computer joins.
+/// By a clock that is an hour ahead, the sign-in has ended, and so have the two challenges that
+/// this computer signs to join and to get its key. Only the service decides that, so it joins.
 #[test]
 fn a_clock_that_is_an_hour_ahead_signs_in_and_collects() {
     let replay = PairReplay::new();

@@ -103,8 +103,8 @@ pub enum Error {
     /// that `ck account forget` could clear.
     #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login`.")]
     AccountGone(#[source] crate::deletion::TerminalRefusal),
-    /// The account service said that the account of this computer's own request is deleted. The
-    /// saved request is dropped before this error is returned, or its caller drops it.
+    /// The account service said that the account of this computer's own request is deleted. Nobody
+    /// could ever finish that request, so it isn't kept.
     #[error("The account that this computer asked to join was deleted, so its request is over and nothing waits any more. To join another account, run `ck account login`.")]
     RequestAccountGone(#[source] crate::deletion::TerminalRefusal),
     /// Both halves of a pair can leave the account by themselves. The working account key is
