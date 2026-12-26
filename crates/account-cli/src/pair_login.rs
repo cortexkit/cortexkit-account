@@ -501,9 +501,8 @@ pub async fn register(
     if challenge.account != account || challenge.flow_id != flow_id {
         return Err(PairError::Mismatch);
     }
-    if !machine::challenge_still_live(&challenge.expires_at_ms, machine::now_ms()) {
-        return Err(Error::WrongClock.into());
-    }
+    // The end of the challenge isn't compared with this computer's clock, which can be wrong. The
+    // service refuses an old one itself.
     let keys = staged.keys(public);
     let metadata = staged.metadata(label);
     // Refuses a challenge whose fingerprint or metadata hash differs from what this

@@ -420,7 +420,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::NotEnrolled => "not_enrolled",
         // An app has to do the same for both. Only the message differs.
         Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
-        Error::Invalid | Error::WrongClock => "invalid_machine_response",
+        Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
         Error::NeedsAccount => "needs_account",

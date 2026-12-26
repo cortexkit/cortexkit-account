@@ -1245,55 +1245,42 @@ fn saved_pair_identity_and_issuer_are_checked_before_adoption() {
     }
 }
 
+/// By a clock that is an hour ahead, the sign-in, the challenge of the join and the one of the
+/// collection have all ended. Only the service decides that, so the computer joins.
 #[test]
-fn expired_possession_challenge_does_not_send_collect() {
+fn a_clock_that_is_an_hour_ahead_signs_in_and_collects() {
     let replay = PairReplay::new();
-    let name = "after approval: machine collect challenge";
-    let mut challenge = body(replay.replay.case(name), "reply");
-    challenge["expires_at_ms"] = json!((machine::now_ms() - 60_000).to_string());
-    let [poll, _, _] = replay.collect_steps();
-    let mut cancelled = replay.registered()["enrollment"].clone();
-    cancelled["state"] = json!("cancelled");
-    let server = StandIn::new(vec![
-        poll,
-        replay.recorded_post(name).raw_reply(challenge.to_string()),
-        replay.poll(cancelled),
-    ]);
-    replay.store_pending(&server.base);
-    Stream::start(&mut replay.command(
-        &server.base,
-        vec![replay.adopt(), replay.status("pending")],
-        None,
-    ))
-    .finish(
-        vec![
-            json!({"event": "resumed"}),
-            refused(
-                "invalid_machine_response",
-                "This computer's clock is wrong, so the sign-in can't go on. Set the right date, time and time zone, then try again.",
-            ),
-        ],
-        1,
+    let ends = |challenge: Value| -> u64 { s(&challenge, "expires_at_ms").parse().unwrap() };
+    let collect = body(
+        replay
+            .replay
+            .case("after approval: machine collect challenge"),
+        "reply",
     );
+    let an_hour_ahead = ends(replay.challenge()).max(ends(collect)) + 3_600_000;
+    let mut steps = vec![
+        replay.challenge_step(replay.challenge()),
+        replay.pair_step(),
+    ];
+    steps.extend(replay.collect_steps());
+    let fresh = Fresh::new(&replay, true, steps);
+    let script = vec![
+        replay.material(&fresh.server.base),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("pending"),
+        replay.status("active"),
+    ];
+    let mut command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
+    command.env("CK_ACCOUNT_TEST_NOW_MS", an_hour_ahead.to_string());
+    let mut stream = Stream::start(&mut command);
+    fresh.hand_back(&stream);
+    stream.finish(vec![done()], 0);
     replay.finish_script();
-    let saved = enrollment_state::load(&replay.run.paths.enrollment)
-        .unwrap()
-        .unwrap();
-    assert!(!saved.pair.unwrap().collect_sent);
-
-    // So the account can't have given out the key, and the next run doesn't ask for it.
-    let ended = machine::Error::EnrollmentCancelled.to_string();
-    let script = vec![replay.status("pending")];
-    Stream::start(&mut replay.command(&server.base, script, None)).finish(
-        vec![
-            json!({"event": "resumed"}),
-            refused("enrollment_cancelled", &ended),
-        ],
-        3,
-    );
-    replay.finish_script();
+    fresh.server.finish();
+    let saved = Machine::load(&replay.run.paths.machine).unwrap();
+    assert!(saved.key_id.is_some());
     assert!(!replay.run.paths.enrollment.exists());
-    server.finish();
 }
 
 #[test]
@@ -1496,35 +1483,6 @@ fn an_unreadable_answer_after_the_approval_changes_nothing() {
     assert!(!pending.pair.unwrap().collect_sent);
     let machine = Machine::load(&replay.run.paths.machine).unwrap();
     assert_eq!(machine.key_id, None);
-    server.finish();
-}
-
-/// By a clock that is far ahead the new sign-in is over already. No link is shown for it.
-#[test]
-fn a_wrong_clock_is_named_before_any_link() {
-    let replay = PairReplay::new();
-    let flow_id = replay.replay.flow_id();
-    let token = URL_SAFE_NO_PAD.encode([33; 32]);
-    let server = StandIn::new(vec![Step::new(
-        "POST",
-        "/v1/machine/enroll/start",
-        Value::Null,
-    )
-    .reply_with(move |request| {
-        let base = format!("http://{}", request.header("host").unwrap());
-        json!({"flow_id": flow_id, "open_token": token,
-            "approval_url": approval_url(&base, &flow_id, &token),
-            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() - 60_000})
-    })]);
-    let script = vec![replay.material(&server.base), cancel()];
-    Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT))).finish(
-        vec![refused(
-            "invalid_machine_response",
-            &machine::Error::WrongClock.to_string(),
-        )],
-        1,
-    );
-    replay.finish_script();
     server.finish();
 }
 

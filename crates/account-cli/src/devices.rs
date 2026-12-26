@@ -319,9 +319,7 @@ impl Session {
                 .state
                 .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
             {
-                enrollment
-                    .refresh(client, &self.signer, terminal.now_ms())
-                    .await?;
+                enrollment.refresh(client, &self.signer).await?;
             }
             enrollment.status(client).await
         }
@@ -344,7 +342,7 @@ impl Session {
             "active" => {
                 enrollment.remember_target(&status.enrollment);
                 let key_id = enrollment
-                    .collect(client, &self.signer, terminal.now_ms())
+                    .collect(client, &self.signer)
                     .await
                     .map_err(DevicesError::Approval)?;
                 self.machine.key_id = Some(key_id.clone());
@@ -927,11 +925,7 @@ impl Devices<'_> {
         )
         .await
         {
-            Ok(()) => {
-                enrollment
-                    .cancel(self.client, &session.signer, terminal.now_ms())
-                    .await
-            }
+            Ok(()) => enrollment.cancel(self.client, &session.signer).await,
             Err(error) => Err(ApprovalError::Machine(error)),
         };
         let was_over = match withdrawn {

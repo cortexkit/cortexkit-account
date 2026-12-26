@@ -84,9 +84,6 @@ pub enum Error {
     VaultProcess(#[source] crate::helper_io::RunError),
     #[error("The sign-in wasn't finished in the browser in time. Start it again.")]
     Timeout,
-    /// Something that the account service made a moment ago has ended by this computer's clock.
-    #[error("This computer's clock is wrong, so the sign-in can't go on. Set the right date, time and time zone, then try again.")]
-    WrongClock,
     #[error("The server does not report the installation binding generation; unbind refused.")]
     MissingGeneration,
     #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
@@ -540,7 +537,7 @@ impl Machine {
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
                     enrollment.remember_target(&view);
-                    let key_id = match enrollment.collect(client, signer, terminal.now_ms()).await {
+                    let key_id = match enrollment.collect(client, signer).await {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
@@ -1239,7 +1236,7 @@ pub(crate) async fn refresh_join_token(
         .token_nears_expiry(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS, now_ms)
     {
         enrollment
-            .refresh(client, signer, now_ms)
+            .refresh(client, signer)
             .await
             .map_err(approval_error)?;
     }
@@ -2174,12 +2171,7 @@ impl Handoff {
         read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
-        let limit = match time_left(start.expires_at_ms) {
-            // The service checks a pasted code itself, so that works with a wrong clock, too.
-            Err(Error::WrongClock) if self.listener.is_none() => LONGEST_SIGN_IN,
-            limit => limit?,
-        };
-        let deadline = now() + limit;
+        let deadline = now() + time_left(start.expires_at_ms);
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
         // focus. Opening the browser at once hid it behind the new window.
@@ -2243,7 +2235,7 @@ impl Handoff {
     ) -> Result<Zeroizing<String>, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
-        let deadline = now() + time_left(start.expires_at_ms)?;
+        let deadline = now() + time_left(start.expires_at_ms);
         show_link(&url, &start.comparison_phrase)?;
         // A reader that takes its time to accept the link uses up the time of the sign-in.
         let left = still_open(deadline, now())?;
@@ -2262,12 +2254,13 @@ impl Handoff {
     }
 }
 
-/// How long a sign-in that has just been started can be finished. If it has ended already by
-/// this computer's clock, the clock is wrong. That is said before a page opens in vain.
-fn time_left(expires_at_ms: u64) -> Result<Duration, Error> {
+/// How long a sign-in that has just been started is waited for. Only the account service decides
+/// when it is over. If it has ended already by this computer's clock, the clock is wrong and says
+/// nothing about the time that is left, so the sign-in gets the longest time.
+fn time_left(expires_at_ms: u64) -> Duration {
     match expires_at_ms.saturating_sub(now_ms()) {
-        0 => Err(Error::WrongClock),
-        left => Ok(Duration::from_millis(left).min(LONGEST_SIGN_IN)),
+        0 => LONGEST_SIGN_IN,
+        left => Duration::from_millis(left).min(LONGEST_SIGN_IN),
     }
 }
 
@@ -2362,15 +2355,6 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A signing challenge can be rejected locally even before the service checks its
-/// one-use proof. Allow only 30 seconds for clock disagreement around its deadline.
-/// The callers have just received it, so a refusal here means that this computer's clock
-/// is wrong.
-pub(crate) fn challenge_still_live(expires: &str, now: u64) -> bool {
-    expires
-        .parse::<u64>()
-        .is_ok_and(|deadline| deadline.saturating_add(30_000) > now)
-}
 pub fn random_secret() -> String {
     let mut b = [0; 32];
     OsRng.fill_bytes(&mut b);
@@ -2980,13 +2964,15 @@ mod computer_name_tests {
     }
 
     #[test]
-    fn a_new_sign_in_that_has_ended_already_means_a_wrong_clock() {
-        assert!(matches!(time_left(now_ms() - 1), Err(Error::WrongClock)));
-        let minute = time_left(now_ms() + 60_000).unwrap();
+    fn a_wrong_clock_never_ends_a_new_sign_in() {
+        for ahead in [1, 3_600_000] {
+            assert_eq!(time_left(now_ms() - ahead), LONGEST_SIGN_IN);
+        }
+        let minute = time_left(now_ms() + 60_000);
         assert!(minute <= Duration::from_secs(60) && minute > Duration::from_secs(30));
         // A clock that is far behind doesn't make the wait any longer.
         let year = now_ms() + 365 * 24 * 60 * 60 * 1000;
-        assert_eq!(time_left(year).unwrap(), Duration::from_secs(900));
+        assert_eq!(time_left(year), Duration::from_secs(900));
     }
 
     const FLOW: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -3062,19 +3048,45 @@ mod computer_name_tests {
         ));
         assert!(matches!(result, Some(Err(Error::Timeout))));
         assert_eq!(looks.get(), 2, "it ended before the browser step");
+    }
 
-        // A clock that is far ahead is named before anything is shown.
-        let (client, mut start, handoff) = started(false);
-        start.expires_at_ms = now_ms() - 1;
-        let result = at_once(handoff.receive_with(
-            &client,
-            &start,
-            true,
-            false,
-            || panic!("no step of the sign-in begins"),
-            |_| panic!("nothing is pasted here"),
-        ));
-        assert!(matches!(result, Some(Err(Error::WrongClock))));
+    /// By a clock that is an hour ahead the sign-in ended long ago. The redirect of the browser is
+    /// waited for all the same, for as long as the page can be used, and not any longer.
+    #[test]
+    fn a_clock_that_is_ahead_still_waits_for_the_browser() {
+        let start_time = Instant::now();
+        for (minutes, waits) in [(14, true), (16, false)] {
+            for json in [true, false] {
+                let (client, mut start, handoff) = started(false);
+                start.expires_at_ms = now_ms() - 3_600_000;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _inside = runtime.enter();
+                // The first look at the clock is when the sign-in starts.
+                let looks = Cell::new(0);
+                let now = || {
+                    let passed = if looks.replace(looks.get() + 1) == 0 {
+                        0
+                    } else {
+                        minutes * 60
+                    };
+                    start_time + Duration::from_secs(passed)
+                };
+                let result = if json {
+                    at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
+                } else {
+                    at_once(
+                        handoff.receive_with(&client, &start, true, false, now, |_| {
+                            panic!("nothing is pasted here")
+                        }),
+                    )
+                };
+                assert_eq!(result.is_none(), waits, "{minutes} minutes, json {json}");
+                assert!(waits || matches!(result, Some(Err(Error::Timeout))));
+            }
+        }
     }
 
     #[test]

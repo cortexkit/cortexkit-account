@@ -2224,11 +2224,11 @@ async fn pending_bearers_are_not_sent_to_another_or_unknown_origin() {
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.refresh(&server.client(), &TestSigner, NOW).await,
+            enrollment.refresh(&server.client(), &TestSigner).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.collect(&server.client(), &TestSigner, NOW).await,
+            enrollment.collect(&server.client(), &TestSigner).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
     }
@@ -3293,7 +3293,7 @@ async fn reply_withdraw_completion_requires_matching_enrolling_key_and_cancelled
             pending,
             home.enrollment_path(),
         );
-        let outcome = enrollment.cancel(&server.client(), &TestSigner, NOW).await;
+        let outcome = enrollment.cancel(&server.client(), &TestSigner).await;
         if mismatch == "matching" {
             assert!(outcome.is_ok(), "{outcome:?}");
         } else {
