@@ -1041,6 +1041,7 @@ fn streams_foreign_or_unidentified_active_status_as_refusal() {
             refused("join_unreadable", "Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry."),
         ], 1);
         replay.finish_script();
+        assert!(replay.run.paths.enrollment.exists());
         server.finish();
     }
 }
