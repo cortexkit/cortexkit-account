@@ -76,7 +76,7 @@ pub enum Error {
     Vault,
     /// The vault answers and doesn't have the key. This command's own files stay when the vault is
     /// moved away, for example at a fresh start of CortexKit, and then still name the old key.
-    #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit. To sign in with a new key, run `ck account login --pair`.")]
+    #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. To sign in with a new key, run `ck account login --pair`.")]
     VaultKeyGone,
     #[error(transparent)]
     Helper(#[from] crate::helper::Error),
@@ -223,7 +223,8 @@ impl Machine {
     fn signature(&self, signer: &impl MachineSigner, transcript: &str) -> Result<String, Error> {
         let result = signer.sign(transcript.as_bytes())?;
         if result.public_key_hex != self.public_key_hex {
-            return Err(Error::Vault);
+            // A restored vault can have another key under the same id.
+            return Err(Error::VaultKeyGone);
         }
         Ok(result.signature_hex)
     }

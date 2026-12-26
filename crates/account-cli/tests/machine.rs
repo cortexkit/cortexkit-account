@@ -2540,7 +2540,7 @@ async fn signer_identity_must_match_proposed_and_enrolled_keys() {
         machine()
             .exchange(&server.client(), &WrongSigner, ACCOUNT_AUD)
             .await,
-        Err(Error::Vault)
+        Err(Error::VaultKeyGone)
     ));
     server.finish();
     let server = Server::new(vec![observation("enrollment:challenge")]);

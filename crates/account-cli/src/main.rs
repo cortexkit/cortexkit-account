@@ -33,7 +33,7 @@ use cortexkit_account_cli::{
     login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
-    machine_signer::{MachineSigner, VaultSigner},
+    machine_signer::{machine_key_number, MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
     secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
@@ -675,7 +675,7 @@ async fn login(
     .await;
     let resumed = match resumed {
         Err(error) if vault_key_is_gone(&error) && !resume => {
-            previous_account = replace_lost_key(&signer, &paths, output)?;
+            (previous_account, _) = replace_lost_key(&signer, &paths, output)?;
             Resumed::Nothing
         }
         resumed => resumed?,
@@ -781,8 +781,7 @@ async fn login(
                         None
                     }
                     Err(machine::Error::VaultKeyGone) if !resume => {
-                        previous_account = replace_lost_key(&signer, &paths, output)?;
-                        signer = signer.next_machine()?;
+                        (previous_account, signer) = replace_lost_key(&signer, &paths, output)?;
                         None
                     }
                     Err(e) => return Err(e.into()),
@@ -840,8 +839,7 @@ async fn login(
                 signer = next_machine_signer(&signer, output)?;
             }
             Err(machine::Error::VaultKeyGone) if !resume => {
-                previous_account = replace_lost_key(&signer, &paths, output)?;
-                signer = signer.next_machine()?;
+                (previous_account, signer) = replace_lost_key(&signer, &paths, output)?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -1118,7 +1116,7 @@ fn browser_handoff(output: &login_output::Output, paste: bool) -> Result<Handoff
 /// After a day nobody can say any more what became of a request without an answer.
 const FIRST_TRY_UNKNOWN: &str = "It isn't known whether this computer's first try to join arrived. If it did, signing in to the same account goes on with it.";
 
-const LOST_KEY: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit. This computer gets a new key, so please sign in once more.";
+const LOST_KEY: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. This computer gets a new key, so please sign in once more.";
 const OLD_ENTRY_STAYS: &str = "Its old entry stays in your account. Look for it afterwards with `ck account devices list`, and remove it.";
 const OLD_REQUEST_STAYS: &str = "Its earlier request may still wait in your account. Look for it afterwards with `ck account devices list`, and cancel it.";
 const NEW_KEY: &str = "This computer gets a new key, so please sign in once more.";
@@ -1237,9 +1235,11 @@ async fn resume_pair(
             &state.account,
             &state.public_key_hex,
         ) || registration.service_origin != origin
-            || !signer.is_key(&state.public_key_hex)?
         {
             return Err(machine::Error::EnrollmentIdentityMismatch.into());
+        }
+        if !signer.is_key(&state.public_key_hex)? {
+            return Err(machine::Error::VaultKeyGone.into());
         }
         if let Some(pending) = pending {
             if pending
@@ -1366,12 +1366,13 @@ fn vault_key_is_gone(error: &AppError) -> bool {
 
 /// Goes on when the vault doesn't have this computer's account key any more. Nobody can use
 /// what was saved for that key without it, so that is cleared, and this computer gets a new
-/// key. Returns the account that this computer was in, but not one that it only waited for.
+/// key. Returns the account that this computer was in, but not one that it only waited for, and
+/// the signer with the new key.
 fn replace_lost_key(
     signer: &VaultSigner,
     paths: &machine::Paths,
     output: &login_output::Output,
-) -> Result<Option<String>, AppError> {
+) -> Result<(Option<String>, VaultSigner), AppError> {
     use cortexkit_account_cli::enrollment_state;
     let state = Machine::load(&paths.machine)?;
     if let Some(pending) = enrollment_state::load(&paths.enrollment)?
@@ -1385,11 +1386,18 @@ fn replace_lost_key(
     }) {
         enrollment_state::clear_registration(&registration_path, &sent)?;
     }
-    save_next_key(
-        &signer.for_machine(state.vault_key_id.as_deref())?,
-        &paths.machine,
-        output,
-    )?;
+    // A restored vault has the keys of an earlier time, maybe of another computer. The new key
+    // comes after all of them, because the account may know those already.
+    let saved = signer.for_machine(state.vault_key_id.as_deref())?;
+    let latest = signer.for_machine(None)?;
+    let last = if machine_key_number(latest.credential_id())?
+        > machine_key_number(saved.credential_id())?
+    {
+        latest
+    } else {
+        saved
+    };
+    save_next_key(&last, &paths.machine, output)?;
     let was_in = state.key_id.is_some();
     output.human_line(format_args!(
         "{LOST_KEY} {}",
@@ -1399,7 +1407,7 @@ fn replace_lost_key(
             OLD_REQUEST_STAYS
         }
     ));
-    Ok(was_in.then_some(state.account))
+    Ok((was_in.then_some(state.account), last.next_machine()?))
 }
 
 /// Creates the vault key after `current`, if needed, and records it as this computer's key.

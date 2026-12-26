@@ -839,32 +839,40 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
 
 /// A fresh start of CortexKit moves the vault away, but not the files of this command. They then
 /// name a key that nobody has any more, of an account that this computer was in, or of a request
-/// that got no answer.
+/// that got no answer. With a restored vault, another key can have the same id.
 #[test]
 fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
-    const LOST: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit.";
-    for was_in in [true, false] {
+    const LOST: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault.";
+    const THIRD_KEY_ID: &str = "signing:ck-account-machine:3";
+    for (was_in, restored) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut replay = removed_from(ACCOUNT);
         replay.active = true;
         let root = replay.run._dir.path().to_owned();
         let config = root.join("native-vault.json");
         let mut vault: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         vault["only_its_keys"] = json!(true);
+        let mut keys = json!([]);
+        if restored {
+            // Only the recorded computer's key can sign in, so it gets the number that has to be
+            // the new one: the restored vault has two.
+            vault["seeds"][THIRD_KEY_ID] = vault["seeds"][SECOND_KEY_ID].take();
+            vault["seeds"][SECOND_KEY_ID] = json!("44".repeat(32));
+            vault["seeds"][MACHINE_KEY_ID] = json!("43".repeat(32));
+            keys = json!([MACHINE_KEY_ID, SECOND_KEY_ID]);
+            replay.key_id = THIRD_KEY_ID;
+        }
         fs::write(&config, vault.to_string()).unwrap();
-        fs::write(root.join("key-present"), "[]").unwrap();
+        fs::write(root.join("key-present"), keys.to_string()).unwrap();
 
         let asked = Asked {
             pair: true,
             paste: true,
         };
-        // The account still knows the old key, so it asks for a signature: once for `status` and
-        // once for `login`.
+        // The account still knows the old key, so it asks `login` for a signature. `status`
+        // looks at the key first.
         let earlier = if was_in {
-            let ask = || {
-                let [ask, _] = key_works("01BX5ZZKBKACTAV9WEVGEMMVRZ");
-                ask
-            };
-            vec![ask(), ask()]
+            let [ask, _] = key_works("01BX5ZZKBKACTAV9WEVGEMMVRZ");
+            vec![ask]
         } else {
             vec![]
         };
@@ -900,7 +908,8 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         assert_eq!(stdout.contains("Its old entry stays"), was_in, "{stdout}");
         assert_eq!(stdout.contains("and cancel it."), !was_in, "{stdout}");
         assert_eq!(stdout.contains(BACK), was_in, "{stdout}");
-        assert_eq!(vault_keys(&replay), json!([SECOND_KEY_ID]));
+        keys.as_array_mut().unwrap().push(json!(replay.key_id));
+        assert_eq!(vault_keys(&replay), keys);
         assert_joined(&replay);
         fresh.server.finish();
     }

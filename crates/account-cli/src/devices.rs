@@ -213,7 +213,7 @@ impl Session {
         let signer = signer()?.for_machine(machine.vault_key_id.as_deref())?;
         // The vault key this command signs with must be the key this computer enrolled.
         if !signer.is_key(&machine.public_key_hex)? {
-            return Err(MachineError::Vault.into());
+            return Err(MachineError::VaultKeyGone.into());
         }
         let pending = enrollment_state::load(&enrollment_path)?;
         Ok(Self {
