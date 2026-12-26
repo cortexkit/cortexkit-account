@@ -7,6 +7,10 @@ use super::finish::{assert_sample, collected, key_works, quiet, run_quiet, statu
 use super::resume::join_is_over;
 use super::start_again::{resumed, vault_keys};
 use super::*;
+use cortexkit_account_cli::{
+    client::ClientError,
+    devices::{DevicesError, Terminal},
+};
 
 const NOTHING: &str =
     "This computer has no request to go on with. Run `ck account login` to sign in.";
@@ -133,6 +137,72 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
     assert!(
         key_id.is_none() && waits,
         "nobody knows whether the key works"
+    );
+}
+
+/// Takes no time to wait, and keeps why the person was told that there is no answer.
+#[derive(Default)]
+struct Reasons(Mutex<Vec<&'static str>>);
+
+impl Terminal for Reasons {
+    fn prompt(&self, _: &str) -> Result<String, DevicesError> {
+        Err(DevicesError::NeedsTerminal)
+    }
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+    async fn wait(&self, _: u64) {}
+    fn enrollment_progress(
+        &self,
+        progress: machine::EnrollmentProgress<'_>,
+    ) -> Result<(), machine::Error> {
+        if let machine::EnrollmentProgress::NoAnswer(cause) = progress {
+            self.0.lock().unwrap().push(match cause {
+                ClientError::Transport(_) => "no connection",
+                _ => "account paused",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The request can be read while its key can't be collected. The person hears once why nothing
+/// goes on, and again only when the reason is another one.
+#[tokio::test]
+async fn a_missing_answer_is_told_once_for_each_reason() {
+    let replay = PairReplay::new();
+    let paused = || {
+        let [poll, proof, collect] = replay.collect_steps();
+        let collect = Step::new("POST", collect.path, Value::Null);
+        [poll, proof, collect.refusal(403, "account_not_active")]
+    };
+    let mut steps = Vec::from(paused());
+    steps.extend(paused());
+    steps.push(replay.pending_poll().disconnect());
+    steps.push(replay.pending_poll().refusal(403, "account_not_active"));
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    // One look at Connected Devices comes before each of the five tries.
+    let mut states = vec!["pending"; 5];
+    states.push("active");
+    let join = replay.replay.join(false, states);
+    let reasons = Reasons::default();
+    Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &server.client(),
+            &crate::VectorSigner(replay.key()),
+            &replay.run.paths.enrollment,
+            &reasons,
+            &join,
+        )
+        .await
+        .unwrap();
+    server.finish();
+    assert_eq!(
+        *reasons.0.lock().unwrap(),
+        ["account paused", "no connection", "account paused"]
     );
 }
 

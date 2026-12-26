@@ -696,7 +696,8 @@ fn kept(error: ClientError) -> PairError {
         ClientError::Api { code, pause, .. } if code == "rate_limited" => {
             PairError::TooManyRequests(pause)
         }
-        _ => PairError::ReplyUnconfirmed,
+        ClientError::Api { pause, .. } => PairError::ReplyUnconfirmed(pause),
+        _ => PairError::ReplyUnconfirmed(None),
     }
 }
 

@@ -5,6 +5,10 @@
 use super::start_again::{join_steps, vault_keys, with_two_keys, SECOND_KEY_ID};
 use super::*;
 use crate::support::standin;
+use cortexkit_account_cli::{
+    client::Pause,
+    machine_identity::{Confirmation, Confirmer},
+};
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Output};
 
@@ -215,6 +219,126 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         // The account key was added all the same, and stays.
         let machine = Machine::load(&replay.run.paths.machine).unwrap();
         assert_eq!(machine.key_id.as_deref(), Some(NEW_KEY_ID));
+    }
+}
+
+/// Keeps what a person would read.
+#[derive(Default)]
+struct Shown(Mutex<Vec<String>>);
+
+impl Confirmer for Shown {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn show(&self, line: &str) -> Result<(), machine::Error> {
+        self.0.lock().unwrap().push(line.into());
+        Ok(())
+    }
+    fn prompt(&self, question: &str) -> Result<String, machine::Error> {
+        panic!("the account is named already: {question}")
+    }
+}
+
+/// How an enrollment without --pair ended that the service answered with `answers`, the waits
+/// before its repeat, which take no time here, and what it said.
+async fn enrolls(
+    replay: &PairReplay,
+    answers: Vec<Step>,
+) -> (Result<(), machine::Error>, Vec<Duration>, String) {
+    let fresh = Fresh::build_plain(replay, vec![], answers);
+    let client = fresh.server.client();
+    let signer = crate::VectorSigner(replay.key());
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
+    let label = s(replay.replay.computer(), "name");
+    let start: machine::Start = client
+        .post(
+            START,
+            &json!({"method": "github", "ed25519_pubkey_hex": public, "label": label,
+                "replaces": null, "platform": test_platform(), "handoff_mode": "paste"}),
+        )
+        .await
+        .unwrap();
+    let shown = Shown::default();
+    let waits = Mutex::new(vec![]);
+    let result = machine::enroll_with_wait(
+        &client,
+        &signer,
+        public,
+        label,
+        &start,
+        &fresh.completion_code,
+        &replay.run.paths,
+        &Confirmation {
+            confirmer: &shown,
+            expected_account: Some(ACCOUNT),
+            previous_account: None,
+            expected_method: None,
+            connected_devices_account: None,
+        },
+        |delay| {
+            waits.lock().unwrap().push(delay);
+            std::future::ready(())
+        },
+    )
+    .await;
+    fresh.server.finish();
+    let said = shown.0.into_inner().unwrap().join("\n");
+    (result.map(|_| ()), waits.into_inner().unwrap(), said)
+}
+
+fn not_prepared(replay: &PairReplay, retry_after: &str) -> Step {
+    keys_step(replay, Value::Null)
+        .refusal(503, "approval_unavailable")
+        .header("Retry-After", retry_after)
+}
+
+#[tokio::test]
+async fn an_account_that_is_being_prepared_is_asked_again_after_the_wait_that_it_names() {
+    for (seconds, said) in [(1, "in 1 second."), (37, "in 37 seconds.")] {
+        let replay = PairReplay::new();
+        let answers = vec![
+            not_prepared(&replay, &seconds.to_string()),
+            keys_step(&replay, key_added()),
+        ];
+        let (result, waits, shown) = enrolls(&replay, answers).await;
+        result.unwrap();
+        assert_eq!(waits, [Duration::from_secs(seconds)]);
+        assert!(shown.contains(said), "{shown}");
+    }
+
+    // The service takes this sign-in for five minutes only. Whoever waits longer signs in anew,
+    // and is told how long to wait. The account may have the key by then.
+    let replay = PairReplay::new();
+    let (result, waits, shown) = enrolls(&replay, vec![not_prepared(&replay, "300")]).await;
+    let error = result.unwrap_err();
+    assert_eq!(Pause::from_error(&error), Some(Pause(300)));
+    assert!(waits.is_empty());
+    assert!(!shown.contains("Retrying"), "{shown}");
+    assert!(recovery_is_saved(&replay));
+}
+
+fn recovery_is_saved(replay: &PairReplay) -> bool {
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.enrollment_jti.is_some()
+}
+
+/// The service tells of a deletion that waits before it looks for an earlier request. So this
+/// proves nothing about a request that was sent before, and everything about the first one.
+#[tokio::test]
+async fn a_waiting_deletion_ends_an_enrollment_but_not_a_request_that_may_have_arrived() {
+    for repeated in [true, false] {
+        let replay = PairReplay::new();
+        let mut answers =
+            vec![keys_step(&replay, Value::Null).refusal(409, "account_deletion_pending")];
+        if repeated {
+            answers.insert(0, not_prepared(&replay, "1"));
+        }
+        let (result, _, _) = enrolls(&replay, answers).await;
+        assert_eq!(
+            deletion::TerminalRefusal::from_error(&result.unwrap_err()),
+            Some(deletion::TerminalRefusal::Pending)
+        );
+        assert_eq!(recovery_is_saved(&replay), repeated);
     }
 }
 

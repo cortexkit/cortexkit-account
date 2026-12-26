@@ -498,6 +498,8 @@ fn a_temporary_fault_keeps_the_saved_request() {
     for (status, code, message, wait) in [
         (403, "account_not_active", unconfirmed(), None),
         (500, "internal", unconfirmed(), None),
+        // A code that this program doesn't know at this place can still name a wait.
+        (503, "account_check_unavailable", unconfirmed(), Some(37)),
         (
             503,
             "approval_unavailable",
@@ -532,21 +534,27 @@ fn a_temporary_fault_keeps_the_saved_request() {
 /// An app gets the wait as a member. A person reads it as a line of its own.
 #[test]
 fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
-    let replay = PairReplay::new();
-    let server = StandIn::new(vec![repeat()
-        .refusal(429, "rate_limited")
-        .header("Retry-After", "37")]);
-    save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    let output = interactive::run_in_terminal(&replay, &server.base, vec![], "");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        stderr.contains(&PairError::TooManyRequests(None).to_string()),
-        "{stderr}"
-    );
-    assert_eq!(stderr.matches("wait 37 seconds").count(), 1, "{stderr}");
-    assert!(replay.run.registration.exists());
-    server.finish();
+    for (status, code, error) in [
+        (429, "rate_limited", PairError::TooManyRequests(None)),
+        (
+            503,
+            "account_check_unavailable",
+            PairError::ReplyUnconfirmed(None),
+        ),
+    ] {
+        let replay = PairReplay::new();
+        let server = StandIn::new(vec![repeat()
+            .refusal(status, code)
+            .header("Retry-After", "37")]);
+        save_lost_request(&replay, &server.base, after_the_challenge_expired());
+        let output = interactive::run_in_terminal(&replay, &server.base, vec![], "");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&error.to_string()), "{stderr}");
+        assert_eq!(stderr.matches("wait 37 seconds").count(), 1, "{stderr}");
+        assert!(replay.run.registration.exists());
+        server.finish();
+    }
 }
 
 /// The service counts the waiting requests only after it has looked for this one, so a full

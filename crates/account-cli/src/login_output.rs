@@ -2,7 +2,10 @@
 //! - `link`: `url`, `comparison_phrase`, `sensitive: true`. Compare the phrase with
 //!   the one in the sign-in page before confirming.
 //! - `code`: `code`, `sensitive: true`. Enter this code on an approving device.
-//! - `waiting`: `for` is `sign_in` or `approval`. If the person cancels the sign-in in the
+//! - `waiting`: `for` is `sign_in` or `approval`. `approval` comes once and covers every wait
+//!   after the sign-in: also the time after the approval in which both halves are installed, and
+//!   the time in which the account service gives no answer. No event tells them apart; the run
+//!   goes on by itself. If the person cancels the sign-in in the
 //!   browser, or the page ends with an error, the run doesn't hear of it and waits until the
 //!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
 //!   another try ends the first run before it starts the next one.

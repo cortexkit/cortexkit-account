@@ -22,10 +22,15 @@ use std::{
     cell::Cell,
     io::IsTerminal,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use zeroize::Zeroizing;
+
+/// How long the page of a sign-in can be used at most.
+const LONGEST_SIGN_IN: Duration = Duration::from_secs(15 * 60);
+/// How long the account service adds a computer with a finished sign-in.
+const SIGN_IN_ADDS_COMPUTERS: Duration = Duration::from_secs(5 * 60);
 
 pub const ACCOUNT_AUD: &str = "cortexkit-account";
 pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
@@ -117,7 +122,7 @@ pub enum EnrollmentProgress<'a> {
     Waiting,
     Notice(&'a str),
     /// The account service gave no answer about the request, which says nothing about the
-    /// request itself. Shown once, until there is an answer again.
+    /// request itself. Shown once for each reason, until there is an answer again.
     NoAnswer(&'a ClientError),
     Approved {
         pair: bool,
@@ -134,7 +139,7 @@ pub(crate) enum JoinOutcome {
 
 /// A run without a person at it, which has to be over at `deadline`.
 pub(crate) struct Quiet {
-    pub deadline: std::time::Instant,
+    pub deadline: Instant,
     /// Set once the account service says that the request is approved.
     pub approved: Cell<bool>,
 }
@@ -142,7 +147,7 @@ pub(crate) struct Quiet {
 /// Waits before the next try and returns true. A quiet run that has less time left than
 /// that doesn't wait at all.
 async fn pause(quiet: Option<&Quiet>, terminal: &impl Terminal, seconds: u64) -> bool {
-    let next = std::time::Instant::now() + Duration::from_secs(seconds);
+    let next = Instant::now() + Duration::from_secs(seconds);
     if quiet.is_some_and(|quiet| next >= quiet.deadline) {
         return false;
     }
@@ -365,7 +370,7 @@ impl Machine {
             crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
                 .for_machine(self);
         let pair = enrollment.state.pair.is_some();
-        let mut told_no_answer = false;
+        let mut told_no_answer = None;
         let mut told_unavailable = false;
         // Set once Connected Devices says that it has no such join, although the account approved
         // the request. Only the account key is left to collect then.
@@ -469,7 +474,7 @@ impl Machine {
                             if quiet.is_some() {
                                 return Ok(JoinOutcome::Unfinished);
                             }
-                            wait_for_an_answer(terminal, &mut told_no_answer, cause).await?;
+                            wait_for_an_answer(terminal, &mut told_no_answer, cause, false).await?;
                             continue;
                         }
                     }
@@ -486,7 +491,8 @@ impl Machine {
             } else {
                 match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
                     Ok(status) => {
-                        told_no_answer = false;
+                        // A collection that still gets no answer isn't told again after this.
+                        told_no_answer = told_no_answer.filter(|told: &NoAnswerTold| !told.reading);
                         (status.enrollment, status.retry_after_s)
                     }
                     Err(error) => {
@@ -504,7 +510,7 @@ impl Machine {
                         let Some(cause) = no_answer(&error) else {
                             return Err(error);
                         };
-                        wait_for_an_answer(terminal, &mut told_no_answer, cause).await?;
+                        wait_for_an_answer(terminal, &mut told_no_answer, cause, true).await?;
                         continue;
                     }
                 }
@@ -581,7 +587,7 @@ impl Machine {
                                     if quiet.is_some() {
                                         return Ok(JoinOutcome::Unfinished);
                                     }
-                                    wait_for_an_answer(terminal, &mut told_no_answer, cause)
+                                    wait_for_an_answer(terminal, &mut told_no_answer, cause, false)
                                         .await?;
                                     continue;
                                 }
@@ -590,6 +596,7 @@ impl Machine {
                         }
                     };
                     key_is_fresh = true;
+                    told_no_answer = None;
                     if let Some(pair) = enrollment.state.pair.as_mut() {
                         // Collect is idempotent for this enrollment. If the reply is lost
                         // before this write, a fresh proof returns the same installed key.
@@ -1306,14 +1313,32 @@ fn no_answer(error: &Error) -> Option<&ClientError> {
     }
 }
 
-/// Keeps the request and waits before asking again. The person is told once why.
+/// What the person was told last about an answer that didn't come.
+struct NoAnswerTold {
+    /// There was no connection. Otherwise the account can't be used for a while.
+    no_connection: bool,
+    /// It was the state of the request that couldn't be read.
+    reading: bool,
+}
+
+/// Keeps the request and waits before asking again. The person is told once why, and again if
+/// the reason changes.
 async fn wait_for_an_answer(
     terminal: &impl Terminal,
-    told: &mut bool,
+    told: &mut Option<NoAnswerTold>,
     cause: &ClientError,
+    reading: bool,
 ) -> Result<(), Error> {
-    if !std::mem::replace(told, true) {
+    let no_connection = matches!(cause, ClientError::Transport(_));
+    if told
+        .as_ref()
+        .is_none_or(|told| told.no_connection != no_connection)
+    {
         terminal.enrollment_progress(EnrollmentProgress::NoAnswer(cause))?;
+        *told = Some(NoAnswerTold {
+            no_connection,
+            reading,
+        });
     }
     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
     terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
@@ -1752,6 +1777,7 @@ where
         method,
         credentials: completed,
     } = complete_enrollment(client, signer, public, &start.flow_id, code, confirmation).await?;
+    let signed_in_at = Instant::now();
     let claims = enrollment_claims(&completed.attestation)?;
     let signin_method = method.map(|method| method.as_str().into());
     let jti = claims.jti;
@@ -1800,12 +1826,23 @@ where
         Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             code,
-            ..
+            pause,
         })) if code == "approval_unavailable" => {
+            let seconds = pause.map_or(RETRY_SECONDS, |pause| pause.0).max(1);
+            let delay = Duration::from_secs(seconds);
+            // After a longer wait the service wouldn't accept this sign-in any more.
+            if delay >= SIGN_IN_ADDS_COMPUTERS.saturating_sub(signed_in_at.elapsed()) {
+                return Err(Error::Client(ClientError::Api {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    code,
+                    pause,
+                }));
+            }
             confirmation.confirmer.show(&format!(
-                "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
+                "The account service is still preparing device approval. Retrying the same request in {seconds} second{}.",
+                if seconds == 1 { "" } else { "s" }
             ))?;
-            wait(Duration::from_secs(RETRY_SECONDS)).await;
+            wait(delay).await;
             match post_keys(client, &body, Some(&completed.authorization)).await {
                 Ok(result) => result,
                 Err(error) => return Err(state.end_refused(&paths.machine, error, true)),

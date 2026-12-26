@@ -2469,7 +2469,8 @@ async fn a_request_without_an_answer_goes_on_and_says_so_once() {
         .await
         .unwrap_err();
     assert!(matches!(error, machine::Error::EnrollmentCancelled));
-    assert_eq!(terminal.1.get(), 2);
+    // The account that can't be used is another reason than the lost connection before it.
+    assert_eq!(terminal.1.get(), 3);
     assert_eq!(terminal.0.waited()[..2], [ERROR_POLL_SECONDS; 2]);
     server.finish();
 }
