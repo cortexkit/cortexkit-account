@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use crate::relay_wire::{Consumer, Installation, LastClose, Timestamp};
 use crate::{
-    client::AccountClient,
+    client::{AccountClient, Pause},
     flow::LoginMethod,
     helper::{self, Helper},
     login_choice,
@@ -108,7 +108,13 @@ pub enum Error {
     #[error("The machine token was refused. Retry with a fresh possession proof.")]
     Unauthorized,
     #[error("{message}")]
-    Machine { message: String },
+    Machine {
+        message: String,
+        /// Only for a person; the JSON replies don't have it.
+        #[serde(skip)]
+        #[source]
+        pause: Option<Pause>,
+    },
     #[error("{message}")]
     Refused { reason: String, message: String },
     #[error("{message}")]
@@ -922,6 +928,7 @@ fn machine_error(error: machine::Error) -> Error {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),
+            pause: None,
         };
     }
     if matches!(error, machine::Error::NotEnrolled) {
@@ -929,6 +936,7 @@ fn machine_error(error: machine::Error) -> Error {
     } else {
         Error::Machine {
             message: error.to_string(),
+            pause: Pause::from_error(&error),
         }
     }
 }
@@ -1850,6 +1858,7 @@ mod connect_refusal_code_tests {
             Error::Unauthorized,
             Error::Machine {
                 message: "machine".into(),
+                pause: None,
             },
             Error::Transport,
             Error::InvalidResponse,

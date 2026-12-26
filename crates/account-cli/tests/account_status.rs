@@ -282,7 +282,7 @@ async fn account_self_and_keys_expired_bearer_refusals_match_vectors() {
         };
         assert!(matches!(
             result,
-            Err(ClientError::Api { status, code })
+            Err(ClientError::Api { status, code, .. })
                 if status == reqwest::StatusCode::UNAUTHORIZED && code == "auth_failed"
         ));
         server.finish();
@@ -329,7 +329,7 @@ async fn revoked_worker_challenge_vector_decodes_as_machine_revoked() {
         .unwrap_err();
     assert!(matches!(
         error,
-        ClientError::Api { status, code }
+        ClientError::Api { status, code, .. }
             if status == reqwest::StatusCode::UNAUTHORIZED && code == "machine_revoked"
     ));
     server.finish();

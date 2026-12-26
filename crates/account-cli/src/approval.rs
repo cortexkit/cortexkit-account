@@ -1,7 +1,7 @@
 //! Client calls for the account service's device-approval routes.
 //!
 //! Every call here goes through `AccountClient`, so a refusal arrives as
-//! `ClientError::Api { status, code }` and keeps the server's own code. The caller
+//! `ClientError::Api { status, code, .. }` and keeps the server's own code. The caller
 //! decides what to say; this module never guesses at a success it did not decode.
 //! Signing is always the local machine key in the vault, reached through the
 //! `MachineSigner` trait; nothing in this module holds a private key.
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    client::{AccountClient, ClientError},
+    client::{AccountClient, ClientError, Pause},
     device_scalar::{decimal_value, small_integer, validate_ulid, RETRY_SECONDS},
     device_transcript::{
         action_transcript, merge_transcript, possession_transcript, removal_transcript,
@@ -588,7 +588,7 @@ impl Principal {
                     page_path(route, cursor.as_ref())
                 };
                 match self.send(client, Method::GET, &path, None).await {
-                    Err(ApprovalError::Client(ClientError::Api { status, code }))
+                    Err(ApprovalError::Client(ClientError::Api { status, code, .. }))
                         if accept_deletion
                             && status == StatusCode::BAD_REQUEST
                             && code == "invalid_request" =>
@@ -1171,7 +1171,12 @@ impl Enrollment {
                     retry_after.unwrap_or(RETRY_SECONDS),
                 ));
             }
-            return Err(ClientError::Api { status, code }.into());
+            return Err(ClientError::Api {
+                status,
+                code,
+                pause: retry_after.map(Pause),
+            }
+            .into());
         }
         let reply: Collected =
             serde_json::from_slice(&reply.body).map_err(|_| ApprovalError::Invalid)?;

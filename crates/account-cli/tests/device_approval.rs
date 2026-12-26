@@ -1064,7 +1064,8 @@ async fn device_pending_on_either_permit_step_is_reported_as_pending() {
         let machine::Error::Client(client_error) = &error else {
             panic!("expected the server's own refusal, got {error}");
         };
-        let cortexkit_account_cli::client::ClientError::Api { status, code } = client_error else {
+        let cortexkit_account_cli::client::ClientError::Api { status, code, .. } = client_error
+        else {
             panic!("expected the server's own refusal, got {error}");
         };
         assert_eq!(status.as_u16(), 403);
@@ -1074,6 +1075,7 @@ async fn device_pending_on_either_permit_step_is_reported_as_pending() {
                 cortexkit_account_cli::client::ClientError::Api {
                     status: *status,
                     code: code.clone(),
+                    pause: None,
                 },
             ),
         ))
@@ -1644,6 +1646,44 @@ fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
             );
         }
         assert_eq!(server.requests().len(), 3);
+        server.finish();
+    }
+}
+
+/// The service says how long to wait. A person reads it once, and an app's JSON reply comes
+/// without any other output.
+#[test]
+fn a_person_is_told_the_pause_that_a_rate_limit_asks_for() {
+    const PAUSE: &str = "The service asks you to wait 37 seconds before you try again.";
+    let _home = StateHome::with_machine();
+    for (args, told) in [
+        (&["devices", "list"][..], 1),
+        (&["status"][..], 1),
+        (&["status", "--json"][..], 0),
+    ] {
+        let server = StandIn::new(vec![token_steps()
+            .remove(0)
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "37")]);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &server.base])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stdout.matches(PAUSE).count() + stderr.matches(PAUSE).count(),
+            told,
+            "{args:?}: {output:?}"
+        );
+        if told == 0 {
+            assert!(stderr.is_empty(), "{stderr}");
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["error"]["code"], "rate_limited");
+            assert!(report.get("pause").is_none());
+        }
         server.finish();
     }
 }

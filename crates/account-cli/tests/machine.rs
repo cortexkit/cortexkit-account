@@ -3376,6 +3376,7 @@ async fn a_second_refusal_after_the_wait_is_reported_and_not_retried_again() {
             Error::Client(ClientError::Api {
                 status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 code,
+                ..
             }) if code == "approval_unavailable"
         ),
         "{error}"
@@ -3437,7 +3438,11 @@ async fn key_request(
         )
         .await?;
     if let Some((status, code, _)) = reply.refusal() {
-        return Err(Error::Client(ClientError::Api { status, code }));
+        return Err(Error::Client(ClientError::Api {
+            status,
+            code,
+            pause: None,
+        }));
     }
     let result: Value = serde_json::from_slice(&reply.body).map_err(|_| Error::Invalid)?;
     finish(state, result, dir)

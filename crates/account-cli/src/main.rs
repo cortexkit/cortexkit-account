@@ -20,7 +20,9 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 use cortexkit_account_cli::{
-    client::{AccountClient, ClientError, LinkPrepare, LinkResult, ACCOUNT_ORIGIN, RELAY_ORIGIN},
+    client::{
+        AccountClient, ClientError, LinkPrepare, LinkResult, Pause, ACCOUNT_ORIGIN, RELAY_ORIGIN,
+    },
     connected_devices::{ConnectedDevices, JoinSteps},
     deletion::{self, DeletionError, TerminalRefusal},
     devices::Devices,
@@ -262,6 +264,9 @@ async fn main() {
                 eprintln!("ck account: {terminal}");
             } else {
                 eprintln!("ck account: {error}");
+                if let Some(pause) = Pause::from_error(&error) {
+                    eprintln!("ck account: {pause}");
+                }
             }
             std::process::exit(exit_code(&error));
         }
@@ -705,6 +710,7 @@ async fn login(
                     Err(machine::Error::Client(ClientError::Api {
                         status: reqwest::StatusCode::NOT_FOUND,
                         code,
+                        ..
                     })) if code == "enrollment_not_found" => None,
                     Err(machine::Error::EnrollmentCancelled) => None,
                     Err(machine::Error::Client(ClientError::Api { code, .. }))

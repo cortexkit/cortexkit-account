@@ -423,6 +423,7 @@ impl Machine {
                         Err(ApprovalError::Client(ClientError::Api {
                             status: reqwest::StatusCode::CONFLICT,
                             code,
+                            ..
                         })) if code == "challenge_expired" || code == "challenge_spent" => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
                             terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
@@ -431,6 +432,7 @@ impl Machine {
                         Err(ApprovalError::Client(ClientError::Api {
                             status: reqwest::StatusCode::CONFLICT,
                             code,
+                            ..
                         })) if code == "enrollment_cancelled" => {
                             if quiet_view.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
@@ -1315,6 +1317,7 @@ where
         Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             code,
+            ..
         })) if code == "approval_unavailable" => {
             confirmation.confirmer.show(&format!(
                 "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
@@ -2121,6 +2124,7 @@ pub async fn redeem_unbind(
         Err(ClientError::Api {
             status: reqwest::StatusCode::CONFLICT,
             code,
+            ..
         }) if code == "revocation_fence" => Err(Error::InstallationChanged),
         Err(e) => Err(e.into()),
     }

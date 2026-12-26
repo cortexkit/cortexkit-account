@@ -8,7 +8,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    client::{is_printable_code, AccountClient, ClientError},
+    client::{is_printable_code, AccountClient, ClientError, Pause},
     devices::{self, DevicesError, Joining, Session},
     enrollment_state,
     flow::LoginMethod,
@@ -133,6 +133,9 @@ pub struct Report {
     pub error: Option<ReportError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joining: Option<Joining>,
+    /// Only for a person; the JSON object doesn't have it.
+    #[serde(skip)]
+    pause: Option<Pause>,
 }
 
 impl Report {
@@ -146,6 +149,7 @@ impl Report {
             reachable: false,
             error: None,
             joining: None,
+            pause: None,
         }
     }
 
@@ -166,6 +170,7 @@ impl Report {
             reachable: false,
             error: None,
             joining: None,
+            pause: None,
         }
     }
 
@@ -347,14 +352,21 @@ fn service_failure(local: Report, error: ClientError) -> Report {
         ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
             Report::account_deleted()
         }
-        ClientError::Api { status, code } => {
+        ClientError::Api {
+            status,
+            code,
+            pause,
+        } => {
             if matches!(code.as_str(), "machine_revoked" | "machine_not_found") {
                 local.removed(&code)
             } else {
                 let reason = crate::client::refusal_text(&code)
                     .unwrap_or("The account service refused the request.");
                 let message = format!("{reason} (HTTP {})", status.as_u16());
-                local.failure(&code, message, true)
+                Report {
+                    pause,
+                    ..local.failure(&code, message, true)
+                }
             }
         }
         ClientError::Transport(error) => {
@@ -396,6 +408,9 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         );
     } else {
         print_human(&report);
+        if let Some(pause) = report.pause {
+            println!("{pause}");
+        }
     }
     if bare {
         println!("Run `ck account --help` for other commands.");

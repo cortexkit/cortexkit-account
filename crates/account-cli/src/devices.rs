@@ -19,7 +19,7 @@ use crate::{
         refusal_next_step, Action, ApprovalError, DeleteReply, Enrollment, EnrollmentStatus,
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
-    client::{AccountClient, ClientError, RawReply},
+    client::{AccountClient, ClientError, Pause, RawReply},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
@@ -113,6 +113,9 @@ pub enum DevicesError {
     Usage(String),
     #[error("{0}")]
     Pending(String),
+    /// A name that wasn't looked up says nothing about whether the computer exists.
+    #[error("The computer was not looked up, because the list of your computers can't be read now ({0}). Nothing was removed. Try again.")]
+    NotLookedUp(#[source] ClientError),
     #[error("this command needs an interactive terminal")]
     NeedsTerminal,
     #[error("refusing to approve: the retyped code does not match the code this computer computed for that request")]
@@ -127,7 +130,8 @@ pub fn pending_notice(error: &DevicesError) -> Option<String> {
     if let DevicesError::Pending(message) = error {
         return Some(message.clone());
     }
-    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { status, code })) = error
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { status, code, .. })) =
+        error
     else {
         return None;
     };
@@ -141,7 +145,8 @@ pub fn pending_notice(error: &DevicesError) -> Option<String> {
 }
 
 pub fn describe(error: &DevicesError) -> Option<String> {
-    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status })) = error
+    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status, .. })) =
+        error
     else {
         return None;
     };
@@ -328,8 +333,10 @@ impl Session {
         match Principal::new(client, machine, &self.signer).await {
             Ok(principal) => Ok(principal),
             Err(
-                ApprovalError::Client(ClientError::Api { status, code })
-                | ApprovalError::Machine(MachineError::Client(ClientError::Api { status, code })),
+                ApprovalError::Client(ClientError::Api { status, code, .. })
+                | ApprovalError::Machine(MachineError::Client(ClientError::Api {
+                    status, code, ..
+                })),
             ) if status == reqwest::StatusCode::FORBIDDEN && code == "device_pending" => {
                 Err(DevicePending {
                     message: pending_message(self.pending.as_ref(), Some(&self.machine)),
@@ -883,8 +890,12 @@ impl Devices<'_> {
             )
             .await
             .map_err(refuse)?;
-        if let Some((status, code, _)) = reply.refusal() {
-            let error = ClientError::Api { status, code };
+        if let Some((status, code, retry_after)) = reply.refusal() {
+            let error = ClientError::Api {
+                status,
+                code,
+                pause: retry_after.map(Pause),
+            };
             if self.already_removed(&error, worker_jwt, key_id).await {
                 println!("{subject} was already removed from your account.");
                 return Ok(());
@@ -1129,17 +1140,14 @@ fn is_key_id(target: &str) -> bool {
     validate_ulid("key_id", target).is_ok()
 }
 
-/// A name that wasn't looked up says nothing about whether the computer exists.
 fn lookup_failed(error: DevicesError) -> DevicesError {
-    match &error {
-        DevicesError::Client(ClientError::Terminal(_))
-        | DevicesError::Machine(MachineError::Client(ClientError::Terminal(_))) => error,
-        DevicesError::Client(cause) | DevicesError::Machine(MachineError::Client(cause)) => {
-            DevicesError::Usage(format!(
-                "The computer was not looked up, because the list of your computers can't be read now ({cause}). Nothing was removed. Try again."
-            ))
+    match error {
+        DevicesError::Client(cause) | DevicesError::Machine(MachineError::Client(cause))
+            if !matches!(cause, ClientError::Terminal(_)) =>
+        {
+            DevicesError::NotLookedUp(cause)
         }
-        _ => error,
+        error => error,
     }
 }
 
