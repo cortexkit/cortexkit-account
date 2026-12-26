@@ -1609,25 +1609,28 @@ impl Handoff {
         }
         println!();
         println!("Approve in the browser only if the page shows this same code.");
-        let opened = if no_browser {
-            false
+        let opening = if no_browser {
+            crate::browser::Opening::settled(false)
         } else {
             if ask_before_opening
                 && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
             {
                 crate::flow::prompt("Press Enter to open your browser...")?;
             }
-            crate::flow::try_open_browser(&url)
+            crate::flow::start_browser(&url)
         };
-        if !opened {
-            println!("Open this page in a browser: {url}");
-        }
-        if self.listener.is_some() {
-            println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
-        }
+        let show_link = || println!("Open this page in a browser: {url}");
         if let Some(listener) = self.listener {
-            Self::wait_for_redirect(listener, start).await
+            opening
+                .during(show_link, async {
+                    println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
+                    Self::wait_for_redirect(listener, start).await
+                })
+                .await
         } else {
+            if !opening.opened() {
+                show_link();
+            }
             let code = crate::flow::prompt_secret(
                 "Paste the completion code from the confirmed browser page: ",
             )?;

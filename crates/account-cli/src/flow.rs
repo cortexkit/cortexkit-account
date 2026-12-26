@@ -13,6 +13,7 @@ use tokio::time::sleep;
 use zeroize::Zeroizing;
 
 use crate::{
+    browser::Opening,
     client::{
         refusal_diagnostic, AccountClient, AppleStart, DeviceStart, EmailStart, FlowResult,
         PasskeyPrepare, VerifyResult,
@@ -647,19 +648,26 @@ pub fn open_browser(url: &Url, no_browser: bool) -> Result<(), FlowError> {
     Ok(())
 }
 
-/// Launch the platform browser without writing to the caller's output streams.
+/// Launch the platform browser without writing to the caller's output streams. Waits at
+/// most a second to see whether that fails, never until the browser is closed.
 pub fn try_open_browser(url: &Url) -> bool {
+    start_browser(url).opened()
+}
+
+pub(crate) fn start_browser(url: &Url) -> Opening {
     // Test builds can record the URL in a file instead of launching a real browser,
     // so a test can check exactly when and what this command would have opened.
     #[cfg(feature = "test-seam")]
     if let Some(log) = std::env::var_os("CK_ACCOUNT_TEST_BROWSER_LOG") {
         use std::io::Write as _;
-        return std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-            .and_then(|mut file| writeln!(file, "{url}"))
-            .is_ok();
+        return Opening::settled(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .and_then(|mut file| writeln!(file, "{url}"))
+                .is_ok(),
+        );
     }
     crate::browser::open(url)
 }
