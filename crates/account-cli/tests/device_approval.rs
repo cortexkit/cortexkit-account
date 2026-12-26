@@ -3405,7 +3405,134 @@ async fn a_waiting_computer_cannot_cancel_another_request_or_disturb_a_login() {
     server.finish();
 }
 
-/// The service lists a request only until it is approved. Until the new computer has its key,
+/// Another login replaces this computer's request after the command has read it, and before the
+/// command has the lock.
+struct Replacing<'a> {
+    terminal: Scripted,
+    path: PathBuf,
+    newer: &'a cortexkit_account_cli::enrollment_state::Pending,
+}
+
+impl Terminal for Replacing<'_> {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError> {
+        self.terminal.prompt(label)
+    }
+    fn now_ms(&self) -> u64 {
+        self.terminal.now_ms()
+    }
+    async fn wait(&self, seconds: u64) {
+        self.terminal.wait(seconds).await;
+    }
+    fn interactive(&self) -> bool {
+        cortexkit_account_cli::enrollment_state::save(&self.path, self.newer).unwrap();
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_never_takes_a_request_that_replaced_the_chosen_one() {
+    use cortexkit_account_cli::enrollment_state::load;
+    for id in [None, Some(ENROLLMENT_ID)] {
+        let server = StandIn::new(vec![]);
+        let client = server.client();
+        let home = waiting_home(&client);
+        let mut newer = load(&home.enrollment_path()).unwrap().unwrap();
+        newer.device_id = REMOVAL_ID.into();
+        let terminal = Replacing {
+            terminal: Scripted::new(&["y"]),
+            path: home.enrollment_path(),
+            newer: &newer,
+        };
+        let error = devices(&server, &client)
+            .cancel_or_withdraw(id, &terminal)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has another request now"), "{error}");
+        assert!(terminal.terminal.asked.lock().unwrap().is_empty());
+        let kept = load(&home.enrollment_path()).unwrap().unwrap();
+        assert_eq!(kept.device_id, REMOVAL_ID);
+        assert!(server.requests().is_empty());
+        server.finish();
+    }
+}
+
+/// The output can go to a file while the input is still a terminal. Nobody sees the question
+/// then, so the next line that the person types must not answer it.
+#[cfg(unix)]
+#[test]
+fn a_question_that_goes_to_a_file_reads_no_answer() {
+    use std::{
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        process::Command,
+    };
+    for removes in [false, true] {
+        let mut steps = Vec::new();
+        if removes {
+            steps = token_steps();
+            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+        }
+        let expected_requests = steps.len();
+        let server = StandIn::new(steps);
+        let (home, args, refusal) = if removes {
+            (
+                StateHome::with_machine(),
+                vec!["remove", "Local computer"],
+                "is this very computer",
+            )
+        } else {
+            (
+                waiting_home(&server.client()),
+                vec!["cancel"],
+                "Run it in a terminal",
+            )
+        };
+
+        let (mut person, mut terminal) = (-1, -1);
+        // Both descriptors are initialized and owned after a successful openpty.
+        let opened = unsafe {
+            libc::openpty(
+                &mut person,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        let (mut person, mut terminal) = unsafe {
+            (
+                fs::File::from_raw_fd(person),
+                fs::File::from_raw_fd(terminal),
+            )
+        };
+        person.write_all(b"y\n").unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
+            .args(["--base-url", &server.base, "devices"])
+            .args(args)
+            .stdin(terminal.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(refusal), "{error}");
+        assert_eq!(server.requests().len(), expected_requests);
+        assert_eq!(home.enrollment_path().exists(), !removes);
+
+        // The typed line is still there. If it isn't, this read fails and doesn't wait.
+        let set = unsafe { libc::fcntl(terminal.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(set, 0);
+        let mut typed = [0; 2];
+        terminal.read_exact(&mut typed).unwrap();
+        assert_eq!(&typed, b"y\n");
+        server.finish();
+    }
+}
+
+/// The service lists a request only until it is approved. Until the new computer is in,
 /// the owner can still stop it with the id from the list of this computer.
 #[tokio::test]
 async fn an_approved_request_can_still_be_cancelled() {

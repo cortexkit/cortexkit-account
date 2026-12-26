@@ -7,10 +7,7 @@
 //! The protected removal of another device asks for a fresh human sign-in and its
 //! exact-target step-up, and never falls back to the machine credential.
 
-use std::{
-    io::{self, IsTerminal},
-    path::PathBuf,
-};
+use std::{io, path::PathBuf};
 
 use serde_json::json;
 
@@ -50,10 +47,10 @@ pub trait Terminal {
     }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
-    /// Whether a person is attending this terminal. A retyped code is only meaningful
-    /// when someone is there to type it.
+    /// Whether a person can read a question here and answer it. A question that goes to a file
+    /// would be answered by whatever the person types next.
     fn interactive(&self) -> bool {
-        std::io::stdin().is_terminal()
+        login_choice::interactive(false)
     }
     fn sleep_before_poll(&self, seconds: u64) -> u64 {
         seconds
@@ -113,11 +110,6 @@ impl Terminal for LiveTerminal {
     async fn wait(&self, seconds: u64) {
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
     }
-
-    #[cfg(feature = "test-seam")]
-    fn interactive(&self) -> bool {
-        std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some() || io::stdin().is_terminal()
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -139,7 +131,7 @@ pub enum DevicesError {
     /// A name that wasn't looked up says nothing about whether the computer exists.
     #[error("The computer was not looked up, because the list of your computers can't be read now ({0}). Nothing was removed. Try again.")]
     NotLookedUp(#[source] ClientError),
-    #[error("this command needs an interactive terminal")]
+    #[error("This command asks a question. Run it in a terminal, and don't send its output to a file or to another program.")]
     NeedsTerminal,
     #[error("{computer} is this very computer{}. Nothing was removed. To remove this computer from your account, run `ck account devices remove this-computer`.", if *.last { ", and the last one in your account" } else { "" })]
     NameIsThisComputer { computer: String, last: bool },
@@ -795,17 +787,22 @@ impl Devices<'_> {
             require_explicit_id(id)?;
         }
         let own = own_waiting_request()?
-            .is_some_and(|own| enrollment_id.is_none_or(|id| id == own.device_id));
-        match enrollment_id {
-            _ if own => self.withdraw(terminal).await,
-            Some(id) => self.cancel(id).await,
-            None => Err(nothing_to_withdraw()),
+            .map(|own| own.device_id)
+            .filter(|own| enrollment_id.is_none_or(|id| id == own));
+        match (own, enrollment_id) {
+            (Some(own), _) => self.withdraw(&own, terminal).await,
+            (None, Some(id)) => self.cancel(id).await,
+            (None, None) => Err(nothing_to_withdraw()),
         }
     }
 
-    /// Asks once, then withdraws the request that this computer waits with. The saved request
-    /// stays until the service has confirmed that it is over.
-    async fn withdraw(&self, terminal: &impl Terminal) -> Result<(), DevicesError> {
+    /// Asks once, then withdraws the request `request_id` that this computer waits with. The
+    /// saved request stays until the service has confirmed that it is over.
+    async fn withdraw(
+        &self,
+        request_id: &str,
+        terminal: &impl Terminal,
+    ) -> Result<(), DevicesError> {
         if !terminal.interactive() {
             return Err(DevicesError::NeedsTerminal);
         }
@@ -823,13 +820,23 @@ impl Devices<'_> {
         let Some(pending) = session.pending.clone().filter(|_| session.is_pending()) else {
             return Err(nothing_to_withdraw());
         };
-        let finish = resume_command(pending.pair.is_some());
+        if pending.device_id != request_id {
+            return Err(DevicesError::Usage(
+                "This computer has another request now, so nothing was withdrawn. To withdraw that one, run `ck account devices cancel`.".into(),
+            ));
+        }
+        let pair = pending.pair.is_some();
+        let finish = resume_command(pair);
         let already_in = || {
+            let other_half = if pair {
+                " and `ck callosum devices remove this-computer`"
+            } else {
+                ""
+            };
             DevicesError::Usage(format!(
-                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove this-computer`."
+                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove this-computer`{other_half}."
             ))
         };
-        let pair = pending.pair.is_some();
         if pending
             .pair
             .as_ref()
