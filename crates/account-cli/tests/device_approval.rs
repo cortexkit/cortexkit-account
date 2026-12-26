@@ -111,8 +111,9 @@ impl Terminal for Scripted {
 }
 
 /// A stand-in `ck-auth` that signs with the test machine key in a subprocess, so the
-/// commands run the same `VaultSigner` path a person's vault does. Only `sign` is
-/// answered: the vault key's public key is read from that one reply.
+/// commands run the same `VaultSigner` path a person's vault does. `sign` is answered,
+/// and the vault key's public key is read from that one reply. `list` is answered only if a
+/// test has written the vault's entries with [`StateHome::vault_holds`].
 #[cfg(unix)]
 fn fake_vault(root: &std::path::Path) -> PathBuf {
     let script = root.join("ck-auth");
@@ -120,8 +121,13 @@ fn fake_vault(root: &std::path::Path) -> PathBuf {
     let exe = format!("{:?}", std::env::current_exe().unwrap().to_string_lossy());
     let content = format!(
         r#"#!/usr/bin/env python3
-import subprocess, sys
+import json, pathlib, subprocess, sys
 args = sys.argv[1:]
+ids = pathlib.Path(__file__).with_name("vault-ids.json")
+if args == ["list", "--json"] and ids.exists():
+    credentials = [dict(id=i, state="active") for i in json.loads(ids.read_text())]
+    print(json.dumps(dict(v=1, credentials=credentials)))
+    sys.exit(0)
 assert args[0] == "sign", args
 assert args[1] == "--id" and args[3:] == ["--payload-file", "-"], args
 assert args[2] == "signing:ck-account-machine:1", args
@@ -335,6 +341,7 @@ fn devices<'a>(
     Devices {
         client,
         base_url: &server.base,
+        relay_base_url: &server.base,
         no_browser: true,
         paste: true,
     }
@@ -381,6 +388,14 @@ impl StateHome {
             old_auth_bin,
             old_ck_bin,
         }
+    }
+
+    fn vault_holds(&self, ids: &[&str]) {
+        fs::write(
+            self._dir.path().join("vault-ids.json"),
+            json!(ids).to_string(),
+        )
+        .unwrap();
     }
 
     fn machine_path(&self) -> PathBuf {
@@ -1323,6 +1338,8 @@ fn run_protected_removal(
         .args([
             "--base-url",
             &server.base,
+            "--relay-base-url",
+            &server.base,
             "--no-browser",
             "--paste",
             "devices",
@@ -1385,6 +1402,49 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
         assert_eq!(
             text.matches(ONLY_THE_ACCOUNT_KEY).count(),
             if refused { 1 } else { 2 },
+            "{text}"
+        );
+    }
+}
+
+/// The other computers can depend on a connection that this one made, and nobody can ask them.
+#[test]
+fn removing_the_computer_that_made_the_connection_itself_says_what_the_others_can_do() {
+    let home = StateHome::with_machine();
+    let mut challenge = reply_vector("D", Some("authorize"));
+    challenge["target_device_id"] = json!(KEY_ID);
+    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    for (current, expected) in [
+        (
+            json!("credential_1"),
+            "If your other computers got GitHub events through this one, run `ck account relay connect github` on one of them to get them again.\n",
+        ),
+        (Value::Null, ""),
+    ] {
+        let journal = json!({"sources": {"github": {"current": current, "ids": ["credential_1"]}}});
+        cortexkit_account_cli::secret_file::write_secret_atomic(
+            &home.machine_path().with_file_name("relay.json"),
+            journal.to_string().as_bytes(),
+        )
+        .unwrap();
+        let mut steps = token_steps();
+        steps.push(Step::new(
+            "POST",
+            "/v1/machine/removals/self/challenge",
+            challenge.clone(),
+        ));
+        steps.push(Step::new(
+            "POST",
+            "/v1/machine/removals/self",
+            json!({"removal": reply_removal(&challenge, "retiring")}),
+        ));
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[KEY_ID], "", false);
+        server.finish();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.ends_with(&format!("{ONLY_THE_ACCOUNT_KEY}\n{expected}")),
             "{text}"
         );
     }
@@ -1524,6 +1584,114 @@ fn a_finished_removal_says_that_the_computer_is_removed() {
         json!({"revoked": true, "relay_propagation": "pending"}),
         "Work laptop is removed from your account.",
     );
+}
+
+/// The steps of one look at the live credentials for the events of `source`: each entry of
+/// `parents` is the key of the computer that made one. Without an answer it is a refusal.
+fn relay_look_steps(source: &str, parents: Option<&[&str]>) -> Vec<Step> {
+    let credentials: Vec<Value> = parents
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(index, parent)| {
+            json!({
+                "id": format!("credential_{index}"), "created_at": "2026-10-08T21:00:00.000Z",
+                "parent_key_id": parent, "request_id": null,
+            })
+        })
+        .collect();
+    let look = Step::new(
+        "GET",
+        format!("/v1/relay/{source}/status"),
+        json!({
+            "source": source, "credentials": credentials, "installations": [],
+            "consumer": {"connected": true, "connected_at": null, "last_close": null},
+        }),
+    )
+    .expect(|request| assert_eq!(request.bearer(), Some("relay.worker.jwt")));
+    vec![
+        Step::new(
+            "POST",
+            "/v1/machine/token/challenge",
+            relay_token_challenge(),
+        )
+        .expect(|request| assert_eq!(request.body()["aud"], "cortexkit-webhook-relay")),
+        Step::new(
+            "POST",
+            "/v1/machine/token",
+            json!({"jwt": "relay.worker.jwt"}),
+        ),
+        if parents.is_some() {
+            look
+        } else {
+            look.refusal(503, "consent_unavailable")
+        },
+    ]
+}
+
+/// The vault gives one connection to all computers, and it ends with the computer that made it.
+#[test]
+fn removing_the_computer_that_made_the_connection_names_the_way_back() {
+    const GITHUB: &str = "GitHub events came through that computer's connection. To get them again, run `ck account relay connect github` on this computer.\n";
+    const APPS: &str = "GitHub Apps events came through that computer's connection. To get them again, run `ck account relay connect github-apps` on this computer.\n";
+    for (saved, look, expected) in [
+        // The removed computer's own credential can still be listed for a moment.
+        (
+            &["relay:github"][..],
+            Some(("github", Some(&[OTHER_KEY_ID][..]))),
+            GITHUB,
+        ),
+        (
+            &["relay:github"][..],
+            Some(("github", Some(&[] as &[&str]))),
+            GITHUB,
+        ),
+        (
+            &["relay:github-apps"][..],
+            Some(("github-apps", Some(&[OTHER_KEY_ID][..]))),
+            APPS,
+        ),
+        // The credential of this computer is left.
+        (
+            &["relay:github"][..],
+            Some(("github", Some(&[OTHER_KEY_ID, KEY_ID][..]))),
+            "",
+        ),
+        // The look fails, or there is nothing in the vault to look for.
+        (&["relay:github"][..], Some(("github", None)), ""),
+        (&["signing:another-entry"][..], None, ""),
+    ] {
+        let home = StateHome::with_machine();
+        home.vault_holds(saved);
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([live_key(
+            OTHER_KEY_ID,
+            "Work laptop",
+            None
+        )])));
+        steps.extend(protected_removal_steps(
+            json!({"revoked": true, "relay_propagation": "pending"}),
+            200,
+            "github",
+        ));
+        if let Some((source, parents)) = look {
+            steps.extend(relay_look_steps(source, parents));
+        }
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(
+            &server,
+            &[OTHER_KEY_ID, "--method", "github"],
+            &format!("{NONCE}\n"),
+            false,
+        );
+        server.finish();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (_, after) = text
+            .split_once("Until then it still gets shared logins and keys.\n")
+            .unwrap();
+        assert_eq!(after, expected, "{text}");
+    }
 }
 
 /// Somebody else removed it first, or the reply to an earlier try got lost.

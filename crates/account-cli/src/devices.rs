@@ -34,7 +34,7 @@ use crate::{
         by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
         MergeView, NoticeView, RemovalView,
     },
-    pair_login,
+    pair_login, relay,
     status::{self, MachineKey},
 };
 
@@ -718,6 +718,8 @@ const THIS_COMPUTER: &str = "this-computer";
 pub struct Devices<'a> {
     pub client: &'a AccountClient,
     pub base_url: &'a str,
+    /// The service that hands out GitHub events, which can end with a removed computer.
+    pub relay_base_url: &'a str,
     pub no_browser: bool,
     pub paste: bool,
 }
@@ -1274,9 +1276,33 @@ impl Devices<'_> {
                 // GitHub events hears about it a little later.
                 println!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
                 println!("{ONLY_THE_ACCOUNT}");
+                self.tell_ended_events(key_id).await;
             }
         }
         Ok(())
+    }
+
+    fn relay(&self) -> Option<relay::Relay> {
+        let mut config = relay::Config::from_env().ok()?;
+        config.base_url = self.relay_base_url.into();
+        config.account_base_url = self.base_url.into();
+        relay::Relay::new(config).ok()
+    }
+
+    /// All computers of a person can get GitHub events through a connection that one of them
+    /// made, and it ends with that computer. The removal is done by now, so a check that fails
+    /// says nothing.
+    async fn tell_ended_events(&self, removed_key_id: &str) {
+        let Some(relay) = self.relay() else {
+            return;
+        };
+        for source in relay.sources_ended_with(removed_key_id).await {
+            println!(
+                "{} events came through that computer's connection. To get them again, run `{}` on this computer.",
+                source.label(),
+                source.connect_command()
+            );
+        }
     }
 
     /// Whether the service refused because the other computer is gone already. The refusal
@@ -1337,6 +1363,19 @@ impl Devices<'_> {
         show_removal(&removal, &session.machine);
         println!("This computer's key is retired once the removal shows it is removed.");
         println!("{ONLY_THE_ACCOUNT_KEY}");
+        // This computer can't ask any more what the others use, so it says what to do if they
+        // relied on its connection.
+        let made_here = self
+            .relay()
+            .map(|relay| relay.recorded_sources())
+            .unwrap_or_default();
+        for source in made_here {
+            println!(
+                "If your other computers got {} events through this one, run `{}` on one of them to get them again.",
+                source.label(),
+                source.connect_command()
+            );
+        }
         Ok(())
     }
 

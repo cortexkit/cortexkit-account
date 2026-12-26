@@ -533,6 +533,16 @@ pub fn token_challenge() -> Value {
     })
 }
 
+/// The same challenge for the token that the service for GitHub events takes.
+pub fn relay_token_challenge() -> Value {
+    let mut payload: Value = serde_json::from_slice(&worker_payload()).unwrap();
+    payload["aud"] = json!("cortexkit-webhook-relay");
+    json!({
+        "challenge": format!("{}.{}", b64url(&serde_json::to_vec(&payload).unwrap()), b64url(&[2_u8; 32])),
+        "expires_at_ms": 1800000300000u64,
+    })
+}
+
 fn worker_payload() -> Vec<u8> {
     serde_json::to_vec(&json!({
         "v": 1,

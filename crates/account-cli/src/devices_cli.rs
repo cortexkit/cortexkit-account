@@ -60,12 +60,14 @@ pub async fn run(
     command: Command,
     client: &AccountClient,
     base_url: &str,
+    relay_base_url: &str,
     no_browser: bool,
     paste: bool,
 ) -> Result<(), DevicesError> {
     let devices = Devices {
         client,
         base_url,
+        relay_base_url,
         no_browser,
         paste,
     };

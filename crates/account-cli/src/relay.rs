@@ -53,6 +53,8 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(crate) const ALL: [Self; 2] = [Self::Github, Self::GithubApps];
+
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "github" => Some(Self::Github),
@@ -1549,6 +1551,65 @@ impl Relay {
         }
     }
 
+    /// The sources whose current credential this computer made, as its own journal says.
+    pub(crate) fn recorded_sources(&self) -> Vec<Source> {
+        let Ok(state) = self.load() else {
+            return Vec::new();
+        };
+        Source::ALL
+            .into_iter()
+            .filter(|source| {
+                state
+                    .sources
+                    .get(source.as_str())
+                    .is_some_and(|record| record.current.is_some())
+            })
+            .collect()
+    }
+
+    /// The sources in this vault whose events have ended with the computer `removed_key_id`: no
+    /// other live credential is left for them. Its own can still be listed for a moment, because
+    /// the relay hears a little later that the key is gone. A source that can't be checked is
+    /// left out.
+    pub(crate) async fn sources_ended_with(&self, removed_key_id: &str) -> Vec<Source> {
+        let look = async {
+            let vault = Vault {
+                helper: &self.helper,
+                deadline: Some(Instant::now() + REMOVAL_LOOK_LIMIT),
+            };
+            let Ok(entries) = vault.inventory() else {
+                return Vec::new();
+            };
+            let saved: Vec<Source> = Source::ALL
+                .into_iter()
+                .filter(|source| entries.contains(&source.vault_id()))
+                .collect();
+            if saved.is_empty() {
+                return saved;
+            }
+            let Ok((jwt, _)) = self.jwt().await else {
+                return Vec::new();
+            };
+            let mut ended = Vec::new();
+            for source in saved {
+                let Ok(remote) = self.remote(source, &jwt).await else {
+                    continue;
+                };
+                if remote
+                    .credentials
+                    .iter()
+                    .all(|c| c.parent_key_id.as_deref() == Some(removed_key_id))
+                {
+                    ended.push(source);
+                }
+            }
+            ended
+        };
+        tokio::time::timeout(REMOVAL_LOOK_LIMIT, look)
+            .await
+            .unwrap_or_default()
+    }
+
     pub async fn disconnect(
         &self,
         source: &str,
@@ -1696,6 +1757,9 @@ const ATTEMPT_SETTLE_GRACE_MS: u64 = 2 * 60 * 1000;
 /// How long `lock` waits for the state lock before reporting another run as busy.
 #[cfg(unix)]
 const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a finished removal waits to learn what it means for GitHub events.
+const REMOVAL_LOOK_LIMIT: Duration = Duration::from_secs(10);
 
 /// A pending reason may be echoed into a JSON line only when it is a short,
 /// lowercase snake-case token, never free text that could carry a secret or link.
