@@ -588,7 +588,19 @@ fn the_recorded_lines_match_their_checksums() {
         .contains(&refused("connected_devices_refused", ELSEWHERE)));
 }
 
-const OTHER_HALF_MISSING: &str = "This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.";
+/// The advice for a computer that joined with GitHub and whose temporary folder has a name too
+/// long for the message.
+const OTHER_HALF_MISSING: &str = "This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use a new private folder in your own temporary folder as DIR. Run `ck account human-token --method github --output \"DIR/token\" --signin-context-output \"DIR/context\"` and sign in to the same account. Within 5 minutes, run `ck callosum enroll --account-file \"DIR/token\" --signin-context-file \"DIR/context\"`. Delete the folder, also if a step failed: its files can sign in as you.";
+
+/// The advice otherwise names a new folder, with another name in every run.
+fn without_a_usable_temp_folder(mut command: std::process::Command) -> std::process::Command {
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        let long = std::env::temp_dir().join("x".repeat(200));
+        command.env(name, long);
+    }
+    command
+}
+
 const NOT_AVAILABLE: &str =
     "Connected Devices is not available right now (not_running): Connected Devices is not running.";
 
@@ -692,7 +704,8 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         with_the_account_key(&replay);
         let saved = fs::read(&replay.run.paths.machine).unwrap();
         let server = StandIn::new(key_works(NEW_KEY_ID).into());
-        let mut command = replay.command(&server.base, script, None);
+        let command = replay.command(&server.base, script, None);
+        let mut command = without_a_usable_temp_folder(command);
         if resume {
             command.arg("--resume");
         }
@@ -702,6 +715,48 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), saved);
         assert!(!replay.run.registration.exists());
     }
+}
+
+/// The two files can sign in as the person. They go into a new folder of their own, which
+/// `ck account human-token` accepts and makes private, never into the current one. The sign-in is
+/// the one that this computer joined with.
+#[cfg(unix)]
+#[test]
+fn the_missing_half_is_signed_in_through_a_new_private_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let replay = PairReplay::new();
+    with_the_account_key(&replay);
+    let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.signin_method = Some("google".into());
+    machine.save(&replay.run.paths.machine).unwrap();
+    let server = StandIn::new(key_works(NEW_KEY_ID).into());
+    let script = vec![
+        join_state(json!({"state": "none"})),
+        replay.material("https://rdv.cortexkit.io"),
+        cancel(),
+    ];
+    let output = replay
+        .command(&server.base, script, None)
+        .env("TMPDIR", "/tmp")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let message = s(&line, "message");
+    assert!(message.contains("human-token --method google "), "{message}");
+    // Longer messages are cut off.
+    assert!(message.ends_with("its files can sign in as you."), "{message}");
+    let (_, rest) = message.split_once("the new folder ").unwrap();
+    let folder = Path::new(rest.split_once(" as DIR").unwrap().0);
+    assert_eq!(folder.parent(), Some(&*fs::canonicalize("/tmp").unwrap()));
+    assert!(!folder.exists());
+    let files = [folder.join("token"), folder.join("context")];
+    cortexkit_account_cli::secret_file::OutputPair::prepare(&files[0], &files[1]).unwrap();
+    let mode = fs::metadata(folder).unwrap().permissions().mode();
+    fs::remove_dir_all(folder).unwrap();
+    assert_eq!(mode & 0o777, 0o700);
+    replay.finish_script();
+    server.finish();
 }
 
 /// The request came from `ck account login` without --pair, and this run finishes it.
@@ -742,8 +797,9 @@ fn an_account_key_that_waited_is_not_done_without_connected_devices() {
             let last = refused("connected_devices_refused", OTHER_HALF_MISSING);
             (vec![none, material, cancel()], last, 3)
         };
+        let command = replay.command(&server.base, script, None);
         replay
-            .stream(replay.command(&server.base, script, None))
+            .stream(without_a_usable_temp_folder(command))
             .finish(vec![super::start_again::resumed(), last], exit);
         replay.finish_script();
         server.finish();

@@ -305,7 +305,7 @@ fn exit_code(error: &AppError) -> i32 {
         ) => 3,
         AppError::Pair(
             pair_login::PairError::AlreadyJoined { .. }
-            | pair_login::PairError::OtherHalfMissing
+            | pair_login::PairError::OtherHalfMissing(_)
             | pair_login::PairError::AccountNotNamed
             | pair_login::PairError::Machine(machine::Error::ConnectedDevicesElsewhere),
         ) => 3,
@@ -679,7 +679,8 @@ async fn login(
     };
     let both_halves = |account: String, signer: &VaultSigner| {
         if pair {
-            pair_login::other_half(&join, signer.credential_id(), &account)?;
+            let method = Machine::load(&path)?.signin_method;
+            pair_login::other_half(&join, signer.credential_id(), &account, method.as_deref())?;
         }
         Ok::<_, AppError>(account)
     };
@@ -750,7 +751,7 @@ async fn login(
                     enrollment_state::clear(&enrollment_path, &pending)?;
                 }
                 let account = match both_halves(state.account.clone(), &signer) {
-                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing)) if resume => {
+                    Err(AppError::Pair(pair_login::PairError::OtherHalfMissing(_))) if resume => {
                         return Err(Refusal::NothingToResume.into());
                     }
                     account => account?,

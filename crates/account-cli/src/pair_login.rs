@@ -20,6 +20,7 @@
 //!    Connected Devices half to hand over. The approval wait then hands it over and
 //!    collects the vault key once the request is active.
 
+use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -148,12 +149,46 @@ fn material_refusal(error: StepError) -> PairError {
     }
 }
 
+/// The longest message that the JSON lines of the login carry in full.
+const MAX_MESSAGE_CHARS: usize = 512;
+
+/// How to sign in Connected Devices on a computer that has only its account key. `method` is how
+/// this computer joined, because another one can belong to another account of the same person.
+///
+/// The two files can sign in as the person while they are fresh. So they go into a folder of
+/// their own, never into the current one, which can be shared or synchronized. The first command
+/// makes the folder, open to this person only.
+fn sign_in_the_other_half(method: Option<&str>) -> String {
+    let method = method.unwrap_or("<how you sign in>");
+    let text = |folder: &str| {
+        format!("This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use {folder} as DIR. Run `ck account human-token --method {method} --output \"DIR/token\" --signin-context-output \"DIR/context\"` and sign in to the same account. Within 5 minutes, run `ck callosum enroll --account-file \"DIR/token\" --signin-context-file \"DIR/context\"`. Delete the folder, also if a step failed: its files can sign in as you.")
+    };
+    new_folder()
+        .map(|folder| text(&format!("the new folder {folder}")))
+        .filter(|text| text.chars().count() <= MAX_MESSAGE_CHARS)
+        .unwrap_or_else(|| text("a new private folder in your own temporary folder"))
+}
+
+/// A folder that doesn't exist yet, in this person's temporary folder.
+fn new_folder() -> Option<String> {
+    let temp = std::env::temp_dir();
+    // `human-token` refuses a path with a symbolic link in it, and on a Mac the temporary
+    // folder is behind one.
+    #[cfg(unix)]
+    let temp = temp.canonicalize().ok()?;
+    let name = format!("ck-{:08x}", OsRng.next_u32());
+    let folder = temp.join(name).to_str()?.to_owned();
+    // A character that a terminal doesn't show would make the shown path another one.
+    (!folder.chars().any(crate::display::unsafe_character)).then_some(folder)
+}
+
 /// For a computer whose account key works: whether its Connected Devices is in `account`
-/// too. Nothing is left staged afterwards.
+/// too. Nothing is left staged afterwards. `method` is how this computer joined, if known.
 pub fn other_half(
     join: &impl JoinSteps,
     machine_key_id: &str,
     account: &str,
+    method: Option<&str>,
 ) -> Result<(), PairError> {
     let compare = |named: &str| {
         if named == account {
@@ -162,6 +197,7 @@ pub fn other_half(
             Err(PairError::Machine(Error::ConnectedDevicesElsewhere))
         }
     };
+    let missing = || Err(PairError::OtherHalfMissing(sign_in_the_other_half(method)));
     match join.status() {
         Ok(status) if status.state == "active" && status.account.is_some() => {
             return compare(status.account.as_deref().unwrap_or_default());
@@ -174,14 +210,14 @@ pub fn other_half(
     match join.material(machine_key_id).map_err(material_refusal) {
         Ok(_) => {
             let _ = join.cancel();
-            Err(PairError::OtherHalfMissing)
+            missing()
         }
         Err(PairError::AlreadyJoined {
             account: Some(named),
         }) => compare(&named),
         Err(PairError::AlreadyJoined { account: None }) => Err(PairError::AccountNotNamed),
         Err(PairError::Step(StepError::Refused { code, .. })) if code == "no_machine_key" => {
-            Err(PairError::OtherHalfMissing)
+            missing()
         }
         Err(error) => Err(error),
     }
@@ -198,9 +234,10 @@ pub enum PairError {
     #[error("Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.")]
     AlreadyJoined { account: Option<String> },
     /// The account refuses a pair with an account key that it already has, so a pair could
-    /// only add this computer a second time, with a second key.
-    #[error("This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.")]
-    OtherHalfMissing,
+    /// only add this computer a second time, with a second key. The text comes from
+    /// `sign_in_the_other_half`.
+    #[error("{0}")]
+    OtherHalfMissing(String),
     #[error("This computer is in your account, but Connected Devices doesn't say which account it is in itself. Update CortexKit on this computer, then try again.")]
     AccountNotNamed,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
