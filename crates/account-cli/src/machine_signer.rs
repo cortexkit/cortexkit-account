@@ -10,12 +10,16 @@ use zeroize::Zeroizing;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_bounded, run_bounded_with, Input, RunError},
+    helper_io::{run_bounded, RunError},
     machine::{hex, unhex, Error},
     relay_vault::Vault,
 };
 
 pub const KEY_ID: &str = "signing:ck-account-machine:1";
+
+/// Said before a command after which the vault may ask the person for confirmation. It asks
+/// outside this program, which can neither show the question nor pass on an answer.
+pub const VAULT_MAY_ASK: &str = "The Credential Vault may now ask you to confirm. It asks in its own window on this computer's screen, not here in the terminal.";
 
 /// How long a vault command that may ask the person for confirmation can take.
 const PERSON_ANSWERS: Duration = Duration::from_secs(5 * 60);
@@ -150,17 +154,12 @@ impl VaultSigner {
 
     /// Runs a vault command that isn't about signing, and returns what it printed. A vault that
     /// doesn't answer must not hold this computer's login for good.
-    fn run(
-        &self,
-        args: &[&str],
-        input: Input<'_>,
-        limit: Duration,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn run(&self, args: &[&str], limit: Duration) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut command = self.command()?;
         command.args(args);
+        let limit = test_limit().unwrap_or(limit);
         let (status, stdout) =
-            run_bounded_with(command, input, test_limit().unwrap_or(limit), self.deadline)
-                .map_err(|_| Error::Vault)?;
+            run_bounded(command, None, limit, self.deadline).map_err(|_| Error::Vault)?;
         if !status.success() {
             return Err(Error::Vault);
         }
@@ -169,13 +168,13 @@ impl VaultSigner {
 
     /// Every grant of the vault, as the table that `ck auth grants` prints.
     pub fn grants(&self) -> Result<String, Error> {
-        let table = self.run(&["grants"], Input::Closed, VAULT_ANSWERS)?;
+        let table = self.run(&["grants"], VAULT_ANSWERS)?;
         Ok(String::from_utf8_lossy(&table).into_owned())
     }
 
-    /// Lets `principal` use this key for one operation. With `ask`, the vault can read a
-    /// person's answer from this program's input.
-    pub fn grant(&self, principal: &str, operation: &str, ask: bool) -> Result<(), Error> {
+    /// Lets `principal` use this key for one operation. The vault may ask the person first, so
+    /// the caller shows `VAULT_MAY_ASK` before.
+    pub fn grant(&self, principal: &str, operation: &str) -> Result<(), Error> {
         self.run(
             &[
                 "grant",
@@ -188,7 +187,6 @@ impl VaultSigner {
                 "--operation",
                 operation,
             ],
-            if ask { Input::Inherited } else { Input::Closed },
             PERSON_ANSWERS,
         )?;
         Ok(())
@@ -214,10 +212,8 @@ impl VaultSigner {
     /// pair login grants it before asking for proofs. The vault treats an existing
     /// identical grant as already done, and read on a signing key serves only
     /// `credential.public_key`.
-    pub fn grant_connected_devices_read(&self, noninteractive: bool) -> Result<(), Error> {
-        // The grant must not inherit the stream caller's input: this command doesn't show the
-        // vault's output, so its prompts would be invisible.
-        self.grant("reserved:callosum", "read", !noninteractive)
+    pub fn grant_connected_devices_read(&self) -> Result<(), Error> {
+        self.grant("reserved:callosum", "read")
     }
 
     pub fn ensure_key(&self) -> Result<String, Error> {
@@ -225,7 +221,6 @@ impl VaultSigner {
         if !present {
             let output = self.run(
                 &["mint-signing-key", "--id", &self.id, "--operator-sign"],
-                Input::Closed,
                 PERSON_ANSWERS,
             )?;
             let text = std::str::from_utf8(&output).map_err(|_| Error::Vault)?;

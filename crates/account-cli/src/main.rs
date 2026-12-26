@@ -33,7 +33,7 @@ use cortexkit_account_cli::{
     login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
-    machine_signer::{MachineSigner, VaultSigner},
+    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
     secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
@@ -830,7 +830,8 @@ async fn login(
             let public = signer.ensure_key()?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
-                signer.grant_connected_devices_read(output.is_json())?;
+                output.human_line(format_args!("{VAULT_MAY_ASK}"));
+                signer.grant_connected_devices_read()?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
                 match pair_login::Staged::fetch_anew(&join, signer.credential_id(), &public) {

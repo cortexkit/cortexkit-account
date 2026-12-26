@@ -82,6 +82,9 @@ Open the link yourself and compare the phrase shown by the sign-in page before c
 Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
 without it, refused has the code needs_account before any link. An earlier request goes on without it.
 
+Before the link, the Credential Vault may ask the person to confirm in its own window on this
+computer's screen. The run waits up to 5 minutes for that and then ends with vault_error.
+
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)

@@ -440,6 +440,51 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
     output
 }
 
+/// This program shows nothing of what the vault prints, so the vault must not get the person's
+/// next answer. Here the first thing to read is the completion code, and the stand-in vault
+/// fails if its grant reads anything.
+#[test]
+fn the_vault_is_announced_and_never_reads_the_persons_input() {
+    let mut replay = with_two_keys(MACHINE_KEY_ID);
+    replay.active = true;
+    let asked = Asked {
+        pair: true,
+        paste: true,
+    };
+    let later = join_steps(&replay);
+    let fresh = Fresh::build_mode(&replay, vec![], true, later, ACCOUNT, asked);
+    let script = json!([
+        replay.material(&fresh.server.base),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("active"),
+    ]);
+    fs::write(replay.script_path(), script.to_string()).unwrap();
+    let mut child = replay
+        .cli(&fresh.server.base)
+        .args(["login", "--pair", "--account", ACCOUNT])
+        .args(["--method", "github", "--paste", "--no-browser"])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", fresh.completion_code).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let told = stdout.find("in its own window on this computer's screen");
+    assert!(told.is_some() && told < stdout.find("Your code:"), "{stdout}");
+    fresh.server.finish();
+}
+
 #[test]
 fn a_person_reads_what_is_added_before_signing_in() {
     for same_account in [true, false] {

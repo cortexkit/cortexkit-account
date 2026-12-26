@@ -35,7 +35,7 @@ pub(super) fn run_in_terminal(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Dropping the handle closes stdin, so the vault's grant reads end of input.
+    // Dropping the handle closes stdin, so a question without an answer reads end of input.
     child
         .stdin
         .take()
