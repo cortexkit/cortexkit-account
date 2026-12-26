@@ -34,7 +34,7 @@ pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
     EnrollmentCancelled,
     #[error("Invalid machine proof or server response.")]
     Invalid,

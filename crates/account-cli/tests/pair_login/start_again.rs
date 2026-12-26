@@ -401,6 +401,27 @@ fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     }
 }
 
+/// A person reads the wait once, in hours. The service also sends it in seconds, in a header.
+#[test]
+fn the_wait_after_a_cancellation_is_told_once_and_in_hours() {
+    let replay = PairReplay::new();
+    let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 86_285});
+    let server = StandIn::new(vec![repeat()
+        .status(429)
+        .raw_reply(cooldown.to_string())
+        .header("Retry-After", "86285")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    let output = interactive::run_in_terminal(&replay, &server.base, vec![cancel()], "");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "ck account: An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 24 hours. Run the same command again then.\n"
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("86285"));
+    replay.finish_script();
+    server.finish();
+}
+
 #[test]
 fn a_second_login_at_the_same_time_leaves_the_saved_request_alone() {
     let replay = PairReplay::new();

@@ -294,6 +294,10 @@ pub enum Refusal {
     MissingEnrollmentToken,
     #[error("This computer has no request to go on with. Run `ck account login` to sign in.")]
     NothingToResume,
+    /// The request was cancelled before this computer ever waited for it, and this computer has
+    /// a new key since. The account makes only the old key wait after a cancellation.
+    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    CancelledBeforeItWaited,
 }
 
 fn refusal_code(error: &AppError) -> &'static str {
@@ -308,6 +312,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             Refusal::InvalidMachineName => "invalid_machine_name",
             Refusal::MissingEnrollmentToken => "missing_enrollment_token",
             Refusal::NothingToResume => "nothing_to_resume",
+            Refusal::CancelledBeforeItWaited => "enrollment_cancelled",
         },
         AppError::Pair(pair) => match pair {
             PairError::AlreadyJoined { .. }

@@ -1137,7 +1137,7 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
         ),
         (
             Some(with("state", "cancelled")),
-            "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.".into(),
+            "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.".into(),
         ),
         // The service doesn't answer as expected, so nothing is known about the request.
         (
@@ -1418,7 +1418,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request."),
+        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."),
     ], 3);
     replay.finish_script();
     server.finish();

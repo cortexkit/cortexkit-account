@@ -289,6 +289,7 @@ fn exit_code(error: &AppError) -> i32 {
     match error {
         AppError::Deletion(error) => error.exit_code(),
         AppError::ForgetRefused => deletion::EXIT_FORGET_REFUSED,
+        AppError::LoginRefusal(login_output::Refusal::CancelledBeforeItWaited) => 3,
         AppError::Relay(error) if error.terminal().is_some() => {
             error.terminal().expect("terminal refusal").exit_code()
         }
@@ -665,7 +666,7 @@ async fn login(
             // Only now, so that the next sign-in already has the key it needs.
             if resume {
                 return Err(match ended {
-                    pair_login::Ended::Cancelled => machine::Error::EnrollmentCancelled.into(),
+                    pair_login::Ended::Cancelled => Refusal::CancelledBeforeItWaited.into(),
                     _ => Refusal::NothingToResume.into(),
                 });
             }
