@@ -512,7 +512,11 @@ fn the_commands_that_only_read_leave_open_which_half_works() {
     }
 }
 
-fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::process::Output {
+pub(super) fn withdraw(
+    replay: &PairReplay,
+    server: &StandIn,
+    script: Vec<Value>,
+) -> std::process::Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay
         .cli(&server.base)

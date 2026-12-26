@@ -9,6 +9,7 @@ use cortexkit_account_cli::{
     devices::Session,
     display, enrollment_state,
     flow::{authenticate, prompt, Authenticated, Binding, FlowError, LoginMethod},
+    join_enroll,
     machine::{self, Machine},
     machine_signer::{MachineSigner, VaultSigner},
     pair_login,
@@ -440,7 +441,17 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         .ok()
         .flatten()
         .filter(|pending| enrollment_state::belongs_to(pending, &saved))
-        .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending));
+        .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending))
+        // A computer with an account key can wait with Connected Devices alone.
+        .or_else(|| {
+            let waiting = join_enroll::load(&join_enroll::path().ok()?)
+                .filter(|waiting| waiting.account == saved.account)?;
+            pair_login::stop_request(
+                &ConnectedDevices::default(),
+                &waiting.enrollment_id,
+                &waiting.account,
+            )
+        });
     if has_key()? != key_is_here {
         return Err(AppError::ForgetRefused);
     }

@@ -1,7 +1,8 @@
 //! The local Connected Devices steps a computer-pair sign-in needs: its public keys and
 //! descriptive material, its two possession proofs for a challenge, taking over its
 //! half of the registered request, checking that half until it is installed, and
-//! dropping a join that was never handed over. Renaming this computer uses the same
+//! dropping a join that was never handed over. On a computer whose account key works already,
+//! `enroll` signs in Connected Devices alone. Renaming this computer uses the same
 //! runner, but passes the name as an argument to `ck callosum rename`.
 //!
 //! Connected Devices keeps its keys in its own running service, so these run
@@ -19,8 +20,10 @@ use zeroize::Zeroizing;
 use crate::{
     client::{is_printable_code, UNKNOWN_REASON},
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
+    device_scalar::decimal_value,
     helper::Helper,
-    helper_io::run_bounded,
+    helper_io::{run_bounded, RunError},
+    machine::ulid,
 };
 
 /// Why a Connected Devices step did not produce its result.
@@ -117,6 +120,76 @@ pub struct Adopted {
     pub enrollment_id: String,
     pub already_saved: bool,
 }
+
+/// What `join enroll` made of a sign-in.
+pub enum Enrollment {
+    /// The account's first device, or one that needs no approval, joins at once.
+    Active { account: String },
+    /// Another device has to approve it, or the time `activate_after_ms` has to come. `code` is
+    /// the one to compare there.
+    Pending {
+        enrollment_id: String,
+        code: String,
+        activate_after_ms: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollReply {
+    state: String,
+    enrollment_id: String,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    activate_after_ms: Option<String>,
+}
+
+impl TryFrom<EnrollReply> for Enrollment {
+    type Error = StepError;
+
+    /// The code and the time are shown to a person and saved, so another form is refused.
+    fn try_from(reply: EnrollReply) -> Result<Self, StepError> {
+        if ulid(&reply.enrollment_id).is_err() {
+            return Err(StepError::Invalid);
+        }
+        match (
+            reply.state.as_str(),
+            reply.account,
+            reply.code,
+            reply.activate_after_ms,
+        ) {
+            ("active", Some(account), None, None) if ulid(&account).is_ok() => {
+                Ok(Self::Active { account })
+            }
+            ("pending", None, Some(code), Some(activate_after_ms))
+                if is_comparison_code(&code)
+                    && decimal_value("activate_after_ms", &activate_after_ms).is_ok() =>
+            {
+                Ok(Self::Pending {
+                    enrollment_id: reply.enrollment_id,
+                    code,
+                    activate_after_ms,
+                })
+            }
+            _ => Err(StepError::Invalid),
+        }
+    }
+}
+
+/// Twelve digits in three groups, as every device shows them.
+pub(crate) fn is_comparison_code(code: &str) -> bool {
+    code.len() == 14
+        && code.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 9 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// Connected Devices itself runs, but the service that it asks can't answer now.
+pub(crate) const SERVICE_BUSY: &str = "fed_target_unavailable";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,18 +340,56 @@ impl ConnectedDevices {
         self.run(CallosumStep::Rename(name), None).map(|_| ())
     }
 
+    /// Whether this Connected Devices has `join enroll`. It is asked with an empty object, which
+    /// it refuses without saving anything, and which carries no sign-in. A version without the
+    /// step ends with a usage error instead, mostly before it reads its input.
+    pub fn knows_enroll(&self) -> Result<bool, StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "enroll"]);
+        match run_bounded(command, Some(b"{}"), STEP_TIME, self.deadline) {
+            Ok((status, stdout)) => match status.code() {
+                Some(4) => Err(error_reply(4, &stdout)),
+                Some(0 | 3) => Ok(true),
+                Some(_) => Ok(false),
+                None => Err(unavailable(ENDED_UNEXPECTEDLY)),
+            },
+            Err(RunError::Input) => Ok(false),
+            Err(_) => Err(unavailable(NOT_COMPLETED)),
+        }
+    }
+
+    /// Signs in only Connected Devices, with the two secrets of an ordinary sign-in. They go
+    /// through a pipe, because other programs can read a command line.
+    pub fn enroll(
+        &self,
+        account_token: &str,
+        signin_context: &str,
+    ) -> Result<Enrollment, StepError> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            account_token: &'a str,
+            signin_context: &'a str,
+        }
+        // With enough room from the start, no part of the secrets is left in memory by growing.
+        let room = account_token.len() + signin_context.len() + 64;
+        let mut input = Zeroizing::new(Vec::<u8>::with_capacity(room));
+        serde_json::to_writer(
+            &mut *input,
+            &Input {
+                account_token,
+                signin_context,
+            },
+        )
+        .map_err(|_| StepError::Invalid)?;
+        decode::<EnrollReply>(self.run(CallosumStep::Join("enroll"), Some(&input))?)?.try_into()
+    }
+
     fn run(
         &self,
         step: CallosumStep<'_>,
         input: Option<&[u8]>,
     ) -> Result<Zeroizing<Vec<u8>>, StepError> {
-        let unavailable = |message: &str| StepError::Unavailable {
-            code: "not_started".into(),
-            message: message.into(),
-        };
-        let mut command = Helper::Ck
-            .command()
-            .map_err(|_| unavailable("The Connected Devices helper could not be located."))?;
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
         command.arg("callosum");
         match step {
             CallosumStep::Join(step) => command.args(["join", step]),
@@ -287,50 +398,59 @@ impl ConnectedDevices {
             }
             CallosumStep::Rename(name) => command.args(["rename", name]),
         };
-        let (status, stdout) = run_bounded(command, input, Duration::from_secs(120), self.deadline)
-            .map_err(|_| {
-                unavailable("The Connected Devices helper could not complete its request.")
-            })?;
+        let (status, stdout) = run_bounded(command, input, STEP_TIME, self.deadline)
+            .map_err(|_| unavailable(NOT_COMPLETED))?;
         match (step, status.code()) {
             (_, Some(0)) => Ok(stdout),
             (_, Some(code @ (3 | 4))) | (CallosumStep::Rename(_), Some(code @ 1)) => {
-                let reply: ErrorReply =
-                    serde_json::from_slice(&stdout).map_err(|_| StepError::Invalid)?;
-                let error_code = reply.error.code.as_str();
-                if let Some(terminal) = match error_code {
-                    ACCOUNT_DELETED => Some(TerminalRefusal::Deleted),
-                    DELETION_PENDING => Some(TerminalRefusal::Pending),
-                    _ => None,
-                } {
-                    return Err(StepError::Terminal(terminal));
-                }
-                let reason = reply.error.reason();
-                let (error_code, message) = if code == 4 {
-                    helper_unavailable(reason)
-                } else {
-                    helper_refusal(reason)
-                };
-                let error_code: String = error_code.into();
-                let message = message.into();
-                Err(match code {
-                    3 => StepError::Refused {
-                        code: error_code,
-                        message,
-                        detail: reply.error.detail,
-                    },
-                    4 => StepError::Unavailable {
-                        code: error_code,
-                        message,
-                    },
-                    _ => StepError::Failed {
-                        code: error_code,
-                        message,
-                    },
-                })
+                Err(error_reply(code, &stdout))
             }
-            (CallosumStep::Join(_), _) => Err(unavailable("ck callosum ended unexpectedly")),
+            (CallosumStep::Join(_), _) => Err(unavailable(ENDED_UNEXPECTEDLY)),
             (CallosumStep::Rename(_), _) => Err(StepError::Invalid),
         }
+    }
+}
+
+const STEP_TIME: Duration = Duration::from_secs(120);
+const NOT_COMPLETED: &str = "The Connected Devices helper could not complete its request.";
+const ENDED_UNEXPECTEDLY: &str = "ck callosum ended unexpectedly";
+
+fn unavailable(message: &str) -> StepError {
+    StepError::Unavailable {
+        code: "not_started".into(),
+        message: message.into(),
+    }
+}
+
+fn not_located() -> StepError {
+    unavailable("The Connected Devices helper could not be located.")
+}
+
+/// The error that a step printed before it ended with the exit code `exit`.
+fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
+    let Ok(reply) = serde_json::from_slice::<ErrorReply>(stdout) else {
+        return StepError::Invalid;
+    };
+    match reply.error.code.as_str() {
+        ACCOUNT_DELETED => return StepError::Terminal(TerminalRefusal::Deleted),
+        DELETION_PENDING => return StepError::Terminal(TerminalRefusal::Pending),
+        _ => {}
+    }
+    let reason = reply.error.reason();
+    let (code, message) = if exit == 4 {
+        helper_unavailable(reason)
+    } else {
+        helper_refusal(reason)
+    };
+    let (code, message) = (code.to_owned(), message.to_owned());
+    match exit {
+        3 => StepError::Refused {
+            code,
+            message,
+            detail: reply.error.detail,
+        },
+        4 => StepError::Unavailable { code, message },
+        _ => StepError::Failed { code, message },
     }
 }
 
@@ -380,6 +500,93 @@ mod tests {
             refusal(r#"{"error":{"code":"Not a code","message":"m"}}"#).0,
             "helper_refused"
         );
+    }
+
+    /// Every recorded answer about a request for Connected Devices alone goes through the readers
+    /// that a run uses.
+    #[test]
+    fn every_recorded_answer_to_join_enroll_can_be_read() {
+        let all: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v1/cases.json"))
+                .unwrap();
+        let cases = all["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 20);
+        for case in cases {
+            let name = &case["name"];
+            let reply = || Zeroizing::new(case["reply"].to_string().into_bytes());
+            let method = case["request"]["method"].as_str().unwrap();
+            if let Some(error) = case.get("error") {
+                let body = serde_json::json!({ "error": error }).to_string();
+                let reason = &error["detail"]["reason"];
+                if reason.is_null() {
+                    let busy = error_reply(4, body.as_bytes());
+                    assert!(
+                        matches!(&busy, StepError::Unavailable { code, .. } if code == SERVICE_BUSY),
+                        "{name}"
+                    );
+                    continue;
+                }
+                let refused = error_reply(3, body.as_bytes());
+                let named = refused.names().0.map(str::to_owned);
+                let StepError::Refused { code, detail, .. } = refused else {
+                    panic!("{name} is a refusal");
+                };
+                assert_eq!(&Value::String(code), reason, "{name}");
+                assert_eq!(detail.as_ref(), error.get("detail"), "{name}");
+                assert_eq!(named.as_deref(), error["detail"]["enrollment_id"].as_str());
+            } else if method == "callosum.join_enroll" {
+                let read = decode::<EnrollReply>(reply()).unwrap();
+                match Enrollment::try_from(read).unwrap() {
+                    Enrollment::Active { account } => {
+                        assert_eq!(case["reply"]["account"], account, "{name}");
+                    }
+                    Enrollment::Pending {
+                        enrollment_id,
+                        code,
+                        activate_after_ms,
+                    } => {
+                        let read = serde_json::json!({"state": "pending", "code": code,
+                            "enrollment_id": enrollment_id,
+                            "activate_after_ms": activate_after_ms});
+                        assert_eq!(read, case["reply"], "{name}");
+                    }
+                }
+            } else if method == "callosum.join_status" {
+                let status = decode::<JoinStatus>(reply()).unwrap();
+                assert_eq!(case["reply"]["state"], status.state, "{name}");
+            } else {
+                assert_eq!(method, "callosum.join_cancel");
+            }
+        }
+    }
+
+    /// What is shown to the person and saved can't carry anything but a code and a time.
+    #[test]
+    fn a_reply_to_join_enroll_in_another_form_is_refused() {
+        let good = serde_json::json!({"state": "pending", "code": "4862-0469-1599",
+            "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW", "activate_after_ms": "172801000"});
+        let read = |reply: &Value| {
+            decode::<EnrollReply>(Zeroizing::new(reply.to_string().into_bytes()))
+                .and_then(Enrollment::try_from)
+        };
+        assert!(read(&good).is_ok());
+        for (member, value) in [
+            ("state", "active"),
+            ("state", "later"),
+            ("code", "4862 0469 1599"),
+            ("code", "4862-0469-15999"),
+            ("activate_after_ms", "in two days"),
+            ("enrollment_id", "a request"),
+            ("account", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("unknown", "member"),
+        ] {
+            let mut bad = good.clone();
+            bad[member] = value.into();
+            assert!(
+                matches!(read(&bad), Err(StepError::Invalid)),
+                "{member}: {value}"
+            );
+        }
     }
 
     #[test]

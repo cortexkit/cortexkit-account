@@ -13,6 +13,7 @@ pub mod first_computer;
 pub mod flow;
 mod helper;
 mod helper_io;
+pub mod join_enroll;
 pub mod login_choice;
 pub mod login_finish;
 pub mod machine;

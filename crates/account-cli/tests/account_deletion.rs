@@ -1351,6 +1351,7 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
         "account.jwt",
         "enrollment.json",
         "pair-registration.json",
+        "connected-devices-request.json",
         "relay.json",
         "computer-name.json",
         "keep-me",
@@ -1390,6 +1391,7 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
         "account.jwt",
         "enrollment.json",
         "pair-registration.json",
+        "connected-devices-request.json",
         "relay.json",
         "computer-name.json",
     ] {

@@ -598,6 +598,12 @@ fn foreign_requests(machine_path: &Path, machine: &crate::machine::Machine) -> V
             found.push(registration);
         }
     }
+    let connected_devices = machine_path.with_file_name(crate::join_enroll::FILE_NAME);
+    if crate::join_enroll::load(&connected_devices)
+        .is_some_and(|saved| saved.account != machine.account)
+    {
+        found.push(crate::join_enroll::FILE_NAME);
+    }
     found
 }
 
@@ -639,6 +645,7 @@ pub fn remove_account_files(
     for name in [
         "account.jwt",
         "pair-registration.json",
+        crate::join_enroll::FILE_NAME,
         "relay.json",
         "computer-name.json",
         "enrollment.json",

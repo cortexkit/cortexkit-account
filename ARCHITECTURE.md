@@ -88,8 +88,19 @@ webhook relay (`hooks.cortexkit.io`).
   in the same account, also right after a sign-in that added the key. No answer is exit code 4. `join status` knows only joins that ran together with an account key, so
   another answer than `active` is checked with `join material`, which names the account of a
   computer that joined in another way; keys that it stages are dropped again. The service
-  refuses a pair for an account key that it already has. A missing half therefore ends with
-  exit code 3 and says how to sign in Connected Devices alone.
+  refuses a pair for an account key that it already has. Without a terminal, a missing half
+  therefore ends with exit code 3 and says how to sign in Connected Devices alone.
+- **`login --pair` signs in Connected Devices alone (`join_enroll.rs`):** in a terminal, the run
+  takes one ordinary sign-in, as `human-token` does, and hands its token and context through a
+  pipe to `ck callosum join enroll`. Before that it compares the account of the token with the
+  account of the account key, because Connected Devices doesn't know the latter. The key itself
+  is never touched. Whether Connected Devices has the command is asked before the sign-in, with
+  an empty object, which it refuses without saving anything; an older version leaves the way by
+  hand. If another device has to approve, the code, the time and the ids are kept in
+  `connected-devices-request.json`, because `join status` doesn't repeat them. That file is never
+  a proof: `join status` says whether a request waits, and it is also what installs an approved
+  sign-in. So the vault starts `login --finish` for this file, too. `devices cancel` and
+  `forget` stop such a request, if `join status` names the one in the file.
 - **`login --pair --json --signed-in`:** an app that has just signed the person in, such as
   Alfonso, writes `{account, account_jwt, signin_context}` as one line to stdin. In place of
   the browser step the CLI calls `POST /v1/machine/enroll/first` (`first_computer.rs`), and
@@ -136,7 +147,8 @@ webhook relay (`hooks.cortexkit.io`).
 
 On Unix, `$XDG_STATE_HOME/cortexkit/account/` (default `~/.local/state/cortexkit/account/`),
 and on Windows, `%LOCALAPPDATA%\cortexkit\account\` (XDG and HOME are ignored), hold
-`machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment)
+`machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment),
+`connected-devices-request.json` (the code of a request to sign in only Connected Devices)
 and the relay's journal of minted and pending relay credentials (`relay.rs`). Each
 file about the account has at most 64 KiB, checked before it is replaced; the relay's
 journal has its own limit. Secret-bearing

@@ -142,6 +142,12 @@ fn callosum(root: &Path, args: &[String]) {
     let mut steps: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let step = steps.remove(0);
     assert_eq!(args, ["callosum", "join", step["step"].as_str().unwrap()]);
+    if step["usage_error"] == true {
+        // Connected Devices doesn't know the step, so it doesn't read the input either.
+        fs::write(path, json!(steps).to_string()).unwrap();
+        eprintln!("ck-callosum: unknown join step");
+        std::process::exit(step["exit"].as_i64().unwrap() as i32);
+    }
     let mut payload = Vec::new();
     std::io::stdin().read_to_end(&mut payload).unwrap();
     if step["input"].is_null() {

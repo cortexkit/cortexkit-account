@@ -22,11 +22,11 @@ const REFUSAL: &str = r#"{"error":{"code":"fed_join_refused","message":"this com
 const REFUSAL_ACCOUNT: &str = "01MAMKB8F6N8PXEQ1VVQQ8JTQS";
 const START: &str = "/v1/machine/enroll/start";
 const KEYS: &str = "/v1/machine/keys";
-const NEW_KEY_ID: &str = "01BX5ZZKBKACTAV9WEVGEMMVS1";
+pub(super) const NEW_KEY_ID: &str = "01BX5ZZKBKACTAV9WEVGEMMVS1";
 const ONLY_ITS_KEY: &str =
     "Connected Devices is already signed in on this computer, so only its account key is added.";
 const BACK: &str = "This computer is back in your account. Pair it again with your other computers: `ck callosum pair --computer <name>`, or on the Devices page of Alfonso.";
-const ELSEWHERE: &str = "Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again.";
+pub(super) const ELSEWHERE: &str = "Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again.";
 const NO_ACCOUNT_NAMED: &str = "Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.";
 
 const REDIRECT: Asked = Asked {
@@ -44,7 +44,7 @@ fn material_step(replay: &PairReplay, exit: i32, reply: &str) -> Value {
 }
 
 /// Connected Devices is in `account`.
-fn joined_in(replay: &PairReplay, account: &str) -> Value {
+pub(super) fn joined_in(replay: &PairReplay, account: &str) -> Value {
     material_step(replay, 3, &REFUSAL.replace(REFUSAL_ACCOUNT, account))
 }
 
@@ -894,6 +894,8 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         } else {
             save_lost_request(&replay, &fresh.server.base, machine::now_ms());
         }
+        // The code of a request for Connected Devices alone is of no use for the new key either.
+        let saved = super::connect::save_request(&replay, ACCOUNT, "1800000000000");
         let script = vec![
             replay.material(&fresh.server.base),
             replay.proofs(),
@@ -911,6 +913,7 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         keys.as_array_mut().unwrap().push(json!(replay.key_id));
         assert_eq!(vault_keys(&replay), keys);
         assert_joined(&replay);
+        assert!(!saved.exists());
         fresh.server.finish();
     }
 }
@@ -1031,7 +1034,7 @@ pub(super) fn key_works(key_id: &str) -> [Step; 2] {
 }
 
 /// A computer that `ck account login` without --pair has added to the account.
-fn with_the_account_key(replay: &PairReplay) {
+pub(super) fn with_the_account_key(replay: &PairReplay) {
     Machine {
         account: ACCOUNT.into(),
         key_id: Some(NEW_KEY_ID.into()),

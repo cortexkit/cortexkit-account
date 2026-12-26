@@ -4,6 +4,8 @@
 
 #[path = "account_key.rs"]
 mod account_key;
+#[path = "connect.rs"]
+mod connect;
 #[path = "finish.rs"]
 mod finish;
 #[path = "halves.rs"]

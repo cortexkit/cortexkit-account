@@ -243,7 +243,7 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
 }
 
 /// Runs `forget` with a typed confirmation and Connected Devices following `script`.
-fn forget(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Output {
+pub(super) fn forget(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay
         .cli(&server.base)

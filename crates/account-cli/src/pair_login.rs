@@ -208,40 +208,57 @@ fn new_folder() -> Option<String> {
 
 /// For a computer whose account key works: whether its Connected Devices is in `account`
 /// too. Nothing is left staged afterwards. `method` is how this computer joined, if known.
+/// This is the check for a run without a person, whose answers apps rely on. With a person,
+/// `join_enroll.rs` looks, too, whether a request waits, and signs in Connected Devices.
 pub fn other_half(
     join: &impl JoinSteps,
     machine_key_id: &str,
     account: &str,
     method: Option<&str>,
 ) -> Result<(), PairError> {
-    let compare = |named: &str| {
-        if named == account {
-            Ok(())
-        } else {
-            Err(PairError::Machine(Error::ConnectedDevicesElsewhere))
-        }
-    };
-    let missing = || Err(PairError::OtherHalfMissing(sign_in_the_other_half(method)));
     match join.status() {
         Ok(status) if status.state == "active" && status.account.is_some() => {
-            return compare(status.account.as_deref().unwrap_or_default());
+            return same_account(status.account.as_deref().unwrap_or_default(), account);
         }
         // This answer is only about a join made together with an account key. A computer
         // that joined in another way says so when it is asked for its keys.
         Ok(_) | Err(StepError::Refused { .. }) => {}
         Err(error) => return Err(PairError::Step(error)),
     }
+    if joined_otherwise(join, machine_key_id, account)? {
+        Ok(())
+    } else {
+        Err(PairError::OtherHalfMissing(sign_in_the_other_half(method)))
+    }
+}
+
+/// `named` is the account that Connected Devices is in, `account` the one of the account key.
+pub(crate) fn same_account(named: &str, account: &str) -> Result<(), PairError> {
+    if named == account {
+        Ok(())
+    } else {
+        Err(PairError::Machine(Error::ConnectedDevicesElsewhere))
+    }
+}
+
+/// Whether Connected Devices is in `account` through a join that `join status` doesn't know.
+/// It prepares keys for a new join when it is asked, and those are dropped again.
+pub(crate) fn joined_otherwise(
+    join: &impl JoinSteps,
+    machine_key_id: &str,
+    account: &str,
+) -> Result<bool, PairError> {
     match join.material(machine_key_id).map_err(material_refusal) {
         Ok(_) => {
             let _ = join.cancel();
-            missing()
+            Ok(false)
         }
         Err(PairError::AlreadyJoined {
             account: Some(named),
-        }) => compare(&named),
+        }) => same_account(&named, account).map(|()| true),
         Err(PairError::AlreadyJoined { account: None }) => Err(PairError::AccountNotNamed),
         Err(PairError::Step(StepError::Refused { code, .. })) if code == "no_machine_key" => {
-            missing()
+            Ok(false)
         }
         Err(error) => Err(error),
     }
@@ -258,9 +275,19 @@ pub fn other_half(
 /// can't name the request that it is meant for.
 pub fn stop_join(join: &impl JoinSteps, pending: &Pending) -> Option<&'static str> {
     pending.pair.as_ref()?;
-    let (request, account) = match join.status() {
+    stop_request(join, &pending.device_id, &pending.account)
+}
+
+/// [`stop_join`] for the request `request_id` to join `account`, which can also be one for
+/// Connected Devices alone.
+pub fn stop_request(
+    join: &impl JoinSteps,
+    request_id: &str,
+    account: &str,
+) -> Option<&'static str> {
+    let (request, named) = match join.status() {
         Ok(status) if status.state == "active" => {
-            return (status.enrollment_id.as_deref() == Some(pending.device_id.as_str()))
+            return (status.enrollment_id.as_deref() == Some(request_id))
                 .then_some("Connected Devices on this computer has finished joining with this request. To sign it out, run `ck callosum devices remove this-computer`.");
         }
         Ok(status) if status.state == "none" && status.enrollment_id.is_none() => return None,
@@ -271,9 +298,7 @@ pub fn stop_join(join: &impl JoinSteps, pending: &Pending) -> Option<&'static st
         }
         Err(_) => return Some("Connected Devices on this computer didn't say whether it still waits to join. If it does, end that with `ck callosum join cancel`."),
     };
-    if request.as_deref() != Some(pending.device_id.as_str())
-        || account.is_some_and(|account| account != pending.account)
-    {
+    if request.as_deref() != Some(request_id) || named.is_some_and(|named| named != account) {
         return Some("Connected Devices on this computer may wait for another request, so that one was left alone. To end it, run `ck callosum join cancel`.");
     }
     join.cancel()
@@ -301,6 +326,21 @@ pub enum PairError {
     WaitsForAnother,
     #[error("This computer is in your account, but Connected Devices doesn't say which account it is in itself. Update CortexKit on this computer, then try again.")]
     AccountNotNamed,
+    /// Connected Devices doesn't know the account of this computer's account key, so it can't
+    /// refuse this sign-in itself.
+    #[error("You signed in to account {signed_in}, but this computer is in account {computer}. So Connected Devices wasn't signed in, and nothing was changed. Run `ck account login --pair` again, and sign in the way you did when you added this computer.")]
+    OtherAccountSignedIn { signed_in: String, computer: String },
+    #[error("This computer is already asking to join an account. To go on with that, run `ck callosum enroll --resume`. To give it up, run `ck callosum withdraw`, then sign in again.")]
+    OwnRequestWaits,
+    #[error("The request to sign in Connected Devices is over, so nothing waits any more. Another device can have refused it. This computer is still in your account. To ask again, run `ck account login --pair`.")]
+    RequestOver,
+    /// The text says why, as far as the account told it.
+    #[error("Your account didn't accept the sign-in for Connected Devices. {0} This computer is still in your account. To try again, run `ck account login --pair`.")]
+    SignInNotTaken(String),
+    #[error("CortexKit can't sign in Connected Devices right now. Nothing was changed. Wait a few minutes, then run `ck account login --pair` again.")]
+    ServiceBusy,
+    #[error("This computer couldn't check that the answer really came from CortexKit, so nothing was saved. If you're in a company network, run `ck account login --pair` again from another one.")]
+    AnswerNotProven,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]

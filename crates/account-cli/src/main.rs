@@ -10,6 +10,7 @@ mod relay_connect_output;
 mod rename_cli;
 
 use std::{
+    cell::Cell,
     io::{self, IsTerminal},
     path::PathBuf,
 };
@@ -25,13 +26,13 @@ use cortexkit_account_cli::{
     },
     connected_devices::{ConnectedDevices, JoinSteps, StepError},
     deletion::{self, DeletionError, TerminalRefusal},
-    devices::Devices,
+    devices::{Devices, Terminal},
     first_computer::{AppSignIn, FirstError, InputError},
     flow::{
         authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
     },
-    login_choice,
-    machine::{self, Handoff, Machine, Start},
+    join_enroll, login_choice,
+    machine::{self, EnrollmentProgress, Handoff, Machine, Start},
     machine_identity,
     machine_signer::{machine_key_number, MachineSigner, VaultSigner},
     pair_login,
@@ -141,8 +142,8 @@ enum Command {
         #[arg(long)]
         account: Option<String>,
         /// Also join this computer to Connected Devices in the same sign-in, so one
-        /// approval adds both. If Connected Devices is signed in here already, only the
-        /// account key is added.
+        /// approval adds both. If one of the two is signed in here already, only the other one
+        /// is added.
         #[arg(long)]
         pair: bool,
         #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method", "resume"])]
@@ -335,10 +336,17 @@ fn exit_code(error: &AppError) -> i32 {
             | pair_login::PairError::WaitsForAnother
             | pair_login::PairError::OtherHalfMissing(_)
             | pair_login::PairError::AccountNotNamed
+            | pair_login::PairError::OwnRequestWaits
+            | pair_login::PairError::RequestOver
+            | pair_login::PairError::SignInNotTaken(_)
+            | pair_login::PairError::AnswerNotProven
             | pair_login::PairError::Machine(machine::Error::ConnectedDevicesElsewhere),
         ) => 3,
         AppError::Pair(pair_login::PairError::Step(StepError::Refused { .. })) => 3,
-        AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. })) => 4,
+        AppError::Pair(
+            pair_login::PairError::Step(StepError::Unavailable { .. })
+            | pair_login::PairError::ServiceBusy,
+        ) => 4,
         _ => 1,
     }
 }
@@ -427,15 +435,8 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 }
                 None => None,
             };
-            let signed_in = authenticate(
-                &client,
-                method,
-                email.as_deref(),
-                false,
-                Binding::Ordinary,
-                cli.no_browser,
-            )
-            .await?;
+            let signed_in =
+                ordinary_sign_in(&client, method, email.as_deref(), cli.no_browser).await?;
             human_token(signed_in, output, context)?;
         }
         Command::Login { .. } => unreachable!("login reports its own account client errors"),
@@ -729,12 +730,16 @@ async fn login(
             true
         }
     };
-    let both_halves = |account: String, signer: &VaultSigner| {
-        if pair {
-            let method = Machine::load(&path)?.signin_method;
-            pair_login::other_half(&join, signer.credential_id(), &account, method.as_deref())?;
-        }
-        Ok::<_, AppError>(account)
+    let both_halves = BothHalves {
+        client,
+        join: &join,
+        path: &path,
+        output,
+        method,
+        no_browser,
+        pair,
+        resume,
+        signed_in_now: Cell::new(false),
     };
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -758,7 +763,7 @@ async fn login(
                             let account =
                                 wait_for_approval(client, &signer, &path, &enrollment_path, output)
                                     .await?;
-                            return both_halves(account, &signer);
+                            return both_halves.check(account, &signer).await;
                         }
                         Some(state)
                     }
@@ -809,7 +814,7 @@ async fn login(
                 }) {
                     enrollment_state::clear(&enrollment_path, &pending)?;
                 }
-                let account = match both_halves(state.account.clone(), &signer) {
+                let account = match both_halves.check(state.account.clone(), &signer).await {
                     Err(AppError::Pair(pair_login::PairError::OtherHalfMissing(_)))
                         if resume && !lost_other_half =>
                     {
@@ -817,9 +822,11 @@ async fn login(
                     }
                     account => account?,
                 };
-                output.human_line(format_args!(
-                    "This machine is already enrolled for account {account}."
-                ));
+                if !both_halves.signed_in_now.get() {
+                    output.human_line(format_args!(
+                        "This machine is already enrolled for account {account}."
+                    ));
+                }
                 return Ok(account);
             }
             Err(error) if machine::key_waits(&error) => {
@@ -832,7 +839,7 @@ async fn login(
                 }
                 let account =
                     wait_for_approval(client, &signer, &path, &enrollment_path, output).await?;
-                return both_halves(account, &signer);
+                return both_halves.check(account, &signer).await;
             }
             Err(error) if machine::key_was_removed(&error) => {
                 previous_account = Some(state.account.clone());
@@ -1012,7 +1019,7 @@ async fn login(
                     // As after an earlier request: Connected Devices can have joined in another
                     // way meanwhile.
                     Err(machine::Error::OtherHalfEnded) => {
-                        return both_halves(state.account, &signer)
+                        return both_halves.check(state.account, &signer).await
                     }
                     result => result?,
                 }
@@ -1065,13 +1072,13 @@ async fn login(
                         ));
                         // Connected Devices can have left its account since it was asked, and
                         // without an answer now nobody knows. The account key stays saved.
-                        both_halves(state.account, &signer)
+                        both_halves.check(state.account, &signer).await
                     }
                     machine::EnrollmentOutcome::Pending(_) => {
                         let account =
                             wait_for_approval(client, &signer, &path, &enrollment_path, output)
                                 .await?;
-                        both_halves(account, &signer)
+                        both_halves.check(account, &signer).await
                     }
                 }
             }
@@ -1098,6 +1105,98 @@ async fn login(
             result => return result,
         }
     }
+}
+
+/// The end of a run with --pair, once this computer's account key works: `done` means that
+/// Connected Devices is in the same account, too.
+struct BothHalves<'a> {
+    client: &'a AccountClient,
+    join: &'a ConnectedDevices,
+    path: &'a std::path::Path,
+    output: &'a login_output::Output,
+    method: Option<LoginMethod>,
+    no_browser: bool,
+    pair: bool,
+    resume: bool,
+    /// Set once this run has signed in Connected Devices and said so.
+    signed_in_now: Cell<bool>,
+}
+
+impl BothHalves<'_> {
+    /// Without a person, a missing Connected Devices ends the run, because an app relies on
+    /// these answers. With one, this run signs it in. The account key is never touched.
+    async fn check(&self, account: String, signer: &VaultSigner) -> Result<String, AppError> {
+        if !self.pair {
+            return Ok(account);
+        }
+        let joined_with = Machine::load(self.path)?.signin_method;
+        let id = signer.credential_id();
+        if !login_choice::interactive(self.output.is_json()) {
+            pair_login::other_half(self.join, id, &account, joined_with.as_deref())?;
+            return Ok(account);
+        }
+        let saved = join_enroll::path()?;
+        let waiting = match join_enroll::standing(self.join, id, &account, &saved)? {
+            join_enroll::Standing::Joined => return Ok(account),
+            join_enroll::Standing::Waits(request) => Some(request),
+            join_enroll::Standing::Missing { was_over } => {
+                // An older Connected Devices can't take the sign-in, so the person reads how to
+                // do it by hand before signing in for nothing. --resume never starts a sign-in.
+                if self.resume || !join_enroll::is_supported(self.join)? {
+                    let steps = pair_login::sign_in_the_other_half(joined_with.as_deref());
+                    return Err(pair_login::PairError::OtherHalfMissing(steps).into());
+                }
+                if was_over {
+                    self.output.human_line(format_args!("{LAST_REQUEST_OVER}"));
+                }
+                self.output.human_line(format_args!("{ONE_MORE_SIGN_IN}"));
+                self.sign_in(&account, joined_with.as_deref(), &saved)
+                    .await?
+            }
+        };
+        if let Some(request) = waiting {
+            join_enroll::wait(self.join, &account, &request, &saved, self.output).await?;
+        }
+        self.output
+            .enrollment_progress(EnrollmentProgress::Approved { pair: true })?;
+        self.signed_in_now.set(true);
+        Ok(account)
+    }
+
+    /// One ordinary sign-in, whose two secrets go only to Connected Devices and are wiped when
+    /// this returns, before a wait that can take days.
+    async fn sign_in(
+        &self,
+        account: &str,
+        joined_with: Option<&str>,
+        saved: &std::path::Path,
+    ) -> Result<Option<join_enroll::Request>, AppError> {
+        let method =
+            login_choice::once_more(self.method, joined_with, &mut login_choice::LiveTerminal)?;
+        let Authenticated {
+            token,
+            signin_context,
+            ..
+        } = ordinary_sign_in(self.client, method, None, self.no_browser).await?;
+        let context = signin_context.ok_or(AppError::MissingSigninContext)?;
+        Ok(join_enroll::enroll(
+            self.join, account, &token, &context, saved,
+        )?)
+    }
+}
+
+const ONE_MORE_SIGN_IN: &str = "This computer is in your account, but its Connected Devices isn't signed in. One more sign-in to the same account finishes it.";
+const LAST_REQUEST_OVER: &str = "The last request to sign in Connected Devices is over without an approval. Another device can have refused it.";
+
+/// The sign-in of a person that isn't bound to a purpose. It yields the account token and the
+/// sign-in context, which together let a device join the account.
+async fn ordinary_sign_in(
+    client: &AccountClient,
+    method: LoginMethod,
+    email: Option<&str>,
+    no_browser: bool,
+) -> Result<Authenticated, FlowError> {
+    authenticate(client, method, email, false, Binding::Ordinary, no_browser).await
 }
 
 /// A computer that was removed from the account has to be paired anew with the others.
@@ -1386,6 +1485,7 @@ fn replace_lost_key(
     }) {
         enrollment_state::clear_registration(&registration_path, &sent)?;
     }
+    join_enroll::forget(&state.account);
     // A restored vault has the keys of an earlier time, maybe of another computer. The new key
     // comes after all of them, because the account may know those already.
     let saved = signer.for_machine(state.vault_key_id.as_deref())?;

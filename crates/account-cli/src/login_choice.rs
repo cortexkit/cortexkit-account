@@ -122,6 +122,27 @@ pub fn choose(
     Ok(sign_in)
 }
 
+/// Chooses the method for one more sign-in to the account that this computer is in. The one that
+/// it joined with comes first, because another one can belong to another account of the same
+/// person.
+pub fn once_more(
+    requested: Option<LoginMethod>,
+    joined_with: Option<&str>,
+    terminal: &mut impl Terminal,
+) -> Result<LoginMethod, FlowError> {
+    if let Some(method) = requested {
+        return Ok(method);
+    }
+    let mut offered = METHODS.to_vec();
+    if let Some(first) = joined_with.and_then(|method| method.parse::<LoginMethod>().ok()) {
+        match offered.iter().position(|(method, _)| *method == first) {
+            Some(index) => offered[..=index].rotate_right(1),
+            None => offered.insert(0, (first, "Email")),
+        }
+    }
+    pick_method(terminal, &offered)
+}
+
 /// Chooses one method for both the fresh sign-in and the confirmation that follows it. A method
 /// that works only for the sign-in is refused now, before the person types a code in vain.
 pub(crate) async fn for_confirmation(
@@ -389,6 +410,34 @@ mod tests {
         .unwrap();
         assert_eq!(chosen, sign_in(LoginMethod::Google, true, false, true));
         assert_eq!(terminal.asked, 0);
+    }
+
+    #[test]
+    fn one_more_sign_in_offers_the_method_that_the_computer_joined_with_first() {
+        for (joined_with, first, offered) in [
+            (Some("apple"), LoginMethod::Apple, 4),
+            (Some("github"), LoginMethod::Github, 4),
+            (Some("email"), LoginMethod::Email, 5),
+            (None, LoginMethod::Github, 4),
+        ] {
+            let mut terminal = Scripted::new(&["1"]);
+            let chosen = once_more(None, joined_with, &mut terminal).unwrap();
+            assert_eq!(chosen, first, "{joined_with:?}");
+            let options = terminal.shown.iter().filter(|line| line.starts_with("  "));
+            assert_eq!(options.count(), offered, "{:?}", terminal.shown);
+        }
+        // The others keep their order, and --method asks nothing.
+        let mut terminal = Scripted::new(&["2"]);
+        let chosen = once_more(None, Some("apple"), &mut terminal).unwrap();
+        assert_eq!(chosen, LoginMethod::Github);
+        let mut terminal = Scripted::new(&[]);
+        let chosen = once_more(Some(LoginMethod::Google), Some("apple"), &mut terminal).unwrap();
+        assert_eq!(chosen, LoginMethod::Google);
+        assert_eq!(terminal.asked, 0);
+        assert!(matches!(
+            once_more(None, Some("apple"), &mut terminal),
+            Err(FlowError::SignInNotChosen)
+        ));
     }
 
     #[test]
