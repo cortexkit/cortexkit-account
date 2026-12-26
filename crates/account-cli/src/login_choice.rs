@@ -83,7 +83,7 @@ const LINK_STEPS: [&str; 5] = [
 
 /// Somebody who made the account with an emailed code finds no way of theirs in the list. Without
 /// a word they pick another one, which belongs to another account or to none.
-const EMAIL_ONLY: &str = "An emailed code can't add a computer. If you sign in with email, first add one of these to your account: `ck account link --primary email`.";
+const EMAIL_ONLY: &str = "An emailed code can't add a computer. If you sign in with email, first add one of these to your account: `ck account link --primary email`. It takes effect after up to 48 hours.";
 
 pub fn choose(
     requested: Requested,

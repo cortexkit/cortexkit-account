@@ -329,7 +329,7 @@ impl Terminal for Output {
 pub enum Refusal {
     #[error("JSON pair login cannot read a pasted completion code; run without --paste.")]
     PasteRequiresInput,
-    #[error("A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add one of these to your account: `ck account link --primary email`.")]
+    #[error("A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add one of these to your account: `ck account link --primary email`. It takes effect after up to 48 hours.")]
     UnsupportedMethod,
     #[error("This computer reports no name. Set its name in the system settings, then run ck account login again.")]
     MissingMachineName,
