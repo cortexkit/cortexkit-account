@@ -96,15 +96,7 @@ fn adapt_reply(observation: &mut Value) {
                 reply = Value::Object(adapted);
             }
         }
-        "enroll:accepted" => {
-            reply = json!({
-                "status": "active",
-                "enrollment_id": "01MCC5RM006NDK01XD1WTB7Z1P",
-                "key_id": reply["key_id"],
-                "created_at_ms": reply["created_at_ms"],
-            });
-        }
-        "recover:accepted-disabled" => {
+        "enroll:accepted" | "recover:accepted-disabled" => {
             reply = json!({
                 "status": "active",
                 "enrollment_id": "01MCC5RM006NDK01XD1WTB7Z1P",
