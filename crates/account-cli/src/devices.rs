@@ -438,7 +438,18 @@ pub(crate) async fn joining(
     (report.state, report.message) = match view.state.as_str() {
         "active" => (
             JoiningState::Approved,
-            format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with `{finish}`."),
+            match view.projection_failure.as_deref() {
+                None => format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with `{finish}`."),
+                Some(failure) => format!(
+                    "This computer was approved, but could not be added, because {}. {} `{finish}`.",
+                    device_list::failure_reason(failure),
+                    if failure == "enroll_limit" {
+                        "On another computer of yours, run `ck account devices list` and remove a computer that you no longer use. Then run here"
+                    } else {
+                        "To try again, run"
+                    }
+                ),
+            },
         ),
         "cancelled" => (
             JoiningState::Cancelled,

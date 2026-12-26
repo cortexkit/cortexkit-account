@@ -388,7 +388,7 @@ fn moment(ms: &str) -> String {
     number(ms).map_or_else(|| ms.to_owned(), local_moment)
 }
 
-fn failure_reason(failure: &str) -> &'static str {
+pub(crate) fn failure_reason(failure: &str) -> &'static str {
     match failure {
         "enroll_limit" => "your account is at its device limit",
         "backlog_capacity" => "the account service has too much to do right now",

@@ -1107,6 +1107,23 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
             Some(with("state", "active")),
             format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with {finish}."),
         ),
+        // Waiting doesn't free a place.
+        (
+            Some({
+                let mut view = with("state", "active");
+                view["projection_failure"] = json!("enroll_limit");
+                view
+            }),
+            format!("This computer was approved, but could not be added, because your account is at its device limit. On another computer of yours, run `ck account devices list` and remove a computer that you no longer use. Then run here {finish}."),
+        ),
+        (
+            Some({
+                let mut view = with("state", "active");
+                view["projection_failure"] = json!("backlog_capacity");
+                view
+            }),
+            format!("because the account service has too much to do right now. To try again, run {finish}."),
+        ),
         (
             Some(with("state", "cancelled")),
             "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.".into(),
