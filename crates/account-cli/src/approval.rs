@@ -52,7 +52,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
             "This request was cancelled, and cancellation is final. The account accepts a new one from the same computer only 24 hours after the cancellation. Run `ck account login` on that computer then."
         }
         "enrollment_already_active" => {
-            "This device was already approved and turned on, so it can no longer be cancelled. Remove it with `ck account devices remove` instead."
+            "This device is in already, so its request can no longer be cancelled. To end its access, remove it: `ck account devices remove <name>` for a computer in your account, `ck callosum devices remove <device>` for Connected Devices."
         }
         "enrollment_conflict" => "The request changed on the server. Run the command again to read its current state.",
         "enrollment_cooldown" => {

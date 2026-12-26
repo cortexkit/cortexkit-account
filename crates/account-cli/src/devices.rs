@@ -630,7 +630,7 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
             println!("  {line}");
         }
     } else {
-        println!("  It was let in already, but hasn't finished joining yet.");
+        println!("  It was approved, and it may be in already.");
     }
     if let Some(failure) = &view.projection_failure {
         println!("  The server could not install this device ({failure}).");
@@ -919,7 +919,7 @@ impl Devices<'_> {
 
     /// The newest state of an approved request, from this computer's notices. The service lists
     /// only requests that still wait for an approval, but an approved one can be cancelled until
-    /// its computer has collected its access.
+    /// its computer is in.
     async fn approved_request(
         &self,
         principal: &Principal,

@@ -3578,7 +3578,9 @@ async fn an_approved_request_can_still_be_cancelled() {
         assert_eq!(outcome.is_ok(), !installed, "{outcome:?}");
         if let Err(error) = outcome {
             let advice = cortexkit_account_cli::devices::describe(&error).unwrap();
-            assert!(advice.contains("ck account devices remove"), "{advice}");
+            for list in ["ck account devices remove", "ck callosum devices remove"] {
+                assert!(advice.contains(list), "{advice}");
+            }
         }
         server.finish();
     }

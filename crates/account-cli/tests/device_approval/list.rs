@@ -121,6 +121,8 @@ struct Inbox {
     merges: Vec<Value>,
     notices: Vec<Value>,
     computers: Vec<Value>,
+    /// The service refuses to list the computers.
+    computers_unreadable: bool,
 }
 
 impl Inbox {
@@ -150,7 +152,11 @@ impl Inbox {
                 "/v1/machine/merges",
                 json!({"merges": self.merges, "cursor": null}),
             ),
-            keys_step(json!(self.computers)),
+            if self.computers_unreadable {
+                keys_step(json!([])).refusal(503, "approval_unavailable")
+            } else {
+                keys_step(json!(self.computers))
+            },
         ]);
         for seq in acknowledged {
             let seq = seq.to_string();
@@ -347,9 +353,10 @@ async fn each_state_has_one_sentence_that_is_true_in_it() {
 }
 
 /// The service says nothing more after an approval, so only the computer's key shows that it
-/// came in. Until then the request can still be cancelled, and the list says how.
+/// came in. Without that key nobody knows, also if the list of keys can't be read. The page then
+/// offers the cancellation, and names both removals for the case that it is refused.
 #[tokio::test]
-async fn an_approved_computer_can_be_cancelled_until_it_has_its_key() {
+async fn an_approved_computer_can_be_cancelled_until_it_is_known_to_be_in() {
     let long_ago = NOW - 400 * DAY;
     let mut approved = request(1, "Closed laptop", "active", long_ago);
     approved["installation_acknowledged"] = json!(false);
@@ -364,35 +371,39 @@ async fn an_approved_computer_can_be_cancelled_until_it_has_its_key() {
     left["target_device_id"] = json!(key_id);
     let mut removed = live_key(&key_id, "Closed laptop", None);
     removed["revoked_at_ms"] = json!(NOW);
-    for (computers, removals, open) in [
-        (vec![live_key(KEY_ID, "Here", None)], vec![], true),
-        (
-            vec![live_key(&key_id, "Closed laptop", None)],
-            vec![],
-            false,
-        ),
-        (vec![removed], vec![], false),
-        (vec![], vec![left], false),
+    let live = live_key(&key_id, "Closed laptop", None);
+    for (computers, removals, unreadable, open) in [
+        (vec![live_key(KEY_ID, "Here", None)], vec![], false, true),
+        (vec![], vec![], true, true),
+        (vec![live], vec![], false, false),
+        (vec![removed], vec![], false, false),
+        (vec![], vec![left], false, false),
     ] {
         let inbox = Inbox {
             notices: notices.clone(),
             computers,
             removals,
+            computers_unreadable: unreadable,
             ..Inbox::default()
         };
         let text = inbox.list(false, if open { &[1, 2] } else { &[] }).await;
-        assert_eq!(lines_with(&text, &command), usize::from(open), "{text}");
-        assert_eq!(
-            text.contains("was let into your account, but hasn't finished joining yet."),
-            open,
-            "{text}"
-        );
+        for part in [
+            command.as_str(),
+            "was let into your account. It may be in already. It calls itself \"Closed laptop\".",
+            "If that is refused, it is in already. Then remove it: ck account devices remove <name> for your account, and ck callosum devices remove <device> for Connected Devices",
+        ] {
+            assert_eq!(lines_with(&text, part), usize::from(open), "{text}");
+        }
         let all = inbox.list(true, &[1, 2]).await;
-        assert_eq!(
-            lines_with(&all, "\"Closed laptop\" joined your account."),
-            usize::from(!open),
-            "{all}"
-        );
+        for (part, shown) in [
+            ("\"Closed laptop\" joined your account.", !open),
+            (
+                "\"Closed laptop\" was let into your account and may be in already.",
+                open,
+            ),
+        ] {
+            assert_eq!(lines_with(&all, part), usize::from(shown), "{all}");
+        }
     }
 }
 
@@ -574,13 +585,13 @@ async fn the_page_of_a_busy_account_is_short_and_complete_with_all() {
     let inbox = Inbox {
         requests: vec![waiting.clone()],
         removals: vec![sold, kept, leaving.clone()],
-        merges: vec![],
         notices,
         computers: vec![
             key(OTHER_KEY_ID, "Studio PC", 60, 30),
             key(&other, "Build server", 50, 9),
             key(KEY_ID, "Office Mac", 90, 0),
         ],
+        ..Inbox::default()
     };
     let computers = |id: &str, name: &str, own: &str, days: u64, used: u64| {
         format!(

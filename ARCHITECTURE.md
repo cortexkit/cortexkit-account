@@ -33,7 +33,10 @@ webhook relay (`hooks.cortexkit.io`).
 - **Device approval.** On an account that enforces it, a new computer stays pending until an
   existing device approves it or 48 hours pass. `ck account devices` lists requests and
   approves, cancels or removes a computer, or cancels a pending removal. An approved request can
-  be cancelled until its computer has collected its key; the list knows that from the key list.
+  be cancelled until one of its halves is in, and the service then refuses the cancellation. The
+  list can't know that exactly: a computer with an account key is in, but one without a key may
+  have its Connected Devices half already. So the list offers the cancellation and names the
+  removal for the case that it is refused.
   On a computer that waits itself, `devices cancel` withdraws its own request. Each signed action
   shows a verification code derived from the keys involved, for the person to compare.
 
