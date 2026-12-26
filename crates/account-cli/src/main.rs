@@ -705,7 +705,8 @@ async fn login(
                         status: reqwest::StatusCode::NOT_FOUND,
                         code,
                     })) if code == "enrollment_not_found" => None,
-                    Err(machine::Error::EnrollmentCancelled) => None,
+                    // A new sign-in follows, unless this run may not start one.
+                    Err(machine::Error::EnrollmentCancelled) if !resume => None,
                     Err(machine::Error::Client(ClientError::Api { code, .. }))
                         if matches!(code.as_str(), "machine_revoked" | "machine_not_found") =>
                     {

@@ -62,6 +62,50 @@ fn a_request_that_is_over_never_becomes_a_new_sign_in() {
     server.finish();
 }
 
+/// Connected Devices was joined already, so the request was for the account key alone.
+#[test]
+fn a_cancelled_request_for_the_account_key_alone_is_reported_once() {
+    let replay = PairReplay::new();
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
+    let label = s(replay.replay.computer(), "name");
+    let jti = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
+    let machine = Machine {
+        account: ACCOUNT.into(),
+        key_id: None,
+        public_key_hex: public.into(),
+        label: label.into(),
+        vault_key_id: Some(MACHINE_KEY_ID.into()),
+        enrollment_jti: Some(jti.into()),
+        signin_method: Some("github".into()),
+    };
+    machine.save(&replay.run.paths.machine).unwrap();
+    let challenge = json!({"purpose": "machine_recover", "account": ACCOUNT, "jti": jti,
+        "key_fingerprint": machine::fingerprint(public).unwrap(), "replaces": null,
+        "label_hash": machine::label_hash(label).unwrap()});
+    let challenge = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(challenge.to_string()),
+        URL_SAFE_NO_PAD.encode([2; 32])
+    );
+    let cancelled = super::account_key::waiting_view(&replay, "cancelled");
+    let server = StandIn::new(vec![
+        Step::new(
+            "POST",
+            "/v1/machine/keys/recover/challenge",
+            json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 60_000}),
+        ),
+        Step::new(
+            "POST",
+            "/v1/machine/keys/recover",
+            json!({"status": "cancelled", "enrollment": cancelled}),
+        ),
+    ]);
+    resume(&replay, &server, vec![], "cancelled_before_it_waited");
+    // The request is gone now.
+    resume(&replay, &server, vec![], "nothing");
+    server.finish();
+}
+
 /// The first try never got its answer. The next sign-in still gets the key it needs.
 #[test]
 fn a_lost_request_that_was_refused_never_becomes_a_new_sign_in() {

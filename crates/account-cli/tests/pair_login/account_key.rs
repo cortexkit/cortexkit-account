@@ -172,7 +172,7 @@ fn a_computer_that_removed_only_its_account_key_gets_a_new_one() {
 }
 
 /// The view of the request for the account key alone.
-fn waiting_view(replay: &PairReplay, state: &str) -> Value {
+pub(super) fn waiting_view(replay: &PairReplay, state: &str) -> Value {
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
     let mut view = standin::machine_enrollment(standin::ENROLLMENT_ID, public, state);
     view["account"] = json!(ACCOUNT);
