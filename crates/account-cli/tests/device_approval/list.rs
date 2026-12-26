@@ -460,6 +460,35 @@ async fn unreadable_notices_are_one_line_and_single_with_all() {
     );
 }
 
+#[tokio::test]
+async fn an_unreadable_notice_keeps_its_place_among_all_notices() {
+    let unknown =
+        |n: u8| json!({"notice_id": id_at(NOW, n), "kind": format!("later-{n}"), "extra": true});
+    let start = request(9, "Kitchen laptop", "pending", NOW - DAY);
+    let end = request(9, "Kitchen laptop", "cancelled", NOW - DAY);
+    let text = Inbox {
+        notices: vec![
+            unknown(1),
+            told(2, &start, NOW - DAY),
+            unknown(3),
+            told(4, &end, NOW),
+        ],
+        ..Inbox::default()
+    }
+    .list(true, &[2, 4])
+    .await;
+    let (_, notices) = text.split_once("\nAll notices, oldest first:\n").unwrap();
+    let lines: Vec<_> = notices.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    for (line, part) in
+        lines
+            .iter()
+            .zip(["(later-1,", "asked to join", "(later-3,", "was cancelled"])
+    {
+        assert!(line.contains(part), "{text}");
+    }
+}
+
 /// The whole page of an account that has seen many joins and removals.
 #[tokio::test]
 async fn the_page_of_a_busy_account_is_short_and_complete_with_all() {

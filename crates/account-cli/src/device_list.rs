@@ -88,6 +88,8 @@ impl Readable<'_> {
 }
 
 struct Unreadable<'n> {
+    /// Its place among all notices.
+    place: usize,
     kind: &'n str,
     id: &'n str,
 }
@@ -179,22 +181,25 @@ impl<'a> View<'a> {
 pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
     let mut readable = Vec::new();
     let mut unreadable = Vec::new();
-    for notice in report.notices {
+    for (place, notice) in report.notices.iter().enumerate() {
         match notice {
             InboxNotice::Deletion(notice) if notice.valid() => {
                 readable.push(Readable::Deletion(&notice.notice_id, &notice.deletion));
             }
             InboxNotice::Deletion(notice) => unreadable.push(Unreadable {
+                place,
                 kind: notice.kind(),
                 id: &notice.notice_id,
             }),
             InboxNotice::Unknown(notice) => unreadable.push(Unreadable {
+                place,
                 kind: &notice.kind,
                 id: &notice.notice_id,
             }),
             InboxNotice::Machine(notice) => match notice.check() {
                 Ok(view) => readable.push(Readable::Machine(notice, view)),
                 Err(_) => unreadable.push(Unreadable {
+                    place,
                     kind: &notice.kind,
                     id: &notice.notice_id,
                 }),
@@ -250,13 +255,15 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
                 words.step(view, ended.get(&view.key()) == Some(&true))
             })
             .collect();
-        lines.extend(unreadable.iter().map(|notice| {
-            format!(
+        // Every notice has one line, so inserted in order, each of these lands at its place.
+        for notice in &unreadable {
+            let line = format!(
                 "A notice this version cannot read ({}, {}). Update CortexKit to read it.",
                 display::text(notice.kind, NAME_CHARS),
                 display::text(notice.id, NAME_CHARS)
-            )
-        }));
+            );
+            lines.insert(notice.place, line);
+        }
         if lines.is_empty() {
             lines.push("No notices.".into());
         }
