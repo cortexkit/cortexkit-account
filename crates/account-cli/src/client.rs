@@ -444,6 +444,9 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "account_check_unavailable" => {
             "The account could not be checked right now. Try again in a minute."
         }
+        "account_in_use" => {
+            "The way to sign in that you want to add opens a CortexKit account that holds something, such as a backup. Nothing was changed. If you want to keep that account, start there and add the other way to sign in to it."
+        }
         "account_not_active" => "The account is inactive.",
         "activation_pending" => "Activation is pending.",
         "address_has_account" => {

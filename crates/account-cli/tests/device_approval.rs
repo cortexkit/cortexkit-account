@@ -1708,7 +1708,7 @@ fn an_email_code_is_never_used_to_confirm_a_removal() {
         (
             &[OTHER_KEY_ID][..],
             Some(only_email),
-            "Add one with `ck account link`",
+            "Add GitHub, Google or Apple with `ck account link`",
         ),
         (
             &[OTHER_KEY_ID][..],

@@ -463,17 +463,18 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             secondary_email,
             output,
         } => {
-            let primary = choose_method(primary, "Primary method (this account survives)")?;
-            let secondary =
-                choose_method(secondary, "Secondary method (this account is absorbed)")?;
+            let primary = choose_method(primary, "How do you sign in to your account now?")?;
+            let secondary = choose_method(secondary, "Which way to sign in do you want to add?")?;
             if primary == secondary {
                 return Err(AppError::Usage(
-                    "primary and secondary methods must differ; linking is for consolidating identities".into(),
+                    "Choose two different ways to sign in: the one you use now, and the one to add."
+                        .into(),
                 ));
             }
-            require_link_confirmation(
-                "This permanently moves the secondary account's identities into the primary and deletes the empty secondary account. Type LINK to begin: ",
-            )?;
+            for line in link_lines(primary, secondary) {
+                println!("{line}");
+            }
+            require_link_confirmation("Type LINK to begin: ")?;
 
             let key = ProofKey::generate();
             let prepared: LinkPrepare = client
@@ -515,27 +516,27 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             .token;
             let link_claims = decode_link_claims(&link_token)?;
             println!(
-                "Ready to move {}{} into primary {}{}.",
-                cortexkit_account_cli::display::label(
+                "Ready to add {}{} to the account you open with {}{}.",
+                way(&cortexkit_account_cli::display::label(
                     &link_claims.secondary_method,
                     16,
                     &[&link_token, &authorization]
-                ),
+                )),
                 display_email(
                     link_claims.secondary_email.as_deref(),
                     &[&link_token, &authorization]
                 ),
-                link_claims
+                way(link_claims
                     .primary_method
                     .as_deref()
                     .filter(|method| method.parse::<LoginMethod>().is_ok())
-                    .unwrap_or(primary.as_str()),
+                    .unwrap_or(primary.as_str())),
                 display_email(
                     link_claims.primary_email.as_deref(),
                     &[&link_token, &authorization]
                 ),
             );
-            require_link_confirmation("Type LINK again to commit this exact merge: ")?;
+            require_link_confirmation("Type LINK again to add it: ")?;
 
             let commit_proof = key.sign(
                 ProofAction::MergeCommit,
@@ -562,9 +563,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             let result = match first {
                 Ok(result) => result,
                 Err(ClientError::Transport(_)) => {
-                    eprintln!(
-                        "Merge response was lost; reconciling with the same signed operation."
-                    );
+                    eprintln!("The answer got lost on the way. Asking for it again.");
                     client.post("/v1/account/link", &body).await?
                 }
                 Err(error) => return Err(error.into()),
@@ -593,13 +592,18 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             ];
             let label = |value| cortexkit_account_cli::display::label(value, 64, &secrets);
             println!(
-                "Merged {} account {} into {} account {} (operation {}).",
-                label(&result.secondary_method),
-                label(&result.absorbed_account_id),
-                label(&result.primary_method),
+                "You can now sign in to your account with {}, too. Account {} (operation {}).",
+                way(&label(&result.secondary_method)),
                 label(&result.account_id),
                 label(&result.operation_id)
             );
+            // Adding a way that opens this account already ends no other one.
+            if result.absorbed_account_id != result.account_id {
+                println!(
+                    "The separate account {} that it opened is gone.",
+                    label(&result.absorbed_account_id)
+                );
+            }
             let token = result.account_jwt.ok_or_else(|| {
                 AppError::Usage("the link reply carried no account session".into())
             })?;
@@ -1663,6 +1667,30 @@ fn choose_method(value: Option<LoginMethod>, label: &str) -> Result<LoginMethod,
         "5" => Ok(LoginMethod::Passkey),
         _ => Err(AppError::Usage("method selection must be 1-5".into())),
     }
+}
+
+/// A way to sign in, as it reads after "with".
+fn way(method: &str) -> String {
+    match method {
+        "email" => "an emailed code".into(),
+        "passkey" => "a passkey".into(),
+        other => cortexkit_account_cli::notice::signin_label(other),
+    }
+}
+
+/// What a person reads before they add a way to sign in. Whoever only wants that needs no
+/// words about merging, but the new way may open an account of its own, and that one ends.
+fn link_lines(now: LoginMethod, added: LoginMethod) -> Vec<String> {
+    let (now, new) = (way(now.as_str()), way(added.as_str()));
+    let mut lines = vec![format!(
+        "This adds {new} to the account that you open with {now}. You sign in with both now, one after the other."
+    )];
+    if added == LoginMethod::Passkey {
+        lines.push("You can add only a passkey that already opens a CortexKit account. Making a new one for this account isn't possible yet.".into());
+    }
+    lines.push("If the new way already opens another CortexKit account, the two become one: the other account is deleted, and its computers have to join again. If the other account holds more, such as a backup, nothing is changed.".into());
+    lines.push("It can't be undone.".into());
+    lines
 }
 
 fn require_link_confirmation(label: &str) -> Result<(), AppError> {

@@ -784,6 +784,20 @@ fn link_says_how_to_confirm_an_email_address_when_an_account_has_none() {
     assert!(!path.exists());
 }
 
+/// An account that holds something isn't merged away.
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_link_to_an_account_in_use_says_that_nothing_was_changed() {
+    let (output, path, _temp) = run_link_with_status(
+        "409 Conflict",
+        json!({"error": "account_in_use"}).to_string(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Nothing was changed. If you want to keep that account, start there and add the other way to sign in to it."), "{stderr}");
+    assert!(!path.exists());
+}
+
 #[cfg(feature = "test-seam")]
 #[test]
 fn full_link_cli_uses_all_three_sender_proofs_and_persists_only_final_jwt() {
@@ -808,9 +822,17 @@ fn full_link_cli_uses_all_three_sender_proofs_and_persists_only_final_jwt() {
         "{output}"
     );
     assert!(
-        output.contains("Merged google account 01SECONDARY into email account 01PRIMARY"),
+        output.contains("You can now sign in to your account with Google, too. Account 01PRIMARY (operation link-operation-jti).\nThe separate account 01SECONDARY that it opened is gone."),
         "{output}"
     );
+    // Before the first LINK the person reads what becomes of an account behind the new way.
+    assert!(
+        output.contains("This adds Google to the account that you open with an emailed code.")
+            && output
+                .contains("the other account is deleted, and its computers have to join again"),
+        "{output}"
+    );
+    assert!(!output.contains("passkey"), "{output}");
     // The session file holds the final token followed by a newline, and nothing else, at
     // the path the program reports.
     assert!(
@@ -862,7 +884,7 @@ fn a_committed_link_with_an_inactive_primary_reports_no_session_and_never_succes
     let stderr = String::from_utf8_lossy(&result.stderr).to_string();
     assert!(!result.status.success(), "no session means a failed exit");
     assert!(
-        !stdout.contains("Merged google account"),
+        !stdout.contains("You can now sign in to your account"),
         "the success line must never print: {stdout}"
     );
     assert!(
@@ -958,7 +980,7 @@ fn a_committed_link_with_a_live_primary_still_prints_success_and_saves_the_sessi
     assert!(result.status.success(), "{stderr}");
     assert!(
         stdout.contains(
-            "Merged email account 01K000000000000000000MR006 into email account 01K000000000000000000MR005 (operation 01MH164GG0A4V2QSW1TSFDV1ZT)."
+            "You can now sign in to your account with an emailed code, too. Account 01K000000000000000000MR005 (operation 01MH164GG0A4V2QSW1TSFDV1ZT).\nThe separate account 01K000000000000000000MR006 that it opened is gone."
         ),
         "{stdout}"
     );
