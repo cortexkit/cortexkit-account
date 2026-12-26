@@ -91,6 +91,50 @@ fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     assert!(!replay.run._dir.path().join("browser.log").exists());
 }
 
+/// Connected Devices never hears by itself that a request was cancelled, so it goes on
+/// refusing new joins after the account half of that request is gone from this computer.
+#[test]
+fn a_join_without_its_account_half_is_dropped_and_the_new_sign_in_starts() {
+    let waiting = |replay: &PairReplay| {
+        let mut step = join_error(
+            "material",
+            json!({"machine_key_id": replay.key_id}),
+            3,
+            "fed_join_refused",
+            "a request of this computer is still waiting",
+        );
+        step["reply"]["error"]["detail"] = json!({"reason": "already_waiting"});
+        step
+    };
+    let replay = PairReplay::new();
+    // The refused start ends the run once the new sign-in has begun.
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .refusal(503, "authentication_unavailable")]);
+    let script = vec![
+        waiting(&replay),
+        cancel(),
+        replay.material(&server.base),
+        cancel(),
+    ];
+    let output = run_in_terminal(&replay, &server.base, script, "2\n3\n");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    replay.finish_script();
+    server.finish();
+
+    // It is dropped once. A second refusal is shown, and no sign-in starts.
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let script = vec![waiting(&replay), cancel(), waiting(&replay)];
+    let output = run_in_terminal(&replay, &server.base, script, "2\n3\n");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    replay.finish_script();
+    server.finish();
+}
+
 #[test]
 fn resuming_a_pair_request_asks_nothing() {
     let replay = PairReplay::new();

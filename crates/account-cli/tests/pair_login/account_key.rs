@@ -334,12 +334,12 @@ fn an_apps_sign_in_still_stops() {
     ends_at_material(&replay, material, expected, 3);
 }
 
-/// Only `already_joined` as a refusal says that the other half is there.
+/// Only `already_joined` as a refusal says that the other half is there. `already_waiting`
+/// goes on in its own way: a_join_without_its_account_half_is_dropped_and_the_new_sign_in_starts.
 #[test]
 fn every_other_answer_of_connected_devices_ends_the_run_also_with_an_account() {
     let joined = REFUSAL.replace(REFUSAL_ACCOUNT, ACCOUNT);
     for (exit, reason, code) in [
-        (3, "already_waiting", "connected_devices_refused"),
         (3, "already_active", "connected_devices_refused"),
         (3, "no_machine_key", "connected_devices_refused"),
         (4, "already_joined", "connected_devices_unavailable"),

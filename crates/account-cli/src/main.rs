@@ -799,7 +799,7 @@ async fn login(
                 signer.grant_connected_devices_read(output.is_json())?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
-                match pair_login::Staged::fetch(&join, signer.credential_id(), &public) {
+                match pair_login::Staged::fetch_anew(&join, signer.credential_id(), &public) {
                     Ok(keys) => staged = Some(keys),
                     // The app's sign-in is only for an account's first computer, so it can't
                     // add a key to the account that Connected Devices is in.
