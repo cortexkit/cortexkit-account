@@ -391,15 +391,13 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     };
     let signer = VaultSigner::from_env()?.for_machine(saved.vault_key_id.as_deref())?;
     // The key can be gone with an earlier vault, for example after a fresh start of CortexKit. The
-    // files still name it, and the account service answers for its ID without a signature.
+    // files still name it, and the account service says that an account is deleted before it asks
+    // for a signature.
     let has_key = || match signer.is_key(&saved.public_key_hex) {
         Err(machine::Error::VaultKeyGone) => Ok(false),
         known => known,
     };
     let key_is_here = has_key()?;
-    if !key_is_here && saved.key_id.is_none() {
-        return Err(machine::Error::VaultKeyGone.into());
-    }
     let inventory = signer.machine_inventory()?;
     let id = signer.credential_id();
     if key_is_here && !inventory.iter().any(|entry| entry == id) {
@@ -422,6 +420,10 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
             .await?
     };
     if !deleted {
+        // Without its key, an unfinished request can only be replaced by a new sign-in.
+        if !key_is_here && saved.key_id.is_none() {
+            return Err(machine::Error::VaultKeyGone.into());
+        }
         return Err(AppError::ForgetRefused);
     }
 

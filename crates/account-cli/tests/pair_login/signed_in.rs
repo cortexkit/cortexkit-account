@@ -1628,10 +1628,14 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
                     .unwrap()
                     .to_string();
                 assert_eq!(refusal_text(code), Some(table_sentence(code)), "{code}");
+                // Each 503 below names its wait, so the sentence names no other time.
+                let sentence = table_sentence(code);
+                let sentence = sentence
+                    .strip_suffix(" Try again in a minute.")
+                    .unwrap_or(sentence);
                 (
                     format!(
-                        "account service refused the request ({status_text}). {} [{code}]",
-                        table_sentence(code)
+                        "account service refused the request ({status_text}). {sentence} [{code}]"
                     ),
                     1,
                 )
