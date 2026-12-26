@@ -1,6 +1,8 @@
-#[cfg(not(windows))]
-use std::path::Path;
-use std::{env, io, io::Read, path::PathBuf};
+use std::{
+    env, io,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use thiserror::Error;
 
@@ -28,6 +30,19 @@ use std::{
 
 #[cfg(unix)]
 use rand_core::{OsRng, RngCore};
+
+/// Refuses a path that ends in a separator or in `/.`. `Path::file_name` drops such an
+/// ending, so the file of that name would be replaced although the path asks for a folder.
+pub fn check_names_file(path: &Path) -> Result<(), SecretFileError> {
+    let text = path.as_os_str().as_encoded_bytes();
+    let text = text.strip_suffix(b".").unwrap_or(text);
+    match text.last() {
+        Some(last) if std::path::is_separator(char::from(*last)) => {
+            Err(SecretFileError::NamesFolder)
+        }
+        _ => Ok(()),
+    }
+}
 
 #[cfg(not(windows))]
 pub fn default_jwt_path() -> Result<PathBuf, SecretFileError> {
@@ -267,6 +282,7 @@ pub(crate) fn lock_parent(parent: &OwnedFd) -> Result<(), SecretFileError> {
 
 #[cfg(unix)]
 fn open_parent_impl(path: &Path, create: bool) -> Result<(OwnedFd, CString), SecretFileError> {
+    check_names_file(path)?;
     if path
         .components()
         .any(|component| component == Component::ParentDir)
@@ -560,6 +576,8 @@ pub enum SecretFileError {
         publish: String,
         rollback: io::Error,
     },
+    #[error("This path names a folder. Give the path of the file to write.")]
+    NamesFolder,
     #[error("secret-file path has no parent directory")]
     MissingParent,
     #[error("refusing a JWT path with a symlink, non-directory, or parent traversal")]
@@ -615,6 +633,29 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o750);
+    }
+
+    #[test]
+    fn a_path_that_asks_for_a_folder_never_replaces_the_file_of_that_name() {
+        let dir = crate::test_support::private_tempdir();
+        let path = dir.path().canonicalize().unwrap().join("notes");
+        fs::write(&path, "keep").unwrap();
+        for ending in ["/", "//", "/.", "/./"] {
+            let mut folder = path.clone().into_os_string();
+            folder.push(ending);
+            let folder = Path::new(&folder);
+            assert!(matches!(
+                write_secret_atomic(folder, b"secret"),
+                Err(SecretFileError::NamesFolder)
+            ));
+            assert!(matches!(
+                OutputPair::prepare(&path.with_file_name("token"), folder),
+                Err(SecretFileError::NamesFolder)
+            ));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+        }
+        write_secret_atomic(&path, b"secret").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret\n");
     }
 
     #[test]

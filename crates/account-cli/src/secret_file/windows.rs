@@ -1,5 +1,5 @@
 //! Windows custody: private creation, pinned ancestors, and serialized publication.
-use super::{different_folders, SecretFileError};
+use super::{check_names_file, different_folders, SecretFileError};
 use rand_core::{OsRng, RngCore};
 use same_file::Handle;
 use std::{
@@ -99,6 +99,7 @@ impl Parent {
     }
 
     fn open_local(absolute: &Path, create: bool) -> Result<Self, SecretFileError> {
+        check_names_file(absolute)?;
         absolute.file_name().ok_or(SecretFileError::MissingParent)?;
         let parent = absolute.parent().ok_or(SecretFileError::MissingParent)?;
         let mut current = PathBuf::new();

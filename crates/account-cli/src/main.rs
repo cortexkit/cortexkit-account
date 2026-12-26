@@ -34,7 +34,7 @@ use cortexkit_account_cli::{
     machine_signer::{MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
-    secret_file::{default_jwt_path, write_secret_atomic, SecretFileError},
+    secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
     status,
 };
 
@@ -227,7 +227,9 @@ fn output_path(raw: &str) -> Result<PathBuf, String> {
     if raw == "-" {
         return Err("JWT output must be a file, not stdout".into());
     }
-    Ok(PathBuf::from(raw))
+    let path = PathBuf::from(raw);
+    check_names_file(&path).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 #[tokio::main]
