@@ -328,9 +328,21 @@ pub struct ConnectOptions {
     pub add_repositories: bool,
     /// Abandon a saved, unfinished GitHub authorization and start a new one.
     pub restart: bool,
-    /// The relay refuses the credential in the vault, so make a new one, as `rotate` does. The
-    /// relay's list of credentials can't tell: it doesn't say which of them the vault holds.
-    pub credential_refused: bool,
+    pub saved: SavedConnection,
+}
+
+/// What Service Connections says about the credential in the vault. The relay's list of
+/// credentials can't tell, because it doesn't say which of them the vault holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SavedConnection {
+    /// It gave no answer, or one that settles nothing.
+    #[default]
+    Unknown,
+    /// Events arrive with it, whichever computer made it. A credential of this computer would
+    /// only take up one of the few places that the account has.
+    Works,
+    /// The relay refuses it, so `connect` makes a new one, as `rotate` does.
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1100,7 +1112,7 @@ impl Relay {
         let vault_id = source.vault_id();
         let present = self.vault().present(&vault_id)?;
         let readable = self.vault().readable(&vault_id)?;
-        let rotate = options.rotate || options.credential_refused;
+        let rotate = options.rotate || options.saved == SavedConnection::Refused;
         let old_id = state
             .sources
             .get(source_name)
@@ -1108,6 +1120,7 @@ impl Relay {
         let live = old_id
             .as_ref()
             .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
+        let usable = live || options.saved == SavedConnection::Works;
         let mut installations = remote.installations.clone();
         // A saved attempt belongs to a page that the person may have closed. They then ask
         // for a new one, also when the connection itself works.
@@ -1118,7 +1131,7 @@ impl Relay {
                 .is_some_and(|s| s.attempt.is_some());
         let authorize = source == Source::Github
             && (installations.is_empty() || options.add_repositories || start_anew);
-        if live && present && readable && !authorize && !rotate {
+        if usable && present && readable && !authorize && !rotate {
             return connect_outcome(
                 source_name,
                 installations,
@@ -1144,7 +1157,7 @@ impl Relay {
             }
             installations.sort_by_key(|i| i.installation_id);
         }
-        if rotate || !live || !present {
+        if rotate || !usable || !present {
             say(
                 &mut progress,
                 "Saving this machine's relay credential in the vault...",

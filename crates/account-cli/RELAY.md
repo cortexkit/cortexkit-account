@@ -30,10 +30,11 @@ pub fn StatusOutcome::with_consumer(self, consumer: Consumer) -> StatusOutcome;
 pub fn StatusOutcome::with_plexus(self, status: plexus_relay::Status) -> StatusOutcome;
 ```
 
-`ConnectOptions` contains `rotate`, `add_repositories`, `restart` and `credential_refused`
-booleans, all false by default. `credential_refused` says that Service Connections reported
-the saved credential as refused, and makes a new one like `rotate` does. The CLI asks for
-this before every connect without `--rotate`; no answer changes nothing.
+`ConnectOptions` contains the booleans `rotate`, `add_repositories` and `restart`, all false by
+default, and `saved`: what Service Connections says about the credential in the vault.
+`Refused` makes a new one like `rotate` does. `Works` makes none, also on a computer that didn't
+make the saved one. `Unknown`, the default, goes by the relay's list and this computer's journal.
+The CLI asks for it before every connect.
 `Config` supplies the relay and account origins, machine/state paths,
 poll interval, poll timeout and a browser callback. Defaults are
 `https://hooks.cortexkit.io`, `https://account.cortexkit.io`, non-secret `machine.json`, adjacent

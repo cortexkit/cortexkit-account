@@ -180,6 +180,32 @@ fn connect_replaces_a_saved_credential_that_the_relay_refuses() {
     }
 }
 
+/// An account has room for a few credentials only, so a computer that shares a working one
+/// doesn't make its own.
+#[test]
+fn connect_on_a_second_computer_keeps_the_connection_that_works() {
+    let mut remote = status(&[], true, true);
+    remote["credentials"] = json!([child("first_computer_child", Some("first_computer"), None)]);
+    for state in ["connected", "not_home"] {
+        let mut h = Harness::new(vec![step("GET", "/status", 200, remote.clone())]);
+        vault_with_declared_access(&h);
+        let state_home = cli::cli_state_home(&h, true);
+        let (service, asked) = service_connections(h.dir.path(), state);
+        let mut command = cli::connect_command(&h, &state_home, "github", &[]);
+        command.env("SUBC_CONNECTION_FILE", service);
+        let run = cli::run_text(command);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        asked.join().unwrap();
+        assert!(
+            run.stdout.starts_with("Already connected GitHub"),
+            "{}",
+            run.stdout
+        );
+        assert!(!h.log().contains("auth put"), "{}", h.log());
+        h.finish();
+    }
+}
+
 #[test]
 fn an_existing_connection_names_the_way_to_another_github_account_only_in_text() {
     for (source, json, expected) in [

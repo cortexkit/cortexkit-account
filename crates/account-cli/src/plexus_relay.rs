@@ -9,7 +9,7 @@ use subc_protocol::{frame::Frame, BindIdentity, Flags, FrameType, Priority, Rout
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
 
-use crate::relay::Source as RelaySource;
+use crate::relay::{SavedConnection, Source as RelaySource};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -22,10 +22,16 @@ pub async fn status_for_source(source: &str) -> Status {
     status_at_for_source(None, TIMEOUT, source).await
 }
 
-/// Whether Service Connections says that the relay refuses the credential it read from the
-/// vault. Without an answer nothing is known, so that counts as no.
-pub async fn credential_refused(source: &str) -> bool {
-    status_for_source(source).await.credential_refused()
+/// What Service Connections says about the credential it read from the vault.
+pub async fn saved_connection(source: &str) -> SavedConnection {
+    let status = status_for_source(source).await;
+    if status.credential_refused() {
+        SavedConnection::Refused
+    } else if status.events_arrive() {
+        SavedConnection::Works
+    } else {
+        SavedConnection::Unknown
+    }
 }
 
 #[cfg(test)]

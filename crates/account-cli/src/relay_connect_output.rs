@@ -148,7 +148,7 @@ pub async fn connect_json(
                     rotate,
                     add_repositories,
                     restart,
-                    credential_refused: !rotate && plexus_relay::credential_refused(source).await,
+                    saved: plexus_relay::saved_connection(source).await,
                 },
                 progress,
             )
