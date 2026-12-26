@@ -164,6 +164,42 @@ fn a_request_of_a_deleted_account_makes_way_for_another_account() {
     assert_eq!(vault_keys(&replay), json!([SECOND_KEY_ID]));
 }
 
+#[test]
+fn a_deleted_request_is_cleared_even_after_the_vault_loses_its_key() {
+    let mut replay = PairReplay::new();
+    replay.key_id = "signing:ck-account-machine:3";
+    replay.ck = platform::native_vault(
+        replay.run._dir.path(),
+        json!({
+            "mode": "pair-login",
+            "only_its_keys": true,
+            "seeds": {MACHINE_KEY_ID: "42".repeat(32)},
+            "seed": replay.replay.computer()["machine_ed25519_seed_hex"],
+        }),
+    );
+    let deleted = vec![replay.pending_poll().refusal(403, "account_deleted")];
+    let fresh = Fresh::build(&replay, deleted, true, join_steps(&replay), ACCOUNT);
+    replay.store_pending(&fresh.server.base);
+    let path = &replay.run.paths.machine;
+    let mut machine = Machine::load(path).unwrap();
+    machine.vault_key_id = Some(SECOND_KEY_ID.into());
+    machine.save(path).unwrap();
+    let relay = path.with_file_name("relay.json");
+    write_secret_atomic(&relay, b"{}").unwrap();
+
+    fresh.run_after(
+        &replay,
+        vec![replay.status("pending"), cancel()],
+        until_joined(&replay),
+        Some(ACCOUNT),
+        vec![code_event(), approval_wait(), done()],
+        0,
+    );
+    assert_joined(&replay);
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, replay.key_id]));
+    assert!(!relay.exists());
+}
+
 /// The same run signs in anew. Connected Devices can hear of the deletion before this program
 /// does, but only the account service's own word ends the request.
 #[test]

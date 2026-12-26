@@ -881,6 +881,10 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         let earlier = if was_in {
             let [ask, _] = key_works("01BX5ZZKBKACTAV9WEVGEMMVRZ");
             vec![ask]
+        } else if waits {
+            // Before replacing the lost key, login reads the request to check whether the
+            // account it was meant to join still exists.
+            vec![replay.pending_poll()]
         } else {
             vec![]
         };

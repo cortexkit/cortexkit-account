@@ -1375,18 +1375,32 @@ async fn resume_pair(
             return Err(machine::Error::EnrollmentIdentityMismatch.into());
         }
     }
-    if let Some((registration, rendezvous)) = registration {
-        if !enrollment_state::registration_belongs_to(
-            &registration,
+    if registration.as_ref().is_some_and(|(registration, _)| {
+        !enrollment_state::registration_belongs_to(
+            registration,
             &state.account,
             &state.public_key_hex,
         ) || registration.service_origin != origin
-        {
-            return Err(machine::Error::EnrollmentIdentityMismatch.into());
-        }
-        if !signer.is_key(&state.public_key_hex)? {
+    }) {
+        return Err(machine::Error::EnrollmentIdentityMismatch.into());
+    }
+    match signer.is_key(&state.public_key_hex) {
+        Ok(false) | Err(machine::Error::VaultKeyGone) => {
+            // Replacing a lost key keeps the old account. Read its request first, while it
+            // still identifies the Connected Devices join and can prove that account is gone.
+            if state
+                .asked_to_join_a_deleted_account(client, &paths.enrollment)
+                .await?
+            {
+                return Ok(Resumed::StartAgain(pair_login::Ended::AccountDeleted));
+            }
             return Err(machine::Error::VaultKeyGone.into());
         }
+        // A resend needs its vault key now. A wait only needs it at the end.
+        Err(error) if registration.is_some() => return Err(error.into()),
+        _ => {}
+    }
+    if let Some((registration, rendezvous)) = registration {
         if let Some(pending) = pending {
             if pending
                 .pair
@@ -1429,14 +1443,6 @@ async fn resume_pair(
             state = Machine::load(&paths.machine)?;
         }
     } else {
-        // Without its key this computer can never finish the request. Any other trouble with the
-        // vault doesn't stop the wait, which needs the key only at its end.
-        if matches!(
-            signer.is_key(&state.public_key_hex),
-            Ok(false) | Err(machine::Error::VaultKeyGone)
-        ) {
-            return Err(machine::Error::VaultKeyGone.into());
-        }
         output.resumed()?;
     }
     match state
