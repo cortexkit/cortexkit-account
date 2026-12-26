@@ -29,8 +29,8 @@ use crate::{
     machine::{self, Error as MachineError, Machine},
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
-        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
-        MergeView, RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, MergeView,
+        RemovalView,
     },
     status::{self, MachineKey},
 };
@@ -342,35 +342,14 @@ impl Session {
         }
     }
 
-    /// Reads the roster and the inbox through an active machine principal.
-    async fn roster(
-        &self,
-        client: &AccountClient,
-    ) -> Result<
-        (
-            Principal,
-            Vec<EnrollmentView>,
-            Vec<RemovalView>,
-            Vec<InboxNotice>,
-        ),
-        DevicesError,
-    > {
-        let principal =
-            self.principal_calling(client)
-                .await
-                .map_err(|refusal| match refusal.error {
-                    Some(error) => error,
-                    None => DevicesError::Pending(refusal.message),
-                })?;
-        let (enrollments, removals) = principal
-            .roster(client)
+    /// The active machine principal for a command that ends if there is none.
+    async fn principal(&self, client: &AccountClient) -> Result<Principal, DevicesError> {
+        self.principal_calling(client)
             .await
-            .map_err(DevicesError::Approval)?;
-        let notices = principal
-            .inbox(client)
-            .await
-            .map_err(DevicesError::Approval)?;
-        Ok((principal, enrollments, removals, notices))
+            .map_err(|refusal| match refusal.error {
+                Some(error) => error,
+                None => DevicesError::Pending(refusal.message),
+            })
     }
 }
 
@@ -641,11 +620,11 @@ impl Devices<'_> {
             }
             Collected::Nothing => {}
         }
-        let (principal, enrollments, removals, notices) = session.roster(self.client).await?;
-        let merges = principal
-            .merges(self.client)
-            .await
-            .map_err(DevicesError::Approval)?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
+        let removals = principal.removals(self.client).await?;
+        let notices = principal.inbox(self.client).await?;
+        let merges = principal.merges(self.client).await?;
         let own_key = session.machine.key_id.as_deref();
         let computers = match status::read_keys(self.client, &principal.jwt).await {
             Ok(keys) => computer_lines(&keys.keys, own_key, &principal.jwt),
@@ -690,7 +669,8 @@ impl Devices<'_> {
         if let Collected::StillPending { .. } = session.reconcile(self.client, terminal).await? {
             return Err(DevicesError::NotCollected);
         }
-        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
         let view = enrollments
             .iter()
             .find(|v| v.enrollment_id == enrollment_id)
@@ -730,7 +710,8 @@ impl Devices<'_> {
     pub async fn cancel(&self, enrollment_id: &str) -> Result<(), DevicesError> {
         require_explicit_id(enrollment_id)?;
         let session = Session::load()?;
-        let (principal, enrollments, _, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let enrollments = principal.enrollments(self.client).await?;
         let view = enrollments
             .iter()
             .find(|v| v.enrollment_id == enrollment_id)
@@ -999,7 +980,8 @@ impl Devices<'_> {
     pub async fn removal_cancel(&self, removal_id: &str) -> Result<(), DevicesError> {
         require_explicit_id(removal_id)?;
         let session = Session::load()?;
-        let (principal, _, removals, _) = session.roster(self.client).await?;
+        let principal = session.principal(self.client).await?;
+        let removals = principal.removals(self.client).await?;
         let view = removals
             .iter()
             .find(|r| r.removal_id == removal_id)
@@ -1037,13 +1019,7 @@ impl Devices<'_> {
         {
             return Err(DevicesError::NotCollected);
         }
-        let principal = session
-            .principal_calling(self.client)
-            .await
-            .map_err(|refusal| match refusal.error {
-                Some(error) => error,
-                None => DevicesError::Pending(refusal.message),
-            })?;
+        let principal = session.principal(self.client).await?;
         let view = principal
             .merge(self.client, merge_id)
             .await

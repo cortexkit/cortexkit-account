@@ -633,7 +633,7 @@ impl Principal {
         Ok(reply)
     }
 
-    async fn enrollments(&self, client: &AccountClient) -> Result<Vec<EnrollmentView>> {
+    pub(crate) async fn enrollments(&self, client: &AccountClient) -> Result<Vec<EnrollmentView>> {
         let mut enrollments = Vec::new();
         let mut budget = PageBudget::default();
         let mut cursor = None;
@@ -655,7 +655,7 @@ impl Principal {
         Err(ApprovalError::Invalid)
     }
 
-    async fn removals(&self, client: &AccountClient) -> Result<Vec<RemovalView>> {
+    pub(crate) async fn removals(&self, client: &AccountClient) -> Result<Vec<RemovalView>> {
         let mut removals = Vec::new();
         let mut budget = PageBudget::default();
         let mut cursor = None;
@@ -675,17 +675,6 @@ impl Principal {
             }
         }
         Err(ApprovalError::Invalid)
-    }
-
-    /// The combined roster of pending requests and the removal list, in one read.
-    pub async fn roster(
-        &self,
-        client: &AccountClient,
-    ) -> Result<(Vec<EnrollmentView>, Vec<RemovalView>)> {
-        Ok((
-            self.enrollments(client).await?,
-            self.removals(client).await?,
-        ))
     }
 
     async fn action_challenge(

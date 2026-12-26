@@ -406,16 +406,6 @@ async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
         )
         .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
     );
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/removals",
-        json!({"removals": [], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/notices?accept=account-deletion-v1",
-        json!({"notices": [], "cursor": null}),
-    ));
     steps.push(
         Step::new(
             "POST",
@@ -481,16 +471,6 @@ async fn approve_refuses_a_retyped_code_that_does_not_match() {
         "GET",
         "/v1/machine/approvals",
         json!({"enrollments": [view], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/removals",
-        json!({"removals": [], "cursor": null}),
-    ));
-    steps.push(Step::new(
-        "GET",
-        "/v1/machine/notices?accept=account-deletion-v1",
-        json!({"notices": [], "cursor": null}),
     ));
     let server = StandIn::new(steps);
     let client = server.client();
@@ -2338,16 +2318,9 @@ fn reply_merge(c: &Value, state: &str) -> Value {
     view
 }
 
+/// The first three reads of `devices list`: requests, removals and an empty notice inbox.
 fn reply_roster(enrollments: Vec<Value>, removals: Vec<Value>) -> Vec<Step> {
-    reply_roster_for_server(enrollments, removals, false)
-}
-
-fn reply_roster_for_server(
-    enrollments: Vec<Value>,
-    removals: Vec<Value>,
-    legacy: bool,
-) -> Vec<Step> {
-    let mut steps = vec![
+    vec![
         Step::new(
             "GET",
             "/v1/machine/approvals",
@@ -2358,19 +2331,35 @@ fn reply_roster_for_server(
             "/v1/machine/removals",
             json!({"removals": removals, "cursor": null}),
         ),
-    ];
-    let inbox = if legacy {
-        steps.push(reject_notice_opt_in());
-        "/v1/machine/notices"
+        Step::new(
+            "GET",
+            "/v1/machine/notices?accept=account-deletion-v1",
+            json!({"notices":[], "cursor":null}),
+        ),
+    ]
+}
+
+/// The only list that approving, cancelling or keeping one device reads: `approvals` or
+/// `removals`, with the wanted one on the second page. The stand-in refuses every other read.
+fn reply_only_list(route: &str, view: Value) -> Vec<Step> {
+    let member = if route == "approvals" {
+        "enrollments"
     } else {
-        "/v1/machine/notices?accept=account-deletion-v1"
+        "removals"
     };
-    steps.push(Step::new(
-        "GET",
-        inbox,
-        json!({"notices":[], "cursor":null}),
-    ));
-    steps
+    let path = format!("/v1/machine/{route}");
+    vec![
+        Step::new(
+            "GET",
+            path.as_str(),
+            json!({member: [], "cursor": "page-2"}),
+        ),
+        Step::new(
+            "GET",
+            format!("{path}?cursor=page-2"),
+            json!({member: [view], "cursor": null}),
+        ),
+    ]
 }
 
 fn reply_nothing_signed(home: &StateHome, domain: &str, server: &StandIn) {
@@ -2400,11 +2389,7 @@ async fn reply_action_context_is_bound_before_signing() {
                 view["account"] = other;
             }
             let mut steps = token_steps();
-            let mut roster = reply_roster(vec![view.clone()], vec![]);
-            if mismatch != "challenge-account" {
-                roster.truncate(1);
-            }
-            steps.extend(roster);
+            steps.extend(reply_only_list("approvals", view.clone()));
             // A bad roster account can be refused before fetching the challenge.
             if mismatch == "challenge-account" {
                 steps.push(Step::new(
@@ -2446,11 +2431,7 @@ async fn reply_removal_context_is_bound_before_signing() {
             _ => challenge["removal_version"] = json!("8"),
         }
         let mut steps = token_steps();
-        let mut roster = reply_roster(vec![], vec![view]);
-        if mismatch == "both-accounts" {
-            roster.truncate(2);
-        }
-        steps.extend(roster);
+        steps.extend(reply_only_list("removals", view));
         if mismatch != "both-accounts" {
             steps.push(Step::new(
                 "POST",
@@ -2595,11 +2576,7 @@ async fn reply_action_completion_requires_matching_identity_and_terminal_state()
             };
             let stored = fs::read(home.machine_path()).unwrap();
             let mut steps = token_steps();
-            steps.extend(reply_roster_for_server(
-                vec![view.clone()],
-                vec![],
-                mismatch == "matching",
-            ));
+            steps.extend(reply_only_list("approvals", view.clone()));
             steps.push(Step::new(
                 "POST",
                 format!("/v1/machine/approvals/{id}/challenge"),
@@ -2684,10 +2661,9 @@ async fn reply_veto_completion_requires_matching_identity_and_cancelled_state() 
             }
             let mut steps = token_steps();
             let route = if family == "D" {
-                steps.extend(reply_roster_for_server(
-                    vec![],
-                    vec![reply_removal(&challenge, "pending")],
-                    mismatch == "matching",
+                steps.extend(reply_only_list(
+                    "removals",
+                    reply_removal(&challenge, "pending"),
                 ));
                 "removals"
             } else {
