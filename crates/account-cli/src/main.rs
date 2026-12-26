@@ -9,6 +9,10 @@ mod relay_cli;
 mod relay_connect_output;
 mod rename_cli;
 
+#[cfg(test)]
+#[path = "../tests/command_examples/mod.rs"]
+mod command_examples;
+
 use std::{
     cell::Cell,
     io::{self, IsTerminal},
