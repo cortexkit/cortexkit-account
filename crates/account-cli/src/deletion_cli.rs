@@ -19,7 +19,7 @@ use crate::{choose_method, login_output::Output, AppError};
 
 pub const DELETE_SUMMARY: &str = "Request or cancel deletion of your account";
 pub const DELETE_HELP: &str = "Request deletion of the account that you sign in to. After the sign-in you see which account it is, and nothing is deleted until you type delete. It works on any computer, also on one that is in another account or in none.\n\n\
-You normally have 48 hours after notices are delivered to cancel. Run `ck account delete --cancel` on any computer that is in the same account, or use the link in your notice email. An account that has never had a device, computer or stored data can be deleted at once. After deletion starts, the account and its hosted backups are erased.\n\n\
+You normally have 48 hours after notices are delivered to cancel. Run `ck account delete --cancel` on any computer that is in the same account, or use the link in your notice email. An account that has never had a device, computer or stored data can be deleted at once. After deletion starts, the account and its hosted backups are erased. If you use cloud backup, move or archive your long conversations first, because afterwards that isn't possible any more.\n\n\
 To see the current state, use `ck account status` on a computer that is in the same account. Cancelling uses that computer's connection and does not ask you to sign in again.";
 pub const FORGET_SUMMARY: &str = "Clear a deleted account from this computer";
 pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer, also if it was still waiting to join that account.\n\n\
@@ -170,6 +170,9 @@ async fn request_for(
 ) -> Result<(), AppError> {
     require_terminal("delete")?;
     println!("Account deletion normally waits 48 hours after notices go out, and you can cancel it until then. After the wait, your account and its hosted backups are erased; if the account has never had a device, computer or stored data, it can be deleted at once.");
+    // Cloud backup keeps the older part of a long conversation only in the cloud, and a move or
+    // an archive needs all of it.
+    println!("If you use cloud backup, move or archive your long conversations first. Afterwards that isn't possible any more.");
     println!("First sign in to the account that you want to delete. You then see which account it is. Nothing is deleted until you type delete.");
     deletion::check_route(client).await?;
     let method = choose_method(method, "Sign-in method")?;
