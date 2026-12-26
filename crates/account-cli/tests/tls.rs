@@ -12,32 +12,6 @@ use rustls::{server::Acceptor, NamedGroup};
 #[cfg(feature = "test-seam")]
 use tokio::{net::TcpListener, time::timeout};
 
-const INSTALL_AWS_LC: &str =
-    "let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();";
-
-#[test]
-fn main_installs_aws_lc_before_any_other_statement() {
-    let (_, body) = include_str!("../src/main.rs")
-        .split_once("async fn main() {")
-        .expect("ck-account main function");
-    assert!(body.trim_start().starts_with(INSTALL_AWS_LC));
-}
-
-#[test]
-fn account_client_installs_aws_lc_even_without_main() {
-    let source = include_str!("../src/client.rs");
-    let (_, body) = source
-        .split_once("pub fn new(base: &str) -> Result<Self, ClientError> {")
-        .expect("AccountClient constructor");
-    assert!(body.trim_start().starts_with("install_tls_provider();"));
-
-    let (_, helper) = source
-        .split_once("fn install_tls_provider() {")
-        .expect("provider setup helper");
-    let (helper, _) = helper.split_once("\n}").expect("end of provider helper");
-    assert!(helper.contains(INSTALL_AWS_LC));
-}
-
 #[test]
 fn http_client_rejects_urls_with_userinfo() {
     use cortexkit_account_cli::client::{AccountClient, ClientError};

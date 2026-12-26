@@ -32,11 +32,16 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// cannot be one it issued and is refused rather than carried around.
 const MAX_SIGNIN_CONTEXT_LEN: usize = 4096;
 
-fn install_tls_provider() {
-    // Reqwest needs a provider even when the caller uses a loopback HTTP URL.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
+/// The process's TLS provider, set up by the first client. Nothing else in this crate
+/// needs one, and reqwest needs it even for a loopback HTTP URL.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+    if CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
+    CryptoProvider::get_default()
+        .expect("a provider was just installed")
+        .clone()
 }
 
 #[derive(Clone)]
@@ -47,7 +52,6 @@ pub struct AccountClient {
 
 impl AccountClient {
     pub fn new(base: &str) -> Result<Self, ClientError> {
-        install_tls_provider();
         // URL parsing discards an empty userinfo marker, so check the raw authority too.
         let has_userinfo = base.split_once(':').is_some_and(|(_, rest)| {
             rest.trim_start_matches(['/', '\\', '\t', '\r', '\n'])
@@ -72,10 +76,7 @@ impl AccountClient {
         }
         let trimmed_path = base.path().trim_end_matches('/').to_string();
         base.set_path(&trimmed_path);
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .expect("install_tls_provider installs a crypto provider")
-            .clone();
-        let mut tls = cortexkit_tls::client_config(provider)
+        let mut tls = cortexkit_tls::client_config(tls_provider())
             .expect("the aws-lc-rs provider supports rustls's default TLS versions");
         // Preconfigured TLS settings carry their own ALPN list. Reqwest's HTTP/2
         // feature is off here, so offer only HTTP/1.1 as its builder did.

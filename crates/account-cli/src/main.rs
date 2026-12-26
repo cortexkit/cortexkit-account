@@ -234,7 +234,6 @@ fn output_path(raw: &str) -> Result<PathBuf, String> {
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // The `ck` dispatcher runs exactly `ck-account --ck-domain` and routes `ck account`
     // here only if that exits 0 within 2 seconds with one non-empty line, the headline
     // shown beside the domain in `ck --help`. Answer before parsing anything, so the
