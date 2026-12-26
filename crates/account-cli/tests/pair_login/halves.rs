@@ -253,8 +253,8 @@ async fn a_wait_for_connected_devices_ends_when_the_key_or_the_account_is_gone()
             let gone = deletion::TerminalRefusal::from_error(&error);
             assert_eq!(gone.is_some(), deleted, "{error}");
             assert_eq!(machine::key_was_removed(&error), !deleted, "{error}");
-            // The saved key proves from now on what became of it, also the deletion.
-            assert!(!replay.run.paths.enrollment.exists());
+            // The key proves the deletion, but cleanup still needs to know which join to stop.
+            assert_eq!(replay.run.paths.enrollment.exists(), deleted);
             let saved = Machine::load(&replay.run.paths.machine).unwrap();
             assert!(saved.key_id.is_some());
         }

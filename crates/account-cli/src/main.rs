@@ -1448,12 +1448,13 @@ async fn resume_pair(
         Err(machine::Error::RequestAccountGone(_)) => {
             Ok(Resumed::StartAgain(pair_login::Ended::AccountDeleted))
         }
-        // The request is gone and its key is saved, so the login goes on as it does for every
-        // computer that was removed from the account, or whose account was deleted.
-        Err(error)
-            if (machine::key_was_removed(&error) || machine::account_was_deleted(&error))
-                && state.key_id.is_some() =>
-        {
+        // An exchange with the collected key can also confirm the deletion. The request is
+        // still saved so cleanup knows which Connected Devices join to stop.
+        Err(error) if machine::account_was_deleted(&error) && state.key_id.is_some() => {
+            Ok(Resumed::StartAgain(pair_login::Ended::AccountDeleted))
+        }
+        // The request is gone and its key is saved, as for any removed computer.
+        Err(error) if machine::key_was_removed(&error) && state.key_id.is_some() => {
             Ok(Resumed::Nothing)
         }
         Err(error) => Err(error.into()),

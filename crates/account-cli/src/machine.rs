@@ -474,12 +474,18 @@ impl Machine {
                             return self.finish_join(key_id, enrollment_path, &enrollment, terminal)
                         }
                         Ok(()) => told_no_answer = None,
-                        Err(error) if key_was_removed(&error) || account_was_deleted(&error) => {
+                        Err(error) if account_was_deleted(&error) => {
                             if quiet.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
                             }
-                            // From here on this is a removed computer, or one of a deleted
-                            // account, like any other. The key proves that from now on.
+                            self.save_joined_key(key_id, enrollment_path)?;
+                            return Err(error);
+                        }
+                        Err(error) if key_was_removed(&error) => {
+                            if quiet.is_some() {
+                                return Ok(JoinOutcome::Cancelled);
+                            }
+                            // From here on this is a removed computer like any other.
                             self.keep_key(key_id, enrollment_path, &enrollment)?;
                             return Err(error);
                         }
@@ -677,10 +683,16 @@ impl Machine {
         enrollment_path: &Path,
         enrollment: &crate::approval::Enrollment,
     ) -> Result<(), Error> {
+        self.save_joined_key(key_id, enrollment_path)?;
+        crate::enrollment_state::clear(enrollment_path, &enrollment.state)
+    }
+
+    /// Save a collected key without erasing the identity of the Connected Devices request.
+    /// Deletion cleanup needs that identity to cancel only the join that belongs to it.
+    fn save_joined_key(&mut self, key_id: String, enrollment_path: &Path) -> Result<(), Error> {
         self.key_id = Some(key_id);
         self.enrollment_jti = None;
-        self.save(&enrollment_path.with_file_name("machine.json"))?;
-        crate::enrollment_state::clear(enrollment_path, &enrollment.state)
+        self.save(&enrollment_path.with_file_name("machine.json"))
     }
 
     /// Connected Devices has no join that this request can finish with. It can learn of a
@@ -710,7 +722,11 @@ impl Machine {
         if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
             match self.try_key(client, signer, key_id).await {
                 Ok(()) => {}
-                Err(over) if key_was_removed(&over) || account_was_deleted(&over) => {
+                Err(over) if account_was_deleted(&over) => {
+                    self.save_joined_key(key_id.clone(), enrollment_path)?;
+                    return Err(over);
+                }
+                Err(over) if key_was_removed(&over) => {
                     self.keep_key(key_id.clone(), enrollment_path, enrollment)?;
                     return Err(over);
                 }
@@ -736,6 +752,7 @@ impl Machine {
                     _ => return Err(error),
                 },
                 Err(asked) => match end_of_request(&asked, true) {
+                    Some(ended @ Error::RequestAccountGone(_)) => return Err(ended),
                     Some(ended) => Some(ended),
                     // The account waits for its deletion.
                     None if matches!(asked, Error::Client(ClientError::Terminal(_))) => {
@@ -767,6 +784,10 @@ impl Machine {
         enrollment: &crate::approval::Enrollment,
         ended: Error,
     ) -> Result<JoinOutcome, Error> {
+        // The pair is over, but login or forget still needs its saved join ID to clear it.
+        if enrollment.state.pair.is_some() && matches!(ended, Error::RequestAccountGone(_)) {
+            return Err(ended);
+        }
         if let Some(key_id) = self.key_of_lost_collect(client, signer, enrollment).await? {
             self.keep_key(key_id, path, enrollment)?;
             return Err(Error::OtherHalfEnded);

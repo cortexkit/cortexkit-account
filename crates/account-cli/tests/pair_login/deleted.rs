@@ -179,7 +179,14 @@ fn a_request_of_a_deleted_account_ends_and_the_same_run_signs_in() {
         } else {
             replay.status("pending")
         };
-        let mut script = vec![replay.adopt(), status, replay.material(&fresh.server.base)];
+        // Connected Devices still holds the old join, even after the account refuses it.
+        let mut script = vec![
+            replay.adopt(),
+            status,
+            replay.status("pending"),
+            cancel(),
+            replay.material(&fresh.server.base),
+        ];
         script.extend(until_joined(&replay));
         let mut command = replay.command(&fresh.server.base, script, Some(ACCOUNT));
         let mut stream = Stream::start(&mut command);
@@ -253,7 +260,12 @@ fn resume_drops_a_request_of_a_deleted_account_and_never_signs_in() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![replay.pending_poll().refusal(403, "account_deleted")]);
     replay.store_pending(&server.base);
-    let script = vec![replay.adopt(), replay.status("pending")];
+    let script = vec![
+        replay.adopt(),
+        replay.status("pending"),
+        replay.status("pending"),
+        cancel(),
+    ];
     let mut command = replay.command(&server.base, script, None);
     Stream::start(command.arg("--resume")).finish(
         vec![
