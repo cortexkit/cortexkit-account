@@ -57,6 +57,7 @@ struct Scripted {
     waited: Mutex<Vec<u64>>,
     now: Cell<u64>,
     shown: Mutex<String>,
+    asked: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -66,6 +67,7 @@ impl Scripted {
             waited: Mutex::new(Vec::new()),
             now: Cell::new(1_800_000_000_000),
             shown: Mutex::new(String::new()),
+            asked: Mutex::new(Vec::new()),
         }
     }
 
@@ -75,7 +77,8 @@ impl Scripted {
 }
 
 impl Terminal for Scripted {
-    fn prompt(&self, _label: &str) -> Result<String, DevicesError> {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError> {
+        self.asked.lock().unwrap().push(label.to_owned());
         let mut answers = self.answers.lock().unwrap();
         if answers.is_empty() {
             return Err(DevicesError::NeedsTerminal);
@@ -1375,6 +1378,64 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
     }
 }
 
+/// The other computer with this name can be gone already. The name then means the computer that
+/// the person is using, and nothing is signed before they agree.
+#[tokio::test]
+async fn a_name_that_means_this_computer_removes_nothing_without_a_yes() {
+    let gone = {
+        let mut key = live_key(OTHER_KEY_ID, "Local computer", None);
+        key["revoked_at_ms"] = json!(1);
+        key
+    };
+    let list = |last: bool| {
+        let mut keys = vec![live_key(KEY_ID, "Local computer", None), gone.clone()];
+        if !last {
+            keys.push(live_key(ENROLLMENT_ID, "Work laptop", None));
+        }
+        keys_step(json!(keys))
+    };
+    for last in [true, false] {
+        let home = StateHome::with_machine();
+        for answer in ["", "n", "Local computer"] {
+            let mut steps = token_steps();
+            steps.push(list(last));
+            let server = StandIn::new(steps);
+            let client = server.client();
+            let terminal = Scripted::new(&[answer]);
+            let error = devices(&server, &client)
+                .remove("Local computer", None, &terminal)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Nothing was removed."), "{error}");
+            let asked = terminal.asked.lock().unwrap().join("");
+            assert!(
+                asked.contains("\"Local computer\" is this very computer"),
+                "{asked}"
+            );
+            assert_eq!(asked.contains("the last computer in your account"), last);
+            assert_eq!(server.requests().len(), 3);
+            reply_nothing_signed(&home, "cortexkit-machine-removal-authorize|", &server);
+            server.finish();
+        }
+
+        let mut steps = token_steps();
+        steps.push(list(last));
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &["Local computer"], "y\n", false);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("run `ck account devices remove this-computer`"),
+            "{error}"
+        );
+        assert_eq!(error.contains("the last one in your account"), last);
+        assert_eq!(server.requests().len(), 3);
+        reply_nothing_signed(&home, "cortexkit-machine-removal-authorize|", &server);
+        server.finish();
+    }
+}
+
 #[test]
 fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
@@ -2664,6 +2725,7 @@ async fn reply_self_removal_is_bound_before_signing() {
         "generation",
         "matching",
         "matching-name",
+        "matching-word",
         "matching-public",
     ] {
         let home = StateHome::with_machine();
@@ -2700,10 +2762,19 @@ async fn reply_self_removal_is_bound_before_signing() {
         let client = server.client();
         let target = match mismatch {
             "matching-name" => "Local computer",
+            "matching-word" => "this-computer",
             "matching-public" => COMPUTER_PUBLIC,
             _ => KEY_ID,
         };
-        let outcome = devices(&server, &client).remove(target, None).await;
+        // Only a name asks first. Any other prompt would find no answer here and fail.
+        let answers: &[&str] = if mismatch == "matching-name" {
+            &["y"]
+        } else {
+            &[]
+        };
+        let outcome = devices(&server, &client)
+            .remove(target, None, &Scripted::new(answers))
+            .await;
         if mismatch.starts_with("matching") {
             assert!(outcome.is_ok(), "{outcome:?}");
         } else {
