@@ -332,6 +332,7 @@ fn exit_code(error: &AppError) -> i32 {
         ) => 3,
         AppError::Pair(
             pair_login::PairError::AlreadyJoined { .. }
+            | pair_login::PairError::WaitsForAnother
             | pair_login::PairError::OtherHalfMissing(_)
             | pair_login::PairError::AccountNotNamed
             | pair_login::PairError::Machine(machine::Error::ConnectedDevicesElsewhere),
@@ -810,9 +811,7 @@ async fn login(
                 ));
                 return Ok(account);
             }
-            Err(machine::Error::Client(ClientError::Api { code, .. }))
-                if code == "device_pending" =>
-            {
+            Err(error) if machine::key_waits(&error) => {
                 machine_identity::require_saved_account(expected_account, &state.account)?;
                 output.resumed()?;
                 // The key is stored but the account has not approved it yet.
@@ -887,7 +886,14 @@ async fn login(
                 signer.grant_connected_devices_read()?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
-                match pair_login::Staged::fetch_anew(&join, signer.credential_id(), &public) {
+                let id = signer.credential_id();
+                let fetched = if enrollment_state::load_registration(&registration_path)?.is_some()
+                {
+                    pair_login::Staged::fetch_beside_saved(&join, id, &public)
+                } else {
+                    pair_login::Staged::fetch_anew(&join, id, &public)
+                };
+                match fetched {
                     Ok(keys) => staged = Some(keys),
                     // The app's sign-in is only for an account's first computer, so it can't
                     // add a key to the account that Connected Devices is in.
@@ -973,7 +979,10 @@ async fn login(
                         let _ = join.cancel();
                     }
                     return Err(match error {
-                        AppError::Pair(error) if started_again && error.is_auth_failed() => {
+                        // Not while an earlier request is saved, because that one can still wait.
+                        AppError::Pair(error)
+                            if started_again && !earlier && error.is_auth_failed() =>
+                        {
                             pair_login::PairError::RefusedAgain.into()
                         }
                         error => error,
@@ -982,17 +991,17 @@ async fn login(
                 // The wait for approval can take days, so the app's sign-in is dropped first.
                 app_sign_in = None;
                 let mut state = Machine::load(&path)?;
-                state
+                match state
                     .wait_for_join(client, &signer, &enrollment_path, output, &join)
                     .await
-                    .map_err(|error| match error {
-                        machine::Error::OtherHalfEnded => {
-                            AppError::from(pair_login::PairError::OtherHalfMissing(
-                                pair_login::sign_in_the_other_half(state.signin_method.as_deref()),
-                            ))
-                        }
-                        error => error.into(),
-                    })?;
+                {
+                    // As after an earlier request: Connected Devices can have joined in another
+                    // way meanwhile.
+                    Err(machine::Error::OtherHalfEnded) => {
+                        return both_halves(state.account, &signer)
+                    }
+                    result => result?,
+                }
                 if previous_account.as_deref() == Some(state.account.as_str()) {
                     output.human_line(format_args!("{BACK_IN_THE_ACCOUNT}"));
                 }
@@ -1140,26 +1149,37 @@ async fn resume_pair(
         .map(|saved| pair_login::Rendezvous::new(&saved.rendezvous_origin).map(|rdv| (saved, rdv)))
         .transpose()?;
     let pending = enrollment_state::load(&paths.enrollment)?;
+    let origin = client.url("/")?.origin().ascii_serialization();
     // A pair request is saved for a computer without a key and without a recovery ID. So one of
-    // them, or a request without a pair, comes from a later sign-in without --pair, which
-    // replaced the pair request.
-    let replaced = |saved: &enrollment_state::PairRegistration| {
-        pending.as_ref().map_or_else(
-            || {
-                Machine::load(&paths.machine).is_ok_and(|state| {
-                    state.public_key_hex == saved.machine_ed25519_pubkey_hex
-                        && (state.key_id.is_some() || state.enrollment_jti.is_some())
-                })
-            },
-            |pending| pending.pair.is_none(),
-        )
-    };
-    let registration = match registration {
-        Some((saved, _)) if replaced(&saved) => {
-            enrollment_state::clear_registration(registration_path, &saved)?;
-            None
+    // them, or a request without a pair, comes from a later sign-in without --pair. That one
+    // replaced the pair request if the account has answered it, and if both are for the same
+    // account and key. A saved request of another account or key is left alone.
+    let registration = match (registration, Machine::load(&paths.machine)) {
+        (Some((saved, rendezvous)), Ok(state)) => {
+            let own = saved.service_origin == origin
+                && enrollment_state::registration_belongs_to(
+                    &saved,
+                    &state.account,
+                    &state.public_key_hex,
+                );
+            let later_waits = pending.as_ref().is_some_and(|later| {
+                later.pair.is_none()
+                    && later.service_origin.as_deref() == Some(origin.as_str())
+                    && enrollment_state::belongs_to(later, &state)
+            });
+            if own && (later_waits || (pending.is_none() && state.key_id.is_some())) {
+                enrollment_state::clear_registration(registration_path, &saved)?;
+                None
+            } else if later_waits {
+                None
+            } else if own && pending.is_none() && state.enrollment_jti.is_some() {
+                // The later sign-in got no answer. The login asks for that one first.
+                return Ok(Resumed::Nothing);
+            } else {
+                Some((saved, rendezvous))
+            }
         }
-        registration => registration,
+        (registration, _) => registration,
     };
     if registration.is_none() && pending.as_ref().is_none_or(|p| p.pair.is_none()) {
         return Ok(Resumed::Nothing);
@@ -1172,7 +1192,11 @@ async fn resume_pair(
             return Ok(Resumed::StartAgain(pair_login::Ended::Unknown));
         }
     }
-    let mut state = Machine::load(&paths.machine)?;
+    let mut state = Machine::load(&paths.machine).map_err(|error| match error {
+        // The saved request is then of an account that this computer has left.
+        machine::Error::NotEnrolled => machine::Error::EnrollmentIdentityMismatch,
+        error => error,
+    })?;
     machine_identity::require_saved_account(expected_account, &state.account)?;
     let signer = signer.for_machine(state.vault_key_id.as_deref())?;
     if let Some(pending) = &pending {
@@ -1182,9 +1206,11 @@ async fn resume_pair(
         }
     }
     if let Some((registration, rendezvous)) = registration {
-        if registration.account != state.account
-            || registration.machine_ed25519_pubkey_hex != state.public_key_hex
-            || registration.service_origin != client.url("/")?.origin().ascii_serialization()
+        if !enrollment_state::registration_belongs_to(
+            &registration,
+            &state.account,
+            &state.public_key_hex,
+        ) || registration.service_origin != origin
             || !signer.is_key(&state.public_key_hex)?
         {
             return Err(machine::Error::EnrollmentIdentityMismatch.into());
@@ -1285,7 +1311,8 @@ fn replace_refused_key(
 /// Creates the vault key after `current`, if needed, and records it as this computer's
 /// key for the next sign-in. The current key stays in the vault. Without saved machine
 /// state there is nothing to record: a sign-in then uses the newest key in the vault.
-/// The account has settled the current key, so a request that is still saved for it is over.
+/// The account has settled the current key, so a request that is still saved for it is over. A
+/// request with another key isn't.
 fn use_next_key(
     current: &VaultSigner,
     path: &std::path::Path,
@@ -1294,7 +1321,9 @@ fn use_next_key(
     use cortexkit_account_cli::enrollment_state;
     let registration_path = enrollment_state::registration_path()?;
     if let Some(saved) = enrollment_state::load_registration(&registration_path)? {
-        enrollment_state::clear_registration(&registration_path, &saved)?;
+        if current.is_key(&saved.machine_ed25519_pubkey_hex)? {
+            enrollment_state::clear_registration(&registration_path, &saved)?;
+        }
     }
     let next = current.next_machine()?;
     let public = next.ensure_key(|| output.vault_may_ask())?;

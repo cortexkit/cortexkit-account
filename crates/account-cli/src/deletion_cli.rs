@@ -122,11 +122,50 @@ fn signed_in_account(token: &str) -> Result<String, AppError> {
     Ok(account.ok_or(FlowError::MalformedToken)?)
 }
 
+/// Whether `ck account forget` can have something to clear here for `account`, or for the
+/// account of a sign-in that ended before it was known (`None`). An unfinished request counts,
+/// too. Files that can't be read may be about any account.
+fn may_be_recorded_here(account: Option<&str>) -> bool {
+    let machine = match machine::state_path().and_then(|path| Machine::load(&path)) {
+        Ok(machine) => machine,
+        Err(error) => return !matches!(error, machine::Error::NotEnrolled),
+    };
+    let waits = || {
+        enrollment_state::path()
+            .and_then(|path| enrollment_state::load(&path))
+            .is_ok_and(|pending| {
+                pending.is_some_and(|pending| enrollment_state::belongs_to(&pending, &machine))
+            })
+    };
+    account.is_none_or(|account| account == machine.account)
+        && (machine.key_id.is_some() || machine.enrollment_jti.is_some() || waits())
+}
+
 pub async fn request(
     client: &AccountClient,
     method: Option<LoginMethod>,
     email: Option<&str>,
     no_browser: bool,
+) -> Result<(), AppError> {
+    let mut account = None;
+    let result = request_for(client, method, email, no_browser, &mut account).await;
+    // The person can be a guest on this computer. `ck account forget` would only refuse then.
+    result.map_err(|error| {
+        if account_is_gone(&error) && !may_be_recorded_here(account.as_deref()) {
+            DeletionError::AccountDeletedElsewhere.into()
+        } else {
+            error
+        }
+    })
+}
+
+/// `signed_in` gets the account as soon as the sign-in names it.
+async fn request_for(
+    client: &AccountClient,
+    method: Option<LoginMethod>,
+    email: Option<&str>,
+    no_browser: bool,
+    signed_in: &mut Option<String>,
 ) -> Result<(), AppError> {
     require_terminal("delete")?;
     println!("Account deletion normally waits 48 hours after notices go out, and you can cancel it until then. After the wait, your account and its hosted backups are erased; if the account has never had a device, computer or stored data, it can be deleted at once.");
@@ -156,6 +195,7 @@ pub async fn request(
     // The sign-in decides which account is deleted, and it can be another one than the account
     // of this computer. So the question comes after it and names the account.
     let account = signed_in_account(&token)?;
+    *signed_in = Some(account.clone());
     let this_computer = ThisComputer::read();
     println!();
     println!(
@@ -233,10 +273,21 @@ pub async fn request(
     };
     drop(apple);
     let (view, revocation) = match result {
-        Ok(attached) => (attached.deletion, Some(attached.apple_revocation)),
+        // An answer about another deletion says nothing about the Apple link of this one.
+        Ok(attached) => {
+            let revocation = attached
+                .deletion
+                .still_waits(&asked_for)
+                .then_some(attached.apple_revocation);
+            (attached.deletion, revocation)
+        }
         Err(DeletionError::NotPending) => {
-            let now = deletion::read_person(client, &token, &account).await;
-            let now = now.ok().and_then(|now| now.deletion);
+            let now = match deletion::read_person(client, &token, &account).await {
+                Err(DeletionError::AccountDeleted) => {
+                    return Err(DeletionError::AccountDeleted.into())
+                }
+                now => now.ok().and_then(|now| now.deletion),
+            };
             this_computer.print_apple_step_stopped(now.as_ref());
             return Ok(());
         }

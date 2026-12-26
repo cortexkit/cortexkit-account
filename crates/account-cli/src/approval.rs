@@ -1149,13 +1149,25 @@ impl Enrollment {
 
     /// Collects the installed credential once the enrollment is active. Returns the
     /// machine key id the account assigned.
+    ///
+    /// A pair saves right before the send that it asks for its key, because the account can give
+    /// the key out although its answer gets lost. Nothing before that send can do so. If this was
+    /// the first time, a clear refusal takes the mark back.
     pub async fn collect(
-        &self,
+        &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
         now_ms: u64,
     ) -> Result<String> {
         let signed = self.possession(client, signer, "collect", now_ms).await?;
+        let first = self
+            .state
+            .pair
+            .as_ref()
+            .is_some_and(|pair| !pair.collect_sent);
+        if first {
+            self.mark_collect_sent(true)?;
+        }
         let reply = client
             .machine_raw(
                 Method::POST,
@@ -1166,9 +1178,19 @@ impl Enrollment {
                 Some(&self.state.enrollment_token),
                 None,
             )
-            .await?;
+            .await;
+        if first && matches!(reply, Err(ClientError::Terminal(_))) {
+            self.mark_collect_sent(false)?;
+        }
+        let reply = reply?;
         if let Some((status, code, retry_after)) = reply.refusal() {
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && code == "activation_pending" {
+            let not_yet =
+                status == reqwest::StatusCode::SERVICE_UNAVAILABLE && code == "activation_pending";
+            // A proof that was used already says that the question arrived once before.
+            if first && (not_yet || (status.is_client_error() && code != "challenge_spent")) {
+                self.mark_collect_sent(false)?;
+            }
+            if not_yet {
                 return Err(ApprovalError::ActivationPending(
                     retry_after.unwrap_or(RETRY_SECONDS),
                 ));
@@ -1191,6 +1213,15 @@ impl Enrollment {
         }
         validate_ulid("key_id", &reply.key_id).map_err(TranscriptError::from)?;
         Ok(reply.key_id)
+    }
+
+    fn mark_collect_sent(&mut self, sent: bool) -> Result<()> {
+        let mut marked = self.state.clone();
+        if let Some(pair) = marked.pair.as_mut() {
+            pair.collect_sent = sent;
+        }
+        self.state = crate::enrollment_state::save_loaded(&self.state_path, &marked)?;
+        Ok(())
     }
 
     /// Withdraws the request with a proof made by the enrolling key. Cancellation is final.

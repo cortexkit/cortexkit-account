@@ -109,6 +109,13 @@ pub struct PairPending {
     pub registration_id: Option<String>,
 }
 
+impl PairPending {
+    /// Whether the account may have given out this request's account key already.
+    pub(crate) fn key_given_out(&self) -> bool {
+        self.vault_collected || self.collect_sent || self.collected_key_id.is_some()
+    }
+}
+
 fn optional_secret<S: serde::Serializer>(
     value: &Option<Zeroizing<String>>,
     s: S,
@@ -238,6 +245,17 @@ impl Pending {
                         && view.ed25519_pubkey_hex == pair.ed25519_pubkey_hex
                 }
             }
+    }
+
+    /// The account key that the account gave out for this pair, or may have given out if the
+    /// answer to the question for it got lost. Only the account service can say whether it works.
+    pub(crate) fn key_asked_for(&self) -> Option<&str> {
+        let pair = self.pair.as_ref()?;
+        pair.collected_key_id.as_deref().or_else(|| {
+            self.target_machine_key_id
+                .as_deref()
+                .filter(|_| pair.collect_sent)
+        })
     }
 
     /// The stored token, replaced by a refreshed one in place.
@@ -568,6 +586,13 @@ impl PairRegistration {
     pub fn is_too_late(&self) -> bool {
         self.age_ms().is_some_and(|age| age >= PAIR_RETRY_WINDOW_MS)
     }
+
+    /// Whether the server surely still knows a request that it accepted, so that its refusal of
+    /// a repeat proves that it accepted none. The time counts when the refusal is read, because
+    /// the 24 hours can end while the repeat is on its way.
+    pub(crate) fn repeat_is_recognized(&self) -> bool {
+        self.age_ms().is_some_and(|age| age < PAIR_RETRY_WINDOW_MS)
+    }
 }
 
 pub fn registration_path() -> Result<PathBuf, Error> {
@@ -728,6 +753,16 @@ pub fn belongs_to(pending: &Pending, machine: &Machine) -> bool {
                 .as_deref()
                 .unwrap_or(&pending.device_id)
         })
+}
+
+/// The same for a pair request without an answer: it was sent for this account and this account
+/// key.
+pub fn registration_belongs_to(
+    saved: &PairRegistration,
+    account: &str,
+    public_key_hex: &str,
+) -> bool {
+    saved.account == account && saved.machine_ed25519_pubkey_hex == public_key_hex
 }
 
 #[cfg(test)]

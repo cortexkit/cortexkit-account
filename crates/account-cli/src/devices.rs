@@ -171,6 +171,16 @@ pub fn describe(error: &DevicesError) -> Option<String> {
     Some(format!("{step} ({code}, HTTP {})", status.as_u16()))
 }
 
+/// The account service's refusal behind `error`, if it gave one.
+fn refusal_behind(error: &ApprovalError) -> Option<&ClientError> {
+    match error {
+        ApprovalError::Client(refusal) | ApprovalError::Machine(MachineError::Client(refusal)) => {
+            Some(refusal)
+        }
+        _ => None,
+    }
+}
+
 fn refuse(error: ClientError) -> DevicesError {
     DevicesError::Approval(ApprovalError::Client(error))
 }
@@ -273,13 +283,21 @@ impl Session {
         {
             return Err(self.waiting(client).await);
         }
-        // A computer that already holds its machine key has nothing left to collect.
+        // A computer that already holds its machine key has nothing left to collect. The saved
+        // request goes only if the key works: until then, it is what the computer waits with.
         if self.machine.key_id.is_some() {
-            if let Some(pending) = &self.pending {
-                if enrollment_state::belongs_to(pending, &self.machine) {
-                    enrollment_state::clear(&self.enrollment_path, pending)?;
+            if let Some(pending) = self.pending.take() {
+                if enrollment_state::belongs_to(&pending, &self.machine) {
+                    let works = self
+                        .machine
+                        .exchange(client, &self.signer, machine::ACCOUNT_AUD)
+                        .await;
+                    if works.is_ok() {
+                        enrollment_state::clear(&self.enrollment_path, &pending)?;
+                    } else {
+                        self.pending = Some(pending);
+                    }
                 }
-                self.pending = None;
             }
             return Ok(Collected::Nothing);
         }
@@ -293,19 +311,32 @@ impl Session {
         }
         let mut enrollment = Enrollment::from_stored(pending, self.enrollment_path.clone())
             .for_machine(&self.machine);
-        if enrollment
-            .state
-            .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
-        {
-            enrollment
-                .refresh(client, &self.signer, terminal.now_ms())
-                .await
-                .map_err(DevicesError::Approval)?;
+        let read = async {
+            if enrollment
+                .state
+                .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
+            {
+                enrollment
+                    .refresh(client, &self.signer, terminal.now_ms())
+                    .await?;
+            }
+            enrollment.status(client).await
         }
-        let status = enrollment
-            .status(client)
-            .await
-            .map_err(DevicesError::Approval)?;
+        .await;
+        // The state names a cancellation, but the renewal of the token refuses it.
+        let cancelled = match &read {
+            Ok(status) => status.enrollment.state == "cancelled",
+            Err(error) => refusal_behind(error)
+                .is_some_and(|refusal| machine::refusal_ends_request(refusal, false)),
+        };
+        if cancelled {
+            self.machine
+                .drop_request(&self.enrollment_path, &enrollment)?;
+            self.pending = None;
+            println!("{}", MachineError::EnrollmentCancelled);
+            return Ok(Collected::Nothing);
+        }
+        let status = read.map_err(DevicesError::Approval)?;
         match status.enrollment.state.as_str() {
             "active" => {
                 enrollment.remember_target(&status.enrollment);
@@ -319,14 +350,6 @@ impl Session {
                 enrollment_state::clear(&self.enrollment_path, &enrollment.state)?;
                 self.pending = None;
                 Ok(Collected::Now)
-            }
-            "cancelled" => {
-                enrollment_state::clear(&self.enrollment_path, &enrollment.state)?;
-                self.machine.enrollment_jti = None;
-                self.machine.save(&self.state_path)?;
-                self.pending = None;
-                println!("{}", MachineError::EnrollmentCancelled);
-                Ok(Collected::Nothing)
             }
             _ => {
                 self.pending = Some(enrollment.state.clone());
@@ -414,21 +437,24 @@ pub(crate) async fn joining(
     pending: enrollment_state::Pending,
 ) -> Result<Joining, ClientError> {
     let pair = pending.pair.is_some();
+    // Each half of a pair can leave the account by itself. Once the account may have given out
+    // the account key, this read alone doesn't tell which half still works.
+    let key_given_out = pending
+        .pair
+        .as_ref()
+        .is_some_and(enrollment_state::PairPending::key_given_out);
     let mut report = Joining {
         state: JoiningState::Unknown,
         account_id: machine.account.clone(),
         by_itself_at_ms: None,
-        message: if pair {
+        message: if key_given_out {
+            "The request of this computer couldn't be checked now. A part of it may work already. Run `ck account login --pair` to see which parts work, and to finish the rest.".into()
+        } else if pair {
             MachineError::ResumePair.to_string()
         } else {
             pending_message(Some(&pending), Some(machine))
         },
     };
-    // Each half of a pair can leave the account by itself. Once the account may have given out
-    // the account key, this read alone doesn't tell which half still works.
-    let key_given_out = pending.pair.as_ref().is_some_and(|pair| {
-        pair.vault_collected || pair.collect_sent || pair.collected_key_id.is_some()
-    });
     let over = |because: MachineError| {
         let message = if key_given_out {
             "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left.".into()
@@ -815,7 +841,11 @@ impl Devices<'_> {
         })?;
         // Another program may have finished or replaced the request before this one got the lock.
         let session = Session::load()?;
-        let Some(pending) = session.pending.clone().filter(|_| session.is_pending()) else {
+        let Some(pending) = session
+            .pending
+            .clone()
+            .filter(|pending| enrollment_state::belongs_to(pending, &session.machine))
+        else {
             return Err(nothing_to_withdraw());
         };
         if pending.device_id != request_id {
@@ -841,6 +871,19 @@ impl Devices<'_> {
             .is_some_and(|pair| pair.vault_collected || pair.collected_key_id.is_some())
         {
             return Err(already_in());
+        }
+        // The key ID of a request for the account key alone can be saved while the request still
+        // waits. Only the account service knows whether the key works by now.
+        if !pair && session.machine.key_id.is_some() {
+            let works = session
+                .machine
+                .exchange(self.client, &session.signer, machine::ACCOUNT_AUD)
+                .await;
+            match works {
+                Ok(_) => return Err(already_in()),
+                Err(error) if machine::key_waits(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         println!(
             "This computer waits to join account {}. If you withdraw the request, it won't join.",
@@ -872,11 +915,7 @@ impl Devices<'_> {
         let was_over = match withdrawn {
             Ok(_) => false,
             Err(error) => {
-                let refusal = match &error {
-                    ApprovalError::Client(refusal)
-                    | ApprovalError::Machine(MachineError::Client(refusal)) => Some(refusal),
-                    _ => None,
-                };
+                let refusal = refusal_behind(&error);
                 if refusal.is_some_and(|refusal| machine::refusal_ends_request(refusal, pair)) {
                     true
                 } else if matches!(refusal, Some(ClientError::Api { code, .. })
@@ -1021,6 +1060,9 @@ impl Devices<'_> {
         if is_self {
             return self.self_revoke(&session, None).await;
         }
+        if target == THIS_COMPUTER && session.is_pending() {
+            return Err(session.waiting(self.client).await);
+        }
         let exchanged = session
             .machine
             .exchange(self.client, &session.signer, machine::ACCOUNT_AUD)
@@ -1029,6 +1071,18 @@ impl Devices<'_> {
             Ok(jwt) => {
                 let listed = status::read_keys(self.client, &jwt).await;
                 (Some(jwt), listed.map_err(DevicesError::from))
+            }
+            // A computer that can't use the account any more, or not yet, gets the service's own
+            // answer. Any other failure says nothing about it.
+            Err(error)
+                if target == THIS_COMPUTER
+                    && (machine::key_was_removed(&error) || machine::key_waits(&error)) =>
+            {
+                return Err(if machine::key_waits(&error) {
+                    DevicesError::Pending(pending_message(None, Some(&session.machine)))
+                } else {
+                    error.into()
+                });
             }
             Err(error) => (None, Err(error.into())),
         };
@@ -1039,10 +1093,8 @@ impl Devices<'_> {
             Err(error) if is_key_id(target) && TerminalRefusal::from_error(&error).is_none() => {
                 Vec::new()
             }
-            // A computer that can't use the account any more gets the service's own answer.
-            Err(_) if target == THIS_COMPUTER && jwt.is_none() => {
-                return self.self_revoke(&session, None).await;
-            }
+            // Also for `this-computer`: without the list nobody knows whether another computer has
+            // that name, so nothing is removed.
             Err(error) => return Err(lookup_failed(error)),
         };
         let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
@@ -1330,7 +1382,8 @@ impl Devices<'_> {
     }
 }
 
-/// The request that this computer itself waits with, read without the vault.
+/// The request that this computer itself may wait with, read without the vault. It can also be
+/// left over from before the computer was let in.
 fn own_waiting_request() -> Result<Option<enrollment_state::Pending>, DevicesError> {
     let machine = match Machine::load(&machine::state_path()?) {
         Ok(machine) => machine,
@@ -1338,7 +1391,7 @@ fn own_waiting_request() -> Result<Option<enrollment_state::Pending>, DevicesErr
         Err(error) => return Err(error.into()),
     };
     Ok(enrollment_state::load(&enrollment_state::path()?)?
-        .filter(|pending| waits_with(pending, &machine)))
+        .filter(|pending| enrollment_state::belongs_to(pending, &machine)))
 }
 
 /// A computer that has its own account key waits only if the other half of a pair is missing.

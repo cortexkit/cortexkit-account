@@ -109,6 +109,22 @@ impl Staged {
         }
     }
 
+    /// [`Self::fetch`] while an earlier request of this computer is still saved and nobody knows
+    /// whether the account has it. If it has, that request needs the keys that Connected Devices
+    /// keeps, so no join is dropped here.
+    pub fn fetch_beside_saved(
+        join: &impl JoinSteps,
+        machine_key_id: &str,
+        machine_public: &str,
+    ) -> Result<Self, PairError> {
+        Self::fetch(join, machine_key_id, machine_public).map_err(|error| match error {
+            PairError::Step(StepError::Refused { code, .. }) if code == "already_waiting" => {
+                PairError::WaitsForAnother
+            }
+            error => error,
+        })
+    }
+
     /// Validate the rendezvous origin before starting the sign-in.
     pub fn rendezvous(&self) -> Result<Rendezvous, PairError> {
         Rendezvous::new(&self.material.rendezvous_url)
@@ -157,15 +173,19 @@ const MAX_MESSAGE_CHARS: usize = 512;
 /// this computer joined, because another one can belong to another account of the same person.
 ///
 /// The two files can sign in as the person while they are fresh. So they go into a folder of
-/// their own, never into the current one, which can be shared or synchronized. The first command
+/// their own, never into the current one, which can be shared or synchronized. `human-token`
 /// makes the folder, open to this person only.
 ///
-/// The shells read `$DIR` as a variable. Whoever runs the command as it stands gets an error
-/// for `/token`, and not a folder with sign-in files in the current one.
+/// The options are named in words. A finished command would need the folder four times, which
+/// is too long for the message, and each shell takes a placeholder in another way: `cmd.exe`
+/// makes a folder with the name `$DIR` in the current one.
 pub fn sign_in_the_other_half(method: Option<&str>) -> String {
-    let method = method.unwrap_or("<how you sign in>");
+    let method = method.map_or_else(
+        || "the way you sign in after `--method`".to_owned(),
+        |method| format!("`--method {method}`"),
+    );
     let text = |folder: &str| {
-        format!("This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use {folder} in place of $DIR. Run `ck account human-token --method {method} --output \"$DIR/token\" --signin-context-output \"$DIR/context\"` and sign in to the same account. Within 5 minutes: `ck callosum enroll --account-file \"$DIR/token\" --signin-context-file \"$DIR/context\"`. Delete the folder in any case: its files can sign in as you.")
+        format!("This computer is in your account, but its Connected Devices isn't. To sign it in, run `ck account human-token` with {method}, and with new files after `--output` and `--signin-context-output`, both in {folder}. Sign in to the same account. Within 5 minutes, run `ck callosum enroll` with the first file after `--account-file` and the second after `--signin-context-file`. Then delete the folder: its files can sign in as you.")
     };
     new_folder()
         .map(|folder| text(&format!("the new folder {folder}")))
@@ -228,17 +248,26 @@ pub fn other_half(
 }
 
 /// Stops the join that Connected Devices keeps for the request `pending`, and no other one. Only
-/// a join that names this request counts as its own. If another one may be left, the returned
-/// line tells the person how to end it.
+/// a join that names this request counts as its own. If another one may be left, or if this one
+/// is finished, the returned line tells the person how to end it.
+///
+/// The question for the status isn't only a look: if a join was approved, Connected Devices
+/// finishes it then and answers `active`. It would do the same by itself a little later, for any
+/// request. Without the question, the join of another request could be cancelled. Another request
+/// can still take the place between the question and the cancellation, because `join cancel`
+/// can't name the request that it is meant for.
 pub fn stop_join(join: &impl JoinSteps, pending: &Pending) -> Option<&'static str> {
     pending.pair.as_ref()?;
     let (request, account) = match join.status() {
-        Ok(status) if status.state == "active" => return None,
+        Ok(status) if status.state == "active" => {
+            return (status.enrollment_id.as_deref() == Some(pending.device_id.as_str()))
+                .then_some("Connected Devices on this computer has finished joining with this request. To sign it out, run `ck callosum devices remove this-computer`.");
+        }
         Ok(status) if status.state == "none" && status.enrollment_id.is_none() => return None,
         Ok(status) => (status.enrollment_id, status.account),
-        Err(StepError::Refused { detail, .. }) => {
-            let member = |name: &str| Some(detail.as_ref()?.get(name)?.as_str()?.to_owned());
-            (member("enrollment_id"), member("account_id"))
+        Err(refused @ StepError::Refused { .. }) => {
+            let (request, account) = refused.names();
+            (request.map(str::to_owned), account.map(str::to_owned))
         }
         Err(_) => return Some("Connected Devices on this computer didn't say whether it still waits to join. If it does, end that with `ck callosum join cancel`."),
     };
@@ -267,6 +296,9 @@ pub enum PairError {
     /// `sign_in_the_other_half`.
     #[error("{0}")]
     OtherHalfMissing(String),
+    /// Said instead of dropping that join, because this computer's own earlier request can need it.
+    #[error("Connected Devices on this computer still waits with another request, so nothing was changed. To give that one up, run `ck callosum join cancel`. Then run `ck account login --pair` again.")]
+    WaitsForAnother,
     #[error("This computer is in your account, but Connected Devices doesn't say which account it is in itself. Update CortexKit on this computer, then try again.")]
     AccountNotNamed,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
@@ -301,7 +333,7 @@ pub enum PairError {
     #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.")]
     AccountGone(#[source] TerminalRefusal),
     #[error("This computer's join request is kept, because the answer to it could not be understood. {0} Run `ck account login --pair` again to retry it.")]
-    UnknownConflict(ClientError),
+    UnknownConflict(#[source] ClientError),
     #[error("The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")]
     RefusedAgain,
 }
@@ -475,11 +507,23 @@ pub async fn register(
         })
         .map_err(|_| Error::Invalid)?,
     );
+    let service_origin = client.url("/")?.origin().ascii_serialization();
+    // An earlier request with the same keys that is still saved can have arrived, and an answer
+    // to this one doesn't always tell. This one then takes over its age, so that the next run
+    // doesn't take a refused repeat for a proof that the account has neither.
+    let unsettled = enrollment_state::load_registration(registration_path)?.filter(|earlier| {
+        enrollment_state::registration_belongs_to(earlier, &account, public)
+            && earlier.service_origin == service_origin
+            && earlier.x25519_pubkey_hex == keys.x25519_hex
+            && earlier.ed25519_pubkey_hex == keys.ed25519_hex
+    });
     let registration = PairRegistration {
         write_id: String::new(),
-        saved_at_ms: machine::now_ms(),
+        saved_at_ms: unsettled
+            .as_ref()
+            .map_or_else(machine::now_ms, |earlier| earlier.saved_at_ms),
         rendezvous_origin: rendezvous.0.url("/")?.origin().ascii_serialization(),
-        service_origin: client.url("/")?.origin().ascii_serialization(),
+        service_origin,
         account,
         challenge_id: challenge.challenge_id,
         machine_ed25519_pubkey_hex: public.into(),
@@ -495,11 +539,15 @@ pub async fn register(
         &registration,
         paths,
         registration_path,
-        false,
+        unsettled.is_some(),
     )
     .await?;
     match sent {
         Sent::Registered(pending) => Ok(*pending),
+        // It stays saved together with the keys, as the earlier request did.
+        Sent::Refused(error) if unsettled.is_some() && refuses_only_this_try(&error) => {
+            Err(refusal(error))
+        }
         Sent::Refused(error) => {
             crate::enrollment_state::clear_registration(registration_path, &registration)
                 .map_err(|_| PairError::ReplyUnconfirmed(None))?;
@@ -556,9 +604,9 @@ pub async fn send_registration(
         Sent::Registered(pending) => return Ok(Resent::Registered(pending)),
         Sent::Refused(error) => error,
     };
-    // These two answers prove that nothing was accepted only while the request is young, and a
-    // clock that was set back can't tell its age.
-    if registration.age_ms().is_none() && (auth_failed(&error) || sign_in_too_old(&error)) {
+    // These answers prove that nothing was accepted only while the request is young, and a clock
+    // that was set back can't tell its age.
+    if refuses_only_this_try(&error) && !registration.repeat_is_recognized() {
         return Ok(Resent::StartAgain(Ended::Unknown));
     }
     drop_registration(join, registration, registration_path)?;
@@ -566,11 +614,7 @@ pub async fn send_registration(
     // the new sign-in.
     // An app's sign-in can add only the account's first computer, so a request that lost
     // that place needs a sign-in in the browser, and the same key still works there.
-    if auth_failed(&error)
-        || sign_in_too_old(&error)
-        || label_invalid(&error)
-        || not_first_computer(&error)
-    {
+    if refuses_only_this_try(&error) {
         Ok(Resent::StartAgain(Ended::NotReceived))
     } else if conflict_code(&error) == Some("enrollment_cancelled") {
         Ok(Resent::StartAgain(Ended::Cancelled))
@@ -629,7 +673,8 @@ enum Sent {
     Refused(ClientError),
 }
 
-/// `unanswered` says that an earlier send of these bytes got no answer.
+/// `unanswered` says that an earlier send of these bytes, or of another request with the same
+/// keys, got no answer.
 async fn send_journal(
     client: &AccountClient,
     rendezvous: &Rendezvous,
@@ -723,6 +768,16 @@ pub(crate) fn definitive_refusal(error: &ClientError) -> bool {
         || label_invalid(error)
         || not_first_computer(error)
         || queue_full(error)
+}
+
+/// Whether the refusal can be about the sign-in, the way or the form of this one request alone.
+/// Then it proves nothing about an earlier request with the same keys. Every other definitive
+/// refusal is about the keys or about the account, and settles both.
+fn refuses_only_this_try(error: &ClientError) -> bool {
+    auth_failed(error)
+        || sign_in_too_old(error)
+        || label_invalid(error)
+        || not_first_computer(error)
 }
 
 /// The account already has as many waiting requests as it accepts.

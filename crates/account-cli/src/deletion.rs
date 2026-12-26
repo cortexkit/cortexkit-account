@@ -379,6 +379,9 @@ pub enum DeletionError {
     NotSupported,
     #[error("{DELETED_MESSAGE}")]
     AccountDeleted,
+    /// This computer has nothing of that account, so there is nothing to clear either.
+    #[error("This account no longer exists, so there is nothing left to delete.")]
+    AccountDeletedElsewhere,
     #[error("This computer is still waiting for approval. Try again once it is approved.")]
     DevicePending,
     #[error(
@@ -412,7 +415,7 @@ impl DeletionError {
             Self::StepUpRequired => 8,
             Self::OrgAdminRequired(_) => 9,
             Self::NotFound => 10,
-            Self::AccountDeleted => EXIT_ACCOUNT_DELETED,
+            Self::AccountDeleted | Self::AccountDeletedElsewhere => EXIT_ACCOUNT_DELETED,
             Self::Unavailable(_) => 11,
             Self::RateLimited(_) => 12,
             Self::NotSupported => 13,
@@ -582,18 +585,16 @@ pub async fn computer(
 /// `machine`. One that can't be read names neither, so it isn't in the list: it is removed,
 /// because it would stop every later sign-in.
 fn foreign_requests(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<&'static str> {
-    use crate::enrollment_state::{load, load_registration};
-    let foreign =
-        |account: &str, key: &str| account != machine.account || key != machine.public_key_hex;
+    use crate::enrollment_state::{load, load_registration, registration_belongs_to};
     let (enrollment, registration) = ("enrollment.json", "pair-registration.json");
     let mut found = Vec::new();
     if let Ok(Some(saved)) = load(&machine_path.with_file_name(enrollment)) {
-        if foreign(&saved.account, &saved.ed25519_pubkey_hex) {
+        if saved.account != machine.account || saved.ed25519_pubkey_hex != machine.public_key_hex {
             found.push(enrollment);
         }
     }
     if let Ok(Some(saved)) = load_registration(&machine_path.with_file_name(registration)) {
-        if foreign(&saved.account, &saved.machine_ed25519_pubkey_hex) {
+        if !registration_belongs_to(&saved, &machine.account, &machine.public_key_hex) {
             found.push(registration);
         }
     }

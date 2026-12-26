@@ -361,6 +361,7 @@ fn refusal_code(error: &AppError) -> &'static str {
         },
         AppError::Pair(pair) => match pair {
             PairError::AlreadyJoined { .. }
+            | PairError::WaitsForAnother
             | PairError::OtherHalfMissing(_)
             | PairError::AccountNotNamed => "connected_devices_refused",
             PairError::Mismatch => "pair_mismatch",

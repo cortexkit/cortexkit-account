@@ -60,6 +60,8 @@ impl Report<'_> {
             .keys
             .is_some_and(|keys| keys.iter().any(|key| key.key_id == key_id));
         matches!(view.roster.as_str(), "machine" | "pair")
+            // The command that cancels works only in this computer's own account.
+            && view.account == self.machine.account
             && view.state == "active"
             && view.projection_failure.is_none()
             && !view.installation_acknowledged
@@ -210,7 +212,10 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
     let mut unreadable = Vec::new();
     for (place, notice) in report.notices.iter().enumerate() {
         match notice {
-            InboxNotice::Deletion(notice) if notice.valid() => {
+            // The lines about a deletion name a command for this computer's own account.
+            InboxNotice::Deletion(notice)
+                if notice.valid() && notice.deletion.account == report.machine.account =>
+            {
                 readable.push(Readable::Deletion(&notice.notice_id, &notice.deletion));
             }
             InboxNotice::Deletion(notice) => unreadable.push(Unreadable {
@@ -281,11 +286,21 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
             .map(|notice| {
                 let view = notice.view();
                 let latest = latest.get(&view.key()).copied();
-                let view = match (view, latest) {
-                    (View::Enrollment(view), Some(View::Approved(_))) if view.state == "active" => {
+                // A request can be cancelled after its approval only while its computer isn't in.
+                let never_joined = match latest {
+                    Some(View::Approved(_)) => true,
+                    Some(View::Enrollment(latest)) => latest.state == "cancelled",
+                    _ => false,
+                };
+                let view = match view {
+                    View::Enrollment(view)
+                        if never_joined
+                            && view.state == "active"
+                            && view.projection_failure.is_none() =>
+                    {
                         View::Approved(view)
                     }
-                    (view, _) => view,
+                    view => view,
                 };
                 words.step(view, latest.is_some_and(View::over))
             })
@@ -572,7 +587,7 @@ impl<'a> Words<'a> {
             // removal of its own.
             if !pending {
                 commands.push(format!(
-                    "If that is refused, it is in already. Then remove it: {}",
+                    "If the answer says that it is in already, remove it: {}",
                     match view.roster.as_str() {
                         "machine" => "ck account devices remove <name>",
                         "rendezvous" => "ck callosum devices remove <device>",
@@ -741,6 +756,9 @@ impl<'a> Words<'a> {
             View::Approved(view) => {
                 let (noun, place) = request_words(view);
                 let name = self.name(&view.device_name);
+                if ended {
+                    return format!("The {noun} {name} was approved for your {place}, but wasn't in yet. Requested on {on}.");
+                }
                 format!("The {noun} {name} was let into your {place} and may be in already. Requested on {on}.")
             }
             View::Removal(view) => {
