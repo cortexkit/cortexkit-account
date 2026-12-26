@@ -35,8 +35,12 @@
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
 //!
 //! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
-//! with the join while the account still has the request. The request stays saved, and a new
-//! run goes on with it, so an app must not call it a new start.
+//! with the join, and that the account didn't say that the request is over. The request stays
+//! saved, and a new run goes on with it, so an app must not call it a new start.
+//!
+//! `enrollment_busy` means that another command works on this computer's sign-in. That can be a
+//! short run in the background, or a login that waits for a person or for the approval, which has
+//! no time limit.
 //!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
@@ -135,8 +139,13 @@ key is saved then: run the command again to check Connected Devices.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
 
-join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join
-while the account still has the request. The request stays saved: run the command again to go on with it.
+join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join, and
+that the account didn't say that the request is over. The request stays saved: run the command again to
+go on with it.
+
+enrollment_busy means that another command works on this computer's sign-in right now. A short run in the
+background ends within 90 seconds. A login that waits for a person or for the approval has no time limit:
+let it finish, or end it.
 
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a

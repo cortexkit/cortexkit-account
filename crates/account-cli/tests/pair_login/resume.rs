@@ -1,4 +1,5 @@
 //! `ck account login --pair --json --resume`: goes on with a request, and never makes one.
+use super::finish::run_quiet;
 use super::start_again::{
     after_the_challenge_expired, plain_login, repeat, save_lost_request, vault_keys, with_two_keys,
     SECOND_KEY_ID,
@@ -246,6 +247,28 @@ fn nothing_is_asked_or_changed_beside_another_login() {
     let _other = enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap();
     resume(&replay, &server, vec![], "busy");
     assert_eq!(fs::read(&replay.run.paths.enrollment).unwrap(), saved);
+    server.finish();
+}
+
+/// A login that waits for the approval has the sign-in of this computer to itself for as long
+/// as it takes, not only for the time that `login --finish` needs.
+#[test]
+fn a_login_that_waits_for_the_approval_keeps_the_others_busy() {
+    let replay = PairReplay::new();
+    let mut poll = replay.pending_poll();
+    // The next look at the request is far away, so the login surely still waits below.
+    poll.reply["retry_after_s"] = json!(600);
+    let server = StandIn::new(vec![poll]);
+    replay.store_pending(&server.base);
+    let script = vec![replay.adopt(), replay.status("pending")];
+    let waiting = Stream::start(&mut replay.command(&server.base, script, None));
+    waiting.expect(json!({"event": "resumed"}));
+    waiting.expect(code_event());
+    waiting.expect(approval_wait());
+    replay.finish_script();
+    resume(&replay, &server, vec![], "busy");
+    run_quiet(&replay, &server, vec![], "busy");
+    drop(waiting);
     server.finish();
 }
 
