@@ -891,6 +891,15 @@ impl Devices<'_> {
         // again by the next login, and refused as cancelled.
         let _ = pair_login::retire_registration(self.client, &enrollment);
         let mut machine = session.machine.clone();
+        if was_over {
+            let key = machine
+                .key_of_lost_collect(self.client, &session.signer, &enrollment)
+                .await?;
+            if let Some(key_id) = key {
+                machine.keep_key(key_id, &path, &enrollment)?;
+                return Err(MachineError::OtherHalfEnded.into());
+            }
+        }
         machine.drop_request(&path, &enrollment)?;
         if was_over {
             println!("This computer's request was over already. Nothing waits any more.");

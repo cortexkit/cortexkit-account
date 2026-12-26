@@ -503,6 +503,7 @@ impl PairReplay {
                     ed25519_pubkey_hex: s(view, "ed25519_pubkey_hex").into(),
                     handoff: Some(Zeroizing::new(self.handoff().to_string())),
                     vault_collected: false,
+                    collect_sent: false,
                     collected_key_id: None,
                     registration_id: None,
                 }),

@@ -872,6 +872,7 @@ fn store_reply(
                 serde_json::to_string(&handoff).map_err(|_| Error::Invalid)?,
             )),
             vault_collected: false,
+            collect_sent: false,
             collected_key_id: None,
             registration_id: Some(registration.write_id.clone()),
         }),

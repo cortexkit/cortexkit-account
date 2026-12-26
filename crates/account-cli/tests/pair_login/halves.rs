@@ -78,6 +78,55 @@ fn a_working_key_is_kept_when_only_connected_devices_was_removed() {
     }
 }
 
+/// The account installed the key, but its answer never arrived here, and then the request ended.
+/// Only the request names the key then, so it goes only when the account says that the key is
+/// gone, too.
+#[test]
+fn a_key_whose_answer_was_lost_outlives_its_request() {
+    let lost = || {
+        let replay = PairReplay::new();
+        let [poll, proof, collect] = replay.collect_steps();
+        (replay, vec![poll, proof, collect.disconnect()])
+    };
+    let after = |installed: Option<bool>| {
+        let (replay, mut steps) = lost();
+        steps.push(replay.poll(cancelled_view(&replay)));
+        match installed {
+            Some(true) => steps.extend(key_works(&replay)),
+            Some(false) => steps.push(key_is("machine_not_found")),
+            None => steps.push(key_is("machine_not_found").disconnect()),
+        }
+        let server = StandIn::new(steps);
+        replay.store_pending(&server.base);
+        run_quiet(&replay, &server, vec![replay.adopt()], "unfinished");
+        let mut command = replay.command(&server.base, vec![replay.status("active")], None);
+        command.arg("--resume");
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        server.finish();
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        let waits = replay.run.paths.enrollment.exists();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            machine.key_id,
+            waits,
+        )
+    };
+
+    let (lines, key_id, waits) = after(Some(true));
+    assert!(lines.contains("connected_devices_refused"), "{lines}");
+    assert!(key_id.is_some() && !waits);
+
+    let (lines, key_id, waits) = after(Some(false));
+    assert!(lines.contains("enrollment_cancelled"), "{lines}");
+    assert!(key_id.is_none() && !waits);
+
+    let (_, key_id, waits) = after(None);
+    assert!(
+        key_id.is_none() && waits,
+        "nobody knows whether the key works"
+    );
+}
+
 /// Connected Devices is there, but the account key was removed. That is a removed computer,
 /// whatever Connected Devices says.
 #[test]

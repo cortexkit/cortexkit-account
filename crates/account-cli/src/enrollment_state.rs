@@ -96,6 +96,10 @@ pub struct PairPending {
     /// Older journals saved the key ID separately in machine.json.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_collected: bool,
+    /// Saved before the account key is asked for. The account can have installed the key
+    /// although its answer never came, and then only this request names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collect_sent: bool,
     /// Save the collect result and its recovery marker in the same generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collected_key_id: Option<String>,
@@ -809,6 +813,7 @@ mod tests {
             ed25519_pubkey_hex: ed(8),
             handoff: Some(Zeroizing::new("{\"device_enrollment_token\":\"t\"}".into())),
             vault_collected: false,
+            collect_sent: false,
             collected_key_id: None,
             registration_id: None,
         });
@@ -855,6 +860,7 @@ mod tests {
             ed25519_pubkey_hex: ed25519,
             handoff: Some(Zeroizing::new(handoff.to_string())),
             vault_collected: false,
+            collect_sent: false,
             collected_key_id: None,
             registration_id: None,
         });

@@ -467,7 +467,9 @@ impl Machine {
                         (status.enrollment, status.retry_after_s)
                     }
                     Err(error) if request_is_over(&error, pair) => {
-                        return self.cancelled_enrollment(enrollment_path, &enrollment);
+                        return self
+                            .cancelled_enrollment(client, signer, enrollment_path, &enrollment)
+                            .await;
                     }
                     Err(error) => {
                         let Some(cause) = no_answer(&error) else {
@@ -490,6 +492,19 @@ impl Machine {
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
                     enrollment.remember_target(&view);
+                    if enrollment
+                        .state
+                        .pair
+                        .as_ref()
+                        .is_some_and(|pair| !pair.collect_sent)
+                    {
+                        let mut marked = enrollment.state.clone();
+                        if let Some(pair) = marked.pair.as_mut() {
+                            pair.collect_sent = true;
+                        }
+                        enrollment.state =
+                            crate::enrollment_state::save_loaded(&enrollment.state_path, &marked)?;
+                    }
                     let key_id = match enrollment.collect(client, signer).await {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
@@ -520,7 +535,14 @@ impl Machine {
                                 if quiet.is_some() {
                                     return Ok(JoinOutcome::Cancelled);
                                 }
-                                return self.cancelled_enrollment(enrollment_path, &enrollment);
+                                return self
+                                    .cancelled_enrollment(
+                                        client,
+                                        signer,
+                                        enrollment_path,
+                                        &enrollment,
+                                    )
+                                    .await;
                             }
                             // A lost reply ends the run instead: the key may be installed now,
                             // and the next run gets the same answer with a fresh proof.
@@ -563,7 +585,9 @@ impl Machine {
                     return self.finish_join(key_id, enrollment_path, &enrollment, terminal);
                 }
                 "cancelled" => {
-                    return self.cancelled_enrollment(enrollment_path, &enrollment);
+                    return self
+                        .cancelled_enrollment(client, signer, enrollment_path, &enrollment)
+                        .await;
                 }
                 _ => {
                     let text = crate::devices::pending_text(&view);
@@ -601,7 +625,7 @@ impl Machine {
 
     /// Saves the account key that a request brought as this computer's own, and only then drops
     /// the request, which until then is the only place that names the key.
-    fn keep_key(
+    pub(crate) fn keep_key(
         &mut self,
         key_id: String,
         enrollment_path: &Path,
@@ -632,7 +656,7 @@ impl Machine {
         key_is_fresh: bool,
         error: Error,
     ) -> Result<JoinOutcome, Error> {
-        let collected = collected_key(&enrollment, self);
+        let mut collected = collected_key(&enrollment, self);
         if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
             match self.try_key(client, signer, key_id).await {
                 Ok(()) => {}
@@ -640,6 +664,13 @@ impl Machine {
                     self.keep_key(key_id.clone(), enrollment_path, &enrollment)?;
                     return Err(removed);
                 }
+                Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
+                Err(_) => return Err(error),
+            }
+        }
+        if collected.is_none() {
+            match self.key_of_lost_collect(client, signer, &enrollment).await {
+                Ok(installed) => collected = installed,
                 Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(_) => return Err(error),
             }
@@ -655,17 +686,52 @@ impl Machine {
                 self.keep_key(key_id, enrollment_path, &enrollment)?;
                 Err(Error::OtherHalfEnded)
             }
-            None => self.cancelled_enrollment(enrollment_path, &enrollment),
+            None => {
+                self.drop_request(enrollment_path, &enrollment)?;
+                Err(Error::EnrollmentCancelled)
+            }
         }
     }
 
-    fn cancelled_enrollment(
+    /// Ends the run for a request that the account service calls over. The account can have
+    /// installed the key and lost only its answer; the key then outlives the request.
+    async fn cancelled_enrollment(
         &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
         path: &Path,
         enrollment: &crate::approval::Enrollment,
     ) -> Result<JoinOutcome, Error> {
+        if let Some(key_id) = self.key_of_lost_collect(client, signer, enrollment).await? {
+            self.keep_key(key_id, path, enrollment)?;
+            return Err(Error::OtherHalfEnded);
+        }
         self.drop_request(path, enrollment)?;
         Err(Error::EnrollmentCancelled)
+    }
+
+    /// The account key that was asked for without an answer, if it works. An error means that
+    /// nobody knows yet, so the request has to stay.
+    pub(crate) async fn key_of_lost_collect(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment: &crate::approval::Enrollment,
+    ) -> Result<Option<String>, Error> {
+        let asked_for = enrollment
+            .state
+            .pair
+            .as_ref()
+            .filter(|pair| pair.collect_sent && pair.collected_key_id.is_none())
+            .and(enrollment.state.target_machine_key_id.clone());
+        let Some(key_id) = asked_for else {
+            return Ok(None);
+        };
+        match self.try_key(client, signer, &key_id).await {
+            Ok(()) => Ok(Some(key_id)),
+            Err(missing) if key_was_removed(&missing) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Forgets a request that is over for good, and that never brought an account key.
