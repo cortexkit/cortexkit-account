@@ -313,9 +313,9 @@ fn require_confirmed_mint(state: &State, source: Source) -> Result<(), Error> {
     {
         return Err(Error::Refused {
             reason: "mint_unconfirmed".into(),
-            message: format!("The relay credential mint result is unconfirmed. Cleanup remains journaled and needs the account service to confirm ownership before another mint or disconnect. Run `ck account relay status{argument}` to see the current state.", argument = match source {
-                Source::Github => "",
-                Source::GithubApps => " github-apps",
+            message: format!("The relay credential mint result is unconfirmed. Cleanup remains journaled and needs the account service to confirm ownership before another mint or disconnect. Run `{command}` to see the current state.", command = match source {
+                Source::Github => "ck account relay status",
+                Source::GithubApps => "ck account relay status github-apps",
             }),
         });
     }

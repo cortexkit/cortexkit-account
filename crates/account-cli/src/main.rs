@@ -9,6 +9,10 @@ mod relay_cli;
 mod relay_connect_output;
 mod rename_cli;
 
+#[cfg(test)]
+#[path = "../tests/command_examples/mod.rs"]
+mod command_examples;
+
 use std::{
     cell::Cell,
     io::{self, IsTerminal},
@@ -1803,7 +1807,7 @@ enum AppError {
     Devices(#[from] cortexkit_account_cli::devices::DevicesError),
     #[error("the account service sent no sign-in context; enforced enrollment will be refused")]
     MissingSigninContext,
-    #[error("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `ck account login{}` again.", if *.pair { " --pair" } else { "" })]
+    #[error("This computer's key already belongs to a CortexKit account. If this computer is still in another account, remove it there. Then run `{}` again.", if *.pair { "ck account login --pair" } else { "ck account login" })]
     KeyTaken { pair: bool },
     #[error(transparent)]
     SignInInput(#[from] InputError),

@@ -46,7 +46,7 @@ To confirm a removal or an unbind, choose a method from your account or give `--
 `github`, `google`, `apple` or `passkey`. An email code can't confirm them. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
 
-Removing this very computer with `ck account devices remove` takes only its account key.
+Removing this very computer with `ck account devices remove this-computer` takes only its account key.
 Connected Devices stays signed in here until you run `ck callosum devices remove this-computer`.
 
 On networks that inspect connections, CortexKit uses the certificates your computer trusts.
