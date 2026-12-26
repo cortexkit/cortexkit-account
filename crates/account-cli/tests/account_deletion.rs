@@ -31,6 +31,8 @@ const APPLE_ATTESTATION: &str = "fixture-apple-attestation";
 const EMAIL: &str = "deletion@example.invalid";
 /// The account in the recorded email sign-in.
 const EMAIL_ACCOUNT: &str = "01VPE31M48DVYXCTTN8QJ6094W";
+/// The account in the recorded GitHub sign-in.
+const GITHUB_ACCOUNT: &str = "01KDY02188DE1E710000000007";
 const WORKER: &str = "worker.account.jwt";
 const DELETION_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FA9";
 /// The deletion in the recorded replies to an email sign-in.
@@ -221,6 +223,16 @@ fn completed_credentials(name: &str) -> (String, String) {
     )
 }
 
+/// The recorded reply `name`, about `account`. The sign-ins and the deletions were recorded in
+/// different accounts, but the service answers about the account of the sign-in.
+fn recorded_about(account: &str, name: &str, step: Step) -> Step {
+    let reply = &sample(name).reply;
+    let mut body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert!(body["deletion"]["account"].is_string(), "{name}");
+    body["deletion"]["account"] = json!(account);
+    reply.apply(step).raw_reply(body.to_string())
+}
+
 fn email_post() -> Step {
     deletion_post(completed_credentials("completed-verify"), Value::Null)
 }
@@ -296,7 +308,7 @@ fn signed_in(account_jwt: &str) -> Value {
 }
 
 const OTHER_ACCOUNT_LINE: &str =
-    "This computer is in ANOTHER account: 01K00000000000000000000080. That account is not deleted.";
+    "This computer's record says that it is in ANOTHER account: 01K00000000000000000000080. That account is not deleted.";
 
 /// The sign-in decides which account is deleted, so the person sees that account, and where
 /// this computer is, before anything is sent.
@@ -304,7 +316,10 @@ const OTHER_ACCOUNT_LINE: &str =
 fn the_account_is_named_before_the_question_and_nothing_is_sent_without_the_word() {
     for (home, line) in [
         (Home::enrolled(&[DELETED_KEY]), OTHER_ACCOUNT_LINE),
-        (Home::new(), "This computer isn't signed in to any account."),
+        (
+            Home::new(),
+            "By its own record, this computer isn't signed in to any account.",
+        ),
     ] {
         for answer in ["", "\n", "y\n", "Delete\n"] {
             let server = StandIn::new(email_sign_in());
@@ -343,20 +358,30 @@ fn an_account_that_cannot_be_named_is_not_deleted() {
 }
 
 /// `delete --cancel` uses this computer's key, so it is advice only for this computer's account.
+/// The key can have been removed since, so another way is always named, too.
 #[test]
 fn the_result_names_the_account_and_a_way_to_cancel_that_works_for_it() {
-    let mut own = create_reply("pending", "none", None);
-    own["deletion"]["requested_method"] = json!("passkey");
-    let mut other = own.clone();
-    other["deletion"]["account"] = json!(EMAIL_ACCOUNT);
-    for (reply, here) in [(own, true), (other, false)] {
+    let email_jwt = completed_credentials("completed-verify").0;
+    for (jwt, account, record, cancel) in [
+        (
+            ACCOUNT_JWT,
+            support::ACCOUNT,
+            "This computer's record says that it is in this account.",
+            "To cancel, run `ck account delete --cancel` on this computer. If that fails, run it on another computer that is in this account, or use the link in the email about this deletion.",
+        ),
+        (
+            email_jwt.as_str(),
+            EMAIL_ACCOUNT,
+            OTHER_ACCOUNT_LINE,
+            "To cancel, use the link in the email about this deletion, or run `ck account delete --cancel` on a computer that is in this account.",
+        ),
+    ] {
         let home = Home::enrolled(&[DELETED_KEY]);
-        let account = reply["deletion"]["account"].as_str().unwrap().to_owned();
-        let mut steps = passkey_sign_in(signed_in(ACCOUNT_JWT));
-        steps.push(deletion_post(
-            (ACCOUNT_JWT.into(), ATTESTATION.into()),
-            reply,
-        ));
+        let mut reply = create_reply("pending", "none", None);
+        reply["deletion"]["requested_method"] = json!("passkey");
+        reply["deletion"]["account"] = json!(account);
+        let mut steps = passkey_sign_in(signed_in(jwt));
+        steps.push(deletion_post((jwt.into(), ATTESTATION.into()), reply));
         let server = StandIn::new(steps);
         let out = home.run(
             &server,
@@ -366,21 +391,49 @@ fn the_result_names_the_account_and_a_way_to_cancel_that_works_for_it() {
         );
         assert_exit(&out, 0);
         assert_line(&out, "You signed in with a passkey.");
-        assert_line(&out, "This computer is in this account.");
+        assert_line(&out, record);
         assert_line(
             &out,
             &format!("Account {account}:\nAccount deletion is pending"),
         );
-        assert_line(
-            &out,
-            if here {
-                "To cancel, run `ck account delete --cancel` on this computer."
-            } else {
-                "To cancel, use the link in the email about this deletion, or run `ck account delete --cancel` on a computer that is in this account."
-            },
-        );
+        assert_line(&out, cancel);
         server.finish();
     }
+}
+
+/// An answer about another account proves nothing about the one that the person confirmed. So it
+/// is neither a success nor a reason to go on with the Apple step.
+#[test]
+fn an_answer_about_another_account_confirms_nothing() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    let mut reply = create_reply("pending", "offered", None);
+    reply["deletion"]["account"] = json!(EMAIL_ACCOUNT);
+    let mut steps = passkey_sign_in(signed_in(ACCOUNT_JWT));
+    steps.push(deletion_post(
+        (ACCOUNT_JWT.into(), ATTESTATION.into()),
+        reply,
+    ));
+    let server = StandIn::new(steps);
+    let out = home.run(
+        &server,
+        &["delete", "--method", "passkey"],
+        true,
+        "12345678\ndelete\ny\n23456789\n",
+    );
+    assert_exit(&out, 1);
+    assert_line(&out, "the result isn't confirmed");
+    assert_line(
+        &out,
+        &format!(
+            "run `ck account status` on a computer that is in account {}",
+            support::ACCOUNT
+        ),
+    );
+    for missing in ["Account deletion is pending", "Sign in with Apple"] {
+        assert!(!text(&out).contains(missing), "{}", text(&out));
+    }
+    assert_eq!(server.requests().len(), 4);
+    server.finish();
 }
 
 #[test]
@@ -418,11 +471,11 @@ fn lost_create_reply_reuses_the_creating_attestation_once() {
     let home = Home::new();
     let mut steps = email_sign_in();
     steps.push(email_post().disconnect());
-    steps.push(
-        sample("request-repeat-same-attestation")
-            .reply
-            .apply(email_post()),
-    );
+    steps.push(recorded_about(
+        EMAIL_ACCOUNT,
+        "request-repeat-same-attestation",
+        email_post(),
+    ));
     let server = StandIn::new(steps);
     let out = email_delete(&home, &server, "12345678\ndelete\n\n");
     assert_exit(&out, 0);
@@ -524,7 +577,7 @@ fn github_poll_accepts_closed_deletion_completion_and_reports_immediate_erasure(
             .expect(|r| assert_eq!(r.body(), &json!({"method":"github", "intent":"account_delete"}))),
         sample("completed-poll").step()
             .expect(|r| assert_eq!(r.body(), &json!({"login_handle":"fixture-browser-flow"}))),
-        sample("request-erasing").reply.apply(deletion_post(completed_credentials("completed-poll"), Value::Null)),
+        recorded_about(GITHUB_ACCOUNT, "request-erasing", deletion_post(completed_credentials("completed-poll"), Value::Null)),
     ]);
     let out = home.run(&server, &["delete", "--method", "github"], true, "delete\n");
     assert_exit(&out, 0);
@@ -573,7 +626,11 @@ fn passkey_prepare_uses_deletion_intent_and_verify_rejects_an_extra_member() {
 fn skipped_apple_step_explains_manual_unlink() {
     let home = Home::new();
     let mut steps = email_sign_in();
-    steps.push(sample("request-pending").reply.apply(email_post()));
+    steps.push(recorded_about(
+        EMAIL_ACCOUNT,
+        "request-pending",
+        email_post(),
+    ));
     let server = StandIn::new(steps);
     let out = email_delete(&home, &server, "12345678\ndelete\n\n");
     assert_exit(&out, 0);
@@ -601,12 +658,14 @@ fn person_read(deletion: Value, apple: &str) -> Step {
 
 fn still_waits() -> Value {
     let mut deletion = view("pending", None, Some("coverage_incomplete"));
+    deletion["account"] = json!(EMAIL_ACCOUNT);
     deletion["deletion_id"] = json!(RECORDED_DELETION_ID);
     deletion
 }
 
 fn cancelled_meanwhile() -> Value {
     let mut deletion = view("cancelled", Some("requested"), None);
+    deletion["account"] = json!(EMAIL_ACCOUNT);
     deletion["deletion_id"] = json!(RECORDED_DELETION_ID);
     deletion
 }
@@ -614,7 +673,11 @@ fn cancelled_meanwhile() -> Value {
 /// A deletion that waits, and an Apple sign-in for it.
 fn up_to_the_apple_step() -> Vec<Step> {
     let mut steps = email_sign_in();
-    steps.push(sample("request-pending").reply.apply(email_post()));
+    steps.push(recorded_about(
+        EMAIL_ACCOUNT,
+        "request-pending",
+        email_post(),
+    ));
     steps.extend(apple_sign_in());
     steps
 }
@@ -626,11 +689,11 @@ fn apple_attachment_uses_first_bearer_and_apple_attestation() {
     let home = Home::new();
     let mut steps = up_to_the_apple_step();
     steps.push(person_read(still_waits(), "offered"));
-    steps.push(
-        sample("request-apple-second-call")
-            .reply
-            .apply(apple_post()),
-    );
+    steps.push(recorded_about(
+        EMAIL_ACCOUNT,
+        "request-apple-second-call",
+        apple_post(),
+    ));
     let server = StandIn::new(steps);
     let out = email_delete(&home, &server, WITH_APPLE);
     assert_exit(&out, 0);
@@ -645,6 +708,8 @@ fn the_apple_step_never_starts_a_deletion_again() {
     let stopped = "So the Apple step was stopped. It started no new deletion.";
     let mut another = still_waits();
     another["deletion_id"] = json!(SECOND_DELETION_ID);
+    let mut elsewhere = still_waits();
+    elsewhere["account"] = json!(support::ACCOUNT);
     for (step, lines, missing) in [
         (
             person_read(cancelled_meanwhile(), "none"),
@@ -661,7 +726,12 @@ fn the_apple_step_never_starts_a_deletion_again() {
             vec![stopped, "The deletion shown above is another one."],
             "run `ck account delete` again",
         ),
-        // Without an answer nobody knows whether the deletion still waits.
+        // Without an answer about this account nobody knows whether the deletion still waits.
+        (
+            person_read(elsewhere, "offered"),
+            vec!["didn't confirm that this deletion still waits"],
+            "will be removed automatically",
+        ),
         (
             person_read(Value::Null, "none").disconnect(),
             vec![
@@ -722,9 +792,11 @@ fn lost_apple_reply_reads_once_instead_of_replaying_the_attestation() {
     let home = Home::new();
     for (read, fragment) in [
         (
-            sample("person-read-pending")
-                .reply
-                .apply(person_read(Value::Null, "none")),
+            recorded_about(
+                EMAIL_ACCOUNT,
+                "person-read-pending",
+                person_read(Value::Null, "none"),
+            ),
             "Apple link will be removed automatically",
         ),
         (
@@ -774,11 +846,21 @@ fn computer_cancel_is_unsigned_and_reports_cancellation_or_refusal() {
     let home = Home::enrolled(&[DELETED_KEY]);
     for (step, code, fragment) in [
         (
+            recorded_about(
+                support::ACCOUNT,
+                "computer-cancel-pending",
+                cancel_step(Value::Null),
+            ),
+            0,
+            "was cancelled. Nothing is pending.",
+        ),
+        // The recorded reply is about another account than this computer's.
+        (
             sample("computer-cancel-pending")
                 .reply
                 .apply(cancel_step(Value::Null)),
-            0,
-            "was cancelled. Nothing is pending.",
+            1,
+            "the result isn't confirmed",
         ),
         (
             sample("computer-cancel-cancelled")
@@ -813,8 +895,34 @@ fn computer_cancel_is_unsigned_and_reports_cancellation_or_refusal() {
         assert_line(&out, fragment);
         assert_line(
             &out,
-            &format!("This computer is in account {}.", support::ACCOUNT),
+            &format!(
+                "This computer's record says that it is in account {}.",
+                support::ACCOUNT
+            ),
         );
+        // After a failure, and unless the account is gone, the person reads the other ways.
+        assert_eq!(
+            text(&out).contains(OTHER_WAYS_TO_CANCEL),
+            !matches!(code, 0 | 5)
+        );
+        server.finish();
+    }
+}
+
+const OTHER_WAYS_TO_CANCEL: &str = "run `ck account delete --cancel` on another computer that is in the same account, or use the link in the email about the deletion.";
+
+/// The record of a removed computer still names its account, but its key can't cancel anything
+/// any more. Neither can a computer without a record.
+#[test]
+fn a_computer_that_cannot_cancel_names_the_other_ways() {
+    let removed = Home::enrolled(&[DELETED_KEY]);
+    let refusal = Step::new("POST", "/v1/machine/token/challenge", Value::Null)
+        .refusal(401, "machine_revoked");
+    for (home, steps) in [(removed, vec![refusal]), (Home::new(), vec![])] {
+        let server = StandIn::new(steps);
+        let out = home.run(&server, &["delete", "--cancel"], false, "");
+        assert_exit(&out, 1);
+        assert_line(&out, OTHER_WAYS_TO_CANCEL);
         server.finish();
     }
 }

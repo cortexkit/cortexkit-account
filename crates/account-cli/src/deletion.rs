@@ -389,6 +389,9 @@ pub enum DeletionError {
     RateLimited(u64),
     #[error("The account service returned an invalid deletion response.")]
     Invalid,
+    /// The answer is about another account than `0`, the one that it was asked about.
+    #[error("The account service answered about another account, so the result isn't confirmed. To check it, run `ck account status` on a computer that is in account {0}, or use the link in the email about the deletion.")]
+    Unconfirmed(String),
     #[error(transparent)]
     Client(ClientError),
 }
@@ -413,7 +416,11 @@ impl DeletionError {
             Self::Unavailable(_) => 11,
             Self::RateLimited(_) => 12,
             Self::NotSupported => 13,
-            Self::NotPending | Self::DevicePending | Self::Invalid | Self::Client(_) => 1,
+            Self::NotPending
+            | Self::DevicePending
+            | Self::Invalid
+            | Self::Unconfirmed(_)
+            | Self::Client(_) => 1,
         }
     }
 
@@ -461,26 +468,36 @@ pub async fn check_route(client: &AccountClient) -> Result<(), DeletionError> {
     Ok(())
 }
 
-/// Requests the deletion of the bearer's account.
+/// An answer about another account than the one that was asked about proves nothing.
+pub fn confirm_account(view: &DeletionView, account: &str) -> Result<(), DeletionError> {
+    if view.account == account {
+        Ok(())
+    } else {
+        Err(DeletionError::Unconfirmed(account.into()))
+    }
+}
+
+/// Requests the deletion of `account`, which the bearer is signed in to.
 pub async fn request(
     client: &AccountClient,
     bearer: &str,
     attestation: &str,
+    account: &str,
 ) -> Result<CreateReply, DeletionError> {
-    post(client, bearer, attestation, &json!({})).await
+    post(client, bearer, attestation, &json!({}), account).await
 }
 
-/// Adds an Apple sign-in to the deletion `deletion_id`, so that the service can remove the
+/// Adds an Apple sign-in to the deletion `deletion`, so that the service can remove the
 /// Apple link. The request names the deletion: without that, the service would start a new one
 /// if this one was cancelled a moment ago. It answers `deletion_not_pending` instead.
 pub async fn attach_apple(
     client: &AccountClient,
     bearer: &str,
     apple_attestation: &str,
-    deletion_id: &str,
+    deletion: &DeletionView,
 ) -> Result<CreateReply, DeletionError> {
-    let body = json!({"attach_to": deletion_id});
-    post(client, bearer, apple_attestation, &body).await
+    let body = json!({"attach_to": deletion.deletion_id});
+    post(client, bearer, apple_attestation, &body, &deletion.account).await
 }
 
 async fn post(
@@ -488,6 +505,7 @@ async fn post(
     bearer: &str,
     attestation: &str,
     body: &serde_json::Value,
+    account: &str,
 ) -> Result<CreateReply, DeletionError> {
     let reply: CreateReply = decode(
         client
@@ -507,12 +525,14 @@ async fn post(
     {
         return Err(DeletionError::Invalid);
     }
+    confirm_account(&reply.deletion, account)?;
     Ok(reply)
 }
 
 pub async fn read_person(
     client: &AccountClient,
     bearer: &str,
+    account: &str,
 ) -> Result<PersonReply, DeletionError> {
     let reply: PersonReply = decode(
         client
@@ -526,6 +546,9 @@ pub async fn read_person(
         || !reply.apple_revocation.valid(reply.deletion.as_ref())
     {
         return Err(DeletionError::Invalid);
+    }
+    if let Some(view) = &reply.deletion {
+        confirm_account(view, account)?;
     }
     Ok(reply)
 }
