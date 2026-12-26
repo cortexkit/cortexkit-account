@@ -293,7 +293,17 @@ impl MachineSigner for VaultSigner {
             RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
             _ => Error::Vault,
         })?;
-        if !status.success() || stdout.len() > 8192 {
+        if !status.success() {
+            // Only a vault that lists its keys without this one proves that it is gone.
+            let gone = machine_key_number(&self.id).is_ok()
+                && matches!(self.vault().present(&self.id), Ok(false));
+            return Err(if gone {
+                Error::VaultKeyGone
+            } else {
+                Error::Vault
+            });
+        }
+        if stdout.len() > 8192 {
             return Err(Error::Vault);
         }
         parse_signature(&stdout, payload)

@@ -74,6 +74,10 @@ pub enum Error {
     ResumePair,
     #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]
     Vault,
+    /// The vault answers and doesn't have the key. This command's own files stay when the vault is
+    /// moved away, for example at a fresh start of CortexKit, and then still name the old key.
+    #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit. To sign in with a new key, run `ck account login --pair`.")]
+    VaultKeyGone,
     #[error(transparent)]
     Helper(#[from] crate::helper::Error),
     #[error("The vault helper could not complete machine signing.")]

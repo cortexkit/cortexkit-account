@@ -417,7 +417,9 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::EnrollmentBusy => "enrollment_busy",
         Error::ResumePair => "resume_pair",
         Error::AccountGone(terminal) => terminal_code(*terminal),
-        Error::Vault | Error::Helper(_) | Error::VaultProcess(_) => "vault_error",
+        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
+            "vault_error"
+        }
         Error::Timeout => "sign_in_timeout",
         Error::JoinRefused { .. } => "join_refused",
         Error::JoinUnreadable => "join_unreadable",

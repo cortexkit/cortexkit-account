@@ -64,6 +64,10 @@ fn sign(root: &Path, config: &Value, args: &[String]) {
     }
     let mut payload = Vec::new();
     std::io::stdin().read_to_end(&mut payload).unwrap();
+    if config["only_its_keys"] == true && !keys(root).contains(&args[2]) {
+        eprintln!("not_found");
+        std::process::exit(1);
+    }
     if config["mode"] == "device" {
         let mut log = OpenOptions::new()
             .create(true)
@@ -228,12 +232,17 @@ fn publisher_grant(root: &Path, config: &Value, args: &[String]) {
     fs::write(path, op).unwrap();
 }
 
-fn machine(root: &Path, config: &Value, args: &[String]) {
-    let path = root.join("key-present");
-    let mut keys: Vec<String> = fs::read(&path)
+/// The machine keys that this vault has.
+fn keys(root: &Path) -> Vec<String> {
+    fs::read(root.join("key-present"))
         .ok()
         .map(|b| serde_json::from_slice(&b).unwrap())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn machine(root: &Path, config: &Value, args: &[String]) {
+    let path = root.join("key-present");
+    let mut keys = keys(root);
     match args[0].as_str() {
         "grant" if config["mode"] == "pair-login" => {
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);

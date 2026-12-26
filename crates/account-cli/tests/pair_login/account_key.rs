@@ -3,7 +3,10 @@
 //! are recorded in `fixtures/login-pair-account-key-v1`.
 
 use super::interactive::run_in_terminal;
-use super::start_again::{join_steps, plain_login, vault_keys, with_two_keys, SECOND_KEY_ID};
+use super::start_again::{
+    assert_joined, join_steps, plain_login, save_lost_request, vault_keys, with_two_keys,
+    SECOND_KEY_ID,
+};
 use super::*;
 use crate::support::standin;
 use cortexkit_account_cli::{
@@ -830,6 +833,75 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
         assert_eq!(stdout.trim_end().ends_with(BACK), told, "{stdout}");
         assert_eq!(stdout.contains(BACK), told, "{stdout}");
         assert!(!stdout.contains(ONLY_ITS_KEY), "{stdout}");
+        fresh.server.finish();
+    }
+}
+
+/// A fresh start of CortexKit moves the vault away, but not the files of this command. They then
+/// name a key that nobody has any more, of an account that this computer was in, or of a request
+/// that got no answer.
+#[test]
+fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
+    const LOST: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit.";
+    for was_in in [true, false] {
+        let mut replay = removed_from(ACCOUNT);
+        replay.active = true;
+        let root = replay.run._dir.path().to_owned();
+        let config = root.join("native-vault.json");
+        let mut vault: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        vault["only_its_keys"] = json!(true);
+        fs::write(&config, vault.to_string()).unwrap();
+        fs::write(root.join("key-present"), "[]").unwrap();
+
+        let asked = Asked {
+            pair: true,
+            paste: true,
+        };
+        // The account still knows the old key, so it asks for a signature: once for `status` and
+        // once for `login`.
+        let earlier = if was_in {
+            let ask = || {
+                let [ask, _] = key_works("01BX5ZZKBKACTAV9WEVGEMMVRZ");
+                ask
+            };
+            vec![ask(), ask()]
+        } else {
+            vec![]
+        };
+        let later = join_steps(&replay);
+        let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, asked);
+        if was_in {
+            let status = replay
+                .cli(&fresh.server.base)
+                .args(["status", "--json"])
+                .output()
+                .unwrap();
+            let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+            let message = s(&status["error"], "message");
+            assert!(message.starts_with(LOST), "{status}");
+            assert!(
+                message.ends_with("run `ck account login --pair`."),
+                "{status}"
+            );
+        } else {
+            save_lost_request(&replay, &fresh.server.base, machine::now_ms());
+        }
+        let script = vec![
+            replay.material(&fresh.server.base),
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("active"),
+        ];
+        let output = run_for_a_person(&replay, &fresh, script);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+        assert_eq!(stdout.matches(LOST).count(), 1, "{stdout}");
+        assert_eq!(stdout.contains("Its old entry stays"), was_in, "{stdout}");
+        assert_eq!(stdout.contains("and cancel it."), !was_in, "{stdout}");
+        assert_eq!(stdout.contains(BACK), was_in, "{stdout}");
+        assert_eq!(vault_keys(&replay), json!([SECOND_KEY_ID]));
+        assert_joined(&replay);
         fresh.server.finish();
     }
 }

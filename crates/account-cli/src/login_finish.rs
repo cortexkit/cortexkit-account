@@ -82,7 +82,9 @@ fn failure_code(error: &Error) -> &'static str {
         Error::JoinRefused { .. } | Error::JoinEnded { .. } | Error::JoinUnreadable => {
             "join_failed"
         }
-        Error::Vault | Error::Helper(_) | Error::VaultProcess(_) => "vault_failed",
+        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
+            "vault_failed"
+        }
         Error::EnrollmentIdentityMismatch => "identity_mismatch",
         _ => "invalid_state",
     }

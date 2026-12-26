@@ -201,9 +201,9 @@ impl Report {
             return Self::account_deleted();
         }
         let code = match error {
-            DevicesError::Machine(Error::Vault | Error::Helper(_) | Error::VaultProcess(_)) => {
-                "vault_error"
-            }
+            DevicesError::Machine(
+                Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_),
+            ) => "vault_error",
             _ => "state_error",
         };
         machine::state_path()
