@@ -161,7 +161,7 @@ fn login_rejects_email_machine_enrollment_without_network_or_jwt_output() {
         .unwrap();
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr)
-        .contains("supports only GitHub, passkey, Apple or Google sign-in"));
+        .contains("can join with GitHub, Google, Apple or a passkey only"));
     let help = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args(["login", "--help"])
         .output()

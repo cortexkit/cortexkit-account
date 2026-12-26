@@ -483,7 +483,7 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         (
             &["login", "--method", "email"][..],
             "1\n",
-            "supports only GitHub, passkey, Apple or Google sign-in",
+            "can join with GitHub, Google, Apple or a passkey only",
         ),
     ] {
         let server = Server::new_guarded(vec![]);

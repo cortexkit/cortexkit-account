@@ -9,7 +9,8 @@ use crate::{
 
 /// The sign-in methods that can enroll a computer, in the order they are offered. The same
 /// ones can confirm a change, because the account service checks both in the same way.
-/// It accepts an email code for neither, so email is never offered here.
+/// It accepts an email code for neither, so email is never offered here. The question for a
+/// computer says what somebody can do who signs in with email only.
 pub const METHODS: [(LoginMethod, &str); 4] = [
     (LoginMethod::Github, "GitHub"),
     (LoginMethod::Google, "Google"),
@@ -80,6 +81,10 @@ const LINK_STEPS: [&str; 5] = [
     "  4. The page then shows a completion code. Paste it back into this terminal.",
 ];
 
+/// Somebody who made the account with an emailed code finds no way of theirs in the list. Without
+/// a word they pick another one, which belongs to another account or to none.
+const EMAIL_ONLY: &str = "An emailed code can't add a computer. If you sign in with email, first add one of these to your account: `ck account link --primary email`.";
+
 pub fn choose(
     requested: Requested,
     interactive: bool,
@@ -111,6 +116,7 @@ pub fn choose(
         }
     }
     if requested.method.is_none() {
+        terminal.show(EMAIL_ONLY);
         sign_in.method = pick_method(terminal, &METHODS)?;
     }
     Ok(sign_in)
@@ -324,7 +330,14 @@ mod tests {
         assert!(!terminal
             .shown
             .iter()
-            .any(|line| line.to_lowercase().contains("email")));
+            .any(|line| line.starts_with("  ") && line.to_lowercase().contains("email")));
+        // Somebody whose account has only an email learns what to do before they choose.
+        let hint = terminal.shown.iter().position(|line| line == EMAIL_ONLY);
+        let methods = terminal
+            .shown
+            .iter()
+            .position(|line| line == "Sign in with:");
+        assert!(hint.is_some() && hint < methods);
         assert!(!enrolls_computers(LoginMethod::Email));
         for answer in ["5", "email", "0", "-1", "1.0"] {
             let mut terminal = Scripted::new(&["1", answer]);
