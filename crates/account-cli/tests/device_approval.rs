@@ -1678,6 +1678,49 @@ fn removing_another_computer_picks_an_account_method_without_a_terminal() {
     }
 }
 
+/// The service accepts an email code for the first sign-in but not for the confirmation after
+/// it, so no code is sent and email is not offered.
+#[cfg(feature = "test-seam")]
+#[test]
+fn an_email_code_is_never_used_to_confirm_a_removal() {
+    let _home = StateHome::with_machine();
+    let only_email = account_methods_step(json!([{"kind": "email", "label": "me@example.com"}]));
+    let unknown = account_methods_step(json!([])).refusal(404, "not_found");
+    for (args, methods, fragment) in [
+        (
+            &[OTHER_KEY_ID, "--method", "email"][..],
+            None,
+            "An email code can't confirm this change.",
+        ),
+        (
+            &[OTHER_KEY_ID][..],
+            Some(only_email),
+            "Add one with `ck account link`",
+        ),
+        (
+            &[OTHER_KEY_ID][..],
+            Some(unknown),
+            "  4. Passkey\nSelect 1-4, or press Enter to cancel: ",
+        ),
+    ] {
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([])));
+        steps.extend(methods);
+        let expected = steps.len();
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, args, "\n", true);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains(fragment), "{text}");
+        assert_eq!(server.requests().len(), expected, "no sign-in was started");
+        server.finish();
+    }
+}
+
 #[test]
 fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
     let _home = StateHome::with_machine();

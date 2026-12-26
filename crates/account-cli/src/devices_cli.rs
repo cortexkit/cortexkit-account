@@ -40,8 +40,9 @@ pub enum Command {
         /// A name or key ID from `ck account devices list`, `this-computer`, or this computer's
         /// public key.
         device: String,
-        /// Use this sign-in method to confirm. Otherwise, choose from your account's methods.
-        #[arg(long, value_enum)]
+        /// Use this sign-in method to confirm: github, google, apple or passkey. Otherwise, choose
+        /// from your account's methods.
+        #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
     },
     /// Cancel a pending device removal.

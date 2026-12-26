@@ -29,8 +29,9 @@ pub enum Command {
         /// Use paste hand-back instead of loopback for the human approval.
         #[arg(long)]
         paste: bool,
-        /// Use this sign-in method to confirm. Otherwise, choose from your account's methods.
-        #[arg(long, value_enum)]
+        /// Use this sign-in method to confirm: github, google, apple or passkey. Otherwise, choose
+        /// from your account's methods.
+        #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
     },
     #[command(about = relay_connect_output::CONNECT_SUMMARY, long_about = relay_connect_output::CONNECT_HELP)]

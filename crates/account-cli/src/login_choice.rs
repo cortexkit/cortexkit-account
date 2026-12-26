@@ -7,8 +7,9 @@ use crate::{
     status,
 };
 
-/// The sign-in methods that can enroll a computer, in the order they are offered.
-/// Email sign-in cannot enroll a computer, so it is never offered here.
+/// The sign-in methods that can enroll a computer, in the order they are offered. The same
+/// ones can confirm a change, because the account service checks both in the same way.
+/// It accepts an email code for neither, so email is never offered here.
 pub const METHODS: [(LoginMethod, &str); 4] = [
     (LoginMethod::Github, "GitHub"),
     (LoginMethod::Google, "Google"),
@@ -115,15 +116,18 @@ pub fn choose(
     Ok(sign_in)
 }
 
-/// Chooses one method for both the fresh sign-in and the confirmation that follows it.
+/// Chooses one method for both the fresh sign-in and the confirmation that follows it. A method
+/// that works only for the sign-in is refused now, before the person types a code in vain.
 pub(crate) async fn for_confirmation(
     client: &AccountClient,
     requested: Option<LoginMethod>,
     account_id: &str,
     jwt: Option<&str>,
 ) -> Result<LoginMethod, FlowError> {
-    if let Some(method) = requested {
-        return Ok(method);
+    match requested {
+        Some(method) if enrolls_computers(method) => return Ok(method),
+        Some(_) => return Err(FlowError::MethodCannotConfirm),
+        None => {}
     }
     let account = if let Some(jwt) = jwt {
         match status::read_account(client, jwt).await {
@@ -141,18 +145,9 @@ pub(crate) async fn for_confirmation(
                 .iter()
                 .any(|entry| entry.kind.login_method() == Some(*method))
         });
-        if offered.is_empty()
-            && account
-                .methods
-                .iter()
-                .any(|entry| entry.kind.login_method() == Some(LoginMethod::Email))
-        {
-            offered.push((LoginMethod::Email, "Email"));
-        }
         if let [(method, name)] = offered.as_slice() {
             let name = match method {
                 LoginMethod::Passkey => "your passkey",
-                LoginMethod::Email => "your email",
                 _ => name,
             };
             println!("Sign in with {name} to confirm.");
@@ -160,8 +155,6 @@ pub(crate) async fn for_confirmation(
         if offered.is_empty() {
             return Err(FlowError::NoConfirmationMethod);
         }
-    } else {
-        offered.push((LoginMethod::Email, "Email"));
     }
     if offered.len() == 1 || !interactive(false) {
         Ok(offered[0].0)

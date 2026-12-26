@@ -41,8 +41,8 @@ to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without openi
 browser itself; never log the `link` URL. `relay status` and `relay disconnect`
 with `--json` print one object whose `outcome` carries `state` and `installations`.
 
-For fresh sign-in, choose a method from your account or give `--method` with `github`,
-`google`, `apple`, `passkey` or `email`. For Connected Devices rather than account
+To confirm a removal or an unbind, choose a method from your account or give `--method` with
+`github`, `google`, `apple` or `passkey`. An email code can't confirm them. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
 
 Removing this very computer with `ck account devices remove` takes only its account key.
