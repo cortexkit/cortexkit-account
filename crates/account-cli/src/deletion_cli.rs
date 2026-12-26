@@ -3,7 +3,9 @@ use std::io::{self, IsTerminal};
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError},
     connected_devices::{ConnectedDevices, JoinSteps},
-    deletion::{self, AppleRevocation, DeletionError, DeletionView, State, TerminalRefusal},
+    deletion::{
+        self, AppleRevocation, DeletionError, DeletionView, PersonReply, State, TerminalRefusal,
+    },
     devices::Session,
     display, enrollment_state,
     flow::{authenticate, prompt, Authenticated, Binding, FlowError, LoginMethod},
@@ -76,6 +78,20 @@ impl ThisComputer {
         };
         for line in view.lines_with(cancel) {
             println!("{line}");
+        }
+    }
+
+    /// The Apple step belongs to one deletion, and that one is over. `now` is what the
+    /// account has instead, if anything.
+    fn print_apple_step_stopped(&self, now: Option<&DeletionView>) {
+        if let Some(view) = now {
+            self.print_view(view);
+        }
+        println!("The deletion that you asked for isn't waiting any more, for example because it was cancelled. So the Apple step was stopped. It started no new deletion.");
+        if now.is_some_and(|view| view.state == State::Pending) {
+            println!("The deletion shown above is another one.");
+        } else {
+            println!("If you still want to delete the account, run `ck account delete` again.");
         }
     }
 }
@@ -153,8 +169,8 @@ pub async fn request(
             "Account deletion was not confirmed. Nothing was deleted.".into(),
         ));
     }
-    let first = match deletion::post(client, &token, &attestation).await {
-        Err(error) if error.lost_reply() => deletion::post(client, &token, &attestation).await?,
+    let first = match deletion::request(client, &token, &attestation).await {
+        Err(error) if error.lost_reply() => deletion::request(client, &token, &attestation).await?,
         result => result?,
     };
     drop(attestation);
@@ -191,14 +207,52 @@ pub async fn request(
             return Ok(());
         }
     };
-    let result = deletion::post(client, &token, &apple).await;
+    // The person agreed to remove the Apple link, not to ask for the deletion again. It can
+    // have been cancelled during the Apple sign-in, and the service would then start a new one.
+    let asked_for = first.deletion.deletion_id.clone();
+    let result = match deletion::read_person(client, &token).await {
+        Ok(PersonReply {
+            deletion: Some(now),
+            ..
+        }) if now.still_waits(&asked_for) => {
+            deletion::attach_apple(client, &token, &apple, &asked_for).await
+        }
+        Ok(now) => {
+            this_computer.print_apple_step_stopped(now.deletion.as_ref());
+            return Ok(());
+        }
+        Err(DeletionError::AccountDeleted) => return Err(DeletionError::AccountDeleted.into()),
+        Err(_) => {
+            this_computer.print_view(&first.deletion);
+            println!("The account service didn't confirm that this deletion still waits, so the Apple step was stopped. The last email explains how to remove CortexKit in your Apple ID settings.");
+            return Ok(());
+        }
+    };
     drop(apple);
     let (view, revocation) = match result {
-        Ok(attached) => (Some(attached.deletion), Some(attached.apple_revocation)),
+        Ok(attached) => (attached.deletion, Some(attached.apple_revocation)),
+        Err(DeletionError::NotPending) => {
+            let now = deletion::read_person(client, &token).await;
+            let now = now.ok().and_then(|now| now.deletion);
+            this_computer.print_apple_step_stopped(now.as_ref());
+            return Ok(());
+        }
         Err(error) if error.lost_reply() => match deletion::read_person(client, &token).await {
-            Ok(current) => (current.deletion, Some(current.apple_revocation)),
+            Ok(PersonReply {
+                deletion: Some(now),
+                apple_revocation,
+            }) if now.still_waits(&asked_for) => (now, Some(apple_revocation)),
+            // The lost call may have done something, so nothing is said about that here.
+            Ok(PersonReply {
+                deletion: Some(now),
+                ..
+            }) => (now, None),
+            Ok(PersonReply { deletion: None, .. }) => {
+                println!("No deletion of account {account} is waiting any more.");
+                return Ok(());
+            }
             Err(DeletionError::AccountDeleted) => return Err(DeletionError::AccountDeleted.into()),
-            Err(_) => (None, None),
+            Err(_) => (first.deletion, None),
         },
         Err(error) => {
             if !matches!(error, DeletionError::AccountDeleted) {
@@ -210,8 +264,10 @@ pub async fn request(
             return Err(error.into());
         }
     };
-    let view = view.as_ref().unwrap_or(&first.deletion);
-    this_computer.print_view(view);
+    this_computer.print_view(&view);
+    if view.state == State::Pending && view.deletion_id != asked_for {
+        println!("The deletion that you asked for first ended during the Apple step, and this step started this new one. Cancel it if you want to keep the account.");
+    }
     if view.state == State::Pending {
         match revocation {
             Some(AppleRevocation::Ready) => println!("The Apple link will be removed automatically when deletion starts."),
