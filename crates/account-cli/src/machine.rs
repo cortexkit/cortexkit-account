@@ -618,23 +618,8 @@ impl Machine {
         {
             return Err(Error::ResumePair);
         }
-        let jti = self.enrollment_jti.as_deref().ok_or(Error::NotEnrolled)?;
-        let mut body = json!({"account":self.account,"key_fingerprint":fingerprint(&self.public_key_hex)?,"jti":jti,"replaces":null,"label_hash":label_hash(&self.label)?});
-        let challenge: Challenge =
-            post(client, "/v1/machine/keys/recover/challenge", &body, None).await?;
-        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
-        let transcript = recover_transcript(&body, &challenge.challenge)?;
-        body["ed25519_pubkey_hex"] = json!(self.public_key_hex);
-        body["challenge"] = json!(challenge.challenge.as_str());
-        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
-        let result = client
-            .machine_request(
-                Method::POST,
-                "/v1/machine/keys/recover",
-                Some(&body),
-                None,
-                None,
-            )
+        let result = self
+            .ask_for_recovery(client, signer, expected_account)
             .await?;
         let outcome = finish_or_store(
             client,
@@ -648,6 +633,68 @@ impl Machine {
             *self = machine.clone();
         }
         Ok(outcome)
+    }
+
+    /// Asks the service what became of the enrollment whose reply was lost. Nothing is saved.
+    async fn ask_for_recovery(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        expected_account: Option<&str>,
+    ) -> Result<UniqueJson, Error> {
+        let jti = self.enrollment_jti.as_deref().ok_or(Error::NotEnrolled)?;
+        let mut body = json!({"account":self.account,"key_fingerprint":fingerprint(&self.public_key_hex)?,"jti":jti,"replaces":null,"label_hash":label_hash(&self.label)?});
+        let challenge: Challenge =
+            post(client, "/v1/machine/keys/recover/challenge", &body, None).await?;
+        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
+        let transcript = recover_transcript(&body, &challenge.challenge)?;
+        body["ed25519_pubkey_hex"] = json!(self.public_key_hex);
+        body["challenge"] = json!(challenge.challenge.as_str());
+        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
+        Ok(client
+            .machine_request(
+                Method::POST,
+                "/v1/machine/keys/recover",
+                Some(&body),
+                None,
+                None,
+            )
+            .await?)
+    }
+
+    /// Whether the service says that the account of this computer's unfinished request was
+    /// deleted. Without such a request, and with any other answer, there is no proof.
+    pub async fn unfinished_request_was_deleted(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+    ) -> Result<bool, Error> {
+        let pending = load_pending(enrollment_path)?
+            .filter(|pending| crate::enrollment_state::belongs_to(pending, self));
+        let answer = if let Some(pending) = pending {
+            let mut enrollment =
+                crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
+                    .for_machine(self);
+            match refresh_join_token(&mut enrollment, client, signer, now_ms()).await {
+                Ok(()) => enrollment
+                    .status(client)
+                    .await
+                    .map(|_| ())
+                    .map_err(approval_error),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.ask_for_recovery(client, signer, None)
+                .await
+                .map(|_| ())
+        };
+        Ok(matches!(
+            answer,
+            Err(Error::Client(ClientError::Terminal(
+                crate::deletion::TerminalRefusal::Deleted
+            )))
+        ))
     }
 }
 

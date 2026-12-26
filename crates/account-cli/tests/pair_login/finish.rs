@@ -124,6 +124,82 @@ fn finish_keeps_cancelled_enrollment_and_status_reports_it() {
     server.finish();
 }
 
+/// The person was signing in when the account was deleted. Only the service's own word clears
+/// the request, and then this computer can join another account.
+#[test]
+fn a_request_of_a_deleted_account_can_be_forgotten() {
+    let replay = PairReplay::new();
+    let deleted = || replay.pending_poll().refusal(403, "account_deleted");
+    let start = Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+        .refusal(503, "authentication_unavailable");
+    let server = StandIn::new(vec![
+        deleted(),
+        deleted(),
+        deleted().disconnect(),
+        replay.pending_poll(),
+        deleted(),
+        start,
+    ]);
+    replay.store_pending(&server.base);
+    let path = &replay.run.paths.enrollment;
+
+    let status = replay
+        .cli(&server.base)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status.status.code(), Some(5));
+    assert_eq!(report["signed_in"], false);
+    assert_eq!(report["error"]["code"], "account_deleted");
+    assert_eq!(report["error"]["message"], deletion::DELETED_MESSAGE);
+    assert!(report.get("joining").is_none());
+
+    let script = vec![replay.adopt(), replay.status("pending")];
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused("account_deleted", deletion::DELETED_MESSAGE),
+        ],
+        5,
+    );
+    replay.finish_script();
+
+    let forget = |script: Vec<Value>| {
+        fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+        let mut child = replay
+            .cli(&server.base)
+            .arg("forget")
+            .env("CK_BIN", &replay.ck)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that refuses early may not read this.
+        let _ = child.stdin.take().unwrap().write_all(b"forget\n");
+        let output = child.wait_with_output().unwrap();
+        replay.finish_script();
+        output
+    };
+    for answer in ["none", "the account is there"] {
+        let output = forget(vec![]);
+        assert_eq!(output.status.code(), Some(7), "{answer}: {output:?}");
+        assert!(path.exists() && replay.run.paths.machine.exists());
+    }
+    let output = forget(vec![cancel()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!path.exists() && !replay.run.paths.machine.exists());
+    assert_eq!(super::start_again::vault_keys(&replay), json!([]));
+
+    let script = vec![replay.material(&server.base), cancel()];
+    let output = replay.command(&server.base, script, None).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    replay.finish_script();
+    server.finish();
+}
+
 #[test]
 fn finish_reads_waiting_once_and_omits_times_for_permanent_holds() {
     for (hold, sample, status) in [

@@ -214,6 +214,10 @@ impl Session {
             pending.clone(),
         )
         .await;
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => return error.into(),
+        };
         match report.state {
             JoiningState::Cancelled => MachineError::EnrollmentCancelled.into(),
             _ => DevicesError::Pending(report.message),
@@ -403,12 +407,13 @@ pub struct Joining {
 
 /// A read-only view of a local request: an expired token or a failed read cannot
 /// tell us how far the service has progressed, and does not change the local state.
+/// A deleted account is an error, because the request can never go on.
 pub(crate) async fn joining(
     client: &AccountClient,
     machine: &Machine,
     path: &std::path::Path,
     pending: enrollment_state::Pending,
-) -> Joining {
+) -> Result<Joining, ClientError> {
     let pair = pending.pair.is_some();
     let mut report = Joining {
         state: JoiningState::Unknown,
@@ -421,8 +426,12 @@ pub(crate) async fn joining(
         },
     };
     let enrollment = Enrollment::from_stored(pending, path.to_path_buf()).for_machine(machine);
-    let Ok(status) = enrollment.status(client).await else {
-        return report;
+    let status = match enrollment.status(client).await {
+        Ok(status) => status,
+        Err(ApprovalError::Client(
+            deleted @ ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted),
+        )) => return Err(deleted),
+        Err(_) => return Ok(report),
     };
     let view = status.enrollment;
     let finish = resume_command(pair);
@@ -444,7 +453,7 @@ pub(crate) async fn joining(
             (JoiningState::Waiting, lines.join(" "))
         }
     };
-    report
+    Ok(report)
 }
 
 fn pending_message(

@@ -245,8 +245,10 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     if let Some(pending) = enrollment_state::load(&enrollment_path)? {
         match Machine::load(&machine::state_path()?) {
             Ok(machine) if enrollment_state::belongs_to(&pending, &machine) => {
-                return Ok(Report::joining(
-                    devices::joining(client, &machine, &enrollment_path, pending).await,
+                let joining = devices::joining(client, &machine, &enrollment_path, pending).await;
+                return Ok(joining.map_or_else(
+                    |error| service_failure(Report::signed_out(), error),
+                    Report::joining,
                 ));
             }
             Ok(_) | Err(machine::Error::NotEnrolled) => {}
