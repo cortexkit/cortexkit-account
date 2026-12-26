@@ -752,6 +752,8 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         status_step(enrollment_id, machine_token, &registered["enrollment"]),
         (replay.case("machine collect challenge").clone(), None),
         (replay.case("machine collect").clone(), None),
+        // The account still has the request, so it stays saved for the later run.
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
     ]);
     let run = run_dir();
     let join = replay.join(false, vec!["pending", "ended"]);
@@ -876,9 +878,14 @@ async fn a_status_for_another_account_is_not_taken_as_this_pair_finishing() {
         flow: flow(),
         mode: "off",
     };
+    let registered = replay.registered();
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
     let server = Recorded::new(vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
+        // The account still has the request, so it stays saved.
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
     ]);
     let run = run_dir();
     let join = replay.join(false, vec!["active-elsewhere"]);
@@ -912,9 +919,14 @@ async fn an_active_status_naming_no_enrollment_is_not_taken_as_this_pair_finishi
         flow: flow(),
         mode: "off",
     };
+    let registered = replay.registered();
+    let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
+    let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
     let server = Recorded::new(vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
+        // The account still has the request, so it stays saved.
+        status_step(enrollment_id, machine_token, &registered["enrollment"]),
     ]);
     let run = run_dir();
     let join = replay.join(false, vec!["active-unnamed"]);

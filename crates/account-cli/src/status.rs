@@ -188,6 +188,27 @@ impl Report {
                 .is_some_and(|error| error.code == DELETION_STATUS_UNAVAILABLE)
     }
 
+    /// What can be said when this computer's own files or its vault can't be read.
+    fn unread(error: &DevicesError) -> Self {
+        use crate::deletion::TerminalRefusal;
+        use machine::Error;
+        if TerminalRefusal::from_error(error) == Some(TerminalRefusal::Deleted) {
+            return Self::account_deleted();
+        }
+        let code = match error {
+            DevicesError::Machine(Error::Vault | Error::Helper(_) | Error::VaultProcess(_)) => {
+                "vault_error"
+            }
+            _ => "state_error",
+        };
+        machine::state_path()
+            .and_then(|path| Machine::load(&path))
+            .ok()
+            .filter(|machine| machine.key_id.is_some())
+            .map_or_else(Self::signed_out, |machine| Self::local(&machine))
+            .failure(code, error.to_string(), false)
+    }
+
     fn account_deleted() -> Self {
         Self::signed_out().failure(
             crate::deletion::ACCOUNT_DELETED,
@@ -237,29 +258,30 @@ pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyLi
 }
 
 /// Reads local state and, when possible, refreshes it from the account service.
-/// Local metadata and vault failures remain ordinary command errors; HTTP refusals and
+/// Local metadata and vault failures remain ordinary errors, which `run` puts into the JSON
+/// object if one was asked for; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
 pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
+    let machine = match Machine::load(&machine::state_path()?) {
+        Ok(machine) => machine,
+        Err(machine::Error::NotEnrolled) => return Ok(Report::signed_out()),
+        Err(error) => return Err(error.into()),
+    };
     // A request that waits is reported without the vault, which may be closed.
     let enrollment_path = enrollment_state::path()?;
-    if let Some(pending) = enrollment_state::load(&enrollment_path)? {
-        match Machine::load(&machine::state_path()?) {
-            Ok(machine) if enrollment_state::belongs_to(&pending, &machine) => {
-                return Ok(Report::joining(
-                    devices::joining(client, &machine, &enrollment_path, pending).await,
-                ));
-            }
-            Ok(_) | Err(machine::Error::NotEnrolled) => {}
-            Err(error) => return Err(error.into()),
-        }
+    if let Some(pending) = enrollment_state::load(&enrollment_path)?
+        .filter(|pending| enrollment_state::belongs_to(pending, &machine))
+    {
+        let joining = devices::joining(client, &machine, &enrollment_path, pending).await;
+        return Ok(joining.map_or_else(
+            |error| service_failure(Report::signed_out(), error),
+            Report::joining,
+        ));
     }
-    let session = match Session::load() {
-        Ok(session) => session,
-        Err(DevicesError::Machine(machine::Error::NotEnrolled)) => {
-            return Ok(Report::signed_out());
-        }
-        Err(error) => return Err(error),
-    };
+    if machine.key_id.is_none() {
+        return Ok(unanswered(&machine)?.map_or_else(Report::signed_out, Report::joining));
+    }
+    let session = Session::load()?;
     let machine = session.machine.clone();
     let mut local = Report::local(&machine);
     let Some(key_id) = machine.key_id.as_deref() else {
@@ -342,6 +364,31 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     Ok(live)
 }
 
+/// A request that was sent without getting an answer. Only the next login can find out what
+/// became of it. After a request has ended, `machine.json` stays without a key ID, and that
+/// alone doesn't count as a request.
+fn unanswered(machine: &Machine) -> Result<Option<Joining>, machine::Error> {
+    let registration =
+        enrollment_state::load_registration(&enrollment_state::registration_path()?)?;
+    let message = if registration.is_some_and(|sent| {
+        sent.account == machine.account
+            && sent.machine_ed25519_pubkey_hex == machine.public_key_hex
+            && !sent.is_too_late()
+    }) {
+        machine::Error::ResumePair.to_string()
+    } else if machine.enrollment_jti.is_some() {
+        "This computer's sign-in isn't finished yet. Run `ck account login` to finish it.".into()
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Joining {
+        state: devices::JoiningState::Unknown,
+        account_id: machine.account.clone(),
+        by_itself_at_ms: None,
+        message,
+    }))
+}
+
 fn service_failure(local: Report, error: ClientError) -> Report {
     match error {
         ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
@@ -387,7 +434,10 @@ fn service_failure(local: Report, error: ClientError) -> Report {
 /// same renderer and adds only the documented help hint.
 pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, DevicesError> {
     debug_assert!(!(json && bare));
-    let report = report(client).await?;
+    let report = match report(client).await {
+        Err(error) if json => Report::unread(&error),
+        report => report?,
+    };
     let exit_code = report.exit_code();
     if json {
         println!(

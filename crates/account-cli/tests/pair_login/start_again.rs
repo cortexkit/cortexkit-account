@@ -285,6 +285,37 @@ fn a_new_sign_in_that_gets_the_first_request_back_finishes_it() {
     }
 }
 
+/// The same, but the run that signed in with the other method stopped before its reply.
+#[test]
+fn a_repeat_that_gets_the_first_request_back_finishes_it_in_the_same_run() {
+    for saved in [Some("google"), None] {
+        let replay = PairReplay::new();
+        let mut steps = vec![
+            Step::new("POST", "/v1/device/pair", replay.registered())
+                .expect(|request| assert_eq!(request.raw_body, SAVED_BODY)),
+            replay.pending_poll(),
+        ];
+        steps.extend(replay.collect_steps());
+        let server = StandIn::new(steps);
+        save_lost_request(&replay, &server.base, after_the_challenge_expired());
+        let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+        machine.signin_method = saved.map(str::to_owned);
+        machine.save(&replay.run.paths.machine).unwrap();
+        let script = vec![
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status("active"),
+        ];
+        Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
+            .finish(vec![resumed(), code_event(), approval_wait(), done()], 0);
+        replay.finish_script();
+        server.finish();
+        assert_joined(&replay);
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        assert_eq!(machine.signin_method.as_deref(), Some("github"));
+    }
+}
+
 #[test]
 fn a_temporary_fault_keeps_the_saved_request() {
     for (status, code) in [

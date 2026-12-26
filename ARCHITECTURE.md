@@ -63,6 +63,12 @@ webhook relay (`hooks.cortexkit.io`).
   (`machine_identity.rs`). Connected Devices' account is only compared; it never replaces
   `--account` or the question to the person. Without a valid `account_id`, and with
   `--signed-in`, the run stops.
+- **`login --pair` with only the account key here:** the run is done only if Connected Devices is
+  in the same account. `join status` knows only joins that ran together with an account key, so
+  another answer than `active` is checked with `join material`, which names the account of a
+  computer that joined in another way; keys that it stages are dropped again. The service
+  refuses a pair for an account key that it already has. A missing half therefore ends with
+  exit code 3 and the commands that sign in Connected Devices alone.
 - **`login --pair --json --signed-in`:** an app that has just signed the person in, such as
   Alfonso, writes `{account, account_jwt, signin_context}` as one line to stdin. In place of
   the browser step the CLI calls `POST /v1/machine/enroll/first` (`first_computer.rs`), and
@@ -109,7 +115,9 @@ webhook relay (`hooks.cortexkit.io`).
 On Unix, `$XDG_STATE_HOME/cortexkit/account/` (default `~/.local/state/cortexkit/account/`),
 and on Windows, `%LOCALAPPDATA%\cortexkit\account\` (XDG and HOME are ignored), hold
 `machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment)
-and the relay's journal of minted and pending relay credentials (`relay.rs`). Secret-bearing
+and the relay's journal of minted and pending relay credentials (`relay.rs`). Each
+file about the account has at most 64 KiB, checked before it is replaced; the relay's
+journal has its own limit. Secret-bearing
 files are written owner-only through `secret_file.rs`: exclusive temporary creation,
 no symlinks followed, mode 0600 with missing directories created 0700 on Unix (existing
 directory modes are unchanged). Windows uses `subc-os` protected current-user-only

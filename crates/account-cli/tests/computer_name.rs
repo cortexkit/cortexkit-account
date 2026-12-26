@@ -267,7 +267,7 @@ fn without_a_saved_name_all_three_ways_use_the_system_name() {
 #[test]
 fn malformed_or_overlong_saved_names_count_as_none_on_all_three_ways() {
     let mut oversized = serde_json::to_vec(&json!({"name": MARKER})).unwrap();
-    oversized.resize(9000, b' ');
+    oversized.resize(64 * 1024 + 1, b' ');
 
     let long_name = format!("{}-{}", "x".repeat(64), MARKER);
     let cases: Vec<Vec<u8>> = vec![
@@ -373,7 +373,19 @@ fn resuming_a_saved_request_keeps_the_name_the_request_was_made_with() {
         &["login", "--pair", "--json"],
         &["login", "--pair", "--json", "--resume"],
     ];
-    for args in arg_sets {
+    // Without a name given here, today's system name may even be one that the account
+    // refuses, or be missing. The saved request doesn't use it.
+    let too_long = "x".repeat(65);
+    let names = [
+        (Some("Different Saved Name"), SYSTEM_NAME),
+        (None, too_long.as_str()),
+        (None, "Studio|Mac"),
+        (None, ""),
+    ];
+    for (args, (saved_name, system_name)) in arg_sets
+        .into_iter()
+        .flat_map(|args| names.map(|name| (args, name)))
+    {
         let rig = Rig::new();
         fs::create_dir_all(rig.state_dir()).unwrap();
         let original = "Original Request Name";
@@ -389,7 +401,9 @@ fn resuming_a_saved_request_keeps_the_name_the_request_was_made_with() {
         }
         .save(&rig.state_dir().join("machine.json"))
         .unwrap();
-        rig.write_json_name("Different Saved Name");
+        if let Some(name) = saved_name {
+            rig.write_json_name(name);
+        }
 
         let server = StandIn::new(vec![Step::new(
             "POST",
@@ -405,7 +419,7 @@ fn resuming_a_saved_request_keeps_the_name_the_request_was_made_with() {
             .env(platform::STATE_ENV, rig.dir.path())
             .env("CK_AUTH_BIN", &rig.vault)
             .env("CK_BIN", &rig.vault)
-            .env("CK_ACCOUNT_TEST_SYSTEM_NAME", SYSTEM_NAME)
+            .env("CK_ACCOUNT_TEST_SYSTEM_NAME", system_name)
             .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -436,5 +450,33 @@ fn resuming_a_saved_request_keeps_the_name_the_request_was_made_with() {
             requests[0].body()["label_hash"],
             json!(machine::label_hash("Different Saved Name").unwrap())
         );
+    }
+}
+
+#[test]
+fn a_new_sign_in_without_a_usable_name_refuses_before_it_asks_anything() {
+    let too_long = "x".repeat(65);
+    for (system_name, code) in [
+        (too_long.as_str(), "invalid_machine_name"),
+        ("", "missing_machine_name"),
+    ] {
+        let rig = Rig::new();
+        fs::write(rig.dir.path().join("callosum-steps.json"), "[]").unwrap();
+        let server = StandIn::new(vec![]);
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &server.base, "login", "--pair", "--json"])
+            .env(platform::STATE_ENV, rig.dir.path())
+            .env("CK_AUTH_BIN", &rig.vault)
+            .env("CK_BIN", &rig.vault)
+            .env("CK_ACCOUNT_TEST_SYSTEM_NAME", system_name)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(line["code"], code);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!rig.dir.path().join("callosum-called").exists());
+        assert!(server.requests().is_empty());
+        server.finish();
     }
 }

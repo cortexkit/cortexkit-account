@@ -2,8 +2,10 @@ use std::io::{self, IsTerminal};
 
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError},
+    connected_devices::{ConnectedDevices, JoinSteps},
     deletion::{self, AppleRevocation, DeletionError, DeletionView, State, TerminalRefusal},
     devices::Session,
+    enrollment_state,
     flow::{authenticate, prompt, Authenticated, Binding, FlowError, LoginMethod},
     machine::{self, Machine},
     machine_signer::{MachineSigner, VaultSigner},
@@ -16,7 +18,7 @@ pub const DELETE_HELP: &str = "Request deletion of your account with a fresh sig
 You normally have 48 hours after notices are delivered to cancel. Run `ck account delete --cancel` on a connected computer, or use the link in your notice email. An account that has never had a device, computer or stored data can be deleted at once. After deletion starts, the account and its hosted backups are erased.\n\n\
 Use `ck account status` to see the current state. Cancelling uses this computer's connection and does not ask you to sign in again.";
 pub const FORGET_SUMMARY: &str = "Clear a deleted account from this computer";
-pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer.\n\n\
+pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer, also if it was still waiting to join that account.\n\n\
 Requires a terminal, typed confirmation, and confirmation from the account service that this computer's account was deleted. Other vault credentials and local data are not removed. After forgetting, use `ck account login` to sign in again.";
 
 fn require_terminal(verb: &str) -> Result<(), AppError> {
@@ -154,8 +156,8 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     require_terminal("forget")?;
     let path = machine::state_path()?;
     let saved = match Machine::load(&path) {
-        Ok(saved) if saved.key_id.is_some() => saved,
-        Ok(_) | Err(machine::Error::NotEnrolled) => return Err(AppError::ForgetRefused),
+        Ok(saved) => saved,
+        Err(machine::Error::NotEnrolled) => return Err(AppError::ForgetRefused),
         Err(error) => return Err(error.into()),
     };
     let signer = VaultSigner::from_env()?.for_machine(saved.vault_key_id.as_deref())?;
@@ -169,13 +171,22 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     }
     // Earlier computer keys left in the vault after a key replacement have no saved
     // server account or key IDs, so only the saved key can make a token exchange and
-    // be proved deleted.
-    if !matches!(
-        saved.exchange(client, &signer, machine::ACCOUNT_AUD).await,
-        Err(machine::Error::Client(ClientError::Terminal(
-            TerminalRefusal::Deleted
-        )))
-    ) {
+    // be proved deleted. A computer that never got a key ID proves it with its unfinished
+    // request instead.
+    let enrollment_path = enrollment_state::path()?;
+    let deleted = if saved.key_id.is_some() {
+        matches!(
+            saved.exchange(client, &signer, machine::ACCOUNT_AUD).await,
+            Err(machine::Error::Client(ClientError::Terminal(
+                TerminalRefusal::Deleted
+            )))
+        )
+    } else {
+        saved
+            .unfinished_request_was_deleted(client, &signer, &enrollment_path)
+            .await?
+    };
+    if !deleted {
         return Err(AppError::ForgetRefused);
     }
 
@@ -184,6 +195,13 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         return Err(AppError::Usage(
             "Clearing the local account was not confirmed.".into(),
         ));
+    }
+    // Connected Devices keeps its own record of an unfinished join and refuses a new one
+    // while it has it. The account's files are cleared also if Connected Devices is stopped.
+    if enrollment_state::load(&enrollment_path)
+        .is_ok_and(|pending| pending.is_some_and(|pending| pending.pair.is_some()))
+    {
+        let _ = ConnectedDevices::default().cancel();
     }
     if !signer.is_key(&saved.public_key_hex)? || !deletion::remove_account_files(&path, &saved)? {
         return Err(AppError::ForgetRefused);

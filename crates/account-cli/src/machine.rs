@@ -10,7 +10,7 @@ use crate::{
     machine_signer::MachineSigner,
     notice::EnrollmentView,
     relay::Source,
-    secret_file::{default_jwt_path, write_secret_atomic},
+    secret_file::{default_jwt_path, state_json, write_secret_atomic, MAX_STATE_BYTES},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand_core::{OsRng, RngCore};
@@ -29,7 +29,6 @@ use zeroize::Zeroizing;
 
 pub const ACCOUNT_AUD: &str = "cortexkit-account";
 pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
-const MAX_STATE_BYTES: usize = 8192;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -104,6 +103,26 @@ pub(crate) enum JoinOutcome {
     Finished,
     Waiting(Option<u64>),
     Cancelled,
+    /// The next try would come after a quiet run has to be over. Everything is saved.
+    Unfinished,
+}
+
+/// A run without a person at it, which has to be over at `deadline`.
+pub(crate) struct Quiet {
+    pub deadline: std::time::Instant,
+    /// Set once the account service says that the request is approved.
+    pub approved: Cell<bool>,
+}
+
+/// Waits before the next try and returns true. A quiet run that has less time left than
+/// that doesn't wait at all.
+async fn pause(quiet: Option<&Quiet>, terminal: &impl Terminal, seconds: u64) -> bool {
+    let next = std::time::Instant::now() + Duration::from_secs(seconds);
+    if quiet.is_some_and(|quiet| next >= quiet.deadline) {
+        return false;
+    }
+    terminal.wait(seconds).await;
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,7 +183,7 @@ impl Machine {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), Error> {
-        write_secret_atomic(path, &serde_json::to_vec(self).map_err(|_| Error::Invalid)?)?;
+        write_secret_atomic(path, &state_json(self).map_err(|_| Error::Invalid)?)?;
         Ok(())
     }
 
@@ -301,7 +320,7 @@ impl Machine {
         enrollment_path: &Path,
         terminal: &impl Terminal,
         join: &impl crate::connected_devices::JoinSteps,
-        quiet_approved: Option<&Cell<bool>>,
+        quiet: Option<&Quiet>,
     ) -> Result<JoinOutcome, Error> {
         let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
         pending.check_origin(client)?;
@@ -325,7 +344,7 @@ impl Machine {
         let mut shown = None;
         // `login --finish` must see approval before handing over the Connected Devices
         // credential or collecting the vault key. Keep that view for collection retries.
-        let quiet_view = if let Some(approved) = quiet_approved {
+        let quiet_view = if let Some(quiet) = quiet {
             refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
             let view = enrollment
                 .status(client)
@@ -334,7 +353,7 @@ impl Machine {
                 .enrollment;
             match view.state.as_str() {
                 "active" => {
-                    approved.set(true);
+                    quiet.approved.set(true);
                     crate::pair_login::retire_registration(client, &enrollment)?;
                     Some(view)
                 }
@@ -345,11 +364,30 @@ impl Machine {
             None
         };
         loop {
-            let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
-            let connected = !pair
-                || (quiet_view.is_none()
-                    && handed_over
-                    && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+            let halves = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)
+                .and_then(|handed_over| {
+                    let connected = !pair
+                        || (quiet_view.is_none()
+                            && handed_over
+                            && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+                    Ok((handed_over, connected))
+                });
+            let (handed_over, connected) = match halves {
+                Ok(halves) => halves,
+                Err(error) if quiet.is_none() && ends_the_join(&error) => {
+                    return self
+                        .ended_by_connected_devices(
+                            client,
+                            signer,
+                            enrollment_path,
+                            enrollment,
+                            terminal,
+                            error,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
                 pair.collected_key_id.clone().or_else(|| {
                     if pair.vault_collected {
@@ -370,7 +408,9 @@ impl Machine {
                     return self.finish_join(enrollment_path, &enrollment, terminal);
                 }
                 terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                    return Ok(JoinOutcome::Unfinished);
+                }
                 continue;
             }
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
@@ -404,7 +444,9 @@ impl Machine {
                 // the computer never ends up on the account without Connected Devices.
                 "active" if !handed_over => {
                     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                    if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                        return Ok(JoinOutcome::Unfinished);
+                    }
                 }
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
@@ -413,9 +455,13 @@ impl Machine {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                            terminal
-                                .wait(seconds.clamp(crate::devices::ERROR_POLL_SECONDS, 300))
-                                .await;
+                            let seconds = seconds.clamp(
+                                crate::devices::MIN_POLL_SECONDS,
+                                crate::devices::MAX_POLL_SECONDS,
+                            );
+                            if !pause(quiet, terminal, seconds).await {
+                                return Ok(JoinOutcome::Unfinished);
+                            }
                             continue;
                         }
                         Err(ApprovalError::Client(ClientError::Api {
@@ -423,7 +469,9 @@ impl Machine {
                             code,
                         })) if code == "challenge_expired" || code == "challenge_spent" => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                            terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                            if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                                return Ok(JoinOutcome::Unfinished);
+                            }
                             continue;
                         }
                         Err(ApprovalError::Client(ClientError::Api {
@@ -500,6 +548,39 @@ impl Machine {
         Ok(JoinOutcome::Finished)
     }
 
+    /// Connected Devices has no join that this request can finish with. It can learn of a
+    /// cancellation before this computer's own status read does, and then says so on every
+    /// run. Only the account service knows what became of the request, so the saved request
+    /// is dropped on its word alone, and otherwise the run ends with `error`.
+    async fn ended_by_connected_devices(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+        mut enrollment: crate::approval::Enrollment,
+        terminal: &impl Terminal,
+        error: Error,
+    ) -> Result<JoinOutcome, Error> {
+        let asked =
+            match refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await {
+                Ok(()) => enrollment.status(client).await.map_err(approval_error),
+                Err(error) => Err(error),
+            };
+        match asked {
+            Ok(status) if status.enrollment.state == "cancelled" => {
+                self.cancelled_enrollment(enrollment_path, &enrollment)
+            }
+            Err(Error::Client(ClientError::Api {
+                status: reqwest::StatusCode::NOT_FOUND,
+                code,
+            })) if code == "enrollment_not_found" => {
+                self.cancelled_enrollment(enrollment_path, &enrollment)
+            }
+            Err(ended @ Error::Client(ClientError::Terminal(_))) => Err(ended),
+            _ => Err(error),
+        }
+    }
+
     fn cancelled_enrollment(
         &mut self,
         path: &Path,
@@ -537,23 +618,8 @@ impl Machine {
         {
             return Err(Error::ResumePair);
         }
-        let jti = self.enrollment_jti.as_deref().ok_or(Error::NotEnrolled)?;
-        let mut body = json!({"account":self.account,"key_fingerprint":fingerprint(&self.public_key_hex)?,"jti":jti,"replaces":null,"label_hash":label_hash(&self.label)?});
-        let challenge: Challenge =
-            post(client, "/v1/machine/keys/recover/challenge", &body, None).await?;
-        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
-        let transcript = recover_transcript(&body, &challenge.challenge)?;
-        body["ed25519_pubkey_hex"] = json!(self.public_key_hex);
-        body["challenge"] = json!(challenge.challenge.as_str());
-        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
-        let result = client
-            .machine_request(
-                Method::POST,
-                "/v1/machine/keys/recover",
-                Some(&body),
-                None,
-                None,
-            )
+        let result = self
+            .ask_for_recovery(client, signer, expected_account)
             .await?;
         let outcome = finish_or_store(
             client,
@@ -567,6 +633,68 @@ impl Machine {
             *self = machine.clone();
         }
         Ok(outcome)
+    }
+
+    /// Asks the service what became of the enrollment whose reply was lost. Nothing is saved.
+    async fn ask_for_recovery(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        expected_account: Option<&str>,
+    ) -> Result<UniqueJson, Error> {
+        let jti = self.enrollment_jti.as_deref().ok_or(Error::NotEnrolled)?;
+        let mut body = json!({"account":self.account,"key_fingerprint":fingerprint(&self.public_key_hex)?,"jti":jti,"replaces":null,"label_hash":label_hash(&self.label)?});
+        let challenge: Challenge =
+            post(client, "/v1/machine/keys/recover/challenge", &body, None).await?;
+        crate::machine_identity::require_saved_account(expected_account, &self.account)?;
+        let transcript = recover_transcript(&body, &challenge.challenge)?;
+        body["ed25519_pubkey_hex"] = json!(self.public_key_hex);
+        body["challenge"] = json!(challenge.challenge.as_str());
+        body["sig_hex"] = json!(self.signature(signer, &transcript)?);
+        Ok(client
+            .machine_request(
+                Method::POST,
+                "/v1/machine/keys/recover",
+                Some(&body),
+                None,
+                None,
+            )
+            .await?)
+    }
+
+    /// Whether the service says that the account of this computer's unfinished request was
+    /// deleted. Without such a request, and with any other answer, there is no proof.
+    pub async fn unfinished_request_was_deleted(
+        &self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+    ) -> Result<bool, Error> {
+        let pending = load_pending(enrollment_path)?
+            .filter(|pending| crate::enrollment_state::belongs_to(pending, self));
+        let answer = if let Some(pending) = pending {
+            let mut enrollment =
+                crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
+                    .for_machine(self);
+            match refresh_join_token(&mut enrollment, client, signer, now_ms()).await {
+                Ok(()) => enrollment
+                    .status(client)
+                    .await
+                    .map(|_| ())
+                    .map_err(approval_error),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.ask_for_recovery(client, signer, None)
+                .await
+                .map(|_| ())
+        };
+        Ok(matches!(
+            answer,
+            Err(Error::Client(ClientError::Terminal(
+                crate::deletion::TerminalRefusal::Deleted
+            )))
+        ))
     }
 }
 
@@ -805,7 +933,7 @@ pub fn saved_computer_name() -> Option<String> {
 
 fn save_computer_name_to(path: &Path, name: &str) -> Result<(), Error> {
     label_hash(name)?;
-    let body = serde_json::to_vec(&SavedComputerName {
+    let body = state_json(&SavedComputerName {
         name: name.to_owned(),
     })
     .map_err(|_| Error::Invalid)?;
@@ -860,6 +988,14 @@ async fn refresh_join_token(
             .map_err(approval_error)?;
     }
     Ok(())
+}
+
+/// Whether the error says that Connected Devices can't finish the join it was asked about.
+fn ends_the_join(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::JoinEnded { .. } | Error::JoinRefused { .. } | Error::JoinUnreadable
+    )
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns

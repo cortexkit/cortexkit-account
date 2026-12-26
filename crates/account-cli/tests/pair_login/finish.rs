@@ -124,6 +124,124 @@ fn finish_keeps_cancelled_enrollment_and_status_reports_it() {
     server.finish();
 }
 
+fn status_json(replay: &PairReplay, server: &StandIn, sample: &str) {
+    let mut command = replay.cli(&server.base);
+    assert_sample(sample, command.args(["status", "--json"]).output().unwrap());
+}
+
+#[test]
+fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
+    use super::start_again::{after_the_challenge_expired, repeat, save_lost_request};
+    let replay = PairReplay::new();
+    let mut view = replay.registered()["enrollment"].clone();
+    view["state"] = json!("cancelled");
+    let server = StandIn::new(vec![replay.poll(view)]);
+    replay.store_pending(&server.base);
+    let script = vec![replay.adopt(), replay.status("pending")];
+    let login = replay.command(&server.base, script, None).output().unwrap();
+    assert_eq!(login.status.code(), Some(3));
+    assert!(replay.run.paths.machine.exists());
+    status_json(&replay, &server, "status_none");
+    server.finish();
+
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![repeat().refusal(409, "account_deletion_pending")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    status_json(&replay, &server, "status_unknown");
+    let login = replay
+        .command(&server.base, vec![cancel()], None)
+        .output()
+        .unwrap();
+    assert_eq!(login.status.code(), Some(6));
+    status_json(&replay, &server, "status_none");
+    let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
+    save_lost_request(&replay, &server.base, machine::now_ms() - day);
+    status_json(&replay, &server, "status_none");
+
+    // The reply to a request for the account key alone was lost.
+    let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.enrollment_jti = Some("01ARZ3NDEKTSV4RRFFQ69G5FA1".into());
+    machine.save(&replay.run.paths.machine).unwrap();
+    status_json(&replay, &server, "status_unknown");
+    server.finish();
+}
+
+/// The person was signing in when the account was deleted. Only the service's own word clears
+/// the request, and then this computer can join another account.
+#[test]
+fn a_request_of_a_deleted_account_can_be_forgotten() {
+    let replay = PairReplay::new();
+    let deleted = || replay.pending_poll().refusal(403, "account_deleted");
+    let start = Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+        .refusal(503, "authentication_unavailable");
+    let server = StandIn::new(vec![
+        deleted(),
+        deleted(),
+        deleted().disconnect(),
+        replay.pending_poll(),
+        deleted(),
+        start,
+    ]);
+    replay.store_pending(&server.base);
+    let path = &replay.run.paths.enrollment;
+
+    let status = replay
+        .cli(&server.base)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status.status.code(), Some(5));
+    assert_eq!(report["signed_in"], false);
+    assert_eq!(report["error"]["code"], "account_deleted");
+    assert_eq!(report["error"]["message"], deletion::DELETED_MESSAGE);
+    assert!(report.get("joining").is_none());
+
+    let script = vec![replay.adopt(), replay.status("pending")];
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(
+        vec![
+            json!({"event": "resumed"}),
+            refused("account_deleted", deletion::DELETED_MESSAGE),
+        ],
+        5,
+    );
+    replay.finish_script();
+
+    let forget = |script: Vec<Value>| {
+        fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+        let mut child = replay
+            .cli(&server.base)
+            .arg("forget")
+            .env("CK_BIN", &replay.ck)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that refuses early may not read this.
+        let _ = child.stdin.take().unwrap().write_all(b"forget\n");
+        let output = child.wait_with_output().unwrap();
+        replay.finish_script();
+        output
+    };
+    for answer in ["none", "the account is there"] {
+        let output = forget(vec![]);
+        assert_eq!(output.status.code(), Some(7), "{answer}: {output:?}");
+        assert!(path.exists() && replay.run.paths.machine.exists());
+    }
+    let output = forget(vec![cancel()]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!path.exists() && !replay.run.paths.machine.exists());
+    assert_eq!(super::start_again::vault_keys(&replay), json!([]));
+
+    let script = vec![replay.material(&server.base), cancel()];
+    let output = replay.command(&server.base, script, None).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    replay.finish_script();
+    server.finish();
+}
+
 #[test]
 fn finish_reads_waiting_once_and_omits_times_for_permanent_holds() {
     for (hold, sample, status) in [
@@ -386,6 +504,86 @@ fn finish_waits_for_connected_devices_and_resumes_from_the_saved_collect() {
     );
     assert!(!path.exists());
 
+    server.finish();
+}
+
+fn activation_pending(replay: &PairReplay, seconds: &str) -> Step {
+    let case = replay.replay.case("after approval: machine collect");
+    Step::new("POST", s(&case["request"], "path"), Value::Null)
+        .refusal(503, "activation_pending")
+        .header("Retry-After", seconds)
+}
+
+/// A quick answer that asks for a longer pause than this run has left ends the run at once.
+/// The next run goes on from what was saved.
+#[test]
+fn finish_never_begins_a_pause_that_it_cannot_end() {
+    for reason in ["still pending", "not running", "still installing"] {
+        let replay = PairReplay::new();
+        let [poll, proof, collect] = replay.collect_steps();
+        let active = replay.status("active");
+        let (steps, first, second, collected) = match reason {
+            "still pending" => (
+                vec![poll, proof, collect, replay.poll(replay.active_view())],
+                vec![replay.adopt(), replay.status("pending")],
+                vec![active],
+                true,
+            ),
+            "not running" => (
+                vec![replay.poll(replay.active_view()), poll, proof, collect],
+                vec![join_error(
+                    "adopt",
+                    replay.handoff(),
+                    4,
+                    "not_running",
+                    "not running",
+                )],
+                vec![replay.adopt(), active],
+                false,
+            ),
+            _ => {
+                let mut steps = vec![poll, proof, activation_pending(&replay, "600")];
+                steps.extend(replay.collect_steps());
+                (steps, vec![replay.adopt()], vec![active], false)
+            }
+        };
+        let server = StandIn::new(steps);
+        replay.store_pending(&server.base);
+        let waits = replay.run._dir.path().join("waits");
+        let output = quiet(&replay, &server, first)
+            .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits)
+            .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "10000")
+            .output()
+            .unwrap();
+        assert_sample("unfinished", output);
+        replay.finish_script();
+        assert!(!waits.exists(), "{reason}: began to wait");
+        let path = &replay.run.paths.enrollment;
+        let pair = enrollment_state::load(path).unwrap().unwrap().pair.unwrap();
+        assert_eq!(pair.collected_key_id.is_some(), collected, "{reason}");
+        run_quiet(&replay, &server, second, "finished");
+        assert!(!path.exists());
+        server.finish();
+    }
+}
+
+#[test]
+fn finish_takes_a_short_pause_that_the_service_asks_for() {
+    let replay = PairReplay::new();
+    let [poll, proof, _] = replay.collect_steps();
+    let [_, second_proof, collect] = replay.collect_steps();
+    let pending = activation_pending(&replay, "5");
+    let server = StandIn::new(vec![poll, proof, pending, second_proof, collect]);
+    replay.store_pending(&server.base);
+    let waits = replay.run._dir.path().join("waits");
+    let script = vec![replay.adopt(), replay.status("active")];
+    let output = quiet(&replay, &server, script)
+        .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits)
+        .output()
+        .unwrap();
+    assert_sample("finished", output);
+    replay.finish_script();
+    assert_eq!(fs::read_to_string(waits).unwrap(), "5\n");
     server.finish();
 }
 

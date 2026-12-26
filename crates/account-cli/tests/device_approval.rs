@@ -2204,6 +2204,63 @@ async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
     server.finish();
 }
 
+/// The service knows best how long it needs to install the key.
+#[tokio::test]
+async fn collection_waits_as_long_as_the_service_asks_within_its_bounds() {
+    for (hint, expected) in [("60", 60), ("600", 600), ("1", 5), ("7200", 600)] {
+        let home = StateHome::without_machine();
+        cortexkit_account_cli::enrollment_state::save(
+            &home.enrollment_path(),
+            &pending_state("t", None),
+        )
+        .unwrap();
+        let mut state = machine_state();
+        state.key_id = None;
+        state.save(&home.machine_path()).unwrap();
+        let route = format!("/v1/machine/enrollments/{ENROLLMENT_ID}");
+        let active = || {
+            Step::new(
+                "GET",
+                &route,
+                json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, "active"), "retry_after_s": 60}),
+            )
+        };
+        let proof = || {
+            Step::new(
+                "POST",
+                format!("{route}/proof/challenge"),
+                possession("collect"),
+            )
+        };
+        let collect = |reply| Step::new("POST", format!("{route}/collect"), reply);
+        let server = StandIn::new(vec![
+            active(),
+            proof(),
+            collect(Value::Null)
+                .refusal(503, "activation_pending")
+                .header("Retry-After", hint),
+            active(),
+            proof(),
+            collect(
+                json!({"status": "active", "enrollment_id": ENROLLMENT_ID, "key_id": KEY_ID, "created_at_ms": 1800000000000u64}),
+            ),
+        ]);
+        bind_pending(&home, &server.client());
+        let terminal = Scripted::new(&[]);
+        state
+            .wait_for_approval(
+                &server.client(),
+                &TestSigner,
+                &home.enrollment_path(),
+                &terminal,
+            )
+            .await
+            .unwrap();
+        assert_eq!(terminal.waited(), [expected], "{hint}");
+        server.finish();
+    }
+}
+
 #[test]
 fn poll_delays_stay_inside_the_documented_bounds() {
     for jitter in 0..40u64 {

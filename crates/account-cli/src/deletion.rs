@@ -537,13 +537,16 @@ pub fn remove_account_files(
         return Ok(false);
     }
 
+    // `enrollment.json` and `machine.json` let the service confirm that this computer's
+    // account was deleted. They go last, so that `forget` can be run again if another file
+    // can't be removed.
     for name in [
         "account.jwt",
-        "enrollment.json",
         "pair-registration.json",
         "relay.json",
-        "machine.json",
         "computer-name.json",
+        "enrollment.json",
+        "machine.json",
     ] {
         #[cfg(unix)]
         let result = {
@@ -561,7 +564,14 @@ pub fn remove_account_files(
         let result = std::fs::remove_file(parent.leaf(Path::new(name))?);
         match result {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(error.into());
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Could not remove {}: {error}. Remove it yourself, then run `ck account forget` again.",
+                        machine_path.with_file_name(name).display()
+                    ),
+                )
+                .into());
             }
             _ => {}
         }

@@ -1032,7 +1032,8 @@ fn streams_foreign_or_unidentified_active_status_as_refusal() {
         json!({"state": "active"}),
     ] {
         let replay = PairReplay::new();
-        let server = StandIn::new(vec![]);
+        // The account service still has the request, so it stays saved.
+        let server = StandIn::new(vec![replay.pending_poll()]);
         replay.store_pending(&server.base);
         let script = vec![replay.adopt(), step("status", Value::Null, status)];
         Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
@@ -1105,6 +1106,23 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
         (
             Some(with("state", "active")),
             format!("This computer was added to your account. It finishes by itself in a few minutes, or at once with {finish}."),
+        ),
+        // Waiting doesn't free a place.
+        (
+            Some({
+                let mut view = with("state", "active");
+                view["projection_failure"] = json!("enroll_limit");
+                view
+            }),
+            format!("This computer was approved, but could not be added, because your account is at its device limit. On another computer of yours, run `ck account devices list` and remove a computer that you no longer use. Then run here {finish}."),
+        ),
+        (
+            Some({
+                let mut view = with("state", "active");
+                view["projection_failure"] = json!("backlog_capacity");
+                view
+            }),
+            format!("because the account service has too much to do right now. To try again, run {finish}."),
         ),
         (
             Some(with("state", "cancelled")),
@@ -1228,7 +1246,10 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
 #[test]
 fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     let replay = PairReplay::new();
-    let server = StandIn::new(replay.collect_steps().into());
+    let mut steps = Vec::from(replay.collect_steps());
+    // The request itself is still active, so it stays saved.
+    steps.push(replay.poll(replay.active_view()));
+    let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let script = vec![
         replay.adopt(),
@@ -1385,6 +1406,130 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     ], 3);
     replay.finish_script();
     server.finish();
+}
+
+/// Connected Devices can hear of a cancellation first, and then says on every run that its
+/// join is over. The account service decides what becomes of the saved request.
+#[test]
+fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
+    let id = {
+        let replay = PairReplay::new();
+        s(&replay.registered()["enrollment"], "enrollment_id").to_owned()
+    };
+    let ended = json!({"error": {"code": "fed_join_refused", "message": "the join ended: cancelled",
+        "detail": {"enrollment_id": id, "reason": "ended"}}});
+    let answers = [
+        json!({"step": "status", "input": null, "reply": ended, "exit": 3}),
+        join_error("status", Value::Null, 3, "join_cancelled", "cancelled"),
+        step("status", Value::Null, json!({"state": "none"})),
+        step(
+            "status",
+            Value::Null,
+            json!({"state": "cancelled", "enrollment_id": id}),
+        ),
+        step(
+            "status",
+            Value::Null,
+            json!({"state": "ended", "reason": "cancelled"}),
+        ),
+    ];
+    let cancelled = machine::Error::EnrollmentCancelled.to_string();
+    for answer in answers {
+        for found in [true, false] {
+            let replay = PairReplay::new();
+            let mut view = replay.registered()["enrollment"].clone();
+            view["state"] = json!("cancelled");
+            let poll = if found {
+                replay.poll(view)
+            } else {
+                replay.pending_poll().refusal(404, "enrollment_not_found")
+            };
+            let start = Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+                .refusal(503, "authentication_unavailable");
+            let server = StandIn::new(vec![poll, start]);
+            replay.store_pending(&server.base);
+            let script = vec![replay.adopt(), answer.clone()];
+            Stream::start(&mut replay.command(&server.base, script, None)).finish(
+                vec![
+                    json!({"event": "resumed"}),
+                    refused("enrollment_cancelled", &cancelled),
+                ],
+                3,
+            );
+            replay.finish_script();
+            assert!(!replay.run.paths.enrollment.exists());
+
+            // The next run is free to sign in again.
+            let script = vec![replay.material(&server.base), cancel()];
+            let output = replay.command(&server.base, script, None).output().unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("resumed"));
+            replay.finish_script();
+            server.finish();
+        }
+    }
+}
+
+#[test]
+fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
+    let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
+    let ended = refused("join_ended", "Connected Devices says this computer's join ended (ended): The request has ended. Start a new sign-in.");
+    for answer in ["pending", "active", "lost", "busy", "deleted"] {
+        let replay = PairReplay::new();
+        let poll = match answer {
+            "active" => replay.poll(replay.active_view()),
+            "lost" => replay.pending_poll().disconnect(),
+            "busy" => replay.pending_poll().refusal(503, "approval_unavailable"),
+            "deleted" => replay.pending_poll().refusal(403, "account_deleted"),
+            _ => replay.pending_poll(),
+        };
+        let (last, exit) = if answer == "deleted" {
+            (deleted.clone(), 5)
+        } else {
+            (ended.clone(), 3)
+        };
+        let server = StandIn::new(vec![poll]);
+        replay.store_pending(&server.base);
+        let script = vec![
+            replay.adopt(),
+            join_error("status", Value::Null, 3, "ended", "the join ended"),
+        ];
+        Stream::start(&mut replay.command(&server.base, script, None))
+            .finish(vec![json!({"event": "resumed"}), last], exit);
+        replay.finish_script();
+        assert!(replay.run.paths.enrollment.exists());
+        server.finish();
+    }
+}
+
+/// The login holds this computer's lock while the vault works, so a vault that never answers
+/// must not keep it.
+#[test]
+fn a_vault_that_does_not_answer_ends_the_login() {
+    for verb in ["mint-signing-key", "grant"] {
+        let mut replay = PairReplay::new();
+        let root = replay.run._dir.path();
+        replay.ck = platform::native_vault(
+            root,
+            json!({"mode": "pair-login", "no_reply": verb,
+                "seed": replay.replay.computer()["machine_ed25519_seed_hex"]}),
+        );
+        if verb == "mint-signing-key" {
+            fs::write(root.join("key-present"), "[]").unwrap();
+        }
+        let server = StandIn::new(vec![]);
+        let mut command = replay.command(&server.base, vec![], None);
+        command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
+        Stream::start(&mut command).finish(
+            vec![refused("vault_error", &machine::Error::Vault.to_string())],
+            1,
+        );
+        let mark = replay.run._dir.path().join("waited-without-a-limit");
+        assert!(!mark.exists(), "{verb} outlived its limit");
+        assert!(!replay.run._dir.path().join("callosum-called").exists());
+        assert!(server.requests().is_empty());
+        enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap();
+        server.finish();
+    }
 }
 
 #[test]

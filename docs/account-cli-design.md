@@ -53,6 +53,9 @@ ck account human-token [--method github|google|email|apple|passkey]
   key, if Connected Devices names its account and the person signs in to the same one. Otherwise
   it stops with exit code 3 and nothing is registered or saved.
   `crates/account-cli/tests/fixtures/login-pair-account-key-v1` holds recorded runs.
+- `--pair` on a computer that has only its account key says `done` only if Connected Devices is in
+  the same account. Otherwise it stops with exit code 3 and says how to sign in Connected
+  Devices, because the account takes a pair only from a computer that it doesn't have yet.
 - `--resume`, only with `--pair`, goes on with a request this computer already made and never
   starts a sign-in. Without one it refuses with `nothing_to_resume`.
 - `--signed-in`, only with `--pair --json` and never with `--account`, is for an app that has

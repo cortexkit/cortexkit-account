@@ -172,7 +172,7 @@ fn a_computer_that_removed_only_its_account_key_gets_a_new_one() {
 }
 
 /// The view of the request for the account key alone.
-fn waiting_view(replay: &PairReplay, state: &str) -> Value {
+pub(super) fn waiting_view(replay: &PairReplay, state: &str) -> Value {
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
     let mut view = standin::machine_enrollment(standin::ENROLLMENT_ID, public, state);
     view["account"] = json!(ACCOUNT);
@@ -185,17 +185,32 @@ fn waiting_view(replay: &PairReplay, state: &str) -> Value {
 #[test]
 fn the_account_key_can_wait_for_approval() {
     let replay = removed_from(ACCOUNT);
+    let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
+        "enrollment_token": "key.token", "retry_after_s": 1});
+    let mut later = vec![keys_step(&replay, pending), key_poll(&replay, "pending")];
+    later.extend(key_collected(&replay));
+    let earlier = vec![key_is_revoked()];
+    let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
+    let joined = joined_in(&replay, ACCOUNT);
+    run_json(&replay, &fresh, joined, "waiting-for-approval.jsonl", 0);
+    fresh.server.finish();
+    assert_key_added(&replay);
+}
+
+fn key_poll(replay: &PairReplay, state: &str) -> Step {
+    Step::new(
+        "GET",
+        format!("/v1/machine/enrollments/{}", standin::ENROLLMENT_ID),
+        json!({"enrollment": waiting_view(replay, state), "retry_after_s": 1}),
+    )
+    .expect(|request| assert_eq!(request.bearer(), Some("key.token")))
+}
+
+/// The request for the account key alone was approved, and this computer gets its key.
+fn key_collected(replay: &PairReplay) -> [Step; 3] {
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex").to_owned();
     let id = standin::ENROLLMENT_ID;
     let route = format!("/v1/machine/enrollments/{id}");
-    let poll = |state| {
-        Step::new(
-            "GET",
-            route.clone(),
-            json!({"enrollment": waiting_view(&replay, state), "retry_after_s": 1}),
-        )
-        .expect(|request| assert_eq!(request.bearer(), Some("key.token")))
-    };
     let expires = (machine::now_ms() + 120_000).to_string();
     let fingerprint = standin::fingerprint(&public);
     let transcript = format!(
@@ -203,12 +218,8 @@ fn the_account_key_can_wait_for_approval() {
         standin::CHALLENGE_ID, standin::NONCE
     );
     let signature = hex(&replay.key().sign(transcript.as_bytes()).to_bytes());
-    let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
-        "enrollment_token": "key.token", "retry_after_s": 1});
-    let later = vec![
-        keys_step(&replay, pending),
-        poll("pending"),
-        poll("active"),
+    [
+        key_poll(replay, "active"),
         Step::new(
             "POST",
             format!("{route}/proof/challenge"),
@@ -227,13 +238,7 @@ fn the_account_key_can_wait_for_approval() {
                 "created_at_ms": 1_800_000_000_000_u64}),
         )
         .expect(move |request| assert_eq!(request.body()["sig_hex"], signature)),
-    ];
-    let earlier = vec![key_is_revoked()];
-    let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
-    let joined = joined_in(&replay, ACCOUNT);
-    run_json(&replay, &fresh, joined, "waiting-for-approval.jsonl", 0);
-    fresh.server.finish();
-    assert_key_added(&replay);
+    ]
 }
 
 /// The sign-in names its account before this computer signs anything, so the run ends there:
@@ -523,4 +528,167 @@ fn the_recorded_lines_match_their_checksums() {
     );
     assert!(recorded("another-account.jsonl", "")
         .contains(&refused("connected_devices_refused", ELSEWHERE)));
+}
+
+const OTHER_HALF_MISSING: &str = "This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.";
+const NOT_AVAILABLE: &str =
+    "Connected Devices is not available right now (not_running): Connected Devices is not running.";
+
+/// The account accepts this computer's key.
+pub(super) fn key_works(key_id: &str) -> [Step; 2] {
+    let challenge = json!({"purpose": "worker_token", "account": ACCOUNT, "key_id": key_id,
+        "aud": machine::ACCOUNT_AUD});
+    let challenge = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(challenge.to_string()),
+        URL_SAFE_NO_PAD.encode([2; 32])
+    );
+    [
+        Step::new(
+            "POST",
+            "/v1/machine/token/challenge",
+            json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 60_000}),
+        ),
+        Step::new(
+            "POST",
+            "/v1/machine/token",
+            json!({"jwt": "worker.account.jwt"}),
+        ),
+    ]
+}
+
+/// A computer that `ck account login` without --pair has added to the account.
+fn with_the_account_key(replay: &PairReplay) {
+    Machine {
+        account: ACCOUNT.into(),
+        key_id: Some(NEW_KEY_ID.into()),
+        public_key_hex: s(&replay.replay.computer()["device"], "machine_ed25519_hex").into(),
+        label: s(replay.replay.computer(), "name").into(),
+        vault_key_id: Some(MACHINE_KEY_ID.into()),
+        enrollment_jti: None,
+        signin_method: Some("github".into()),
+    }
+    .save(&replay.run.paths.machine)
+    .unwrap();
+}
+
+fn join_state(reply: Value) -> Value {
+    step("status", Value::Null, reply)
+}
+
+/// `done` promises both halves, so Connected Devices is asked before it is printed.
+#[test]
+fn a_computer_with_only_its_account_key_is_not_done() {
+    let elsewhere = "01K00000000000000000000F99";
+    let missing = || vec![refused("connected_devices_refused", OTHER_HALF_MISSING)];
+    let ended = || join_error("status", Value::Null, 3, "ended", "the join ended");
+    let none = || join_state(json!({"state": "none"}));
+    let not_joined = |replay: &PairReplay, first: Value| {
+        vec![first, replay.material("https://rdv.cortexkit.io"), cancel()]
+    };
+    let replay = PairReplay::new();
+    let nothing = "This computer has no request to go on with. Run `ck account login` to sign in.";
+    for (resume, script, expected, exit) in [
+        (false, vec![replay.status("active")], vec![done()], 0),
+        (true, vec![replay.status("active")], vec![done()], 0),
+        // Connected Devices joined by itself, which only its next step says.
+        (
+            false,
+            vec![none(), joined_in(&replay, ACCOUNT)],
+            vec![done()],
+            0,
+        ),
+        (false, not_joined(&replay, none()), missing(), 3),
+        (false, not_joined(&replay, ended()), missing(), 3),
+        (
+            true,
+            not_joined(&replay, none()),
+            vec![refused("nothing_to_resume", nothing)],
+            1,
+        ),
+        (
+            false,
+            vec![join_state(json!({"state": "active", "account": elsewhere}))],
+            vec![refused("connected_devices_refused", ELSEWHERE)],
+            3,
+        ),
+        (
+            false,
+            vec![none(), joined_in(&replay, elsewhere)],
+            vec![refused("connected_devices_refused", ELSEWHERE)],
+            3,
+        ),
+        (
+            false,
+            vec![join_error(
+                "status",
+                Value::Null,
+                4,
+                "not_running",
+                "not running",
+            )],
+            vec![refused("connected_devices_unavailable", NOT_AVAILABLE)],
+            4,
+        ),
+    ] {
+        with_the_account_key(&replay);
+        let saved = fs::read(&replay.run.paths.machine).unwrap();
+        let server = StandIn::new(key_works(NEW_KEY_ID).into());
+        let mut command = replay.command(&server.base, script, None);
+        if resume {
+            command.arg("--resume");
+        }
+        replay.stream(command).finish(expected, exit);
+        replay.finish_script();
+        server.finish();
+        assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), saved);
+        assert!(!replay.run.registration.exists());
+    }
+}
+
+/// The request came from `ck account login` without --pair, and this run finishes it.
+#[test]
+fn an_account_key_that_waited_is_not_done_without_connected_devices() {
+    for joined in [true, false] {
+        let replay = PairReplay::new();
+        with_the_account_key(&replay);
+        let mut steps = vec![
+            Step::new("POST", "/v1/machine/token/challenge", Value::Null)
+                .refusal(403, "device_pending"),
+        ];
+        steps.extend(key_collected(&replay));
+        let server = StandIn::new(steps);
+        let view = waiting_view(&replay, "pending");
+        enrollment_state::save(
+            &replay.run.paths.enrollment,
+            &Pending {
+                service_origin: Some(server.base.clone()),
+                loaded: None,
+                write_id: None,
+                account: ACCOUNT.into(),
+                device_id: s(&view, "enrollment_id").into(),
+                target_machine_key_id: Some(NEW_KEY_ID.into()),
+                ed25519_pubkey_hex: s(&view, "ed25519_pubkey_hex").into(),
+                approval_fingerprint: s(&view, "fingerprint").into(),
+                enrollment_token: Zeroizing::new("key.token".into()),
+                token_expires_at_ms: None,
+                pair: None,
+            },
+        )
+        .unwrap();
+        let none = join_state(json!({"state": "none"}));
+        let (script, last, exit) = if joined {
+            (vec![none, joined_in(&replay, ACCOUNT)], done(), 0)
+        } else {
+            let material = replay.material("https://rdv.cortexkit.io");
+            let last = refused("connected_devices_refused", OTHER_HALF_MISSING);
+            (vec![none, material, cancel()], last, 3)
+        };
+        replay
+            .stream(replay.command(&server.base, script, None))
+            .finish(vec![super::start_again::resumed(), last], exit);
+        replay.finish_script();
+        server.finish();
+        assert!(!replay.run.paths.enrollment.exists());
+    }
 }

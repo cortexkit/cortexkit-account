@@ -943,6 +943,56 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
     server.finish();
 }
 
+#[test]
+fn forget_that_cannot_remove_a_file_can_be_run_again() {
+    let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY]);
+    let state = home.account_dir();
+    let name = state.join("computer-name.json");
+    fs::create_dir(&name).unwrap();
+    let server = StandIn::new(vec![deleted_challenge(), deleted_challenge()]);
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 1);
+    assert_line(&out, "computer-name.json");
+    assert_line(
+        &out,
+        "Remove it yourself, then run `ck account forget` again.",
+    );
+    assert!(state.join("machine.json").exists());
+    assert_eq!(home.keys(), json!([DELETED_KEY, OLDER_KEY]));
+
+    fs::remove_dir(&name).unwrap();
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 0);
+    assert!(!state.join("machine.json").exists());
+    assert_eq!(home.keys(), json!([OLDER_KEY]));
+    server.finish();
+}
+
+/// A computer without a key ID proves the deletion only with a request that it still has.
+#[test]
+fn forget_clears_an_enrollment_whose_reply_was_lost() {
+    for lost_reply in [true, false] {
+        let home = Home::enrolled(&[DELETED_KEY]);
+        let state = home.account_dir().join("machine.json");
+        let mut machine = cortexkit_account_cli::machine::Machine::load(&state).unwrap();
+        machine.key_id = None;
+        machine.enrollment_jti = lost_reply.then(|| NOTICE_ID.into());
+        machine.save(&state).unwrap();
+        let server = StandIn::new(if lost_reply {
+            vec![
+                Step::new("POST", "/v1/machine/keys/recover/challenge", Value::Null)
+                    .refusal(403, "account_deleted"),
+            ]
+        } else {
+            vec![]
+        });
+        let out = home.run(&server, &["forget"], true, "forget\n");
+        assert_exit(&out, if lost_reply { 0 } else { 7 });
+        assert_eq!(state.exists(), !lost_reply);
+        server.finish();
+    }
+}
+
 fn enrollment_ceremony() -> (Vec<Step>, String) {
     let vectors: Value =
         serde_json::from_str(include_str!("fixtures/machine-key/vectors.json")).unwrap();

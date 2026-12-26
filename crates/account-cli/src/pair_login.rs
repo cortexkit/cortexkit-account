@@ -130,6 +130,45 @@ fn material_refusal(error: StepError) -> PairError {
     }
 }
 
+/// For a computer whose account key works: whether its Connected Devices is in `account`
+/// too. Nothing is left staged afterwards.
+pub fn other_half(
+    join: &impl JoinSteps,
+    machine_key_id: &str,
+    account: &str,
+) -> Result<(), PairError> {
+    let compare = |named: &str| {
+        if named == account {
+            Ok(())
+        } else {
+            Err(PairError::Machine(Error::ConnectedDevicesElsewhere))
+        }
+    };
+    match join.status() {
+        Ok(status) if status.state == "active" && status.account.is_some() => {
+            return compare(status.account.as_deref().unwrap_or_default());
+        }
+        // This answer is only about a join made together with an account key. A computer
+        // that joined in another way says so when it is asked for its keys.
+        Ok(_) | Err(StepError::Refused { .. }) => {}
+        Err(error) => return Err(PairError::Step(error)),
+    }
+    match join.material(machine_key_id).map_err(material_refusal) {
+        Ok(_) => {
+            let _ = join.cancel();
+            Err(PairError::OtherHalfMissing)
+        }
+        Err(PairError::AlreadyJoined {
+            account: Some(named),
+        }) => compare(&named),
+        Err(PairError::AlreadyJoined { account: None }) => Err(PairError::AccountNotNamed),
+        Err(PairError::Step(StepError::Refused { code, .. })) if code == "no_machine_key" => {
+            Err(PairError::OtherHalfMissing)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
     #[error(transparent)]
@@ -140,6 +179,12 @@ pub enum PairError {
     /// account, if Connected Devices named it; older versions don't.
     #[error("Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.")]
     AlreadyJoined { account: Option<String> },
+    /// The account refuses a pair with an account key that it already has, so a pair could
+    /// only add this computer a second time, with a second key.
+    #[error("This computer is in your account already, but Connected Devices isn't signed in on it. To sign it in, run `ck account human-token --output signin-token --signin-context-output signin-context`. Then, within five minutes, run `ck callosum enroll --account-file signin-token --signin-context-file signin-context`. Delete both files afterwards.")]
+    OtherHalfMissing,
+    #[error("This computer is in your account, but Connected Devices doesn't say which account it is in itself. Update CortexKit on this computer, then try again.")]
+    AccountNotNamed,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
@@ -435,16 +480,13 @@ pub(crate) fn retire_registration(
 }
 
 /// Drops a saved registration that is too old to be answered, and returns whether it
-/// did. A saved time in the future means the clock was set back, so the real age is
-/// unknown and the registration counts as too old.
+/// did.
 pub fn drop_if_too_late(
     join: &impl JoinSteps,
     registration: &PairRegistration,
     registration_path: &std::path::Path,
 ) -> Result<bool, PairError> {
-    let too_late = machine::now_ms()
-        .checked_sub(registration.saved_at_ms)
-        .is_none_or(|age| age >= crate::enrollment_state::PAIR_RETRY_WINDOW_MS);
+    let too_late = registration.is_too_late();
     if too_late {
         drop_registration(join, registration, registration_path)?;
     }
