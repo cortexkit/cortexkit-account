@@ -176,6 +176,7 @@ impl Report {
             error: None,
             joining: None,
             pause: None,
+            key_removed: false,
         }
     }
 
