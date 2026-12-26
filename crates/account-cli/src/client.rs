@@ -366,7 +366,8 @@ impl RawReply {
             return None;
         }
         let code = refusal_code(&self.body);
-        Some((self.status, code, self.retry_after))
+        let wait = named_wait(self.status, &code, &self.body, self.retry_after);
+        Some((self.status, code, wait))
     }
 }
 
@@ -376,18 +377,34 @@ fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> Clie
     }
     let code = refusal_code(bytes);
     if status == StatusCode::TOO_MANY_REQUESTS && code == "enrollment_cooldown" {
-        #[derive(Deserialize)]
-        struct Wait {
-            retry_after_s: u64,
-        }
-        let wait = serde_json::from_slice::<Wait>(bytes).map(|wait| wait.retry_after_s);
-        return ClientError::EnrollmentCooldown(wait.ok().or(retry_after));
+        return ClientError::EnrollmentCooldown(wait_in_body(bytes).or(retry_after));
     }
+    let pause = named_wait(status, &code, bytes, retry_after).map(Pause);
     ClientError::Api {
         status,
         code,
-        pause: retry_after.map(Pause),
+        pause,
     }
+}
+
+fn wait_in_body(bytes: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Wait {
+        retry_after_s: u64,
+    }
+    serde_json::from_slice::<Wait>(bytes)
+        .ok()
+        .map(|wait| wait.retry_after_s)
+}
+
+/// The wait that a refusal asks for, normally in the `Retry-After` header. The answer
+/// `approval_unavailable` also has it in its body, so a missing header doesn't lose it.
+fn named_wait(status: StatusCode, code: &str, bytes: &[u8], header: Option<u64>) -> Option<u64> {
+    header.or_else(|| {
+        (status == StatusCode::SERVICE_UNAVAILABLE && code == "approval_unavailable")
+            .then(|| wait_in_body(bytes))
+            .flatten()
+    })
 }
 
 /// When to try again after a 429 `rate_limited` refusal: the seconds from `Retry-After`
@@ -515,8 +532,18 @@ pub(crate) fn is_printable_code(code: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub(crate) fn refusal_diagnostic(code: &str) -> String {
-    match refusal_text(code) {
+/// The sentence for a refusal. If the service named a wait, that is shown beside the sentence,
+/// so the sentence itself then names no other time.
+pub(crate) fn refusal_sentence(code: &str, pause: Option<Pause>) -> Option<&'static str> {
+    let text = refusal_text(code)?;
+    Some(match pause {
+        Some(_) => text.strip_suffix(" Try again in a minute.").unwrap_or(text),
+        None => text,
+    })
+}
+
+pub(crate) fn refusal_diagnostic(code: &str, pause: Option<Pause>) -> String {
+    match refusal_sentence(code, pause) {
         Some(text) => format!("{text} [{code}]"),
         None if is_printable_code(code) => format!("{UNKNOWN_REASON} [{code}]"),
         None => UNKNOWN_REASON.into(),
@@ -743,7 +770,7 @@ pub enum ClientError {
     MalformedResponse(serde_json::Error),
     #[error("account service returned a malformed sign-in context")]
     MalformedSigninContext,
-    #[error("account service refused the request ({status}). {}", refusal_diagnostic(.code))]
+    #[error("account service refused the request ({status}). {}", refusal_diagnostic(.code, *.pause))]
     Api {
         status: StatusCode,
         code: String,
@@ -1033,6 +1060,31 @@ mod tests {
             assert!(!is_printable_code(code), "{}", code.escape_debug());
         }
         assert!(is_printable_code(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn a_wait_in_the_body_counts_and_no_other_time_is_named_beside_it() {
+        let body = br#"{"error":"approval_unavailable","retry_after_s":300}"#;
+        let busy = |header| api_error(StatusCode::SERVICE_UNAVAILABLE, body, header);
+        for (header, wait) in [(None, 300), (Some(7), 7)] {
+            let error = busy(header);
+            assert_eq!(Pause::from_error(&error), Some(Pause(wait)));
+            assert!(!error.to_string().contains("in a minute"), "{error}");
+            let raw = RawReply {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                retry_after: header,
+                body: Zeroizing::new(body.to_vec()),
+            };
+            assert_eq!(raw.refusal().unwrap().2, Some(wait));
+        }
+        let bare = br#"{"error":"approval_unavailable"}"#;
+        let error = api_error(StatusCode::SERVICE_UNAVAILABLE, bare, None);
+        assert_eq!(Pause::from_error(&error), None);
+        assert!(error.to_string().contains("Try again in a minute."));
+        // No other refusal is documented to have the wait in its body.
+        let other = br#"{"error":"rate_limited","retry_after_s":300}"#;
+        let error = api_error(StatusCode::TOO_MANY_REQUESTS, other, None);
+        assert_eq!(Pause::from_error(&error), None);
     }
 
     #[test]

@@ -923,8 +923,7 @@ fn machine_error(error: machine::Error) -> Error {
     if let Some(terminal) = crate::deletion::TerminalRefusal::from_error(&error) {
         return terminal.into();
     }
-    if matches!(&error, machine::Error::Client(crate::client::ClientError::Api {code, ..}) if matches!(code.as_str(), "machine_revoked" | "machine_not_found"))
-    {
+    if machine::key_was_removed(&error) {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),

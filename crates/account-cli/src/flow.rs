@@ -700,7 +700,7 @@ pub enum FlowError {
     MethodCannotConfirm,
     #[error("login expired before completion")]
     Expired,
-    #[error("login was refused. {}", refusal_diagnostic(.0))]
+    #[error("login was refused. {}", refusal_diagnostic(.0, None))]
     Denied(String),
     #[error("account service returned an unexpected sign-in status")]
     UnexpectedStatus,

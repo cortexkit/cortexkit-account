@@ -82,6 +82,7 @@ fn deletion(n: u8, state: &str, reason: Option<&str>, requested: u64) -> Value {
         .unwrap();
     let body: Value = serde_json::from_str(inbox["reply"]["body"].as_str().unwrap()).unwrap();
     let mut view = body["notices"][1]["deletion"].clone();
+    view["account"] = json!(ACCOUNT);
     view["deletion_id"] = json!(id_at(requested, n));
     view["state"] = json!(state);
     view["state_version"] = json!(if state == "pending" { "1" } else { "2" });
@@ -390,7 +391,7 @@ async fn an_approved_computer_can_be_cancelled_until_it_is_known_to_be_in() {
         for part in [
             command.as_str(),
             "was let into your account. It may be in already. It calls itself \"Closed laptop\".",
-            "If that is refused, it is in already. Then remove it: ck account devices remove <name> for your account, and ck callosum devices remove <device> for Connected Devices",
+            "If the answer says that it is in already, remove it: ck account devices remove <name> for your account, and ck callosum devices remove <device> for Connected Devices",
         ] {
             assert_eq!(lines_with(&text, part), usize::from(open), "{text}");
         }
@@ -403,6 +404,67 @@ async fn an_approved_computer_can_be_cancelled_until_it_is_known_to_be_in() {
             ),
         ] {
             assert_eq!(lines_with(&all, part), usize::from(shown), "{all}");
+        }
+    }
+}
+
+/// The service lets somebody cancel after the approval only while the computer isn't in. So the
+/// approval in between was no join, and the history must not call it one.
+#[tokio::test]
+async fn a_request_cancelled_after_its_approval_never_joined() {
+    let requested = NOW - DAY;
+    let mut approved = request(1, "Kitchen laptop", "active", requested);
+    approved["installation_acknowledged"] = json!(false);
+    let mut cancelled = request(1, "Kitchen laptop", "cancelled", requested);
+    cancelled["state_version"] = json!("3");
+    let text = Inbox {
+        notices: vec![
+            told(
+                1,
+                &request(1, "Kitchen laptop", "pending", requested),
+                requested,
+            ),
+            told(2, &approved, requested),
+            told(3, &cancelled, requested),
+        ],
+        ..Inbox::default()
+    }
+    .list(true, &[1, 2, 3])
+    .await;
+    let (_, notices) = text.split_once("\nAll notices, oldest first:\n").unwrap();
+    let lines: Vec<_> = notices.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (line, part) in lines.iter().zip([
+        "asked to join your account",
+        "was approved for your account, but wasn't in yet.",
+        "to join your account was cancelled.",
+    ]) {
+        assert!(line.contains(part), "{text}");
+    }
+    assert!(!text.contains("joined your account"), "{text}");
+    assert!(!text.contains("may be in already"), "{text}");
+}
+
+/// The commands on this page work only in this computer's own account.
+#[tokio::test]
+async fn nothing_of_another_account_comes_with_a_command() {
+    let mut approved = request(1, "Closed laptop", "active", NOW - DAY);
+    approved["installation_acknowledged"] = json!(false);
+    let pending = deletion(2, "pending", None, NOW - DAY);
+    for own in [true, false] {
+        let (mut approved, mut pending) = (approved.clone(), pending.clone());
+        if !own {
+            approved["account"] = json!("01K00000000000000000000F99");
+            pending["account"] = json!("01K00000000000000000000F99");
+        }
+        let text = Inbox {
+            notices: vec![told(1, &approved, NOW - DAY), told(2, &pending, NOW - DAY)],
+            ..Inbox::default()
+        }
+        .list(false, &[1])
+        .await;
+        for command in ["ck account devices cancel", "ck account delete --cancel"] {
+            assert_eq!(text.contains(command), own, "{text}");
         }
     }
 }

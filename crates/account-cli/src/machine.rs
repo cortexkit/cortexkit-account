@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
-    io::IsTerminal,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -450,20 +449,24 @@ impl Machine {
                     self.keep_key(key_id, enrollment_path, &enrollment)?;
                     return Err(Error::OtherHalfEnded);
                 }
-                if connected
+                let connected = connected
                     || (quiet_view.is_some()
                         && handed_over
-                        && join_active(&enrollment, join, terminal, &mut told_unavailable)?)
-                {
+                        && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+                // A login in the foreground can wait for Connected Devices without an end, and
+                // it keeps every other command from this computer's sign-in meanwhile. So it
+                // also notices then that the key was removed or that the account is gone.
+                if connected || quiet.is_none() {
                     let works = if key_is_fresh {
                         Ok(())
                     } else {
                         self.try_key(client, signer, &key_id).await
                     };
                     match works {
-                        Ok(()) => {
+                        Ok(()) if connected => {
                             return self.finish_join(key_id, enrollment_path, &enrollment, terminal)
                         }
+                        Ok(()) => told_no_answer = None,
                         Err(error) if key_was_removed(&error) => {
                             if quiet.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
@@ -532,19 +535,6 @@ impl Machine {
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
                     enrollment.remember_target(&view);
-                    if enrollment
-                        .state
-                        .pair
-                        .as_ref()
-                        .is_some_and(|pair| !pair.collect_sent)
-                    {
-                        let mut marked = enrollment.state.clone();
-                        if let Some(pair) = marked.pair.as_mut() {
-                            pair.collect_sent = true;
-                        }
-                        enrollment.state =
-                            crate::enrollment_state::save_loaded(&enrollment.state_path, &marked)?;
-                    }
                     let key_id = match enrollment.collect(client, signer, terminal.now_ms()).await {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
@@ -781,28 +771,24 @@ impl Machine {
         signer: &impl MachineSigner,
         enrollment: &crate::approval::Enrollment,
     ) -> Result<Option<String>, Error> {
-        let asked_for = enrollment
-            .state
-            .pair
-            .as_ref()
-            .filter(|pair| pair.collect_sent && pair.collected_key_id.is_none())
-            .and(enrollment.state.target_machine_key_id.clone());
-        let Some(key_id) = asked_for else {
+        let Some(key_id) = enrollment.state.key_asked_for() else {
             return Ok(None);
         };
-        match self.try_key(client, signer, &key_id).await {
-            Ok(()) => Ok(Some(key_id)),
+        match self.try_key(client, signer, key_id).await {
+            Ok(()) => Ok(Some(key_id.to_owned())),
             Err(missing) if key_was_removed(&missing) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// Forgets a request that is over for good, and that never brought an account key.
+    /// Forgets a request that is over for good, and that never brought an account key. A key ID
+    /// that was saved while the request still waited never worked, so it goes, too.
     pub(crate) fn drop_request(
         &mut self,
         path: &Path,
         enrollment: &crate::approval::Enrollment,
     ) -> Result<(), Error> {
+        self.key_id = None;
         self.enrollment_jti = None;
         self.save(&path.with_file_name("machine.json"))?;
         crate::enrollment_state::clear(path, &enrollment.state)
@@ -880,7 +866,8 @@ impl Machine {
 
     /// Whether the service says that the account of this computer's unfinished request was
     /// deleted. Without such a request, and with any other answer, there is no proof. A pair
-    /// whose account key was collected already can also prove it with that key.
+    /// that has its account key already, or that asked for it without getting an answer, can
+    /// also prove it with that key.
     pub async fn unfinished_request_was_deleted(
         &self,
         client: &AccountClient,
@@ -889,9 +876,9 @@ impl Machine {
     ) -> Result<bool, Error> {
         let pending = crate::enrollment_state::load(enrollment_path)?
             .filter(|pending| crate::enrollment_state::belongs_to(pending, self));
-        let collected = pending
+        let key_id = pending
             .as_ref()
-            .and_then(|pending| pending.pair.as_ref()?.collected_key_id.clone());
+            .and_then(|pending| pending.key_asked_for().map(str::to_owned));
         let mut answer = if let Some(pending) = pending {
             let mut enrollment =
                 crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
@@ -912,7 +899,7 @@ impl Machine {
                 )))
             )
         };
-        if let Some(key_id) = collected.filter(|_| !deleted(&answer)) {
+        if let Some(key_id) = key_id.filter(|_| !deleted(&answer)) {
             answer = self.try_key(client, signer, &key_id).await;
         }
         Ok(deleted(&answer))
@@ -1350,10 +1337,24 @@ async fn wait_for_an_answer(
     Ok(())
 }
 
+/// Whether the account service refused an account key only because the computer still waits for
+/// its approval.
+pub fn key_waits(error: &Error) -> bool {
+    matches!(error, Error::Client(ClientError::Api { status, code, .. })
+        if *status == reqwest::StatusCode::FORBIDDEN && code == "device_pending")
+}
+
 /// Whether the account service refused an account key because the computer was removed.
 pub fn key_was_removed(error: &Error) -> bool {
-    matches!(error, Error::Client(ClientError::Api { code, .. })
-        if matches!(code.as_str(), "machine_revoked" | "machine_not_found"))
+    matches!(error, Error::Client(ClientError::Api { status, code, .. })
+        if refusal_ends_key(*status, code))
+}
+
+/// Whether a refusal proves that an account key is over. The code alone doesn't: with another
+/// status, for example of a failure in the service, the key can still work.
+pub(crate) fn refusal_ends_key(status: reqwest::StatusCode, code: &str) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED
+        && matches!(code, "machine_revoked" | "machine_not_found")
 }
 
 /// The account key that a pair collected while its Connected Devices half wasn't done yet.
@@ -1448,7 +1449,16 @@ fn join_active(
     told_unavailable: &mut bool,
 ) -> Result<bool, Error> {
     use crate::connected_devices::StepError;
-    match join.status() {
+    let status = join.status();
+    if let Err(refused) = &status {
+        let (request, account) = refused.names();
+        if request.is_some_and(|id| id != enrollment.enrollment_id)
+            || account.is_some_and(|account| account != enrollment.account)
+        {
+            return Err(Error::JoinUnreadable);
+        }
+    }
+    match status {
         Ok(status) => {
             // A status for another join or account is not this pair's, whatever it says.
             if status
@@ -1489,7 +1499,14 @@ fn join_active(
             }
             Ok(false)
         }
-        Err(StepError::Refused { code, message, .. }) => Err(Error::JoinEnded { code, message }),
+        // Only these reasons say that this join is over. Any other one, also one that a newer
+        // Connected Devices has, says only that it couldn't answer.
+        Err(StepError::Refused { code, message, .. })
+            if matches!(code.as_str(), "ended" | "join_cancelled" | "device_removed") =>
+        {
+            Err(Error::JoinEnded { code, message })
+        }
+        Err(StepError::Refused { code, message, .. }) => Err(Error::JoinRefused { code, message }),
         Err(StepError::Terminal(terminal)) => Err(ClientError::Terminal(terminal).into()),
         Err(StepError::Invalid | StepError::Failed { .. }) => Err(Error::JoinUnreadable),
     }
@@ -1804,10 +1821,12 @@ where
         enrollment_jti: Some(jti),
         signin_method,
     };
+    // The signature comes first: without it no request goes out, and a saved recovery ID would
+    // call this computer unfinished for nothing.
+    let sig = state.signature(signer, &transcript)?;
     // Save only the non-secret recovery bindings before the request that may commit
     // remotely, so a lost reply can still find the committed result.
     state.save(&paths.machine)?;
-    let sig = state.signature(signer, &transcript)?;
     #[derive(serde::Serialize)]
     struct EnrollRequest<'a> {
         attestation: &'a str,
@@ -2166,10 +2185,8 @@ impl Handoff {
         }
         println!();
         println!("Approve in the browser only if the page shows this same code.");
-        if !no_browser
-            && ask_before_opening
-            && (std::io::stdin().is_terminal() || crate::flow::terminal_assumed())
-        {
+        // A question that goes to a file would take whatever the person types next.
+        if !no_browser && ask_before_opening && crate::login_choice::interactive(false) {
             crate::flow::prompt("Press Enter to open your browser...")?;
         }
         // The person can take any time to press Enter. A page that has ended isn't opened.
@@ -2991,9 +3008,8 @@ mod computer_name_tests {
 
     /// What `work` gives without any waiting, or `None` if it begins to wait.
     fn at_once<T>(work: impl std::future::Future<Output = T>) -> Option<T> {
-        use std::future::Future as _;
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match std::pin::pin!(work).poll(&mut context) {
+        match std::future::Future::poll(std::pin::pin!(work), &mut context) {
             std::task::Poll::Ready(result) => Some(result),
             std::task::Poll::Pending => None,
         }

@@ -102,7 +102,9 @@ impl Home {
         command
             .args(args)
             .env(platform::STATE_ENV, self.root.path())
-            .env("CK_AUTH_BIN", &self.vault);
+            .env("CK_AUTH_BIN", &self.vault)
+            // No Connected Devices answers here, also if this computer has a real one.
+            .env("CK_BIN", self.root.path().join("absent-ck"));
         command.env("CK_ACCOUNT_TEST_SYSTEM_NAME", "Vector workstation");
         command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
         if tty {
@@ -502,21 +504,63 @@ fn lost_create_reply_reuses_the_creating_attestation_once() {
     server.finish();
 }
 
+/// `forget` clears only this computer's own record. So its command is advice only for a computer
+/// that is in the deleted account, or that has an unfinished request there.
 #[test]
 fn deleted_response_is_terminal_and_is_not_retried() {
-    let home = Home::new();
+    for (record, advised) in [
+        ("none", false),
+        ("another account", false),
+        ("this account", true),
+        ("a request of this account", true),
+    ] {
+        let home = if record == "none" {
+            Home::new()
+        } else {
+            Home::enrolled(&[DELETED_KEY])
+        };
+        let mut steps = email_sign_in();
+        steps.push(sample("request-account-deleted").reply.apply(email_post()));
+        let server = StandIn::new(steps);
+        if record.ends_with("this account") {
+            let mut machine = support::machine();
+            machine.vault_key_id = Some(DELETED_KEY.into());
+            machine.account = EMAIL_ACCOUNT.into();
+            if record != "this account" {
+                machine.key_id = None;
+                let request = saved_request(&server.base, EMAIL_ACCOUNT, false);
+                enrollment_state::save(&home.account_dir().join("enrollment.json"), &request)
+                    .unwrap();
+            }
+            machine
+                .save(&home.account_dir().join("machine.json"))
+                .unwrap();
+        }
+        let out = email_delete(&home, &server, "12345678\ndelete\n");
+        assert_eq!(
+            server.requests().len(),
+            4,
+            "account_deleted must not be retried"
+        );
+        assert_exit(&out, 5);
+        assert_line(&out, "no longer exists");
+        assert_eq!(
+            text(&out).contains("ck account forget"),
+            advised,
+            "{record}: {}",
+            text(&out)
+        );
+        server.finish();
+    }
+
+    // The sign-in itself can say it, before anybody knows the account.
     let mut steps = email_sign_in();
-    steps.push(sample("request-account-deleted").reply.apply(email_post()));
+    let refused = steps.pop().unwrap();
+    steps.push(Step::new("POST", refused.path, Value::Null).refusal(403, "account_deleted"));
     let server = StandIn::new(steps);
-    let out = email_delete(&home, &server, "12345678\ndelete\n");
-    assert_eq!(
-        server.requests().len(),
-        4,
-        "account_deleted must not be retried"
-    );
+    let out = email_delete(&Home::new(), &server, "12345678\ndelete\n");
     assert_exit(&out, 5);
-    assert_line(&out, "no longer exists");
-    assert_line(&out, "ck account forget");
+    assert!(!text(&out).contains("ck account forget"), "{}", text(&out));
     server.finish();
 }
 
@@ -699,6 +743,25 @@ fn apple_attachment_uses_first_bearer_and_apple_attestation() {
     assert_exit(&out, 0);
     assert_line(&out, "Apple link will be removed automatically");
     server.finish();
+
+    // An answer about another deletion says nothing about the Apple link of the first one.
+    let mut another = still_waits();
+    another["deletion_id"] = json!(SECOND_DELETION_ID);
+    let reply = json!({"status": "pending", "deletion": another, "apple_revocation": "ready"});
+    let mut steps = up_to_the_apple_step();
+    steps.push(person_read(still_waits(), "offered"));
+    steps.push(apple_post().raw_reply(reply.to_string()));
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, WITH_APPLE);
+    assert_exit(&out, 0);
+    assert_line(&out, "The one shown above is another one.");
+    assert_line(&out, "The Apple step could not be confirmed.");
+    assert!(
+        !text(&out).contains("will be removed automatically"),
+        "{}",
+        text(&out)
+    );
+    server.finish();
 }
 
 /// The second call would start a new deletion if the first one was cancelled during the Apple
@@ -773,6 +836,22 @@ fn a_deletion_that_ended_just_before_the_apple_call_is_explained() {
     assert_exit(&out, 0);
     assert_line(&out, "It started no new deletion.");
     assert_line(&out, "Nothing is pending.");
+    server.finish();
+
+    // It has started instead of being cancelled. Then there is nothing to ask for again.
+    let mut steps = up_to_the_apple_step();
+    steps.push(person_read(still_waits(), "offered"));
+    steps.push(apple_post().refusal(409, "deletion_not_pending"));
+    steps.push(person_read(Value::Null, "none").refusal(403, "account_deleted"));
+    let server = StandIn::new(steps);
+    let out = email_delete(&home, &server, WITH_APPLE);
+    assert_exit(&out, 5);
+    assert_line(&out, "no longer exists");
+    assert!(
+        !text(&out).contains("run `ck account delete` again"),
+        "{}",
+        text(&out)
+    );
     server.finish();
 
     // A service that doesn't know the member refuses the whole call. The deletion still waits.
@@ -966,14 +1045,19 @@ fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
             || fallback.clone(),
             |name| {
                 let reply: Value = serde_json::from_str(&sample(name).reply.body).unwrap();
-                reply["deletion"].clone()
+                let mut deletion = reply["deletion"].clone();
+                deletion["account"] = json!(support::ACCOUNT);
+                deletion
             },
         );
         for json in [false, true] {
             let mut steps = status_steps();
             let step = recorded.map_or_else(
                 || Step::new("GET", status_path, json!({"deletion":fallback})),
-                |name| sample(name).step(),
+                |name| {
+                    let step = Step::new("GET", status_path, Value::Null);
+                    recorded_about(support::ACCOUNT, name, step)
+                },
             );
             steps.push(step.expect(|r| {
                 assert_eq!(r.bearer(), Some(WORKER));
@@ -1000,6 +1084,34 @@ fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
             }
             server.finish();
         }
+    }
+}
+
+/// The recorded deletion is about another account than this computer's. The command to cancel
+/// one works only on this computer's own account, so nothing is shown that could name it.
+#[test]
+fn status_shows_no_deletion_of_another_account() {
+    let home = Home::enrolled(&[DELETED_KEY]);
+    for json in [false, true] {
+        let mut steps = status_steps();
+        steps.push(sample("computer-read-pending").step());
+        let server = StandIn::new(steps);
+        let args = if json {
+            &["status", "--json"][..]
+        } else {
+            &["status"][..]
+        };
+        let out = home.run(&server, args, false, "");
+        assert_exit(&out, 0);
+        assert!(!text(&out).contains("--cancel"), "{}", text(&out));
+        if json {
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["deletion"], Value::Null);
+            assert_eq!(report["error"]["code"], "deletion_status_unavailable");
+        } else {
+            assert_line(&out, "Deletion status: unavailable");
+        }
+        server.finish();
     }
 }
 
@@ -1054,7 +1166,13 @@ fn status_stops_on_account_deleted_at_every_account_service_boundary() {
 fn recorded_opt_in_inbox_shows_a_cancelled_deletion_once_and_both_notices_with_all() {
     let home = Home::enrolled(&[DELETED_KEY]);
     let page = sample("computer-inbox-opt-in");
-    let metadata: Value = serde_json::from_str(&page.reply.body).unwrap();
+    let mut metadata: Value = serde_json::from_str(&page.reply.body).unwrap();
+    // The page was recorded in another account than the one of this test computer.
+    for notice in metadata["notices"].as_array_mut().unwrap() {
+        if notice["deletion"].is_object() {
+            notice["deletion"]["account"] = json!(support::ACCOUNT);
+        }
+    }
     let cursor = metadata["cursor"].as_str().unwrap();
     for all in [false, true] {
         let mut steps = exchange_steps();
@@ -1069,7 +1187,9 @@ fn recorded_opt_in_inbox_shows_a_cancelled_deletion_once_and_both_notices_with_a
                 "/v1/machine/removals",
                 json!({"removals":[], "cursor":null}),
             ),
-            page.step().expect(|r| assert_eq!(r.bearer(), Some(WORKER))),
+            page.step()
+                .raw_reply(metadata.to_string())
+                .expect(|r| assert_eq!(r.bearer(), Some(WORKER))),
             Step::new(
                 "GET",
                 format!("{}&cursor={cursor}", page.request.path),
@@ -1453,7 +1573,14 @@ fn a_computer_that_never_got_a_key_learns_that_the_account_is_deleted_and_can_fo
 fn forget_keeps_the_saved_requests_of_another_account() {
     for own in [true, false] {
         let home = Home::enrolled(&[DELETED_KEY]);
-        let server = StandIn::new(vec![deleted_challenge()]);
+        let mut steps = vec![deleted_challenge()];
+        if !own {
+            steps.push(
+                Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+                    .refusal(503, "authentication_unavailable"),
+            );
+        }
+        let server = StandIn::new(steps);
         let account = if own { support::ACCOUNT } else { EMAIL_ACCOUNT };
         let enrollment = home.account_dir().join("enrollment.json");
         let registration = home.account_dir().join("pair-registration.json");
@@ -1478,6 +1605,16 @@ fn forget_keeps_the_saved_requests_of_another_account() {
         assert_exit(&out, 0);
         assert!(!home.account_dir().join("machine.json").exists());
         assert_eq!(home.keys(), json!([]));
+        if !own {
+            // A later sign-in to another account doesn't need them, and doesn't clear them either.
+            let read = || [&enrollment, &registration].map(|file| fs::read(file).unwrap());
+            let saved = read();
+            let login = ["login", "--method", "github", "--account", support::ACCOUNT];
+            let next = home.run(&server, &login, false, "");
+            assert_exit(&next, 1);
+            assert_line(&next, "[authentication_unavailable]");
+            assert_eq!(read(), saved);
+        }
         for file in [enrollment, registration] {
             assert_eq!(file.exists(), !own, "{}", file.display());
             let name = file.file_name().unwrap().to_str().unwrap();

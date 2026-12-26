@@ -289,6 +289,116 @@ fn a_waiting_deletion_keeps_a_request_that_may_have_arrived() {
     assert_joined(&replay);
 }
 
+fn asked_of_connected_devices(replay: &PairReplay) -> Vec<String> {
+    let calls = account_key::callosum_calls(replay);
+    calls
+        .iter()
+        .map(|call| account_key::s_at(call, 2).to_owned())
+        .collect()
+}
+
+/// The first request can be in the account although it is too old for an answer. The new sign-in
+/// fails for a reason that says nothing about it, so its keys stay and nobody hears that nothing
+/// is left waiting.
+#[test]
+fn a_refused_sign_in_keeps_the_keys_of_a_request_that_may_have_arrived() {
+    for (status, code, line, exit) in [
+        (
+            409,
+            "account_deletion_pending",
+            refused("account_deletion_pending", deletion::PENDING_MESSAGE),
+            6,
+        ),
+        (
+            401,
+            "auth_failed",
+            refused("service_refused", "account service refused the request (401 Unauthorized). Authentication failed. [auth_failed]"),
+            1,
+        ),
+    ] {
+        // The service can refuse the challenge already, before anything new is saved.
+        for at_the_challenge in [false, true] {
+            if at_the_challenge && status == 409 {
+                continue;
+            }
+            let replay = PairReplay::new();
+            let (steps, script) = if at_the_challenge {
+                let challenge = replay.challenge_step(replay.challenge());
+                (vec![challenge.refusal(status, code)], vec![])
+            } else {
+                (refused_join(&replay, status, code), vec![replay.proofs()])
+            };
+            let fresh = new_sign_in(&replay, vec![], steps);
+            save_lost_request(&replay, &fresh.server.base, machine::now_ms() - DAY_MS);
+            fresh.run_after(&replay, vec![], script, Some(ACCOUNT), vec![line.clone()], exit);
+            assert!(
+                !asked_of_connected_devices(&replay).contains(&"cancel".to_owned()),
+                "{code}"
+            );
+            assert!(replay.run.registration.exists());
+
+            // The next sign-in gets the first request back with the same keys.
+            joins(&replay, vec![], machine::now_ms() - DAY_MS);
+        }
+    }
+}
+
+/// Connected Devices waits with a request that this computer doesn't know. Dropping that join
+/// could drop the keys of the request that is still saved here, so the person decides.
+#[test]
+fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
+    let saved = fs::read(&replay.run.registration).unwrap();
+    let mut waiting = join_error(
+        "material",
+        json!({"machine_key_id": replay.key_id}),
+        3,
+        "fed_join_refused",
+        "a request of this computer is still waiting",
+    );
+    waiting["reply"]["error"]["detail"] = json!({"reason": "already_waiting"});
+    Stream::start(&mut replay.command(&server.base, vec![waiting], Some(ACCOUNT))).finish(
+        vec![refused(
+            "connected_devices_refused",
+            &PairError::WaitsForAnother.to_string(),
+        )],
+        3,
+    );
+    replay.finish_script();
+    server.finish();
+    assert_eq!(asked_of_connected_devices(&replay), ["material"]);
+    assert_eq!(fs::read(&replay.run.registration).unwrap(), saved);
+}
+
+/// A sign-in without --pair came after the pair request, and its answer was lost, too. Only when
+/// the account has answered it, it stands in the place of the pair request.
+#[test]
+fn a_later_sign_in_without_an_answer_does_not_replace_the_pair_request() {
+    let replay = PairReplay::new();
+    let recover = || Step::new("POST", "/v1/machine/keys/recover/challenge", Value::Null);
+    let server = StandIn::new(vec![
+        recover().disconnect(),
+        recover().refusal(404, "enrollment_not_found"),
+    ]);
+    save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
+    let saved = fs::read(&replay.run.registration).unwrap();
+    let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.enrollment_jti = Some("01ARZ3NDEKTSV4RRFFQ69G5FA1".into());
+    machine.save(&replay.run.paths.machine).unwrap();
+    for (code, recovering) in [("transport_error", true), ("nothing_to_resume", false)] {
+        let mut command = replay.command(&server.base, vec![], None);
+        let output = output_of(command.arg("--resume"));
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains(code), "{shown}");
+        assert_eq!(fs::read(&replay.run.registration).unwrap(), saved);
+        let machine = Machine::load(&replay.run.paths.machine).unwrap();
+        assert_eq!(machine.enrollment_jti.is_some(), recovering);
+    }
+    server.finish();
+}
+
 /// A clock that was set back says nothing about the age of the request, so the service is
 /// asked. If it forgot the sign-in by now, it can still have accepted the request.
 #[test]
@@ -1141,11 +1251,16 @@ fn a_full_account_says_what_to_do_and_keeps_no_request() {
 #[test]
 fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
     let replay = PairReplay::new();
-    Fresh::new(&replay, true, refused_join(&replay, 409, "later_reason")).run(
+    let mut steps = refused_join(&replay, 409, "later_reason");
+    let answer = steps.pop().unwrap().header("Retry-After", "37");
+    steps.push(answer);
+    let mut line = refused("pair_reply_unconfirmed", "This computer's join request is kept, because the answer to it could not be understood. account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason] Run `ck account login --pair` again to retry it.");
+    line["retry_after_s"] = json!(37);
+    Fresh::new(&replay, true, steps).run(
         &replay,
         vec![replay.proofs()],
         Some(ACCOUNT),
-        vec![refused("pair_reply_unconfirmed", "This computer's join request is kept, because the answer to it could not be understood. account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason] Run `ck account login --pair` again to retry it.")],
+        vec![line],
         1,
     );
     assert!(replay.run.registration.exists());

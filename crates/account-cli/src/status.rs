@@ -353,7 +353,12 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     );
     live.reachable = true;
     use crate::deletion::{self, DeletionError};
-    live.deletion = match deletion::computer(client, &jwt, false).await {
+    let deletion = match deletion::computer(client, &jwt, false).await {
+        // The lines about it name a command for this computer's own account.
+        Ok(Some(view)) => deletion::confirm_account(&view, &machine.account).map(|()| Some(view)),
+        read => read,
+    };
+    live.deletion = match deletion {
         Ok(view) => view,
         Err(DeletionError::AccountDeleted) => return Ok(Report::account_deleted()),
         Err(_) => {
@@ -376,8 +381,7 @@ fn unanswered(machine: &Machine) -> Result<Option<Joining>, machine::Error> {
     let registration =
         enrollment_state::load_registration(&enrollment_state::registration_path()?)?;
     let message = if registration.is_some_and(|sent| {
-        sent.account == machine.account
-            && sent.machine_ed25519_pubkey_hex == machine.public_key_hex
+        enrollment_state::registration_belongs_to(&sent, &machine.account, &machine.public_key_hex)
             && !sent.is_too_late()
     }) {
         machine::Error::ResumePair.to_string()
@@ -399,15 +403,20 @@ fn service_failure(local: Report, error: ClientError) -> Report {
         ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
             Report::account_deleted()
         }
+        ClientError::Terminal(crate::deletion::TerminalRefusal::Pending) => local.failure(
+            crate::deletion::DELETION_PENDING,
+            crate::deletion::PENDING_MESSAGE.into(),
+            true,
+        ),
         ClientError::Api {
             status,
             code,
             pause,
         } => {
-            if matches!(code.as_str(), "machine_revoked" | "machine_not_found") {
+            if crate::machine::refusal_ends_key(status, &code) {
                 local.removed(&code)
             } else {
-                let reason = crate::client::refusal_text(&code)
+                let reason = crate::client::refusal_sentence(&code, pause)
                     .unwrap_or("The account service refused the request.");
                 let message = format!("{reason} (HTTP {})", status.as_u16());
                 Report {

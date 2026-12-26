@@ -60,6 +60,7 @@ impl StateHome {
             .args(args)
             .env(platform::STATE_ENV, self.dir.path())
             .env("CK_AUTH_BIN", &self.vault)
+            .env("CK_BIN", self.dir.path().join("absent-ck"))
             // Exact calendar assertions must not depend on the build host's time zone.
             .env("TZ", "UTC")
             .output()
@@ -641,6 +642,17 @@ fn status_tells_a_refusal_from_a_lost_connection() {
             "Approval is temporarily unavailable.",
         ),
         (403, "account_not_active", "The account is inactive."),
+        (
+            409,
+            "account_deletion_pending",
+            "This account is being deleted. To cancel the deletion, run `ck account delete --cancel`",
+        ),
+        // Only with the documented status this code says that the key was removed.
+        (
+            500,
+            "machine_not_found",
+            "The computer was not found. (HTTP 500)",
+        ),
     ] {
         let home = StateHome::new(true);
         let step =

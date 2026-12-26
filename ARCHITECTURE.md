@@ -60,14 +60,19 @@ webhook relay (`hooks.cortexkit.io`).
   connection, 5xx, 429 `rate_limited`) and an account whose deletion waits keep it. After
   24 hours nobody can tell whether the first try arrived. The new sign-in therefore uses the same
   vault key and the same Connected Devices keys, because the service then goes on with the first
-  request, if it has one. The saved request stays until the new one replaces it.
+  request, if it has one. The saved request stays until the new one replaces it. Meanwhile no
+  join of Connected Devices is dropped, and a refusal of the new sign-in alone (`auth_failed`,
+  a waiting deletion) settles neither: the new request is then saved with the age of the first.
   `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`. A cancelled request ends
   the run: the next one starts the new sign-in.
 - **`login --pair` when one half left:** both halves are approved together, but each can be
   removed by itself, also between the collection of the account key and the end of the join.
   Before a collected key is dropped with its request, or called a success, the account service
   is asked for a token with it (`machine.rs`). A key that works is saved first, and the run
-  says that Connected Devices is missing. A removed key makes this a removed computer. If
+  says that Connected Devices is missing, unless that has joined in another way meanwhile. A
+  removed key makes this a removed computer. While the run waits for Connected Devices, it asks
+  about the key after every pause. The request notes that the key was asked for only right before
+  that question is sent; a clear refusal of the first one takes the note back. If
   Connected Devices has no such join although the account approved the request, the run collects
   the account key and then says the same.
 - **`login --pair` with Connected Devices already joined:** a computer that removed itself with
@@ -84,7 +89,7 @@ webhook relay (`hooks.cortexkit.io`).
   another answer than `active` is checked with `join material`, which names the account of a
   computer that joined in another way; keys that it stages are dropped again. The service
   refuses a pair for an account key that it already has. A missing half therefore ends with
-  exit code 3 and the commands that sign in Connected Devices alone.
+  exit code 3 and says how to sign in Connected Devices alone.
 - **`login --pair --json --signed-in`:** an app that has just signed the person in, such as
   Alfonso, writes `{account, account_jwt, signin_context}` as one line to stdin. In place of
   the browser step the CLI calls `POST /v1/machine/enroll/first` (`first_computer.rs`), and
@@ -112,6 +117,7 @@ webhook relay (`hooks.cortexkit.io`).
   that the list shows are acknowledged. Remove
   takes an exact name or key ID from the list, or this computer's public key. If a name is
   shared, use a key ID. A name needs the list; a key ID also works if the list can't be read.
+  `this-computer` needs the list, too, because another computer can have that name.
   Removing this computer uses its own key. Removing another computer requires a fresh sign-in.
 - **`relay connect | status | disconnect | unbind`:** connects the GitHub webhook relay. The
   relay credential is stored in the local vault as `relay:github` (`ck auth put --replace`,

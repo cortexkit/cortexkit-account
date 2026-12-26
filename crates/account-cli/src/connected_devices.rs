@@ -43,6 +43,20 @@ pub enum StepError {
     Invalid,
 }
 
+impl StepError {
+    /// The request and the account that a refusal names, if it names them.
+    pub(crate) fn names(&self) -> (Option<&str>, Option<&str>) {
+        let member = |name: &str| match self {
+            Self::Refused {
+                detail: Some(detail),
+                ..
+            } => detail.get(name)?.as_str(),
+            _ => None,
+        };
+        (member("enrollment_id"), member("account_id"))
+    }
+}
+
 /// This computer's Connected Devices keys and what the account binds about them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
