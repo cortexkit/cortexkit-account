@@ -10,6 +10,8 @@ use std::process::Output;
 const SAVED_BODY: &str = r#"{"saved": "by an earlier run"}"#;
 pub(super) const SECOND_KEY_ID: &str = "signing:ck-account-machine:2";
 const DAY_MS: u64 = enrollment_state::PAIR_RETRY_WINDOW_MS;
+const FIRST_TRY_UNKNOWN: &str = "It isn't known whether this computer's first try to join arrived. If it did, signing in to the same account goes on with it.";
+const ACCOUNT_GONE: &str = "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.";
 const FIRST_TRY_LOST: &str =
     "The first try to join this computer didn't get through. Starting a new sign-in.";
 
@@ -110,9 +112,12 @@ fn new_sign_in(replay: &PairReplay, earlier: Vec<Step>, later: Vec<Step>) -> Fre
 pub(super) fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
     let fresh = new_sign_in(replay, earlier, join_steps(replay));
     save_lost_request(replay, &fresh.server.base, saved_at_ms);
+    // Connected Devices keeps its keys while the account may have accepted them.
+    let now = machine::now_ms();
+    let settled = saved_at_ms <= now && now - saved_at_ms < DAY_MS;
     fresh.run_after(
         replay,
-        vec![cancel()],
+        if settled { vec![cancel()] } else { vec![] },
         vec![
             replay.proofs(),
             replay.adopt(),
@@ -168,13 +173,54 @@ fn a_request_lost_twice_and_then_refused_is_replaced_by_a_new_sign_in() {
 }
 
 #[test]
-fn a_request_older_than_a_day_or_from_the_future_is_replaced_without_sending_it() {
-    let now = machine::now_ms();
-    for saved_at_ms in [now - DAY_MS, now + 3_600_000] {
-        let replay = PairReplay::new();
-        joins(&replay, vec![], saved_at_ms);
-        assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
-    }
+fn a_request_older_than_a_day_is_replaced_without_sending_it() {
+    let replay = PairReplay::new();
+    joins(&replay, vec![], machine::now_ms() - DAY_MS);
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+}
+
+/// A clock that was set back says nothing about the age of the request, so the service is
+/// asked. If it forgot the sign-in by now, it can still have accepted the request.
+#[test]
+fn a_request_from_the_future_is_sent_again() {
+    let replay = PairReplay::new();
+    let refused = vec![repeat().refusal(401, "auth_failed")];
+    joins(&replay, refused, machine::now_ms() + 3_600_000);
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
+
+    let replay = PairReplay::new();
+    let answered = Step::new("POST", "/v1/device/pair", replay.registered())
+        .expect(|request| assert_eq!(request.raw_body, SAVED_BODY));
+    let mut steps = vec![answered];
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    save_lost_request(&replay, &server.base, machine::now_ms() + 3_600_000);
+    let script = vec![replay.adopt(), replay.status("active")];
+    Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
+        .finish(vec![resumed(), done()], 0);
+    replay.finish_script();
+    server.finish();
+    assert_joined(&replay);
+}
+
+/// Nobody can say after a day what became of the first try, so the text doesn't.
+#[test]
+fn a_person_reads_that_an_old_first_try_may_have_arrived() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .refusal(503, "authentication_unavailable")]);
+    save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
+    let script = vec![replay.material(&server.base), cancel()];
+    let output = interactive::run_in_terminal(&replay, &server.base, script, "2\n1\n");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches(FIRST_TRY_UNKNOWN).count(), 1, "{stdout}");
+    assert!(!stdout.contains(FIRST_TRY_LOST), "{stdout}");
+    replay.finish_script();
+    server.finish();
 }
 
 /// Saved state can't prove a GitHub login, which would stop a resumed request. A request
@@ -186,7 +232,7 @@ fn an_account_named_by_its_github_login_does_not_block_the_new_sign_in() {
         .refusal(503, "authentication_unavailable")];
     let server = StandIn::new(steps);
     save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
-    let script = vec![cancel(), replay.material(&server.base), cancel()];
+    let script = vec![replay.material(&server.base), cancel()];
     Stream::start(&mut replay.command(&server.base, script, Some(GITHUB_LOGIN))).finish(
         vec![refused("service_refused", "account service refused the request (503 Service Unavailable). Authentication is temporarily unavailable. [authentication_unavailable]")],
         1,
@@ -206,7 +252,7 @@ fn a_request_that_counted_after_all_is_reported_with_the_way_out() {
     save_lost_request(&replay, &fresh.server.base, machine::now_ms() - DAY_MS);
     fresh.run_after(
         &replay,
-        vec![cancel()],
+        vec![],
         vec![replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![already_on_account()],
@@ -278,7 +324,7 @@ fn a_new_sign_in_that_gets_the_first_request_back_finishes_it() {
         }
         script.push(replay.status("active"));
         events.push(done());
-        fresh.run_after(&replay, vec![cancel()], script, Some(ACCOUNT), events, 0);
+        fresh.run_after(&replay, vec![], script, Some(ACCOUNT), events, 0);
         assert_joined(&replay);
         let machine = Machine::load(&replay.run.paths.machine).unwrap();
         assert_eq!(machine.signin_method.as_deref(), Some("github"));
@@ -318,29 +364,127 @@ fn a_repeat_that_gets_the_first_request_back_finishes_it_in_the_same_run() {
 
 #[test]
 fn a_temporary_fault_keeps_the_saved_request() {
-    for (status, code) in [
-        (403, "account_not_active"),
-        (500, "internal"),
-        (503, "approval_unavailable"),
-        (429, "rate_limited"),
+    let unconfirmed = || PairError::ReplyUnconfirmed.to_string();
+    for (status, code, message, wait) in [
+        (403, "account_not_active", unconfirmed(), None),
+        (500, "internal", unconfirmed(), None),
+        (
+            503,
+            "approval_unavailable",
+            PairError::NotReady(None).to_string(),
+            Some(60),
+        ),
+        (
+            429,
+            "rate_limited",
+            PairError::TooManyRequests(None).to_string(),
+            Some(37),
+        ),
     ] {
         let replay = PairReplay::new();
-        let server = StandIn::new(vec![repeat().refusal(status, code)]);
+        let mut refusal = repeat().refusal(status, code);
+        let mut line = refused("pair_reply_unconfirmed", &message);
+        if let Some(seconds) = wait {
+            refusal = refusal.header("Retry-After", seconds.to_string());
+            line["retry_after_s"] = json!(seconds);
+        }
+        let server = StandIn::new(vec![refusal]);
         save_lost_request(&replay, &server.base, after_the_challenge_expired());
         let saved = fs::read(&replay.run.registration).unwrap();
-        Stream::start(&mut replay.command(&server.base, vec![], Some(ACCOUNT))).finish(
-            vec![
-                resumed(),
-                refused(
-                    "pair_reply_unconfirmed",
-                    &PairError::ReplyUnconfirmed.to_string(),
-                ),
-            ],
-            1,
-        );
+        Stream::start(&mut replay.command(&server.base, vec![], Some(ACCOUNT)))
+            .finish(vec![resumed(), line], 1);
         replay.finish_script();
         server.finish();
         assert_eq!(fs::read(&replay.run.registration).unwrap(), saved, "{code}");
+    }
+}
+
+/// An app gets the wait as a member. A person reads it as a line of its own.
+#[test]
+fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![repeat()
+        .refusal(429, "rate_limited")
+        .header("Retry-After", "37")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    let output = interactive::run_in_terminal(&replay, &server.base, vec![], "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&PairError::TooManyRequests(None).to_string()),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("wait 37 seconds").count(), 1, "{stderr}");
+    assert!(replay.run.registration.exists());
+    server.finish();
+}
+
+/// The service counts the waiting requests only after it has looked for this one, so a full
+/// queue is a final answer, also to a repeat. Nothing may then be called unfinished.
+#[test]
+fn a_full_queue_says_what_to_do_and_keeps_no_request() {
+    let full = || {
+        let mut line = refused("service_refused", "Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again.");
+        line["retry_after_s"] = json!(60);
+        line
+    };
+    let replay = PairReplay::new();
+    let steps = vec![
+        replay.challenge_step(replay.challenge()),
+        replay
+            .pair_step()
+            .refusal(429, "pending_limit")
+            .header("Retry-After", "60"),
+    ];
+    Fresh::new(&replay, true, steps).run(
+        &replay,
+        vec![replay.proofs(), cancel()],
+        Some(ACCOUNT),
+        vec![full()],
+        1,
+    );
+    assert!(!replay.run.registration.exists());
+
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![repeat()
+        .refusal(429, "pending_limit")
+        .header("Retry-After", "60")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+        .finish(vec![resumed(), full()], 1);
+    replay.finish_script();
+    assert!(!replay.run.registration.exists());
+    super::finish::status_json(&replay, &server, "status_none");
+    server.finish();
+}
+
+/// Without --pair a recovery ID is saved before the request goes out. Only an answer that
+/// leaves open whether the account has the key may keep it.
+#[test]
+fn a_plain_login_is_unfinished_only_if_the_account_may_have_the_key() {
+    for (status, code, sample) in [
+        (429, "pending_limit", "status_none"),
+        (429, "rate_limited", "status_none"),
+        (409, "key_limit", "status_none"),
+        (500, "internal_error", "status_unknown"),
+    ] {
+        let replay = PairReplay::new();
+        let keys = Step::new("POST", "/v1/machine/keys", Value::Null)
+            .refusal(status, code)
+            .header("Retry-After", "60");
+        let fresh = Fresh::build_plain(&replay, vec![], vec![keys]);
+        let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(stderr.matches("wait 60 seconds").count(), 1, "{stderr}");
+        if code == "pending_limit" {
+            assert!(
+                stderr.contains("Too many devices are waiting to join this account."),
+                "{stderr}"
+            );
+        }
+        super::finish::status_json(&replay, &fresh.server, sample);
+        fresh.server.finish();
     }
 }
 
@@ -373,7 +517,7 @@ fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
         (
             repeat().refusal(403, "account_deleted"),
             "account_deleted",
-            deletion::DELETED_MESSAGE,
+            ACCOUNT_GONE,
             5,
         ),
         (
@@ -390,10 +534,14 @@ fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
         ),
     ] {
         let replay = PairReplay::new();
+        let mut line = refused(code, message);
+        if code == "service_refused" {
+            line["retry_after_s"] = cooldown["retry_after_s"].clone();
+        }
         let server = StandIn::new(vec![step]);
         save_lost_request(&replay, &server.base, after_the_challenge_expired());
         Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
-            .finish(vec![resumed(), refused(code, message)], exit);
+            .finish(vec![resumed(), line], exit);
         replay.finish_script();
         server.finish();
         assert!(!replay.run.registration.exists(), "{code}");

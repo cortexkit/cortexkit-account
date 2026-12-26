@@ -717,21 +717,22 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
         (now, false),
         (now - day + 60_000, false),
         (now - day, true),
-        (now + 60_000, true),
+        // The clock was set back, which doesn't say that a day has passed.
+        (now + 60_000, false),
     ] {
         let mut saved = enrollment_state::load_registration(&run.registration)
             .unwrap()
             .unwrap();
         saved.saved_at_ms = saved_at_ms;
         let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
-        join.cancels.set(0);
         assert_eq!(
-            pair_login::drop_if_too_late(&join, &saved, &run.registration).unwrap(),
+            pair_login::drop_if_too_late(&saved, &run.registration).unwrap(),
             dropped
         );
-        assert_eq!(join.cancels.get(), usize::from(dropped));
         let kept = enrollment_state::load_registration(&run.registration).unwrap();
         assert_eq!(kept.is_none(), dropped);
+        // The account gives an accepted request back only to the keys that are staged there.
+        assert_eq!(join.cancels.get(), 0);
         // Put a dropped one back, so that every case starts with a saved registration.
         enrollment_state::save_registration(&run.registration, saved).unwrap();
     }

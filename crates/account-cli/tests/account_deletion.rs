@@ -1151,7 +1151,13 @@ fn deleted_login_stops_then_forget_allows_a_fresh_enrollment() {
 #[test]
 fn machine_registration_refusals_do_not_retry_or_rotate_the_key() {
     for (http, error, code, fragment) in [
-        (403, "account_deleted", 5, "ck account forget"),
+        // Nothing of that account is saved here, so `forget` would refuse.
+        (
+            403,
+            "account_deleted",
+            5,
+            "To join another account, run `ck account login`.",
+        ),
         (
             409,
             "account_deletion_pending",

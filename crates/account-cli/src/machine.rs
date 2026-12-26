@@ -82,6 +82,10 @@ pub enum Error {
     JoinUnreadable,
     #[error("Connected Devices says this computer's join ended ({code}): {message}")]
     JoinEnded { code: String, message: String },
+    /// The refusal came before this computer had anything of that account, so there is nothing
+    /// that `ck account forget` could clear.
+    #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login`.")]
+    AccountGone(#[source] crate::deletion::TerminalRefusal),
     /// Both halves of a pair can leave the account by themselves. The working account key is
     /// saved as this computer's own before this error is returned.
     #[error("This computer is in your account, but its Connected Devices isn't any more. Run `ck account login --pair` to see how to sign it in.")]
@@ -776,6 +780,28 @@ impl Machine {
             answer = self.try_key(client, signer, &key_id).await;
         }
         Ok(deleted(&answer))
+    }
+
+    /// After a clear refusal of a new key nothing is left that a later login could finish, so
+    /// the saved recovery ID goes. It stays if the account may have the key. A limit on requests
+    /// can hit any of them, so after an earlier try (`repeated`) it says nothing about that one.
+    fn end_refused(&mut self, path: &Path, error: Error, repeated: bool) -> Error {
+        let Error::Client(refusal) = &error else {
+            return error;
+        };
+        let limited = matches!(refusal, ClientError::Api { code, .. } if code == "rate_limited");
+        if crate::pair_login::definitive_refusal(refusal) || (limited && !repeated) {
+            self.enrollment_jti = None;
+            if let Err(error) = self.save(path) {
+                return error;
+            }
+        }
+        match error {
+            Error::Client(ClientError::Terminal(
+                gone @ crate::deletion::TerminalRefusal::Deleted,
+            )) => Error::AccountGone(gone),
+            error => error,
+        }
     }
 
     /// Asks the account service for a token with the account key `key_id`, which this computer
@@ -1629,7 +1655,10 @@ where
                 "The account service is still preparing device approval. Retrying the same request in {RETRY_SECONDS} seconds."
             ))?;
             wait(Duration::from_secs(RETRY_SECONDS)).await;
-            post_keys(client, &body, Some(&completed.authorization)).await?
+            match post_keys(client, &body, Some(&completed.authorization)).await {
+                Ok(result) => result,
+                Err(error) => return Err(state.end_refused(&paths.machine, error, true)),
+            }
         }
         Err(Error::Client(ClientError::Transport(_))) => {
             // The reply may have been lost after a commit; the stored tuple recovers
@@ -1640,7 +1669,7 @@ where
                 .recover(client, signer, &paths.machine, &paths.enrollment)
                 .await;
         }
-        Err(e) => return Err(e),
+        Err(error) => return Err(state.end_refused(&paths.machine, error, false)),
     };
     finish_or_store(
         client,

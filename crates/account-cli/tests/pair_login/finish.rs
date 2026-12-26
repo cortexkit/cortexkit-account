@@ -145,7 +145,11 @@ fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
     server.finish();
 
     let replay = PairReplay::new();
-    let server = StandIn::new(vec![repeat().refusal(409, "account_deletion_pending")]);
+    let server = StandIn::new(vec![
+        repeat().refusal(409, "account_deletion_pending"),
+        Step::new("POST", "/v1/machine/keys/recover/challenge", Value::Null)
+            .refusal(404, "enrollment_not_found"),
+    ]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
     status_json(&replay, &server, "status_unknown");
     let login = replay
@@ -159,10 +163,22 @@ fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
     status_json(&replay, &server, "status_none");
 
     // The reply to a request for the account key alone was lost.
+    fs::remove_file(&replay.run.registration).unwrap();
     let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
     machine.enrollment_jti = Some("01ARZ3NDEKTSV4RRFFQ69G5FA1".into());
     machine.save(&replay.run.paths.machine).unwrap();
     status_json(&replay, &server, "status_unknown");
+    // The account never got that request, so it isn't unfinished any more, and the second run
+    // has nothing to ask for.
+    for _ in 0..2 {
+        let resumed = replay
+            .command(&server.base, vec![], None)
+            .arg("--resume")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resumed.stdout).contains("nothing_to_resume"));
+        status_json(&replay, &server, "status_none");
+    }
     server.finish();
 }
 

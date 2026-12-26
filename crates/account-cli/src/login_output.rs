@@ -14,6 +14,7 @@
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
 //!   Devices are both in that account.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
+//!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
 //!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
@@ -56,7 +57,7 @@ use cortexkit_account_cli::{
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::{exit_code, AppError};
+use crate::{error_text, exit_code, retry_after_s, AppError};
 
 pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the previous account was deleted, run `ck account forget` first, then `ck account login` to sign in again.
 
@@ -85,7 +86,8 @@ Events and their fields:
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
 They also follow resumed, if this computer was removed from the account before it was done.
   done: account (account identifier)
-  refused: code, message (human error message)
+  refused: code, message (human error message), and retry_after_s if the service said how many
+    seconds to wait before the next try
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
 
 Refusal codes: account_deleted, account_deletion_pending, paste_requires_input, unsupported_method,
@@ -190,12 +192,13 @@ impl Output {
             }
             Ok(_) => self.finish(Err(machine::Error::Invalid.into())),
             Err(error) => {
-                let message = TerminalRefusal::from_error(&error)
-                    .map_or_else(|| error.to_string(), |terminal| terminal.to_string());
-                let message = cortexkit_account_cli::display::text(&message, 512);
-                event(
-                    json!({"event": "refused", "code": refusal_code(&error), "message": message}),
-                )?;
+                let message = cortexkit_account_cli::display::text(&error_text(&error), 512);
+                let mut refused =
+                    json!({"event": "refused", "code": refusal_code(&error), "message": message});
+                if let Some(seconds) = retry_after_s(&error) {
+                    refused["retry_after_s"] = json!(seconds);
+                }
+                event(refused)?;
                 Ok(exit_code(&error))
             }
         }
@@ -307,10 +310,15 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
-            PairError::ReplyUnconfirmed | PairError::UnknownConflict(_) => "pair_reply_unconfirmed",
+            PairError::ReplyUnconfirmed
+            | PairError::NotReady(_)
+            | PairError::TooManyRequests(_)
+            | PairError::UnknownConflict(_) => "pair_reply_unconfirmed",
+            PairError::AccountGone(terminal) => terminal_code(*terminal),
             PairError::TooManyComputers | PairError::TooManyDevices => "account_full",
             PairError::AlreadyOnAccount
             | PairError::EnrolledElsewhere
+            | PairError::TooManyWaiting(_)
             | PairError::RefusedAgain => "service_refused",
             PairError::Machine(error) => machine_code(error),
             PairError::Step(step) => match step {
@@ -348,6 +356,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::UnprovenAccount => "unproven_account",
         Error::EnrollmentBusy => "enrollment_busy",
         Error::ResumePair => "resume_pair",
+        Error::AccountGone(terminal) => terminal_code(*terminal),
         Error::Vault | Error::Helper(_) | Error::VaultProcess(_) => "vault_error",
         Error::Timeout => "sign_in_timeout",
         Error::JoinRefused { .. } => "join_refused",

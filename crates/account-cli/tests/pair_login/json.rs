@@ -916,7 +916,7 @@ fn streams_answered_registration_refusals() {
             403,
             "account_deleted",
             "account_deleted",
-            deletion::DELETED_MESSAGE,
+            "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.",
             5,
         ),
         (
@@ -1117,7 +1117,7 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
                 view["projection_failure"] = json!("enroll_limit");
                 view
             }),
-            format!("This computer was approved, but could not be added, because your account is at its device limit. On another computer of yours, run `ck account devices list` and remove a computer that you no longer use. Then run here {finish}."),
+            format!("This computer was approved, but could not be added, because your account is at its device limit. On another computer of yours, run `ck callosum devices list`, then `ck callosum devices remove <device>` for one that you no longer use. Then run here {finish}."),
         ),
         (
             Some({

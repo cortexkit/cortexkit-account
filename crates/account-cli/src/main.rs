@@ -261,16 +261,41 @@ async fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            if let Some(terminal) = TerminalRefusal::from_error(&error) {
-                eprintln!("ck account: {terminal}");
-            } else {
-                eprintln!("ck account: {error}");
-                if let Some(pause) = Pause::from_error(&error) {
-                    eprintln!("ck account: {pause}");
-                }
+            eprintln!("ck account: {}", error_text(&error));
+            if let Some(pause) = Pause::from_error(&error) {
+                eprintln!("ck account: {pause}");
             }
             std::process::exit(exit_code(&error));
         }
+    }
+}
+
+/// The sentence for `error`. A refusal because the account is being deleted reads the same for
+/// every command, except where a new sign-in met it: nothing of that account is saved here yet,
+/// so the usual advice to clear it would lead nowhere.
+fn error_text(error: &AppError) -> String {
+    use pair_login::PairError;
+    let met_at_sign_in = matches!(
+        error,
+        AppError::Machine(machine::Error::AccountGone(_))
+            | AppError::Pair(PairError::AccountGone(_))
+    );
+    if let AppError::FirstComputer(ClientError::Terminal(gone @ TerminalRefusal::Deleted)) = error {
+        return PairError::AccountGone(*gone).to_string();
+    }
+    match TerminalRefusal::from_error(error) {
+        Some(terminal) if !met_at_sign_in => terminal.to_string(),
+        _ => error.to_string(),
+    }
+}
+
+/// The seconds after which the service wants to be asked again, for an app.
+fn retry_after_s(error: &AppError) -> Option<u64> {
+    match refusal_of(error) {
+        Some(ClientError::EnrollmentCooldown(seconds) | ClientError::RateLimited(seconds)) => {
+            *seconds
+        }
+        _ => Pause::from_error(error).map(|pause| pause.0),
     }
 }
 
@@ -649,19 +674,26 @@ async fn login(
             false
         }
         Resumed::StartAgain(ended) => {
+            if ended == pair_login::Ended::Unknown {
+                output.human_line(format_args!("{FIRST_TRY_UNKNOWN}"));
+            }
             if !resume {
                 output.human_line(format_args!(
                     "{}",
                     match ended {
                         pair_login::Ended::NotReceived =>
                             "The first try to join this computer didn't get through. Starting a new sign-in.",
+                        pair_login::Ended::Unknown => "Starting a new sign-in.",
                         pair_login::Ended::Cancelled =>
                             "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
                         pair_login::Ended::KeyRetired => NEW_KEY,
                     }
                 ));
             }
-            if ended != pair_login::Ended::NotReceived {
+            if matches!(
+                ended,
+                pair_login::Ended::Cancelled | pair_login::Ended::KeyRetired
+            ) {
                 // A cancelled computer may have been active before it was removed.
                 let saved = Machine::load(&path)?.vault_key_id;
                 let old = signer.for_machine(saved.as_deref())?;
@@ -728,7 +760,15 @@ async fn login(
                         status: reqwest::StatusCode::NOT_FOUND,
                         code,
                         ..
-                    })) if code == "enrollment_not_found" => None,
+                    })) if code == "enrollment_not_found" => {
+                        // The sign-in stopped before the account got the key. Without this, it
+                        // would be called unfinished for ever, also when no new one follows.
+                        if enrollment_state::load(&enrollment_path)?.is_none() {
+                            state.enrollment_jti = None;
+                            state.save(&path)?;
+                        }
+                        None
+                    }
                     // A new sign-in follows, unless this run may not start one.
                     Err(machine::Error::EnrollmentCancelled) if !resume => None,
                     Err(error) if machine::key_was_removed(&error) => {
@@ -1033,6 +1073,9 @@ fn browser_handoff(output: &login_output::Output, paste: bool) -> Result<Handoff
     }
 }
 
+/// After a day nobody can say any more what became of a request without an answer.
+const FIRST_TRY_UNKNOWN: &str = "It isn't known whether this computer's first try to join arrived. If it did, signing in to the same account goes on with it.";
+
 const NEW_KEY: &str = "This computer gets a new key, so please sign in once more.";
 
 /// The account service's refusal inside an error of a sign-in, if it is one.
@@ -1086,8 +1129,8 @@ async fn resume_pair(
     // This comes before the check of --account: nothing is sent for a request that is
     // too old, and the new sign-in checks the account it was given.
     if let (Some((registration, _)), None) = (&registration, &pending) {
-        if pair_login::drop_if_too_late(join, registration, registration_path)? {
-            return Ok(Resumed::StartAgain(pair_login::Ended::NotReceived));
+        if pair_login::drop_if_too_late(registration, registration_path)? {
+            return Ok(Resumed::StartAgain(pair_login::Ended::Unknown));
         }
     }
     let mut state = Machine::load(&paths.machine)?;

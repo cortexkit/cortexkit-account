@@ -304,12 +304,16 @@ fn a_lost_reply_is_asked_for_again_with_the_same_key_and_body() {
 
 /// Runs into the given answers of the route, and returns the vault's keys at the end.
 fn refused_first(steps: Vec<Step>, code: &str, message: &str, exit: i32) -> Value {
+    refused_first_with(steps, refused(code, message), exit)
+}
+
+fn refused_first_with(steps: Vec<Step>, line: Value, exit: i32) -> Value {
     let replay = signed_in(with_two_keys(MACHINE_KEY_ID));
     let server = StandIn::new(steps);
     let script = vec![replay.material(&server.base), cancel()];
     replay
         .stream(replay.command(&server.base, script, None))
-        .finish(vec![refused(code, message)], exit);
+        .finish(vec![line], exit);
     replay.finish_script();
     server.finish();
     assert!(!replay.run.registration.exists());
@@ -346,18 +350,24 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
             "account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason]", 1),
         // Codes the route never sends are not kept under the service's code, even where
         // another route uses them.
-        (first_route().status(429).raw_reply(cooldown.to_string()), "service_refused",
-            "An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 5 hours. Run the same command again then.", 1),
         (first_route().refusal(409, "key_already_enrolled"), "service_refused",
             "account service refused the request (409 Conflict). The computer key is already enrolled. [key_already_enrolled]", 1),
         (first_route().refusal(409, "enrollment_conflict"), "service_refused",
             "account service refused the request (409 Conflict). The enrollment conflicts with another request. [enrollment_conflict]", 1),
-        (first_route().refusal(403, "account_deleted"), "account_deleted", deletion::DELETED_MESSAGE, 5),
+        (first_route().refusal(403, "account_deleted"), "account_deleted",
+            "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.", 5),
         (first_route().refusal(409, "account_deletion_pending"), "account_deletion_pending", deletion::PENDING_MESSAGE, 6),
     ] {
         let keys = refused_first(vec![step], code, message, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
+    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 5 hours. Run the same command again then.");
+    line["retry_after_s"] = json!(5 * 3600);
+    let step = first_route().status(429).raw_reply(cooldown.to_string());
+    assert_eq!(
+        refused_first_with(vec![step], line, 1),
+        json!([MACHINE_KEY_ID])
+    );
 }
 
 /// The program refuses the input before it touches the service, the vault, Connected
@@ -1607,7 +1617,7 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
             .map_or_else(|| json!({ "error": code }).to_string(), |v| v.to_string());
 
         let (message, exit) = match code {
-            "account_deleted" => (deletion::DELETED_MESSAGE.to_owned(), 5),
+            "account_deleted" => ("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.".to_owned(), 5),
             "account_deletion_pending" => (deletion::PENDING_MESSAGE.to_owned(), 6),
             "rate_limited" => (
                 "The service is receiving too many requests. Try again in 37 seconds.".to_owned(),
@@ -1629,14 +1639,15 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
         };
 
         let mut step = first_route().status(http_status).raw_reply(recorded_body);
-        if http_status == 503 {
-            // Longer than the sign-in's remaining five minutes allow: ends at once.
-            step = step.header("Retry-After", "300");
+        let mut line = refused(code, &message);
+        // For a 503, longer than the sign-in's remaining five minutes allow: ends at once.
+        for (applies, seconds) in [(http_status == 503, 300), (code == "rate_limited", 37)] {
+            if applies {
+                step = step.header("Retry-After", seconds.to_string());
+                line["retry_after_s"] = json!(seconds);
+            }
         }
-        if code == "rate_limited" {
-            step = step.header("Retry-After", "37");
-        }
-        let keys = refused_first(vec![step], code, &message, exit);
+        let keys = refused_first_with(vec![step], line, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
 }
@@ -1647,13 +1658,18 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
         refusal_text("rate_limited"),
         Some(table_sentence("rate_limited"))
     );
-    // With `Retry-After`, the refusal's sentence names the server's delay.
-    let keys = refused_first(
+    // With `Retry-After`, the refusal's sentence names the server's delay, and an app gets the
+    // seconds as a member.
+    let mut line = refused(
+        "rate_limited",
+        "The service is receiving too many requests. Try again in 37 seconds.",
+    );
+    line["retry_after_s"] = json!(37);
+    let keys = refused_first_with(
         vec![first_route()
             .refusal(429, "rate_limited")
             .header("Retry-After", "37")],
-        "rate_limited",
-        "The service is receiving too many requests. Try again in 37 seconds.",
+        line,
         1,
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));

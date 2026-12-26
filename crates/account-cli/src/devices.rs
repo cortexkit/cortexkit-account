@@ -465,7 +465,7 @@ pub(crate) async fn joining(
                     "This computer was approved, but could not be added, because {}. {} `{finish}`.",
                     device_list::failure_reason(failure),
                     if failure == "enroll_limit" {
-                        "On another computer of yours, run `ck account devices list` and remove a computer that you no longer use. Then run here"
+                        "On another computer of yours, run `ck callosum devices list`, then `ck callosum devices remove <device>` for one that you no longer use. Then run here"
                     } else {
                         "To try again, run"
                     }
