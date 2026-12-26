@@ -96,9 +96,13 @@ impl Vault {
     }
 
     fn fail_grant(&self, op: &str) {
+        self.configure("fail_grant", json!(op));
+    }
+
+    fn configure(&self, member: &str, value: Value) {
         let path = self.root.path().join("native-vault.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        config["fail_grant"] = json!(op);
+        config[member] = value;
         fs::write(path, config.to_string()).unwrap();
     }
 
@@ -566,6 +570,14 @@ fn entorhinal_rerun_with_both_grants_present_makes_no_duplicate() {
     // `grant` calls, but still exits 0 and reports the key.
     let vault = Vault::new(true);
     vault.with_grants(true, true);
+    // Rows of other modules, one with a word in REACHES that this version doesn't know.
+    vault.configure(
+        "other_grants",
+        json!([
+            "reserved  sample  audience  cortexkit-account  account_identity  account  2026-12-17 09:59:04",
+            "reserved  sample  a future kind of row"
+        ]),
+    );
     let account = StandIn::new(vec![]);
     let catalog = StandIn::new(vec![listed(json!([
         success_reply("first-key-personal")["key"]
@@ -581,6 +593,25 @@ fn entorhinal_rerun_with_both_grants_present_makes_no_duplicate() {
         "an already registered key must not start sign-in"
     );
     assert_eq!(catalog.requests().len(), 1);
+    vault.assert_calls_already_granted(false);
+    account.finish();
+    catalog.finish();
+}
+
+#[test]
+fn an_unreadable_grant_of_this_key_stops_before_any_catalog_request() {
+    let vault = Vault::new(true);
+    vault.configure(
+        "other_grants",
+        json!([format!(
+            "reserved  entorhinal  exact  {KEY_ID}  sign  many  1970-01-01 00:00:00"
+        )]),
+    );
+    let account = StandIn::new(vec![]);
+    let catalog = StandIn::new(vec![]);
+    let output = vault.run(&account, &catalog, &["--scope", SCOPE], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Run `ck auth grants` by hand"));
     vault.assert_calls_already_granted(false);
     account.finish();
     catalog.finish();

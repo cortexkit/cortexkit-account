@@ -7,6 +7,7 @@ use cortexkit_account_cli::{
     flow::{authenticate, Binding, CatalogBinding, FlowError, LoginMethod},
     machine,
     machine_signer::{MachineSigner, VaultSigner},
+    vault_grants,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -441,72 +442,22 @@ fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
 }
 
 fn existing_entorhinal_grants(signer: &VaultSigner, key_id: &str) -> Result<(bool, bool), Error> {
-    let output =
-        signer
-            .command()?
-            .args(["grants"])
-            .output()
-            .map_err(|_| Error::EntorhinalGrant {
-                command: "ck auth grants".into(),
-            })?;
-    if !output.status.success() {
-        return Err(Error::EntorhinalGrant {
-            command: "ck auth grants".into(),
-        });
-    }
-    parse_entorhinal_grants(&String::from_utf8_lossy(&output.stdout), key_id)
-}
-
-fn parse_entorhinal_grants(text: &str, selector: &str) -> Result<(bool, bool), Error> {
-    // Same grants table format the vault prints: one `KIND PRINCIPAL SELECTOR KIND
-    // SELECTOR OP ...` header, then one row per grant where `reserved:entorhinal`
-    // prints as two columns. Other grants are ignored; a malformed table stops
-    // before the catalog.
-    if text.trim() == "no grants" {
-        return Ok((false, false));
-    }
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let header = lines.next().ok_or_else(|| Error::EntorhinalGrant {
+    let failed = || Error::EntorhinalGrant {
         command: "ck auth grants".into(),
-    })?;
-    if header.split_whitespace().collect::<Vec<_>>()
-        != [
-            "KIND",
-            "PRINCIPAL",
-            "SELECTOR",
-            "KIND",
-            "SELECTOR",
-            "OP",
-            "REACHES",
-            "GRANTED",
-        ]
-    {
-        return Err(Error::EntorhinalGrant {
-            command: "ck auth grants".into(),
-        });
+    };
+    let output = signer
+        .command()?
+        .args(["grants"])
+        .output()
+        .map_err(|_| failed())?;
+    if !output.status.success() {
+        return Err(failed());
     }
-    let mut read = false;
-    let mut sign = false;
-    for line in lines {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 8 || (fields[5].parse::<u64>().is_err() && fields[5] != "token") {
-            return Err(Error::EntorhinalGrant {
-                command: "ck auth grants".into(),
-            });
-        }
-        if fields[0] == "reserved"
-            && fields[1] == "entorhinal"
-            && fields[2] == "exact"
-            && fields[3] == selector
-        {
-            if fields[4] == "read" {
-                read = true;
-            } else if fields[4] == "sign" {
-                sign = true;
-            }
-        }
-    }
-    Ok((read, sign))
+    let table = String::from_utf8_lossy(&output.stdout);
+    let granted = |operation| {
+        vault_grants::granted(&table, "entorhinal", key_id, operation).ok_or_else(failed)
+    };
+    Ok((granted("read")?, granted("sign")?))
 }
 
 fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Result<(), Error> {
@@ -570,30 +521,6 @@ mod tests {
         assert!(scope("@@studio-9").is_err());
         assert!(scope("@").is_err());
         assert!(scope("@cortexkit").is_err());
-    }
-
-    #[test]
-    fn entorhinal_grants_table_reports_each_operation() {
-        let selector = "signing:catalog-publisher:studio-9";
-        assert_eq!(
-            parse_entorhinal_grants("no grants\n", selector).unwrap(),
-            (false, false)
-        );
-        let header = "KIND      PRINCIPAL  SELECTOR KIND  SELECTOR      OP    REACHES  GRANTED";
-        let table = format!(
-            "{header}\nreserved  entorhinal  exact  {selector}  read  1  1970-01-01 00:00:00\n"
-        );
-        assert_eq!(
-            parse_entorhinal_grants(&table, selector).unwrap(),
-            (true, false)
-        );
-        let table = format!(
-            "{header}\nreserved  entorhinal  exact  {selector}  read  1  1970-01-01 00:00:00\nreserved  entorhinal  exact  {selector}  sign  1  1970-01-01 00:00:00\n"
-        );
-        assert_eq!(
-            parse_entorhinal_grants(&table, selector).unwrap(),
-            (true, true)
-        );
     }
 
     #[test]

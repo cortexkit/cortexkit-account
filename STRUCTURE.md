@@ -26,6 +26,7 @@ crates/account-cli/src/
   proof.rs                link client proofs
   relay.rs, relay_cli.rs, relay_wire.rs     webhook relay operations, commands and reply decoding
   relay_vault.rs, relay_secret.rs           storing the relay credential in the vault
+  vault_grants.rs         reading the grants table that the vault prints
   plexus_relay.rs         Plexus's own relay status
   private_group.rs        whether a group-writable folder is still private (Unix)
   secret_file.rs          owner-only atomic file writes (Unix); secret_file/windows.rs (Windows access controls and pinned handles)
