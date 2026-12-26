@@ -165,6 +165,10 @@ fn helper_refusal(code: &str) -> (&str, &'static str) {
         "already_waiting" => (code, "Another request of this computer is still waiting."),
         "no_machine_key" => (code, "The vault has no account key for this computer."),
         "ended" => (code, "The request has ended."),
+        "account_key_mismatch" => (
+            code,
+            "The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help.",
+        ),
         _ if is_printable_code(code) => (code, UNKNOWN_REASON),
         _ => ("helper_refused", UNKNOWN_REASON),
     }

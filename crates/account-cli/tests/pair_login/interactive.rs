@@ -90,6 +90,33 @@ fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     assert!(!replay.run._dir.path().join("browser.log").exists());
 }
 
+/// The account was reset, and Connected Devices still knows its signing key from before. Only
+/// the person can say whether the new key is right, so the way on is named and nothing starts.
+#[test]
+fn an_account_with_another_signing_key_names_the_way_on() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let mut refused = join_error(
+        "material",
+        json!({"machine_key_id": replay.key_id}),
+        3,
+        "fed_join_refused",
+        "the signing key of this account is another one",
+    );
+    refused["reply"]["error"]["detail"] = json!({"reason": "account_key_mismatch"});
+    let output = run_in_terminal(&replay, &server.base, vec![refused], "2\n3\n");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let shown = [output.stdout, output.stderr].concat();
+    let shown = String::from_utf8_lossy(&shown);
+    assert!(shown.contains("(account_key_mismatch)"), "{shown}");
+    assert!(
+        shown.contains("`ck callosum join accept-new-key`, then `ck account login --pair`"),
+        "{shown}"
+    );
+    replay.finish_script();
+    server.finish();
+}
+
 /// Connected Devices never hears by itself that a request was cancelled, so it goes on
 /// refusing new joins after the account half of that request is gone from this computer.
 #[test]
