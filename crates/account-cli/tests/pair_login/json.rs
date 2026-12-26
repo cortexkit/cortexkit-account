@@ -1032,7 +1032,8 @@ fn streams_foreign_or_unidentified_active_status_as_refusal() {
         json!({"state": "active"}),
     ] {
         let replay = PairReplay::new();
-        let server = StandIn::new(vec![]);
+        // The account service still has the request, so it stays saved.
+        let server = StandIn::new(vec![replay.pending_poll()]);
         replay.store_pending(&server.base);
         let script = vec![replay.adopt(), step("status", Value::Null, status)];
         Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
@@ -1228,7 +1229,10 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
 #[test]
 fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
     let replay = PairReplay::new();
-    let server = StandIn::new(replay.collect_steps().into());
+    let mut steps = Vec::from(replay.collect_steps());
+    // The request itself is still active, so it stays saved.
+    steps.push(replay.poll(replay.active_view()));
+    let server = StandIn::new(steps);
     replay.store_pending(&server.base);
     let script = vec![
         replay.adopt(),
@@ -1385,6 +1389,99 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     ], 3);
     replay.finish_script();
     server.finish();
+}
+
+/// Connected Devices can hear of a cancellation first, and then says on every run that its
+/// join is over. The account service decides what becomes of the saved request.
+#[test]
+fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
+    let id = {
+        let replay = PairReplay::new();
+        s(&replay.registered()["enrollment"], "enrollment_id").to_owned()
+    };
+    let ended = json!({"error": {"code": "fed_join_refused", "message": "the join ended: cancelled",
+        "detail": {"enrollment_id": id, "reason": "ended"}}});
+    let answers = [
+        json!({"step": "status", "input": null, "reply": ended, "exit": 3}),
+        join_error("status", Value::Null, 3, "join_cancelled", "cancelled"),
+        step("status", Value::Null, json!({"state": "none"})),
+        step(
+            "status",
+            Value::Null,
+            json!({"state": "cancelled", "enrollment_id": id}),
+        ),
+        step(
+            "status",
+            Value::Null,
+            json!({"state": "ended", "reason": "cancelled"}),
+        ),
+    ];
+    let cancelled = machine::Error::EnrollmentCancelled.to_string();
+    for answer in answers {
+        for found in [true, false] {
+            let replay = PairReplay::new();
+            let mut view = replay.registered()["enrollment"].clone();
+            view["state"] = json!("cancelled");
+            let poll = if found {
+                replay.poll(view)
+            } else {
+                replay.pending_poll().refusal(404, "enrollment_not_found")
+            };
+            let start = Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+                .refusal(503, "authentication_unavailable");
+            let server = StandIn::new(vec![poll, start]);
+            replay.store_pending(&server.base);
+            let script = vec![replay.adopt(), answer.clone()];
+            Stream::start(&mut replay.command(&server.base, script, None)).finish(
+                vec![
+                    json!({"event": "resumed"}),
+                    refused("enrollment_cancelled", &cancelled),
+                ],
+                3,
+            );
+            replay.finish_script();
+            assert!(!replay.run.paths.enrollment.exists());
+
+            // The next run is free to sign in again.
+            let script = vec![replay.material(&server.base), cancel()];
+            let output = replay.command(&server.base, script, None).output().unwrap();
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("resumed"));
+            replay.finish_script();
+            server.finish();
+        }
+    }
+}
+
+#[test]
+fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
+    let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
+    let ended = refused("join_ended", "Connected Devices says this computer's join ended (ended): The request has ended. Start a new sign-in.");
+    for answer in ["pending", "active", "lost", "busy", "deleted"] {
+        let replay = PairReplay::new();
+        let poll = match answer {
+            "active" => replay.poll(replay.active_view()),
+            "lost" => replay.pending_poll().disconnect(),
+            "busy" => replay.pending_poll().refusal(503, "approval_unavailable"),
+            "deleted" => replay.pending_poll().refusal(403, "account_deleted"),
+            _ => replay.pending_poll(),
+        };
+        let (last, exit) = if answer == "deleted" {
+            (deleted.clone(), 5)
+        } else {
+            (ended.clone(), 3)
+        };
+        let server = StandIn::new(vec![poll]);
+        replay.store_pending(&server.base);
+        let script = vec![
+            replay.adopt(),
+            join_error("status", Value::Null, 3, "ended", "the join ended"),
+        ];
+        Stream::start(&mut replay.command(&server.base, script, None))
+            .finish(vec![json!({"event": "resumed"}), last], exit);
+        replay.finish_script();
+        assert!(replay.run.paths.enrollment.exists());
+        server.finish();
+    }
 }
 
 #[test]

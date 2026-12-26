@@ -364,11 +364,30 @@ impl Machine {
             None
         };
         loop {
-            let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
-            let connected = !pair
-                || (quiet_view.is_none()
-                    && handed_over
-                    && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+            let halves = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)
+                .and_then(|handed_over| {
+                    let connected = !pair
+                        || (quiet_view.is_none()
+                            && handed_over
+                            && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+                    Ok((handed_over, connected))
+                });
+            let (handed_over, connected) = match halves {
+                Ok(halves) => halves,
+                Err(error) if quiet.is_none() && ends_the_join(&error) => {
+                    return self
+                        .ended_by_connected_devices(
+                            client,
+                            signer,
+                            enrollment_path,
+                            enrollment,
+                            terminal,
+                            error,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
                 pair.collected_key_id.clone().or_else(|| {
                     if pair.vault_collected {
@@ -527,6 +546,39 @@ impl Machine {
             pair: enrollment.state.pair.is_some(),
         })?;
         Ok(JoinOutcome::Finished)
+    }
+
+    /// Connected Devices has no join that this request can finish with. It can learn of a
+    /// cancellation before this computer's own status read does, and then says so on every
+    /// run. Only the account service knows what became of the request, so the saved request
+    /// is dropped on its word alone, and otherwise the run ends with `error`.
+    async fn ended_by_connected_devices(
+        &mut self,
+        client: &AccountClient,
+        signer: &impl MachineSigner,
+        enrollment_path: &Path,
+        mut enrollment: crate::approval::Enrollment,
+        terminal: &impl Terminal,
+        error: Error,
+    ) -> Result<JoinOutcome, Error> {
+        let asked =
+            match refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await {
+                Ok(()) => enrollment.status(client).await.map_err(approval_error),
+                Err(error) => Err(error),
+            };
+        match asked {
+            Ok(status) if status.enrollment.state == "cancelled" => {
+                self.cancelled_enrollment(enrollment_path, &enrollment)
+            }
+            Err(Error::Client(ClientError::Api {
+                status: reqwest::StatusCode::NOT_FOUND,
+                code,
+            })) if code == "enrollment_not_found" => {
+                self.cancelled_enrollment(enrollment_path, &enrollment)
+            }
+            Err(ended @ Error::Client(ClientError::Terminal(_))) => Err(ended),
+            _ => Err(error),
+        }
     }
 
     fn cancelled_enrollment(
@@ -889,6 +941,14 @@ async fn refresh_join_token(
             .map_err(approval_error)?;
     }
     Ok(())
+}
+
+/// Whether the error says that Connected Devices can't finish the join it was asked about.
+fn ends_the_join(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::JoinEnded { .. } | Error::JoinRefused { .. } | Error::JoinUnreadable
+    )
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns
