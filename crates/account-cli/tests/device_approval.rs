@@ -2889,7 +2889,7 @@ async fn reply_self_removal_is_bound_before_signing() {
             _ => {}
         }
         let mut steps = token_steps();
-        if mismatch == "matching-name" {
+        if matches!(mismatch, "matching-name" | "matching-word") {
             steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
         }
         steps.push(Step::new(
@@ -2929,6 +2929,29 @@ async fn reply_self_removal_is_bound_before_signing() {
         }
         server.finish();
     }
+}
+
+/// `this-computer` is also a name that a computer can have.
+#[tokio::test]
+async fn the_word_for_this_computer_is_refused_if_another_one_has_it_as_its_name() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.push(keys_step(json!([
+        live_key(KEY_ID, "Local computer", None),
+        live_key(OTHER_KEY_ID, "this-computer", None),
+    ])));
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let error = devices(&server, &client)
+        .remove("this-computer", None, &Scripted::new(&[]))
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in ["Nothing was removed", KEY_ID, OTHER_KEY_ID] {
+        assert!(error.contains(part), "{error}");
+    }
+    // Nothing was asked of the service after the list.
+    server.finish();
 }
 
 #[tokio::test]

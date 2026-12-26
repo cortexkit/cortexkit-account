@@ -1002,8 +1002,7 @@ impl Devices<'_> {
         terminal: &impl Terminal,
     ) -> Result<(), DevicesError> {
         let session = Session::load()?;
-        let is_self = target == THIS_COMPUTER
-            || target == session.machine.public_key_hex
+        let is_self = target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
             return self.self_revoke(&session, None).await;
@@ -1026,10 +1025,29 @@ impl Devices<'_> {
             Err(error) if is_key_id(target) && TerminalRefusal::from_error(&error).is_none() => {
                 Vec::new()
             }
+            // A computer that can't use the account any more gets the service's own answer.
+            Err(_) if target == THIS_COMPUTER && jwt.is_none() => {
+                return self.self_revoke(&session, None).await;
+            }
             Err(error) => return Err(lookup_failed(error)),
         };
         let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
         let keys = keys.as_slice();
+        if target == THIS_COMPUTER {
+            let own = session.machine.key_id.as_deref();
+            // Somebody can have given another computer this very name and mean that one.
+            let named = live_keys(keys, worker_jwt)
+                .filter(|key| own != Some(&key.key_id))
+                .find(|key| machine::nfc_name(&key.label) == THIS_COMPUTER);
+            if let Some(other) = named {
+                return Err(DevicesError::Usage(format!(
+                    "Another computer in your account has the name {THIS_COMPUTER}. Nothing was removed. Use a key ID: {} for that one, {} for the computer that you are using now.",
+                    other.key_id,
+                    own.unwrap_or("the one marked in `ck account devices list`"),
+                )));
+            }
+            return self.self_revoke(&session, jwt).await;
+        }
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
         let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
