@@ -40,7 +40,7 @@ fn help_lists_every_public_subcommand_and_login_options() {
     let login = run(&["login", "--help"]);
     assert!(login.contains("--account <ACCOUNT>"));
     assert!(login.contains("stdin or stdout is not a terminal"));
-    assert!(login.contains("ck account forget"));
+    assert!(login.contains("this clears it from this computer and signs in anew"));
 
     let delete = run(&["delete", "--help"]);
     assert!(delete.contains("Usage: ck account delete"));

@@ -1080,10 +1080,10 @@ fn a_key_retired_at_the_join_shows_a_second_link() {
     later.push(
         Step::new("POST", "/v1/machine/enroll/start", Value::Null).reply_with(move |request| {
             let base = format!("http://{}", request.header("host").unwrap());
-            // Nobody finishes this sign-in, so the run ends soon after it shows the link.
+            // Nobody finishes this sign-in.
             json!({"flow_id": SECOND_FLOW, "open_token": token,
                 "approval_url": approval_url(&base, SECOND_FLOW, &token),
-                "comparison_phrase": "cdef-0123-4567", "expires_at_ms": machine::now_ms() + 3_000})
+                "comparison_phrase": "cdef-0123-4567", "expires_at_ms": machine::now_ms() + 900_000})
         }),
     );
     let fresh = Fresh::new(&replay, true, later);
@@ -1106,13 +1106,21 @@ fn a_key_retired_at_the_join_shows_a_second_link() {
     );
     let mut second_material = replay.material(&fresh.server.base);
     second_material["input"]["machine_key_id"] = json!(SECOND_KEY_ID);
-    fresh.run(
-        &replay,
-        vec![replay.proofs(), cancel(), second_material, cancel()],
-        Some(ACCOUNT),
-        after_the_sign_in,
-        1,
-    );
+    let base = &fresh.server.base;
+    let script = vec![
+        replay.material(base),
+        replay.proofs(),
+        cancel(),
+        second_material,
+        cancel(),
+    ];
+    let mut command = replay.command(base, script, Some(ACCOUNT));
+    command.env("CK_ACCOUNT_TEST_SIGN_IN_MS", "15000");
+    let mut stream = replay.stream(command);
+    fresh.hand_back(&stream);
+    stream.finish(after_the_sign_in, 1);
+    replay.finish_script();
+    fresh.server.finish();
 }
 
 #[test]
