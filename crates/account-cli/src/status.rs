@@ -494,8 +494,13 @@ fn print_human(report: &Report) {
         .filter(|_| !report.deletion_status_unavailable())
     {
         println!(
-            "Signed in to CortexKit account {account} as \"{}\" (couldn't reach the account service: {})",
+            "Signed in to CortexKit account {account} as \"{}\" ({}: {})",
             computer.map_or("unknown", |computer| computer.label.as_str()),
+            if report.reachable {
+                "the account service answered with an error"
+            } else {
+                "couldn't reach the account service"
+            },
             error.message
         );
         return;

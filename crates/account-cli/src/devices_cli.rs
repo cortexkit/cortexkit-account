@@ -24,10 +24,14 @@ pub enum Command {
         /// The enrollment id from `ck account devices list`.
         enrollment_id: String,
     },
-    /// Cancel a waiting device request. Cancellation is final.
+    /// Cancel a device request, or withdraw the one that this computer waits with. This is final.
+    #[command(
+        long_about = "Cancel the request of a device that wants to join your account. This is final. It also works after the request was approved, until the device has finished joining.\n\nOn a computer that waits for approval itself, run it without an id to withdraw that computer's own request. It asks once."
+    )]
     Cancel {
-        /// The enrollment id from `ck account devices list`.
-        enrollment_id: String,
+        /// The enrollment id from `ck account devices list`. Not needed to withdraw this
+        /// computer's own request.
+        enrollment_id: Option<String>,
     },
     /// Remove a computer by its exact name or key ID. Removing another computer needs a fresh sign-in.
     ///
@@ -64,7 +68,11 @@ pub async fn run(
     let result = match command {
         Command::List { all } => devices.list(&terminal, all).await,
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
-        Command::Cancel { enrollment_id } => devices.cancel(&enrollment_id).await,
+        Command::Cancel { enrollment_id } => {
+            devices
+                .cancel_or_withdraw(enrollment_id.as_deref(), &terminal)
+                .await
+        }
         Command::Remove { device, method } => devices.remove(&device, method).await,
         Command::RemovalCancel { removal_id } => devices.removal_cancel(&removal_id).await,
     };

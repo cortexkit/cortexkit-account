@@ -554,12 +554,15 @@ impl std::fmt::Debug for PairRegistration {
 pub const PAIR_RETRY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 
 impl PairRegistration {
-    /// Whether the server can't be expected to answer a retry any more. A saved time in the
-    /// future means the clock was set back, so the real age is unknown and counts as too old.
+    /// How long ago the request was made, or `None` if the clock was set back since.
+    pub(crate) fn age_ms(&self) -> Option<u64> {
+        crate::machine::now_ms().checked_sub(self.saved_at_ms)
+    }
+
+    /// Whether the server can't be expected to answer a retry any more. A clock that was set
+    /// back is no proof of that, so such a request is sent again and the server decides.
     pub(crate) fn is_too_late(&self) -> bool {
-        crate::machine::now_ms()
-            .checked_sub(self.saved_at_ms)
-            .is_none_or(|age| age >= PAIR_RETRY_WINDOW_MS)
+        self.age_ms().is_some_and(|age| age >= PAIR_RETRY_WINDOW_MS)
     }
 }
 

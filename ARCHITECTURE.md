@@ -32,7 +32,9 @@ webhook relay (`hooks.cortexkit.io`).
   duplicate keys and unknown variants where the contract is closed.
 - **Device approval.** On an account that enforces it, a new computer stays pending until an
   existing device approves it or 48 hours pass. `ck account devices` lists requests and
-  approves, cancels or removes a computer, or cancels a pending removal; each signed action
+  approves, cancels or removes a computer, or cancels a pending removal. An approved request can
+  be cancelled until its computer has collected its key; the list knows that from the key list.
+  On a computer that waits itself, `devices cancel` withdraws its own request. Each signed action
   shows a verification code derived from the keys involved, for the person to compare.
 
 ## Flows
@@ -50,10 +52,17 @@ webhook relay (`hooks.cortexkit.io`).
 - **`login --pair` after a lost reply:** the request is saved before it is sent, and a later
   login sends the same bytes again (`pair_login.rs`). The service answers a repeat of an
   accepted request for 24 hours. If it refuses the repeat for good, or the 24 hours are over,
-  or the clock was set back, the saved request is dropped and the same run starts one new
-  sign-in. A temporary fault (no connection, 5xx, 429 `rate_limited`) keeps it. The new sign-in
-  uses the same vault key, because the service then gives the computer its first request
-  back. `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+  the saved request is dropped and the same run starts one new sign-in, except where a sign-in
+  can't help either, as with a full account or 429 `pending_limit`. A temporary fault (no
+  connection, 5xx, 429 `rate_limited`) keeps it. After 24 hours nobody can tell whether the
+  first try arrived. The new sign-in therefore uses the same vault key and the same Connected
+  Devices keys, because the service then goes on with the first request, if it has one.
+  `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+- **`login --pair` when one half left:** both halves are approved together, but each can be
+  removed by itself, also between the collection of the account key and the end of the join.
+  Before a collected key is dropped with its request, or called a success, the account service
+  is asked for a token with it (`machine.rs`). A key that works is saved first, and the run
+  says that Connected Devices is missing. A removed key makes this a removed computer.
 - **`login --pair` with Connected Devices already joined:** a computer that removed itself with
   `devices remove` has lost only its account key, because each half leaves with its own key.
   Connected Devices then refuses `join material` with `already_joined` before the browser

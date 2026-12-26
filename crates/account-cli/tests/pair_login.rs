@@ -294,6 +294,32 @@ fn status_step(enrollment_id: &str, token: &str, view: &Value) -> (Value, Option
     )
 }
 
+/// A step of the exchange that shows whether an account key works.
+fn exchange_step(path: &str, reply: Value) -> (Value, Option<(u16, String)>) {
+    (
+        json!({
+            "name": path,
+            "request": {"method": "POST", "path": path, "authorization": null, "body": null}
+        }),
+        Some((200, reply.to_string())),
+    )
+}
+
+fn token_challenge_step(view: &Value) -> (Value, Option<(u16, String)>) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let challenge = json!({"purpose": "worker_token", "account": view["account"],
+        "key_id": view["machine"]["key_id"], "aud": machine::ACCOUNT_AUD});
+    let sealed = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(challenge.to_string()),
+        URL_SAFE_NO_PAD.encode([2; 32])
+    );
+    exchange_step(
+        "/v1/machine/token/challenge",
+        json!({"challenge": sealed, "expires_at_ms": machine::now_ms() + 60_000}),
+    )
+}
+
 struct Run {
     _dir: tempfile::TempDir,
     paths: Paths,
@@ -691,21 +717,22 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
         (now, false),
         (now - day + 60_000, false),
         (now - day, true),
-        (now + 60_000, true),
+        // The clock was set back, which doesn't say that a day has passed.
+        (now + 60_000, false),
     ] {
         let mut saved = enrollment_state::load_registration(&run.registration)
             .unwrap()
             .unwrap();
         saved.saved_at_ms = saved_at_ms;
         let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
-        join.cancels.set(0);
         assert_eq!(
-            pair_login::drop_if_too_late(&join, &saved, &run.registration).unwrap(),
+            pair_login::drop_if_too_late(&saved, &run.registration).unwrap(),
             dropped
         );
-        assert_eq!(join.cancels.get(), usize::from(dropped));
         let kept = enrollment_state::load_registration(&run.registration).unwrap();
         assert_eq!(kept.is_none(), dropped);
+        // The account gives an accepted request back only to the keys that are staged there.
+        assert_eq!(join.cancels.get(), 0);
         // Put a dropped one back, so that every case starts with a saved registration.
         enrollment_state::save_registration(&run.registration, saved).unwrap();
     }
@@ -754,6 +781,9 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         (replay.case("machine collect").clone(), None),
         // The account still has the request, so it stays saved for the later run.
         status_step(enrollment_id, machine_token, &registered["enrollment"]),
+        // The later run asks whether the collected key still works.
+        token_challenge_step(&registered["enrollment"]),
+        exchange_step("/v1/machine/token", json!({"jwt": "worker.account.jwt"})),
     ]);
     let run = run_dir();
     let join = replay.join(false, vec!["pending", "ended"]);
@@ -776,7 +806,6 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         .await
         .err()
         .unwrap();
-    server.finish();
     assert!(matches!(error, Error::JoinEnded { .. }), "{error}");
     let stored = enrollment_state::load(&run.paths.enrollment)
         .unwrap()
@@ -788,7 +817,7 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
     assert!(Machine::load(&run.paths.machine).unwrap().key_id.is_none());
 
     // A later run does not re-collect once the result is durable. It still checks
-    // the issuer before asking Connected Devices to finish.
+    // the issuer before asking Connected Devices to finish, and the key before it is done.
     let later = replay.join(false, vec!["active"]);
     // Connected Devices kept the join it adopted in the first run, so its status
     // names that enrollment and account.
@@ -805,6 +834,7 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         )
         .await
         .unwrap();
+    server.finish();
     assert_eq!(later.status_calls.get(), 1);
     assert!(enrollment_state::load(&run.paths.enrollment)
         .unwrap()

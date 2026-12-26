@@ -24,8 +24,9 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
-    client::{AccountClient, ClientError},
+    client::{AccountClient, ClientError, Pause},
     connected_devices::{JoinSteps, Material, ProofRequest, StepError},
+    deletion::TerminalRefusal,
     device_scalar::{validate_ed25519, validate_hex32},
     device_transcript::{
         pair_machine_transcript, PairApprovalFingerprint, PairChallenge, PairKeys, PairMetadata,
@@ -187,6 +188,37 @@ pub fn other_half(
     }
 }
 
+/// Stops the join that Connected Devices keeps for the request `pending`, and no other one.
+/// Connected Devices learns the id of the request only when this computer hands it the answer to
+/// the registration. Before that, a join without an id counts as this one, because the caller
+/// holds the lock that every login needs.
+/// A failure is ignored: the next sign-in with `--pair` drops a join that is left over.
+pub fn stop_join(join: &impl JoinSteps, pending: &Pending) {
+    let Some(pair) = &pending.pair else {
+        return;
+    };
+    let (request, account) = match join.status() {
+        Ok(status) if status.state == "active" => return,
+        Ok(status) => (status.enrollment_id, status.account),
+        Err(StepError::Refused { detail, .. }) => (
+            detail
+                .as_ref()
+                .and_then(|detail| detail.get("enrollment_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            None,
+        ),
+        Err(_) => return,
+    };
+    let same_request = match request {
+        Some(id) => id == pending.device_id,
+        None => pair.handoff.is_some(),
+    };
+    if same_request && account.is_none_or(|account| account == pending.account) {
+        let _ = join.cancel();
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
     #[error(transparent)]
@@ -219,6 +251,17 @@ pub enum PairError {
     TooManyComputers,
     #[error("This account has no place left for another device. On one of its computers, run `ck callosum devices list`, then `ck callosum devices remove <device>` for each computer or phone that you no longer use. Then sign in here again.")]
     TooManyDevices,
+    #[error("Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again.")]
+    TooManyWaiting(#[source] Option<Pause>),
+    /// The account service can give this answer also to a repeat of a request that it accepted.
+    #[error("CortexKit can't add a computer right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
+    NotReady(#[source] Option<Pause>),
+    #[error("CortexKit is getting too many requests right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
+    TooManyRequests(#[source] Option<Pause>),
+    /// The refusal came before this computer had anything of that account, so there is nothing
+    /// that `ck account forget` could clear.
+    #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.")]
+    AccountGone(#[source] TerminalRefusal),
     #[error("This computer's join request is kept, because the answer to it could not be understood. {0} Run `ck account login --pair` again to retry it.")]
     UnknownConflict(ClientError),
     #[error("The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")]
@@ -230,7 +273,11 @@ impl PairError {
     pub fn may_be_committed(&self) -> bool {
         matches!(
             self,
-            Self::ReplyLost | Self::ReplyUnconfirmed | Self::UnknownConflict(_)
+            Self::ReplyLost
+                | Self::ReplyUnconfirmed
+                | Self::NotReady(_)
+                | Self::TooManyRequests(_)
+                | Self::UnknownConflict(_)
         )
     }
 
@@ -424,8 +471,11 @@ pub enum Resent {
 /// Why a saved registration can never finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
-    /// It never reached the account, or no answer can be had for it any more.
+    /// The account never accepted it.
     NotReceived,
+    /// It is too old for an answer, so nobody can tell any more whether the account got it. If
+    /// it did, a sign-in to the same account with the same keys gets it back.
+    Unknown,
     /// It reached the account and was declined, cancelled or removed there.
     Cancelled,
     /// Its vault key was removed from an account, and the service never accepts it again.
@@ -448,6 +498,12 @@ pub async fn send_registration(
             Sent::Registered(pending) => return Ok(Resent::Registered(pending)),
             Sent::Refused(error) => error,
         };
+    // These two answers prove that nothing was accepted only while the request is young, and a
+    // clock that was set back can't tell its age.
+    if registration.age_ms().is_none() && (auth_failed(&error) || sign_in_too_old(&error)) {
+        crate::enrollment_state::clear_registration(registration_path, registration)?;
+        return Ok(Resent::StartAgain(Ended::Unknown));
+    }
     drop_registration(join, registration, registration_path)?;
     // A name that an older version saved in another form is sent in the accepted form by
     // the new sign-in.
@@ -498,15 +554,15 @@ pub(crate) fn retire_registration(
 }
 
 /// Drops a saved registration that is too old to be answered, and returns whether it
-/// did.
+/// did. The account can have accepted it all the same, and gives it back only to the same keys.
+/// So Connected Devices isn't told to drop the keys that it staged for it.
 pub fn drop_if_too_late(
-    join: &impl JoinSteps,
     registration: &PairRegistration,
     registration_path: &std::path::Path,
 ) -> Result<bool, PairError> {
     let too_late = registration.is_too_late();
     if too_late {
-        drop_registration(join, registration, registration_path)?;
+        crate::enrollment_state::clear_registration(registration_path, registration)?;
     }
     Ok(too_late)
 }
@@ -571,18 +627,31 @@ async fn send_journal(
             Err(error) if conflict_code(&error).is_some() => {
                 return Err(PairError::UnknownConflict(error))
             }
-            Err(_) => return Err(PairError::ReplyUnconfirmed),
+            Err(error) => return Err(kept(error)),
         }
     }
     Err(PairError::ReplyLost)
+}
+
+/// Why an unsettled request stays saved, with the wait that the service asks for.
+fn kept(error: ClientError) -> PairError {
+    match error {
+        ClientError::Api { code, pause, .. } if code == "approval_unavailable" => {
+            PairError::NotReady(pause)
+        }
+        ClientError::Api { code, pause, .. } if code == "rate_limited" => {
+            PairError::TooManyRequests(pause)
+        }
+        _ => PairError::ReplyUnconfirmed,
+    }
 }
 
 /// Whether the refusal settles what became of the request, also when it answers a
 /// repeat. For 24 hours the service answers a repeat of an accepted request with the
 /// stored registration before it checks the challenge or the authorization, so within
 /// that time `auth_failed` and `signin_context_required` prove that no earlier send was
-/// accepted.
-fn definitive_refusal(error: &ClientError) -> bool {
+/// accepted. The service also looks for an accepted request before it counts the waiting ones.
+pub(crate) fn definitive_refusal(error: &ClientError) -> bool {
     matches!(
         error,
         ClientError::Terminal(_) | ClientError::EnrollmentCooldown(_)
@@ -602,6 +671,13 @@ fn definitive_refusal(error: &ClientError) -> bool {
         || key_taken(error)
         || label_invalid(error)
         || not_first_computer(error)
+        || queue_full(error)
+}
+
+/// The account already has as many waiting requests as it accepts.
+fn queue_full(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api { status, code, .. }
+        if *status == reqwest::StatusCode::TOO_MANY_REQUESTS && code == "pending_limit")
 }
 
 fn auth_failed(error: &ClientError) -> bool {
@@ -654,6 +730,15 @@ fn conflict_code(error: &ClientError) -> Option<&str> {
 /// `enrolled_elsewhere` can also be about the Connected Devices key, which stays the same
 /// when a person changes accounts, so a new vault key would not help.
 fn refusal(error: ClientError) -> PairError {
+    match &error {
+        ClientError::Terminal(gone @ TerminalRefusal::Deleted) => {
+            return PairError::AccountGone(*gone);
+        }
+        ClientError::Api { pause, .. } if queue_full(&error) => {
+            return PairError::TooManyWaiting(*pause);
+        }
+        _ => {}
+    }
     match conflict_code(&error) {
         Some("enroll_conflict") => PairError::AlreadyOnAccount,
         Some("enrolled_elsewhere") => PairError::EnrolledElsewhere,

@@ -631,6 +631,39 @@ fn status_unreachable_prints_local_part_and_json_error() {
     }
 }
 
+/// The service was reached, so a person who reads this must not look for a network problem.
+#[test]
+fn status_tells_a_refusal_from_a_lost_connection() {
+    for (status, code, reason) in [
+        (
+            503,
+            "approval_unavailable",
+            "Approval is temporarily unavailable.",
+        ),
+        (403, "account_not_active", "The account is inactive."),
+    ] {
+        let home = StateHome::new(true);
+        let step =
+            || Step::new("POST", "/v1/machine/token/challenge", Value::Null).refusal(status, code);
+        let server = StandIn::new(vec![step(), step()]);
+        let human = home.run(Some(&server.base), &["status"]);
+        assert_eq!(human.status.code(), Some(1), "{human:?}");
+        let text = String::from_utf8_lossy(&human.stdout);
+        assert!(
+            text.contains(&format!(
+                "(the account service answered with an error: {reason}"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("couldn't reach"), "{text}");
+        let program = home.run(Some(&server.base), &["status", "--json"]);
+        let report: Value = serde_json::from_slice(&program.stdout).unwrap();
+        assert_eq!(report["reachable"], true);
+        assert_eq!(report["error"]["code"], code);
+        server.finish();
+    }
+}
+
 #[test]
 fn status_that_cannot_read_this_computer_is_an_error_and_with_json_one_object() {
     for (broken, code) in [("vault", "vault_error"), ("file", "state_error")] {

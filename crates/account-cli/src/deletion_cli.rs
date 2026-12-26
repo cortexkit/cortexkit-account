@@ -2,13 +2,14 @@ use std::io::{self, IsTerminal};
 
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError},
-    connected_devices::{ConnectedDevices, JoinSteps},
+    connected_devices::ConnectedDevices,
     deletion::{self, AppleRevocation, DeletionError, DeletionView, State, TerminalRefusal},
     devices::Session,
     enrollment_state,
     flow::{authenticate, prompt, Authenticated, Binding, FlowError, LoginMethod},
     machine::{self, Machine},
     machine_signer::{MachineSigner, VaultSigner},
+    pair_login,
 };
 
 use crate::{choose_method, AppError};
@@ -155,6 +156,10 @@ pub async fn cancel(client: &AccountClient) -> Result<(), AppError> {
 pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     require_terminal("forget")?;
     let path = machine::state_path()?;
+    let enrollment_path = enrollment_state::path()?;
+    // Asking the service can renew a waiting request's token and save it. Without the lock,
+    // that could put back a request that another program has just finished or replaced.
+    let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
     let saved = match Machine::load(&path) {
         Ok(saved) => saved,
         Err(machine::Error::NotEnrolled) => return Err(AppError::ForgetRefused),
@@ -173,7 +178,6 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     // server account or key IDs, so only the saved key can make a token exchange and
     // be proved deleted. A computer that never got a key ID proves it with its unfinished
     // request instead.
-    let enrollment_path = enrollment_state::path()?;
     let deleted = if saved.key_id.is_some() {
         matches!(
             saved.exchange(client, &signer, machine::ACCOUNT_AUD).await,
@@ -198,10 +202,10 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     }
     // Connected Devices keeps its own record of an unfinished join and refuses a new one
     // while it has it. The account's files are cleared also if Connected Devices is stopped.
-    if enrollment_state::load(&enrollment_path)
-        .is_ok_and(|pending| pending.is_some_and(|pending| pending.pair.is_some()))
-    {
-        let _ = ConnectedDevices::default().cancel();
+    if let Ok(Some(pending)) = enrollment_state::load(&enrollment_path) {
+        if enrollment_state::belongs_to(&pending, &saved) {
+            pair_login::stop_join(&ConnectedDevices::default(), &pending);
+        }
     }
     if !signer.is_key(&saved.public_key_hex)? || !deletion::remove_account_files(&path, &saved)? {
         return Err(AppError::ForgetRefused);

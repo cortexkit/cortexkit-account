@@ -12,11 +12,13 @@ use crate::{
     deletion::{CancelReason, DeletionView, State},
     device_scalar::{decimal_value, validate_ulid},
     display,
+    enrollment_state::view_machine_key_id,
     machine::Machine,
     notice::{
         by_itself_lines, local_moment, local_time, platform_label, signin_label, EnrollmentView,
         InboxNotice, MachineNotice, MergeView, NoticeView, RemovalView,
     },
+    status::MachineKey,
 };
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -30,6 +32,8 @@ pub(crate) struct Report<'a> {
     pub removals: &'a [RemovalView],
     pub merges: &'a [MergeView],
     pub notices: &'a [InboxNotice],
+    /// Every account key, also the removed ones, or `None` if the list couldn't be read.
+    pub keys: Option<&'a [MachineKey]>,
     pub machine: &'a Machine,
     /// The credential of this command, which a name must never repeat on the screen.
     pub jwt: &'a str,
@@ -44,10 +48,30 @@ pub(crate) struct Page<'a> {
     pub shown: Vec<&'a MachineNotice>,
 }
 
+impl Report<'_> {
+    /// Whether an approved computer hasn't collected its account key yet. Until then the
+    /// request can still be cancelled. The service says neither in its list nor in its notices
+    /// when a computer is done, but then it has the key, for good, also after a removal.
+    fn not_collected(&self, view: &EnrollmentView) -> bool {
+        let Some(keys) = self.keys else {
+            return false;
+        };
+        let key_id = view_machine_key_id(view);
+        matches!(view.roster.as_str(), "machine" | "pair")
+            && view.state == "active"
+            && view.projection_failure.is_none()
+            && !view.installation_acknowledged
+            && !keys.iter().any(|key| key.key_id == key_id)
+            && !self.removals.iter().any(|r| r.target_device_id == key_id)
+    }
+}
+
 /// One state of a request, removal, merge or deletion.
 #[derive(Clone, Copy)]
 enum View<'a> {
     Enrollment(&'a EnrollmentView),
+    /// A request that was approved, by a computer that hasn't collected its access yet.
+    Approved(&'a EnrollmentView),
     Removal(&'a RemovalView),
     Merge(&'a MergeView),
     Deletion(&'a DeletionView),
@@ -97,7 +121,7 @@ struct Unreadable<'n> {
 impl<'a> View<'a> {
     fn key(self) -> (u8, &'a str) {
         match self {
-            Self::Enrollment(view) => (0, &view.enrollment_id),
+            Self::Enrollment(view) | Self::Approved(view) => (0, &view.enrollment_id),
             Self::Removal(view) => (1, &view.removal_id),
             Self::Merge(view) => (2, &view.merge_id),
             Self::Deletion(view) => (3, &view.deletion_id),
@@ -106,7 +130,7 @@ impl<'a> View<'a> {
 
     fn version(self) -> u64 {
         number(match self {
-            Self::Enrollment(view) => &view.state_version,
+            Self::Enrollment(view) | Self::Approved(view) => &view.state_version,
             Self::Removal(view) => &view.state_version,
             Self::Merge(view) => &view.state_version,
             Self::Deletion(view) => &view.state_version,
@@ -116,7 +140,7 @@ impl<'a> View<'a> {
 
     fn requested(self) -> &'a str {
         match self {
-            Self::Enrollment(view) => &view.created_at_ms,
+            Self::Enrollment(view) | Self::Approved(view) => &view.created_at_ms,
             Self::Removal(view) => &view.created_at_ms,
             Self::Merge(view) => &view.created_at_ms,
             Self::Deletion(view) => &view.created_at_ms,
@@ -125,7 +149,7 @@ impl<'a> View<'a> {
 
     fn due(self) -> &'a str {
         match self {
-            Self::Enrollment(view) => &view.activate_after_ms,
+            Self::Enrollment(view) | Self::Approved(view) => &view.activate_after_ms,
             Self::Removal(view) => &view.execute_after_ms,
             Self::Merge(view) => &view.execute_after_ms,
             Self::Deletion(view) => &view.execute_after_ms,
@@ -140,6 +164,7 @@ impl<'a> View<'a> {
                 view.state == "cancelled"
                     || (view.state == "active" && view.projection_failure.is_none())
             }
+            Self::Approved(_) => false,
             Self::Removal(view) => !matches!(view.state.as_str(), "pending" | "retiring"),
             Self::Merge(view) => !matches!(view.state.as_str(), "pending" | "closing"),
             Self::Deletion(view) => matches!(view.state, State::Cancelled | State::Erased),
@@ -169,7 +194,7 @@ impl<'a> View<'a> {
     fn rank(self) -> u8 {
         match self {
             Self::Deletion(_) => 0,
-            Self::Enrollment(_) => 1,
+            Self::Enrollment(_) | Self::Approved(_) => 1,
             Self::Removal(view) if view.state == "pending" => 2,
             Self::Merge(view) if view.state == "pending" => 3,
             _ => 4,
@@ -244,15 +269,22 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
             .map(|view| words.ended(view))
             .collect();
         push_section(&mut text, "Finished removals:", &removals);
-        let ended: HashMap<_, _> = operations
+        let latest: HashMap<_, _> = operations
             .iter()
-            .map(|op| (op.latest.key(), op.latest.over()))
+            .map(|op| (op.latest.key(), op.latest))
             .collect();
         let mut lines: Vec<_> = readable
             .iter()
             .map(|notice| {
                 let view = notice.view();
-                words.step(view, ended.get(&view.key()) == Some(&true))
+                let latest = latest.get(&view.key()).copied();
+                let view = match (view, latest) {
+                    (View::Enrollment(view), Some(View::Approved(_))) if view.state == "active" => {
+                        View::Approved(view)
+                    }
+                    (view, _) => view,
+                };
+                words.step(view, latest.is_some_and(View::over))
             })
             .collect();
         // Every notice has one line, so inserted in order, each of these lands at its place.
@@ -354,6 +386,13 @@ fn operations<'a, 'n>(report: &Report<'a>, readable: &'a [Readable<'n>]) -> Vec<
             .max(notice_time(notice.id(), report.now_ms));
         if let Readable::Machine(notice, _) = notice {
             op.notices.push(notice);
+        }
+    }
+    for op in &mut found {
+        if let View::Enrollment(view) = op.latest {
+            if report.not_collected(view) {
+                op.latest = View::Approved(view);
+            }
         }
     }
     found.retain(|op| op.records > 0 || !op.latest.over());
@@ -471,7 +510,9 @@ impl<'a> Words<'a> {
     fn block(&self, view: View<'_>, with_commands: bool) -> Vec<String> {
         let mut commands = Vec::new();
         let mut lines = match view {
-            View::Enrollment(view) => self.request_block(view, &mut commands),
+            View::Enrollment(view) | View::Approved(view) => {
+                self.request_block(view, &mut commands)
+            }
             View::Removal(view) => self.removal_block(view, &mut commands),
             View::Merge(view) => self.merge_block(view, &mut commands),
             View::Deletion(view) => view.lines(),
@@ -490,6 +531,8 @@ impl<'a> Words<'a> {
         let mut lines = vec![
             if pending {
                 format!("A {noun} wants to join your {place}. It calls itself {name}.")
+            } else if view.projection_failure.is_none() {
+                format!("A {noun} was let into your {place}, but hasn't finished joining yet. It calls itself {name}.")
             } else {
                 format!("A {noun} was let into your {place}, but could not be added. It calls itself {name}.")
             },
@@ -506,7 +549,9 @@ impl<'a> Words<'a> {
                     "It joins by itself at {} unless cancelled.",
                     moment(&view.activate_after_ms)
                 ),
+                &view.activate_after_ms,
                 view.automatic_hold.as_deref(),
+                true,
             ));
             commands.push(format!(
                 "If you know it, run this and type the code from its screen: ck account devices approve {id}"
@@ -567,7 +612,9 @@ impl<'a> Words<'a> {
         let mut lines = vec![subject, requested];
         lines.extend(by_itself_lines(
             &what_happens,
+            &view.execute_after_ms,
             view.automatic_hold.as_deref(),
+            false,
         ));
         commands.push(format!(
             "{command}, run: ck account devices removal-cancel {}",
@@ -604,7 +651,9 @@ impl<'a> Words<'a> {
                 "It happens at {} unless cancelled.",
                 moment(&view.execute_after_ms)
             ),
+            &view.execute_after_ms,
             view.automatic_hold.as_deref(),
+            false,
         ));
         commands.push(format!(
             "To stop it, run: ck account link cancel {}",
@@ -616,7 +665,7 @@ impl<'a> Words<'a> {
     /// The one line of something that is over.
     fn ended(&self, view: View<'_>) -> String {
         let end = match view {
-            View::Enrollment(view) => {
+            View::Enrollment(view) | View::Approved(view) => {
                 let (noun, place) = request_words(view);
                 let name = self.name(&view.device_name);
                 if view.state == "cancelled" {
@@ -680,6 +729,11 @@ impl<'a> Words<'a> {
                     ),
                     None => format!("The {noun} {name} asked to join your {place} on {on}."),
                 }
+            }
+            View::Approved(view) => {
+                let (noun, place) = request_words(view);
+                let name = self.name(&view.device_name);
+                format!("The {noun} {name} was let into your {place}, but hasn't finished joining yet. Requested on {on}.")
             }
             View::Removal(view) => {
                 let device = self.removed_device(view);

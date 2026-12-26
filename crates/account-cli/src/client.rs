@@ -470,12 +470,14 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "key_already_enrolled" => "The computer key is already enrolled.",
         "key_retired" => "This computer's key was removed from an account and can't be used again.",
         "enrolled_elsewhere" => "This computer is still in another CortexKit account. On a computer of that account, look for it with `ck account devices list` and with `ck callosum devices list`, and remove it from both. Then sign in here again.",
-        "key_limit" | "enroll_limit" => "The account has no place left for another computer. Remove one that you no longer use, then try again.",
+        "key_limit" => "The account has no place left for another computer. Remove one that you no longer use, then try again.",
+        "enroll_limit" => "The account has no place left for another device in Connected Devices. Remove one that you no longer use with `ck callosum devices remove <device>`, then try again.",
         "machine_action_forbidden" => "This computer is not allowed to perform the action.",
         "machine_not_found" => "The computer was not found.",
         "machine_revoked" => "The computer was revoked.",
         "not_first_computer" => "The account has or had a computer already, so this one needs a sign-in in the browser.",
         "not_found" => "The requested resource was not found.",
+        "pending_limit" => "Too many devices are waiting to join this account. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then try again.",
         "permit_expired" => "The credential permit expired.",
         "permit_spent" => "The credential permit was already used.",
         "primary_not_active" => "The primary account is inactive.",
@@ -745,8 +747,8 @@ pub enum ClientError {
     Api {
         status: StatusCode,
         code: String,
-        /// Not part of the message: the command shows it to a person, and an app's reply
-        /// stays as it is.
+        /// Not part of the message: the command shows it to a person on a line of its own, and
+        /// an app finds it as `retry_after_s` beside the message.
         #[source]
         pause: Option<Pause>,
     },

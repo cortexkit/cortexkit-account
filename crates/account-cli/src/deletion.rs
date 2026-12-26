@@ -543,7 +543,8 @@ pub fn remove_account_files(
 
     // `enrollment.json` and `machine.json` let the service confirm that this computer's
     // account was deleted. They go last, so that `forget` can be run again if another file
-    // can't be removed.
+    // can't be removed. If one of these two can't be removed, a second `forget` could no longer
+    // prove the deletion, so the message names the steps that are left instead.
     for name in [
         "account.jwt",
         "pair-registration.json",
@@ -568,10 +569,15 @@ pub fn remove_account_files(
         let result = std::fs::remove_file(parent.leaf(Path::new(name))?);
         match result {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                let next = match name {
+                    "enrollment.json" => by_hand("enrollment.json and machine.json", expected),
+                    "machine.json" => by_hand("machine.json", expected),
+                    _ => "Remove it yourself, then run `ck account forget` again.".into(),
+                };
                 return Err(io::Error::new(
                     error.kind(),
                     format!(
-                        "Could not remove {}: {error}. Remove it yourself, then run `ck account forget` again.",
+                        "Could not remove {}: {error}. {next}",
                         machine_path.with_file_name(name).display()
                     ),
                 )
@@ -581,4 +587,15 @@ pub fn remove_account_files(
         }
     }
     Ok(true)
+}
+
+/// What is left to do for a person when `files`, the last ones, have to be deleted by hand.
+fn by_hand(files: &str, machine: &crate::machine::Machine) -> String {
+    let key = machine
+        .vault_key_id
+        .as_ref()
+        .map_or_else(String::new, |id| {
+            format!(" Then remove this computer's old key: ck auth remove --id {id}")
+        });
+    format!("Delete {files} in that folder yourself.{key}")
 }
