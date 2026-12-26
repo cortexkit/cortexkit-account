@@ -962,7 +962,7 @@ mod tests {
         impl std::io::Read for Counting<'_> {
             fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
                 self.1.set(self.1.get() + 1);
-                self.0.read(buffer)
+                std::io::Read::read(&mut self.0, buffer)
             }
         }
         let bytes = serde_json::to_vec(&large_pair()).unwrap();
