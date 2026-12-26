@@ -6,12 +6,12 @@
 //! a JSON number. This module never invents a 12-digit code: the code is computed
 //! locally from the public keys through `device_transcript`.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     device_scalar::{
-        decimal_string, small_integer, validate_decimal, validate_device_id, validate_display_text,
+        decimal_string, validate_decimal, validate_device_id, validate_display_text,
         validate_ed25519, validate_hex32, validate_platform, validate_roster,
         validate_signin_method, validate_ulid, validate_view_roster, ScalarError,
     },
@@ -743,12 +743,6 @@ pub fn waiting_link_lines(
         view.merge_id
     ));
     Ok(lines)
-}
-
-/// Accepts the small integer `retry_after_s` on device-approval replies, defaulting to
-/// the documented 60 seconds when a server omits it.
-pub fn retry_seconds<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-    small_integer(d)
 }
 
 #[cfg(test)]
