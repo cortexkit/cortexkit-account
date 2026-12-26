@@ -7,10 +7,7 @@
 //! The protected removal of another device asks for a fresh human sign-in and its
 //! exact-target step-up, and never falls back to the machine credential.
 
-use std::{
-    io::{self, IsTerminal},
-    path::PathBuf,
-};
+use std::{io, path::PathBuf};
 
 use serde_json::json;
 
@@ -50,10 +47,10 @@ pub trait Terminal {
     }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
-    /// Whether a person is attending this terminal. A retyped code is only meaningful
-    /// when someone is there to type it.
+    /// Whether a person can read a question here and answer it. A question that goes to a file
+    /// would be answered by whatever the person types next.
     fn interactive(&self) -> bool {
-        std::io::stdin().is_terminal()
+        login_choice::interactive(false)
     }
     fn sleep_before_poll(&self, seconds: u64) -> u64 {
         seconds
@@ -67,7 +64,7 @@ pub trait Terminal {
     ) -> Result<(), machine::Error> {
         use machine::EnrollmentProgress;
         match progress {
-            EnrollmentProgress::Pending(view) => print_pending(view),
+            EnrollmentProgress::Pending(view) => print_pending(view, self.now_ms()),
             EnrollmentProgress::Waiting => {}
             EnrollmentProgress::Notice(line) => println!("{line}"),
             EnrollmentProgress::NoAnswer(cause) => println!("{}", no_answer_text(cause)),
@@ -113,11 +110,6 @@ impl Terminal for LiveTerminal {
     async fn wait(&self, seconds: u64) {
         tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
     }
-
-    #[cfg(feature = "test-seam")]
-    fn interactive(&self) -> bool {
-        std::env::var_os("CK_ACCOUNT_TEST_ASSUME_TTY").is_some() || io::stdin().is_terminal()
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -139,7 +131,7 @@ pub enum DevicesError {
     /// A name that wasn't looked up says nothing about whether the computer exists.
     #[error("The computer was not looked up, because the list of your computers can't be read now ({0}). Nothing was removed. Try again.")]
     NotLookedUp(#[source] ClientError),
-    #[error("this command needs an interactive terminal")]
+    #[error("This command asks a question. Run it in a terminal, and don't send its output to a file or to another program.")]
     NeedsTerminal,
     #[error("{computer} is this very computer{}. Nothing was removed. To remove this computer from your account, run `ck account devices remove this-computer`.", if *.last { ", and the last one in your account" } else { "" })]
     NameIsThisComputer { computer: String, last: bool },
@@ -309,7 +301,7 @@ impl Session {
             .token_nears_expiry(ENROLLMENT_TOKEN_LIFETIME_MS, terminal.now_ms())
         {
             enrollment
-                .refresh(client, &self.signer)
+                .refresh(client, &self.signer, terminal.now_ms())
                 .await
                 .map_err(DevicesError::Approval)?;
         }
@@ -321,7 +313,7 @@ impl Session {
             "active" => {
                 enrollment.remember_target(&status.enrollment);
                 let key_id = enrollment
-                    .collect(client, &self.signer)
+                    .collect(client, &self.signer, terminal.now_ms())
                     .await
                     .map_err(DevicesError::Approval)?;
                 self.machine.key_id = Some(key_id.clone());
@@ -480,10 +472,11 @@ pub(crate) async fn joining(
         ),
         "cancelled" => over,
         _ => {
-            report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view);
+            let now_ms = machine::now_ms();
+            report.by_itself_at_ms = crate::notice::by_itself_at_ms(&view, now_ms);
             let mut lines =
                 vec!["This computer waits for approval on another device of yours.".to_owned()];
-            lines.extend(timer_lines("It turns on", &view));
+            lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
             (JoiningState::Waiting, lines.join(" "))
@@ -559,12 +552,12 @@ pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, j
 
 /// The facts a person needs while a request waits: the locally computed code, and whether
 /// and when the computer joins without an approval.
-pub fn pending_text(enrollment: &EnrollmentView) -> String {
+pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
     let mut lines = vec!["Approve this computer on another device of yours.".to_owned()];
     if let Ok(target) = enrollment.target() {
         lines.push(format!("  Code: {}", target.code));
     }
-    let mut timer = timer_lines("It turns on", enrollment).into_iter();
+    let mut timer = timer_lines(enrollment, now_ms).into_iter();
     lines.extend(
         timer
             .next()
@@ -582,8 +575,8 @@ pub fn pending_text(enrollment: &EnrollmentView) -> String {
     lines.join("\n")
 }
 
-pub fn print_pending(enrollment: &EnrollmentView) {
-    println!("\n{}\n", pending_text(enrollment));
+pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
+    println!("\n{}\n", pending_text(enrollment, now_ms));
 }
 
 /// The command that finishes a request of this computer, also hours after it was approved:
@@ -596,22 +589,14 @@ fn resume_command(pair: bool) -> &'static str {
     }
 }
 
-fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
+fn timer_lines(enrollment: &EnrollmentView, now_ms: u64) -> Vec<String> {
     by_itself_lines(
-        &format!(
-            "{what} by itself at {} unless cancelled.",
-            activate_text(enrollment)
-        ),
+        |when| format!("It turns on by itself {when} unless cancelled."),
         &enrollment.activate_after_ms,
         enrollment.automatic_hold.as_deref(),
         true,
+        now_ms,
     )
-}
-
-fn activate_text(enrollment: &EnrollmentView) -> String {
-    crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms)
-        .map(crate::notice::local_moment)
-        .unwrap_or_else(|_| enrollment.activate_after_ms.clone())
 }
 
 /// Print one approval card. An approver never prints a join's code:
@@ -641,11 +626,11 @@ pub fn print_enrollment(view: &EnrollmentView, heading: &str) {
         bounded_name(&view.device_name)
     );
     if view.state == "pending" {
-        for line in timer_lines("It turns on", view) {
+        for line in timer_lines(view, machine::now_ms()) {
             println!("  {line}");
         }
     } else {
-        println!("  It was let in already, but hasn't finished joining yet.");
+        println!("  It was approved, and it may be in already.");
     }
     if let Some(failure) = &view.projection_failure {
         println!("  The server could not install this device ({failure}).");
@@ -692,7 +677,7 @@ impl Devices<'_> {
         match session.reconcile(self.client, terminal).await? {
             Collected::Now => println!("This computer was approved and is now enrolled."),
             Collected::StillPending { enrollment, .. } => {
-                print_pending(&enrollment);
+                print_pending(&enrollment, terminal.now_ms());
                 println!("Run this command again once it is approved to see your devices.");
                 return Ok(());
             }
@@ -802,17 +787,22 @@ impl Devices<'_> {
             require_explicit_id(id)?;
         }
         let own = own_waiting_request()?
-            .is_some_and(|own| enrollment_id.is_none_or(|id| id == own.device_id));
-        match enrollment_id {
-            _ if own => self.withdraw(terminal).await,
-            Some(id) => self.cancel(id).await,
-            None => Err(nothing_to_withdraw()),
+            .map(|own| own.device_id)
+            .filter(|own| enrollment_id.is_none_or(|id| id == own));
+        match (own, enrollment_id) {
+            (Some(own), _) => self.withdraw(&own, terminal).await,
+            (None, Some(id)) => self.cancel(id).await,
+            (None, None) => Err(nothing_to_withdraw()),
         }
     }
 
-    /// Asks once, then withdraws the request that this computer waits with. The saved request
-    /// stays until the service has confirmed that it is over.
-    async fn withdraw(&self, terminal: &impl Terminal) -> Result<(), DevicesError> {
+    /// Asks once, then withdraws the request `request_id` that this computer waits with. The
+    /// saved request stays until the service has confirmed that it is over.
+    async fn withdraw(
+        &self,
+        request_id: &str,
+        terminal: &impl Terminal,
+    ) -> Result<(), DevicesError> {
         if !terminal.interactive() {
             return Err(DevicesError::NeedsTerminal);
         }
@@ -830,13 +820,23 @@ impl Devices<'_> {
         let Some(pending) = session.pending.clone().filter(|_| session.is_pending()) else {
             return Err(nothing_to_withdraw());
         };
-        let finish = resume_command(pending.pair.is_some());
+        if pending.device_id != request_id {
+            return Err(DevicesError::Usage(
+                "This computer has another request now, so nothing was withdrawn. To withdraw that one, run `ck account devices cancel`.".into(),
+            ));
+        }
+        let pair = pending.pair.is_some();
+        let finish = resume_command(pair);
         let already_in = || {
+            let other_half = if pair {
+                " and `ck callosum devices remove this-computer`"
+            } else {
+                ""
+            };
             DevicesError::Usage(format!(
-                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove this-computer`."
+                "This computer was let in already, so its request can't be withdrawn any more. To leave the account again, run `{finish}` first, then `ck account devices remove this-computer`{other_half}."
             ))
         };
-        let pair = pending.pair.is_some();
         if pending
             .pair
             .as_ref()
@@ -864,7 +864,11 @@ impl Devices<'_> {
         )
         .await
         {
-            Ok(()) => enrollment.cancel(self.client, &session.signer).await,
+            Ok(()) => {
+                enrollment
+                    .cancel(self.client, &session.signer, terminal.now_ms())
+                    .await
+            }
             Err(error) => Err(ApprovalError::Machine(error)),
         };
         let was_over = match withdrawn {
@@ -886,7 +890,7 @@ impl Devices<'_> {
                 }
             }
         };
-        pair_login::stop_join(&ConnectedDevices::default(), &enrollment.state);
+        let join_left = pair_login::stop_join(&ConnectedDevices::default(), &enrollment.state);
         // A copy of the request that is still saved from before its answer came would be sent
         // again by the next login, and refused as cancelled.
         let _ = pair_login::retire_registration(self.client, &enrollment);
@@ -906,13 +910,16 @@ impl Devices<'_> {
         } else {
             println!("The request is withdrawn. This computer won't join the account.");
         }
+        if let Some(line) = join_left {
+            println!("{line}");
+        }
         println!("To ask again, run `{finish}`. The account can make you wait up to 24 hours before it accepts a new request.");
         Ok(())
     }
 
     /// The newest state of an approved request, from this computer's notices. The service lists
     /// only requests that still wait for an approval, but an approved one can be cancelled until
-    /// its computer has collected its access.
+    /// its computer is in.
     async fn approved_request(
         &self,
         principal: &Principal,

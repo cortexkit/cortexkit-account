@@ -52,7 +52,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
             "This request was cancelled, and cancellation is final. The account accepts a new one from the same computer only 24 hours after the cancellation. Run `ck account login` on that computer then."
         }
         "enrollment_already_active" => {
-            "This device was already approved and turned on, so it can no longer be cancelled. Remove it with `ck account devices remove` instead."
+            "This device is in already, so its request can no longer be cancelled. To end its access, remove it: `ck account devices remove <name>` for a computer in your account, `ck callosum devices remove <device>` for Connected Devices."
         }
         "enrollment_conflict" => "The request changed on the server. Run the command again to read its current state.",
         "enrollment_cooldown" => {
@@ -1058,6 +1058,7 @@ impl Enrollment {
         client: &AccountClient,
         signer: &impl MachineSigner,
         purpose: &str,
+        now_ms: u64,
     ) -> Result<SignedPossession> {
         self.state.check_origin(client)?;
         let challenge: PossessionChallenge = client
@@ -1083,8 +1084,7 @@ impl Enrollment {
         {
             return Err(ApprovalError::Invalid);
         }
-        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, crate::machine::now_ms())
-        {
+        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, now_ms) {
             return Err(ApprovalError::Machine(crate::machine::Error::WrongClock));
         }
         let target_machine_key_id = match (&self.state.pair, &challenge.machine) {
@@ -1126,8 +1126,9 @@ impl Enrollment {
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<()> {
-        let signed = self.possession(client, signer, "refresh").await?;
+        let signed = self.possession(client, signer, "refresh", now_ms).await?;
         let reply: RefreshReply = client
             .machine_request(
                 Method::POST,
@@ -1152,8 +1153,9 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<String> {
-        let signed = self.possession(client, signer, "collect").await?;
+        let signed = self.possession(client, signer, "collect", now_ms).await?;
         let reply = client
             .machine_raw(
                 Method::POST,
@@ -1196,8 +1198,9 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
+        now_ms: u64,
     ) -> Result<EnrollmentView> {
-        let signed = self.possession(client, signer, "withdraw").await?;
+        let signed = self.possession(client, signer, "withdraw", now_ms).await?;
         let reply: EnrollmentReply = client
             .machine_request(
                 Method::POST,

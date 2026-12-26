@@ -25,7 +25,7 @@ installation, after checking their ownership and permissions, and never searches
 | `ck-account login [--pair]` | Sign in and enroll this computer. `--pair` also joins it to Connected Devices. If Connected Devices is signed in here already, `--pair` adds only the account key, to the same account. |
 | `ck-account status` | Show the signed-in account and this computer. |
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
-| `ck-account devices cancel [<id>]` | Cancel the request of a device that wants to join your account, also after it was approved, until it has finished joining. Without an id, withdraw the request that this computer itself waits with. |
+| `ck-account devices cancel [<id>]` | Cancel the request of a device that wants to join your account, also after it was approved, as long as it isn't in yet. A device that is in already has to be removed. Without an id, withdraw the request that this computer itself waits with. |
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. For this very computer, use `this-computer`. |
 | `ck-account rename <name>` | Rename this computer. |
 | `ck-account link` | Add another way to sign in to your account, or merge a second account into it. |

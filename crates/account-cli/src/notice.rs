@@ -673,13 +673,13 @@ impl MergeView {
     }
 }
 
-/// When the request turns on by itself, unless something holds it back for longer than that.
-pub(crate) fn by_itself_at_ms(enrollment: &EnrollmentView) -> Option<u64> {
-    let hold = enrollment.automatic_hold.as_deref();
-    if waiting_is_not_enough(hold) || (hold.is_some() && is_over(&enrollment.activate_after_ms)) {
+/// When the request turns on by itself, unless something holds it back for longer than that. A
+/// time that has passed is left out: the request then turns on at any moment.
+pub(crate) fn by_itself_at_ms(enrollment: &EnrollmentView, now_ms: u64) -> Option<u64> {
+    if waiting_is_not_enough(enrollment.automatic_hold.as_deref()) {
         return None;
     }
-    crate::device_scalar::decimal_value("activate_after_ms", &enrollment.activate_after_ms).ok()
+    planned_time(&enrollment.activate_after_ms).filter(|planned| *planned > now_ms)
 }
 
 fn waiting_is_not_enough(hold: Option<&str>) -> bool {
@@ -689,46 +689,60 @@ fn waiting_is_not_enough(hold: Option<&str>) -> bool {
     )
 }
 
-/// Whether a planned time has passed. The service leaves it as it was when a hold keeps
-/// something waiting for longer.
-fn is_over(planned_ms: &str) -> bool {
-    crate::device_scalar::decimal_value("planned time", planned_ms)
-        .is_ok_and(|planned| planned <= crate::machine::now_ms())
+fn planned_time(planned_ms: &str) -> Option<u64> {
+    crate::device_scalar::decimal_value("planned time", planned_ms).ok()
 }
 
 /// What a person reads about something that happens after a wait unless it is cancelled:
-/// `timed` names what happens and when, which the service planned for `planned_ms`. A hold
-/// changes that. Two holds can last for ever, so no time is named then. The others end by
-/// themselves, so the time can still move, and a time that has passed is no promise any more.
+/// `happens` makes that sentence from the words for its time, which the service planned for
+/// `planned_ms`. A hold changes that. Two holds can last for ever, so no time is named then. The
+/// others end by themselves, so the time can still move. The service leaves a planned time as it
+/// was while a hold lasts longer, so one that has passed is no promise any more.
 /// `approvable` is for a request that another device can let in at any time.
 pub fn by_itself_lines(
-    timed: &str,
+    happens: impl Fn(&str) -> String,
     planned_ms: &str,
     hold: Option<&str>,
     approvable: bool,
+    now_ms: u64,
 ) -> Vec<String> {
-    let Some(hold) = hold else {
-        return vec![timed.into()];
+    let planned = planned_time(planned_ms);
+    let over = planned.is_some_and(|planned| planned <= now_ms);
+    let timed = || {
+        let time = planned.map_or_else(|| planned_ms.to_owned(), local_moment);
+        happens(&format!("at {time}"))
     };
-    let over = is_over(planned_ms);
+    let Some(hold) = hold else {
+        return vec![if over {
+            happens("any moment now")
+        } else {
+            timed()
+        }];
+    };
+    let start = if over {
+        "This can't finish by itself yet"
+    } else {
+        "This can take longer"
+    };
     let line = match hold {
-        "recipient_unusable" if approvable => "One of your devices never showed a warning, so this can't finish by itself. Approve it on another device, or write to help@cortexkit.io.",
-        "recipient_unusable" => "One of your devices never showed a warning, so this can't finish by itself. Write to help@cortexkit.io.",
+        // The service sets this hold for a computer that didn't fetch its notices. It doesn't
+        // know what a person has seen.
+        "recipient_unusable" if approvable => "This can't finish by itself yet, because one of your computers hasn't fetched the warning. Run `ck account devices list` on each of your computers, or approve this request on another device. If that doesn't help, write to help@cortexkit.io.".into(),
+        "recipient_unusable" => "This can't finish by itself yet, because one of your computers hasn't fetched the warning. Run `ck account devices list` on each of your computers. If that doesn't help, write to help@cortexkit.io.".into(),
         // The service sets this hold for an account without an address, for an address that
-        // refuses mail and for a mail that is still on its way, and doesn't say which it is.
-        "security_email_unavailable" => "Waiting alone isn't enough, because the warning email to you hasn't been delivered yet. If it doesn't arrive, write to help@cortexkit.io.",
-        "coverage_incomplete" if over => "This can't finish by itself yet, because not all your devices have received the warning.",
-        "coverage_incomplete" => "This can take longer, because not all your devices have received the notice yet.",
-        "capacity_unavailable" if over => "This can't finish by itself yet, because your account is at its device limit. First, a place must become free: remove a computer or another device that you no longer use.",
-        "capacity_unavailable" => "This can take longer, because your account is at its device limit. First, a place must become free: remove a computer or another device that you no longer use.",
+        // refuses mail, also after an earlier mail arrived, and for a mail that is still on its
+        // way. It doesn't say which it is.
+        "security_email_unavailable" => "Waiting alone isn't enough, because the warning email to you isn't confirmed. If this stays so for more than a few minutes, write to help@cortexkit.io.".into(),
+        "coverage_incomplete" => format!("{start}, because not all your devices have received the warning."),
+        // The service counts the two lists apart and doesn't say which one is full.
+        "capacity_unavailable" => format!("{start}, because one of your two device lists is full: the computers in your account, or Connected Devices. Each list has its own limit. Look at both with `ck account devices list` and `ck callosum devices list`. In the full one, remove a device that you no longer use."),
         // A reason that a newer service sends.
-        _ if over => "This takes longer than planned.",
-        _ => "This can take longer.",
+        _ => format!("{start}."),
     };
     if over || waiting_is_not_enough(Some(hold)) {
-        vec![line.into()]
+        vec![line]
     } else {
-        vec![timed.into(), line.into()]
+        vec![timed(), line]
     }
 }
 
@@ -741,18 +755,17 @@ pub fn waiting_link_lines(
     added: &str,
 ) -> Result<Vec<String>, ViewError> {
     view.validate()?;
-    let at = crate::device_scalar::decimal_value("execute_after_ms", &view.execute_after_ms)?;
     let mut lines = vec![
         "The two aren't linked yet. One of the accounts already has a device, so CortexKit warns both accounts first.".to_owned(),
     ];
     lines.extend(by_itself_lines(
-        &format!(
-            "They are linked by themselves at {} unless cancelled. You don't need to run anything again.",
-            local_moment(at)
-        ),
+        |when| {
+            format!("They are linked by themselves {when} unless cancelled. You don't need to run anything again.")
+        },
         &view.execute_after_ms,
         view.automatic_hold.as_deref(),
         false,
+        crate::machine::now_ms(),
     ));
     lines.push(format!(
         "Until then, sign in to your account with {}. Afterwards, {} works, too.",
@@ -829,61 +842,79 @@ mod tests {
         );
     }
 
+    const NOW: u64 = 1_800_000_000_000;
+
     #[test]
     fn a_time_is_named_only_when_waiting_leads_to_it() {
-        const TIMED: &str = "It joins at noon.";
-        let now = crate::machine::now_ms();
-        let (later, before) = ((now + 3_600_000).to_string(), (now - 1).to_string());
-        let lines = |at: &str, hold| by_itself_lines(TIMED, at, hold, true);
-        for at in [&later, &before] {
-            assert_eq!(lines(at, None), [TIMED]);
+        let at = NOW + 3_600_000;
+        let timed = format!("It joins at {}.", local_moment(at));
+        let (later, before, just_now) = (at.to_string(), (NOW - 1).to_string(), NOW.to_string());
+        let lines = |planned: &str, hold, approvable| {
+            by_itself_lines(
+                |when| format!("It joins {when}."),
+                planned,
+                hold,
+                approvable,
+                NOW,
+            )
+        };
+        assert_eq!(lines(&later, None, true), [timed.as_str()]);
+        for over in [&before, &just_now] {
+            assert_eq!(lines(over, None, true), ["It joins any moment now."]);
         }
         for hold in [
             "coverage_incomplete",
             "capacity_unavailable",
             "a_later_hold",
         ] {
-            let waiting = lines(&later, Some(hold));
-            assert_eq!((waiting.len(), waiting[0].as_str()), (2, TIMED), "{hold}");
+            let waiting = lines(&later, Some(hold), true);
+            assert_eq!((waiting.len(), waiting[0].as_str()), (2, timed.as_str()));
             assert!(waiting[1].starts_with("This can take longer"), "{hold}");
-            let held = lines(&before, Some(hold));
+            let held = lines(&before, Some(hold), true);
             assert_eq!(held.len(), 1, "{hold}");
-            assert!(!held[0].contains(TIMED), "{hold}");
-            assert_eq!(
-                held[0].contains("a place must become free"),
-                hold == "capacity_unavailable"
-            );
+            assert!(!held[0].contains("It joins"), "{hold}");
+            // Which list is full isn't known, so both are named.
+            for list in ["`ck account devices list`", "`ck callosum devices list`"] {
+                assert_eq!(held[0].contains(list), hold == "capacity_unavailable");
+            }
         }
         for hold in ["security_email_unavailable", "recipient_unusable"] {
-            for at in [&later, &before] {
-                let held = lines(at, Some(hold));
+            for planned in [&later, &before] {
+                let held = lines(planned, Some(hold), true);
                 assert_eq!(held.len(), 1, "{hold}");
-                assert!(!held[0].contains(TIMED), "{hold}");
+                assert!(!held[0].contains("It joins"), "{hold}");
                 assert!(held[0].contains("help@cortexkit.io"), "{hold}");
             }
         }
-        // Another device can let a request in, but it can't hurry an account merge.
+        // Another device can let a request in, but it can't hurry an account merge. A computer
+        // fetches its warnings with the list.
         for approvable in [true, false] {
-            let held = by_itself_lines(TIMED, &later, Some("recipient_unusable"), approvable);
-            assert_eq!(held[0].contains("Approve it"), approvable);
+            let held = lines(&later, Some("recipient_unusable"), approvable);
+            assert_eq!(held[0].contains("approve this request"), approvable);
+            assert!(held[0].contains("Run `ck account devices list`"));
         }
     }
 
     #[test]
-    fn a_program_gets_no_time_that_has_passed_while_the_request_is_held() {
-        let now = crate::machine::now_ms();
+    fn a_program_gets_no_time_that_has_passed() {
         for (hold, at, named) in [
-            (Value::Null, now - 1, true),
-            (json!("coverage_incomplete"), now + 3_600_000, true),
-            (json!("coverage_incomplete"), now - 1, false),
-            (json!("capacity_unavailable"), now - 1, false),
-            (json!("recipient_unusable"), now + 3_600_000, false),
+            (Value::Null, NOW + 1, true),
+            (Value::Null, NOW, false),
+            (Value::Null, NOW - 1, false),
+            (json!("coverage_incomplete"), NOW + 3_600_000, true),
+            (json!("coverage_incomplete"), NOW - 1, false),
+            (json!("capacity_unavailable"), NOW - 1, false),
+            (json!("recipient_unusable"), NOW + 3_600_000, false),
         ] {
             let mut value = enrollment_value();
             value["automatic_hold"] = hold.clone();
             value["activate_after_ms"] = json!(at.to_string());
             let view: EnrollmentView = serde_json::from_value(value).unwrap();
-            assert_eq!(by_itself_at_ms(&view), named.then_some(at), "{hold}");
+            assert_eq!(
+                by_itself_at_ms(&view, NOW),
+                named.then_some(at),
+                "{hold} {at}"
+            );
         }
     }
 

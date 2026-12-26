@@ -227,35 +227,29 @@ pub fn other_half(
     }
 }
 
-/// Stops the join that Connected Devices keeps for the request `pending`, and no other one.
-/// Connected Devices learns the id of the request only when this computer hands it the answer to
-/// the registration. Before that, a join without an id counts as this one, because the caller
-/// holds the lock that every login needs.
-/// A failure is ignored: the next sign-in with `--pair` drops a join that is left over.
-pub fn stop_join(join: &impl JoinSteps, pending: &Pending) {
-    let Some(pair) = &pending.pair else {
-        return;
-    };
+/// Stops the join that Connected Devices keeps for the request `pending`, and no other one. Only
+/// a join that names this request counts as its own. If another one may be left, the returned
+/// line tells the person how to end it.
+pub fn stop_join(join: &impl JoinSteps, pending: &Pending) -> Option<&'static str> {
+    pending.pair.as_ref()?;
     let (request, account) = match join.status() {
-        Ok(status) if status.state == "active" => return,
+        Ok(status) if status.state == "active" => return None,
+        Ok(status) if status.state == "none" && status.enrollment_id.is_none() => return None,
         Ok(status) => (status.enrollment_id, status.account),
-        Err(StepError::Refused { detail, .. }) => (
-            detail
-                .as_ref()
-                .and_then(|detail| detail.get("enrollment_id"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            None,
-        ),
-        Err(_) => return,
+        Err(StepError::Refused { detail, .. }) => {
+            let member = |name: &str| Some(detail.as_ref()?.get(name)?.as_str()?.to_owned());
+            (member("enrollment_id"), member("account_id"))
+        }
+        Err(_) => return Some("Connected Devices on this computer didn't say whether it still waits to join. If it does, end that with `ck callosum join cancel`."),
     };
-    let same_request = match request {
-        Some(id) => id == pending.device_id,
-        None => pair.handoff.is_some(),
-    };
-    if same_request && account.is_none_or(|account| account == pending.account) {
-        let _ = join.cancel();
+    if request.as_deref() != Some(pending.device_id.as_str())
+        || account.is_some_and(|account| account != pending.account)
+    {
+        return Some("Connected Devices on this computer may wait for another request, so that one was left alone. To end it, run `ck callosum join cancel`.");
     }
+    join.cancel()
+        .err()
+        .map(|_| "Connected Devices on this computer may still wait to join. To end that, run `ck callosum join cancel`.")
 }
 
 #[derive(Debug, thiserror::Error)]

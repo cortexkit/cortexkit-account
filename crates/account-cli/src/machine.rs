@@ -385,7 +385,12 @@ impl Machine {
                     Some(view)
                 }
                 "cancelled" => return Ok(JoinOutcome::Cancelled),
-                _ => return Ok(JoinOutcome::Waiting(crate::notice::by_itself_at_ms(&view))),
+                _ => {
+                    return Ok(JoinOutcome::Waiting(crate::notice::by_itself_at_ms(
+                        &view,
+                        terminal.now_ms(),
+                    )))
+                }
             }
         } else {
             None
@@ -505,7 +510,7 @@ impl Machine {
                         enrollment.state =
                             crate::enrollment_state::save_loaded(&enrollment.state_path, &marked)?;
                     }
-                    let key_id = match enrollment.collect(client, signer).await {
+                    let key_id = match enrollment.collect(client, signer, terminal.now_ms()).await {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
@@ -590,7 +595,7 @@ impl Machine {
                         .await;
                 }
                 _ => {
-                    let text = crate::devices::pending_text(&view);
+                    let text = crate::devices::pending_text(&view, terminal.now_ms());
                     if shown.as_ref() != Some(&text) {
                         terminal.enrollment_progress(EnrollmentProgress::Pending(&view))?;
                         shown = Some(text);
@@ -1179,7 +1184,7 @@ pub(crate) async fn refresh_join_token(
         .token_nears_expiry(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS, now_ms)
     {
         enrollment
-            .refresh(client, signer)
+            .refresh(client, signer, now_ms)
             .await
             .map_err(approval_error)?;
     }
@@ -2157,6 +2162,14 @@ pub fn headless() -> bool {
             .is_none()
 }
 pub fn now_ms() -> u64 {
+    // A test that compares with a fixed date sets the clock of the program that it runs.
+    #[cfg(feature = "test-seam")]
+    if let Some(ms) = std::env::var("CK_ACCOUNT_TEST_NOW_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return ms;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

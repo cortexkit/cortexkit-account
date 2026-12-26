@@ -15,8 +15,8 @@ use crate::{
     enrollment_state::view_machine_key_id,
     machine::Machine,
     notice::{
-        by_itself_lines, local_moment, local_time, platform_label, signin_label, EnrollmentView,
-        InboxNotice, MachineNotice, MergeView, NoticeView, RemovalView,
+        by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
+        MachineNotice, MergeView, NoticeView, RemovalView,
     },
     status::MachineKey,
 };
@@ -49,19 +49,21 @@ pub(crate) struct Page<'a> {
 }
 
 impl Report<'_> {
-    /// Whether an approved computer hasn't collected its account key yet. Until then the
-    /// request can still be cancelled. The service says neither in its list nor in its notices
-    /// when a computer is done, but then it has the key, for good, also after a removal.
-    fn not_collected(&self, view: &EnrollmentView) -> bool {
-        let Some(keys) = self.keys else {
-            return false;
-        };
+    /// Whether an approved request can perhaps still be cancelled, because nothing shows that its
+    /// computer is in. The service says neither in its list nor in its notices when a computer is
+    /// done, but then it has its account key, for good, also after a removal. No key is no proof
+    /// of the opposite: the Connected Devices half of a pair can be in without it, and the list
+    /// of keys can be unreadable.
+    fn may_be_cancelled(&self, view: &EnrollmentView) -> bool {
         let key_id = view_machine_key_id(view);
+        let has_key = self
+            .keys
+            .is_some_and(|keys| keys.iter().any(|key| key.key_id == key_id));
         matches!(view.roster.as_str(), "machine" | "pair")
             && view.state == "active"
             && view.projection_failure.is_none()
             && !view.installation_acknowledged
-            && !keys.iter().any(|key| key.key_id == key_id)
+            && !has_key
             && !self.removals.iter().any(|r| r.target_device_id == key_id)
     }
 }
@@ -70,7 +72,7 @@ impl Report<'_> {
 #[derive(Clone, Copy)]
 enum View<'a> {
     Enrollment(&'a EnrollmentView),
-    /// A request that was approved, by a computer that hasn't collected its access yet.
+    /// A request that was approved, of a computer that isn't known to be in.
     Approved(&'a EnrollmentView),
     Removal(&'a RemovalView),
     Merge(&'a MergeView),
@@ -239,6 +241,7 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
             .any(|op| matches!(op.latest, View::Deletion(_)) && !op.latest.over()),
         machine: report.machine,
         jwt: report.jwt,
+        now_ms: report.now_ms,
     };
     let mut text = String::from("Computers in your account:\n");
     push_lines(&mut text, computers);
@@ -390,7 +393,7 @@ fn operations<'a, 'n>(report: &Report<'a>, readable: &'a [Readable<'n>]) -> Vec<
     }
     for op in &mut found {
         if let View::Enrollment(view) = op.latest {
-            if report.not_collected(view) {
+            if report.may_be_cancelled(view) {
                 op.latest = View::Approved(view);
             }
         }
@@ -435,11 +438,6 @@ fn time(ms: &str) -> String {
     number(ms).map_or_else(|| ms.to_owned(), local_time)
 }
 
-/// A time that a person waits for.
-fn moment(ms: &str) -> String {
-    number(ms).map_or_else(|| ms.to_owned(), local_moment)
-}
-
 pub(crate) fn failure_reason(failure: &str) -> &'static str {
     match failure {
         "enroll_limit" => "your account is at its device limit",
@@ -463,6 +461,7 @@ pub(crate) struct Words<'a> {
     jwt: &'a str,
     /// A deletion of the account is waiting, so no other line may say that none is.
     deletion_waits: bool,
+    now_ms: u64,
 }
 
 impl<'a> Words<'a> {
@@ -472,6 +471,7 @@ impl<'a> Words<'a> {
             machine,
             jwt: "",
             deletion_waits: false,
+            now_ms: crate::machine::now_ms(),
         }
     }
 
@@ -532,7 +532,7 @@ impl<'a> Words<'a> {
             if pending {
                 format!("A {noun} wants to join your {place}. It calls itself {name}.")
             } else if view.projection_failure.is_none() {
-                format!("A {noun} was let into your {place}, but hasn't finished joining yet. It calls itself {name}.")
+                format!("A {noun} was let into your {place}. It may be in already. It calls itself {name}.")
             } else {
                 format!("A {noun} was let into your {place}, but could not be added. It calls itself {name}.")
             },
@@ -545,13 +545,11 @@ impl<'a> Words<'a> {
         ];
         if pending {
             lines.extend(by_itself_lines(
-                &format!(
-                    "It joins by itself at {} unless cancelled.",
-                    moment(&view.activate_after_ms)
-                ),
+                |when| format!("It joins by itself {when} unless cancelled."),
                 &view.activate_after_ms,
                 view.automatic_hold.as_deref(),
                 true,
+                self.now_ms,
             ));
             commands.push(format!(
                 "If you know it, run this and type the code from its screen: ck account devices approve {id}"
@@ -570,6 +568,18 @@ impl<'a> Words<'a> {
             commands.push(format!(
                 "If you don't know it, cancel it: ck account devices cancel {id}"
             ));
+            // The service refuses the cancellation once one half is in, and each list has a
+            // removal of its own.
+            if !pending {
+                commands.push(format!(
+                    "If that is refused, it is in already. Then remove it: {}",
+                    match view.roster.as_str() {
+                        "machine" => "ck account devices remove <name>",
+                        "rendezvous" => "ck callosum devices remove <device>",
+                        _ => "ck account devices remove <name> for your account, and ck callosum devices remove <device> for Connected Devices",
+                    }
+                ));
+            }
         }
         lines
     }
@@ -592,11 +602,10 @@ impl<'a> Words<'a> {
             };
             return vec![subject, requested, progress.into()];
         }
-        let due = moment(&view.execute_after_ms);
         let (subject, what_happens, command) = if rotates {
             (
                 format!("The access key of {device} is going to be replaced."),
-                format!("The old key stops working at {due} unless cancelled."),
+                "The old key stops working",
                 "To keep the old key",
             )
         } else {
@@ -605,16 +614,17 @@ impl<'a> Words<'a> {
                     "{} is going to be removed from your {place}.",
                     capital(&device)
                 ),
-                format!("It loses access at {due} unless cancelled."),
+                "It loses access",
                 "To keep it",
             )
         };
         let mut lines = vec![subject, requested];
         lines.extend(by_itself_lines(
-            &what_happens,
+            |when| format!("{what_happens} {when} unless cancelled."),
             &view.execute_after_ms,
             view.automatic_hold.as_deref(),
             false,
+            self.now_ms,
         ));
         commands.push(format!(
             "{command}, run: ck account devices removal-cancel {}",
@@ -647,13 +657,11 @@ impl<'a> Words<'a> {
             requested,
         ];
         lines.extend(by_itself_lines(
-            &format!(
-                "It happens at {} unless cancelled.",
-                moment(&view.execute_after_ms)
-            ),
+            |when| format!("It happens {when} unless cancelled."),
             &view.execute_after_ms,
             view.automatic_hold.as_deref(),
             false,
+            self.now_ms,
         ));
         commands.push(format!(
             "To stop it, run: ck account link cancel {}",
@@ -733,7 +741,7 @@ impl<'a> Words<'a> {
             View::Approved(view) => {
                 let (noun, place) = request_words(view);
                 let name = self.name(&view.device_name);
-                format!("The {noun} {name} was let into your {place}, but hasn't finished joining yet. Requested on {on}.")
+                format!("The {noun} {name} was let into your {place} and may be in already. Requested on {on}.")
             }
             View::Removal(view) => {
                 let device = self.removed_device(view);

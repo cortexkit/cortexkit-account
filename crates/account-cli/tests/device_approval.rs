@@ -50,6 +50,12 @@ impl MachineSigner for TestSigner {
     }
 }
 
+/// The time on the clock of every test here. The recorded times belong to this day, so no test
+/// compares them with the real clock.
+const NOW: u64 = 1_800_000_000_000;
+/// When a challenge for the key of a waiting computer ends: later than any test here waits.
+const EXPIRES: u64 = NOW + 2 * 60 * 60 * 1000;
+
 /// A terminal with no person at it: answers are queued, waits are recorded rather
 /// than slept, and the clock advances by each recorded wait.
 struct Scripted {
@@ -65,7 +71,7 @@ impl Scripted {
         Self {
             answers: Mutex::new(answers.iter().map(|a| (*a).to_owned()).collect()),
             waited: Mutex::new(Vec::new()),
-            now: Cell::new(1_800_000_000_000),
+            now: Cell::new(NOW),
             shown: Mutex::new(String::new()),
             asked: Mutex::new(Vec::new()),
         }
@@ -258,7 +264,7 @@ fn possession(purpose: &str) -> Value {
         "purpose": purpose,
         "challenge_id": CHALLENGE_ID,
         "nonce": NONCE,
-        "expires_at_ms": "1800000300000",
+        "expires_at_ms": EXPIRES.to_string(),
         "account": ACCOUNT,
         "lifecycle_generation": "0",
         "enrollment_id": ENROLLMENT_ID,
@@ -270,7 +276,7 @@ fn possession(purpose: &str) -> Value {
         "target_approval_fingerprint": fingerprint(&public_key(SEED)),
         "ed25519_pubkey_hex": public_key(SEED),
         "transcript": format!(
-            "cortexkit-machine-{purpose}|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+            "cortexkit-machine-{purpose}|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
             fingerprint(&public_key(SEED))
         )
     })
@@ -1986,7 +1992,7 @@ async fn pending_login_collects_on_approval_and_deletes_the_token() {
         .expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             let expected = format!(
-                "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                "cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
                 fingerprint(&public_key(SEED))
             );
             verify(
@@ -2116,7 +2122,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
         })).expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             assert_eq!(request.bearer(), Some("wait.token"));
-            let expected = format!("cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000", fingerprint(COMPUTER_PUBLIC));
+            let expected = format!("cortexkit-machine-collect|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}", fingerprint(COMPUTER_PUBLIC));
             verify(expected.into_bytes(), request.body()["sig_hex"].as_str().unwrap(), COMPUTER_PUBLIC);
         }),
     ]);
@@ -2199,11 +2205,11 @@ async fn pending_bearers_are_not_sent_to_another_or_unknown_origin() {
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.refresh(&server.client(), &TestSigner).await,
+            enrollment.refresh(&server.client(), &TestSigner, NOW).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
         assert!(matches!(
-            enrollment.collect(&server.client(), &TestSigner).await,
+            enrollment.collect(&server.client(), &TestSigner, NOW).await,
             Err(ApprovalError::Machine(machine::Error::Invalid))
         ));
     }
@@ -2268,7 +2274,7 @@ async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
         .expect(|request| {
             exactly(request.body(), &["challenge_id", "sig_hex"]);
             let expected = format!(
-                "cortexkit-machine-refresh|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|1800000300000",
+                "cortexkit-machine-refresh|v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT_ID}|1|1|2|{}|{CHALLENGE_ID}|{NONCE}|{EXPIRES}",
                 fingerprint(&public_key(SEED))
             );
             verify(
@@ -2299,6 +2305,8 @@ async fn pending_login_refreshes_a_near_expiry_token_before_it_reads_status() {
     server.finish();
 }
 
+// Only a test build has the clock that this sets.
+#[cfg(feature = "test-seam")]
 #[test]
 fn quiet_finish_refreshes_then_collects_a_machine_only_request() {
     let home = StateHome::without_machine();
@@ -2335,6 +2343,7 @@ fn quiet_finish_refreshes_then_collects_a_machine_only_request() {
     let cli = || {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"));
         cmd.args(["--base-url", &server.base]);
+        cmd.env("CK_ACCOUNT_TEST_NOW_MS", NOW.to_string());
         cmd.stdin(std::process::Stdio::null());
         cmd
     };
@@ -3264,7 +3273,7 @@ async fn reply_withdraw_completion_requires_matching_enrolling_key_and_cancelled
             pending,
             home.enrollment_path(),
         );
-        let outcome = enrollment.cancel(&server.client(), &TestSigner).await;
+        let outcome = enrollment.cancel(&server.client(), &TestSigner, NOW).await;
         if mismatch == "matching" {
             assert!(outcome.is_ok(), "{outcome:?}");
         } else {
@@ -3396,7 +3405,134 @@ async fn a_waiting_computer_cannot_cancel_another_request_or_disturb_a_login() {
     server.finish();
 }
 
-/// The service lists a request only until it is approved. Until the new computer has its key,
+/// Another login replaces this computer's request after the command has read it, and before the
+/// command has the lock.
+struct Replacing<'a> {
+    terminal: Scripted,
+    path: PathBuf,
+    newer: &'a cortexkit_account_cli::enrollment_state::Pending,
+}
+
+impl Terminal for Replacing<'_> {
+    fn prompt(&self, label: &str) -> Result<String, DevicesError> {
+        self.terminal.prompt(label)
+    }
+    fn now_ms(&self) -> u64 {
+        self.terminal.now_ms()
+    }
+    async fn wait(&self, seconds: u64) {
+        self.terminal.wait(seconds).await;
+    }
+    fn interactive(&self) -> bool {
+        cortexkit_account_cli::enrollment_state::save(&self.path, self.newer).unwrap();
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawal_never_takes_a_request_that_replaced_the_chosen_one() {
+    use cortexkit_account_cli::enrollment_state::load;
+    for id in [None, Some(ENROLLMENT_ID)] {
+        let server = StandIn::new(vec![]);
+        let client = server.client();
+        let home = waiting_home(&client);
+        let mut newer = load(&home.enrollment_path()).unwrap().unwrap();
+        newer.device_id = REMOVAL_ID.into();
+        let terminal = Replacing {
+            terminal: Scripted::new(&["y"]),
+            path: home.enrollment_path(),
+            newer: &newer,
+        };
+        let error = devices(&server, &client)
+            .cancel_or_withdraw(id, &terminal)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has another request now"), "{error}");
+        assert!(terminal.terminal.asked.lock().unwrap().is_empty());
+        let kept = load(&home.enrollment_path()).unwrap().unwrap();
+        assert_eq!(kept.device_id, REMOVAL_ID);
+        assert!(server.requests().is_empty());
+        server.finish();
+    }
+}
+
+/// The output can go to a file while the input is still a terminal. Nobody sees the question
+/// then, so the next line that the person types must not answer it.
+#[cfg(unix)]
+#[test]
+fn a_question_that_goes_to_a_file_reads_no_answer() {
+    use std::{
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        process::Command,
+    };
+    for removes in [false, true] {
+        let mut steps = Vec::new();
+        if removes {
+            steps = token_steps();
+            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+        }
+        let expected_requests = steps.len();
+        let server = StandIn::new(steps);
+        let (home, args, refusal) = if removes {
+            (
+                StateHome::with_machine(),
+                vec!["remove", "Local computer"],
+                "is this very computer",
+            )
+        } else {
+            (
+                waiting_home(&server.client()),
+                vec!["cancel"],
+                "Run it in a terminal",
+            )
+        };
+
+        let (mut person, mut terminal) = (-1, -1);
+        // Both descriptors are initialized and owned after a successful openpty.
+        let opened = unsafe {
+            libc::openpty(
+                &mut person,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0);
+        let (mut person, mut terminal) = unsafe {
+            (
+                fs::File::from_raw_fd(person),
+                fs::File::from_raw_fd(terminal),
+            )
+        };
+        person.write_all(b"y\n").unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
+            .args(["--base-url", &server.base, "devices"])
+            .args(args)
+            .stdin(terminal.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(refusal), "{error}");
+        assert_eq!(server.requests().len(), expected_requests);
+        assert_eq!(home.enrollment_path().exists(), !removes);
+
+        // The typed line is still there. If it isn't, this read fails and doesn't wait.
+        let set = unsafe { libc::fcntl(terminal.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(set, 0);
+        let mut typed = [0; 2];
+        terminal.read_exact(&mut typed).unwrap();
+        assert_eq!(&typed, b"y\n");
+        server.finish();
+    }
+}
+
+/// The service lists a request only until it is approved. Until the new computer is in,
 /// the owner can still stop it with the id from the list of this computer.
 #[tokio::test]
 async fn an_approved_request_can_still_be_cancelled() {
@@ -3442,7 +3578,9 @@ async fn an_approved_request_can_still_be_cancelled() {
         assert_eq!(outcome.is_ok(), !installed, "{outcome:?}");
         if let Err(error) = outcome {
             let advice = cortexkit_account_cli::devices::describe(&error).unwrap();
-            assert!(advice.contains("ck account devices remove"), "{advice}");
+            for list in ["ck account devices remove", "ck callosum devices remove"] {
+                assert!(advice.contains(list), "{advice}");
+            }
         }
         server.finish();
     }
