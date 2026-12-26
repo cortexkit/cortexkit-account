@@ -159,10 +159,13 @@ const MAX_MESSAGE_CHARS: usize = 512;
 /// The two files can sign in as the person while they are fresh. So they go into a folder of
 /// their own, never into the current one, which can be shared or synchronized. The first command
 /// makes the folder, open to this person only.
+///
+/// The shells read `$DIR` as a variable. Whoever runs the command as it stands gets an error
+/// for `/token`, and not a folder with sign-in files in the current one.
 pub fn sign_in_the_other_half(method: Option<&str>) -> String {
     let method = method.unwrap_or("<how you sign in>");
     let text = |folder: &str| {
-        format!("This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use {folder} as DIR. Run `ck account human-token --method {method} --output \"DIR/token\" --signin-context-output \"DIR/context\"` and sign in to the same account. Within 5 minutes, run `ck callosum enroll --account-file \"DIR/token\" --signin-context-file \"DIR/context\"`. Delete the folder, also if a step failed: its files can sign in as you.")
+        format!("This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use {folder} in place of $DIR. Run `ck account human-token --method {method} --output \"$DIR/token\" --signin-context-output \"$DIR/context\"` and sign in to the same account. Within 5 minutes: `ck callosum enroll --account-file \"$DIR/token\" --signin-context-file \"$DIR/context\"`. Delete the folder in any case: its files can sign in as you.")
     };
     new_folder()
         .map(|folder| text(&format!("the new folder {folder}")))

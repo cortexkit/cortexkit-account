@@ -639,7 +639,7 @@ fn the_recorded_lines_match_their_checksums() {
 
 /// The advice for a computer that joined with GitHub and whose temporary folder has a name too
 /// long for the message.
-pub(super) const OTHER_HALF_MISSING: &str = "This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use a new private folder in your own temporary folder as DIR. Run `ck account human-token --method github --output \"DIR/token\" --signin-context-output \"DIR/context\"` and sign in to the same account. Within 5 minutes, run `ck callosum enroll --account-file \"DIR/token\" --signin-context-file \"DIR/context\"`. Delete the folder, also if a step failed: its files can sign in as you.";
+pub(super) const OTHER_HALF_MISSING: &str = "This computer is in your account, but Connected Devices isn't signed in on it. To sign it in, use a new private folder in your own temporary folder in place of $DIR. Run `ck account human-token --method github --output \"$DIR/token\" --signin-context-output \"$DIR/context\"` and sign in to the same account. Within 5 minutes: `ck callosum enroll --account-file \"$DIR/token\" --signin-context-file \"$DIR/context\"`. Delete the folder in any case: its files can sign in as you.";
 
 /// The advice otherwise names a new folder, with another name in every run.
 pub(super) fn without_a_usable_temp_folder(
@@ -804,7 +804,7 @@ fn the_missing_half_is_signed_in_through_a_new_private_folder() {
         "{message}"
     );
     let (_, rest) = message.split_once("the new folder ").unwrap();
-    let folder = Path::new(rest.split_once(" as DIR").unwrap().0);
+    let folder = Path::new(rest.split_once(" in place of $DIR").unwrap().0);
     assert_eq!(folder.parent(), Some(&*fs::canonicalize("/tmp").unwrap()));
     assert!(!folder.exists());
     let files = [folder.join("token"), folder.join("context")];
