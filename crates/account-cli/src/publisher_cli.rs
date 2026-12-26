@@ -126,12 +126,16 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
     let scope = &command.scope;
     let org = command.org.as_deref();
     let signer = VaultSigner::from_env()?.for_catalog_publisher(scope);
-    let public_key = signer.ensure_key()?;
+    let mut announced = false;
+    let public_key = signer.ensure_key(|| {
+        println!("{VAULT_MAY_ASK}");
+        announced = true;
+    })?;
     // The key cannot publish until Entorhinal can read and sign with it, the same
     // pair the `@cortexkit` key `signing:cortexkit-publish:1` already has. Grant
     // both operations before the catalog lookup so every path leaves them in place.
     // A grant failure stops here so nobody registers a key they can't publish with.
-    let entorhinal_already = ensure_entorhinal_grants(&signer)?;
+    let entorhinal_already = ensure_entorhinal_grants(&signer, announced)?;
     if entorhinal_already {
         println!("Entorhinal can sign with this key for publishing (already in place).");
     } else {
@@ -435,8 +439,9 @@ fn entorhinal_grant_command(key_id: &str, operation: &str) -> String {
 /// Grants Entorhinal exact `read` and `sign` access to this scope's publisher key,
 /// the same pair the `@cortexkit` key `signing:cortexkit-publish:1` has, so `ck
 /// packages publish` (which signs through the vault as `reserved:entorhinal`) can
-/// publish with it. Returns whether both grants were already in place.
-fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
+/// publish with it. Returns whether both grants were already in place. `announced` says that the
+/// person has read already that the vault may ask.
+fn ensure_entorhinal_grants(signer: &VaultSigner, announced: bool) -> Result<bool, Error> {
     let key_id = signer.credential_id().to_owned();
     let (have_read, have_sign) = existing_entorhinal_grants(signer, &key_id)?;
     // We list the vault's grants first and only grant the missing operations, so a
@@ -445,7 +450,9 @@ fn ensure_entorhinal_grants(signer: &VaultSigner) -> Result<bool, Error> {
     if have_read && have_sign {
         return Ok(true);
     }
-    println!("{VAULT_MAY_ASK}");
+    if !announced {
+        println!("{VAULT_MAY_ASK}");
+    }
     if !have_read {
         grant_entorhinal(signer, &key_id, "read")?;
     }

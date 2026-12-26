@@ -1613,8 +1613,8 @@ fn vault_mints_once_or_rediscovers_existing_public_key_without_export() {
     for existing in [false, true] {
         let dir = dir();
         let signer = VaultSigner::new(fake_vault(dir.path(), existing));
-        assert_eq!(signer.ensure_key().unwrap(), PUBLIC);
-        assert_eq!(signer.ensure_key().unwrap(), PUBLIC);
+        assert_eq!(signer.ensure_key(|| ()).unwrap(), PUBLIC);
+        assert_eq!(signer.ensure_key(|| ()).unwrap(), PUBLIC);
         assert_eq!(dir.path().join("minted").exists(), !existing);
         for entry in fs::read_dir(dir.path()).unwrap() {
             let bytes = fs::read(entry.unwrap().path()).unwrap();
@@ -2781,7 +2781,7 @@ fn mint_metadata_and_signer_output_bounds_fail_closed() {
             dir.path(),
             json!({"mode":"mint-metadata", "metadata":metadata}),
         );
-        assert!(VaultSigner::new(script.clone()).ensure_key().is_err());
+        assert!(VaultSigner::new(script.clone()).ensure_key(|| ()).is_err());
     }
     let good = sign_json(b"proof").to_string();
     #[cfg(unix)]

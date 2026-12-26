@@ -2,7 +2,8 @@
 //! already, so that only the account key can be missing. The runs that apps test against
 //! are recorded in `fixtures/login-pair-account-key-v1`.
 
-use super::start_again::{join_steps, vault_keys, with_two_keys, SECOND_KEY_ID};
+use super::interactive::run_in_terminal;
+use super::start_again::{join_steps, plain_login, vault_keys, with_two_keys, SECOND_KEY_ID};
 use super::*;
 use crate::support::standin;
 use cortexkit_account_cli::{
@@ -674,6 +675,35 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
         "{stdout}"
     );
     fresh.server.finish();
+}
+
+/// Making this computer's key is the first thing that the vault can ask about, also without
+/// --pair. This vault makes no key that can be used, so the runs end right after it was asked.
+#[test]
+fn the_vault_is_announced_before_it_makes_a_key() {
+    let announced = |output: &Output| {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let notice = "The Credential Vault may now ask you to confirm";
+        stdout.matches(notice).count()
+    };
+    let mut replay = PairReplay::new();
+    let root = replay.run._dir.path();
+    let config = json!({"mode": "pair-login", "metadata": "no key"});
+    replay.ck = platform::native_vault(root, config);
+    fs::write(root.join("key-present"), "[]").unwrap();
+    let server = StandIn::new(vec![]);
+    let output = run_in_terminal(&replay, &server.base, vec![], "2\n1\n");
+    assert_eq!(announced(&output), 1, "{output:?}");
+    let output = plain_login(&replay, &server.base, "");
+    assert_eq!(announced(&output), 1, "{output:?}");
+
+    // A program gets only its own lines.
+    Stream::start(&mut replay.command(&server.base, vec![], Some(ACCOUNT))).finish(
+        vec![refused("vault_error", &machine::Error::Vault.to_string())],
+        1,
+    );
+    server.finish();
 }
 
 #[test]

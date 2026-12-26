@@ -33,7 +33,7 @@ use cortexkit_account_cli::{
     login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
-    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
+    machine_signer::{MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
     secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
@@ -880,10 +880,10 @@ async fn login(
     let mut connected_devices_account: Option<String> = None;
     loop {
         let result: Result<String, AppError> = async {
-            let public = signer.ensure_key()?;
+            let public = signer.ensure_key(|| output.vault_may_ask())?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
-                output.human_line(format_args!("{VAULT_MAY_ASK}"));
+                output.vault_may_ask();
                 signer.grant_connected_devices_read()?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
@@ -1297,7 +1297,7 @@ fn use_next_key(
         enrollment_state::clear_registration(&registration_path, &saved)?;
     }
     let next = current.next_machine()?;
-    let public = next.ensure_key()?;
+    let public = next.ensure_key(|| output.vault_may_ask())?;
     let mut state = match Machine::load(path) {
         Err(machine::Error::NotEnrolled) => return Ok(()),
         loaded => loaded?,

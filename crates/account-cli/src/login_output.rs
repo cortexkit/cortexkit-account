@@ -68,6 +68,7 @@ use cortexkit_account_cli::{
     first_computer::{known_refusal, InputError},
     machine::{self, EnrollmentProgress, Handoff, Start},
     machine_identity::{Confirmer, LiveConfirmer},
+    machine_signer::VAULT_MAY_ASK,
     pair_login::PairError,
 };
 use serde_json::{json, Value};
@@ -95,8 +96,10 @@ Open the link yourself and compare the phrase shown by the sign-in page before c
 Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
 without it, refused has the code needs_account before any link. An earlier request goes on without it.
 
-Before the link, the Credential Vault may ask the person to confirm in its own window on this
-computer's screen. The run waits up to 5 minutes for that and then ends with vault_error.
+Before the link, the Credential Vault may ask the person to confirm: in its own window on this
+computer's screen, or on another device. It can ask twice, for a new key and to let Connected Devices
+read it. The run waits up to 5 minutes for each answer and then ends with vault_error. No event tells
+of these questions.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
@@ -161,6 +164,7 @@ pub struct Output {
     json: bool,
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
+    announced_vault: Cell<bool>,
 }
 
 impl Output {
@@ -169,6 +173,7 @@ impl Output {
             json,
             showed_code: Cell::new(false),
             showed_approval_wait: Cell::new(false),
+            announced_vault: Cell::new(false),
         }
     }
 
@@ -179,6 +184,14 @@ impl Output {
     pub fn human_line(&self, line: fmt::Arguments<'_>) {
         if !self.json {
             println!("{line}");
+        }
+    }
+
+    /// Says once, before the first vault command that may ask the person, that a question can
+    /// come.
+    pub fn vault_may_ask(&self) {
+        if !self.announced_vault.replace(true) {
+            self.human_line(format_args!("{VAULT_MAY_ASK}"));
         }
     }
 
