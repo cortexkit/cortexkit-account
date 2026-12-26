@@ -1032,7 +1032,8 @@ fn streams_foreign_or_unidentified_active_status_as_refusal() {
         json!({"state": "active"}),
     ] {
         let replay = PairReplay::new();
-        let server = StandIn::new(vec![]);
+        // The account still has the request, so the refusal stands and the request stays.
+        let server = StandIn::new(vec![replay.pending_poll()]);
         replay.store_pending(&server.base);
         let script = vec![replay.adopt(), step("status", Value::Null, status)];
         Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
@@ -1040,6 +1041,7 @@ fn streams_foreign_or_unidentified_active_status_as_refusal() {
             refused("join_unreadable", "Connected Devices could not take this computer's half of the join. The request stays pending here; run `ck account login --pair` to retry."),
         ], 1);
         replay.finish_script();
+        assert!(replay.run.paths.enrollment.exists());
         server.finish();
     }
 }

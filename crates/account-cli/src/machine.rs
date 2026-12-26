@@ -345,11 +345,28 @@ impl Machine {
             None
         };
         loop {
-            let handed_over = hand_over(&mut enrollment, join, terminal, &mut told_unavailable)?;
+            // Connected Devices reports an ended join for as long as nobody starts a new
+            // one. If this request ended in the account as well, stopping at that report
+            // would keep the request saved, and every later sign-in would take it up again.
+            let mut join_over = None;
+            let handed_over =
+                match hand_over(&mut enrollment, join, terminal, &mut told_unavailable) {
+                    Err(error) if quiet_view.is_none() && may_be_over(&error) => {
+                        join_over = Some(error);
+                        false
+                    }
+                    handed_over => handed_over?,
+                };
             let connected = !pair
                 || (quiet_view.is_none()
                     && handed_over
-                    && join_active(&enrollment, join, terminal, &mut told_unavailable)?);
+                    && match join_active(&enrollment, join, terminal, &mut told_unavailable) {
+                        Err(error) if may_be_over(&error) => {
+                            join_over = Some(error);
+                            false
+                        }
+                        active => active?,
+                    });
             if let Some(key_id) = enrollment.state.pair.as_ref().and_then(|pair| {
                 pair.collected_key_id.clone().or_else(|| {
                     if pair.vault_collected {
@@ -359,6 +376,9 @@ impl Machine {
                     }
                 })
             }) {
+                if let Some(error) = join_over {
+                    return Err(error);
+                }
                 if connected
                     || (quiet_view.is_some()
                         && handed_over
@@ -372,6 +392,14 @@ impl Machine {
                 terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
                 terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
                 continue;
+            }
+            if let Some(error) = join_over {
+                return if request_is_over(&mut enrollment, client, signer, terminal.now_ms()).await
+                {
+                    self.cancelled_enrollment(enrollment_path, &enrollment)
+                } else {
+                    Err(error)
+                };
             }
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
                 (view.clone(), 0)
@@ -860,6 +888,36 @@ async fn refresh_join_token(
             .map_err(approval_error)?;
     }
     Ok(())
+}
+
+/// Whether Connected Devices' answer can mean that this computer's request ended.
+fn may_be_over(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::JoinRefused { .. } | Error::JoinEnded { .. } | Error::JoinUnreadable
+    )
+}
+
+/// Whether the account service says that this request was cancelled or no longer exists.
+/// Without an answer the request may still be alive.
+async fn request_is_over(
+    enrollment: &mut crate::approval::Enrollment,
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    now_ms: u64,
+) -> bool {
+    let error = match refresh_join_token(enrollment, client, signer, now_ms).await {
+        Ok(()) => match enrollment.status(client).await {
+            Ok(status) => return status.enrollment.state == "cancelled",
+            Err(error) => approval_error(error),
+        },
+        Err(error) => error,
+    };
+    matches!(
+        error,
+        Error::Client(ClientError::Api { code, .. })
+            if code == "enrollment_cancelled" || code == "enrollment_not_found"
+    )
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns

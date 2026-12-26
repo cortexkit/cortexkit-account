@@ -62,6 +62,79 @@ fn a_request_that_is_over_never_becomes_a_new_sign_in() {
     server.finish();
 }
 
+/// What `ck callosum join status` answers from the moment it knows that the join ended
+/// until somebody starts a new one: cancelled, refused and expired all read the same.
+fn join_is_over(replay: &PairReplay) -> Value {
+    json!({"step": "status", "input": null, "exit": 3, "reply": {"error": {
+        "code": "fed_join_refused",
+        "message": "the join ended: cancelled",
+        "detail": {
+            "reason": "ended",
+            "enrollment_id": replay.registered()["enrollment"]["enrollment_id"]
+        }
+    }}})
+}
+
+/// Connected Devices keeps saying that the join ended. If that alone stopped the command,
+/// the saved request would stay, and this computer could never sign in again.
+#[test]
+fn a_request_that_connected_devices_reports_as_over_is_dropped_when_the_account_agrees() {
+    for (what, service) in [
+        ("cancelled", None),
+        ("cancelled", Some((409, "enrollment_cancelled"))),
+        ("cancelled", Some((404, "enrollment_not_found"))),
+    ] {
+        for none in [false, true] {
+            let replay = PairReplay::new();
+            let mut view = replay.registered()["enrollment"].clone();
+            view["state"] = json!("cancelled");
+            let mut poll = replay.poll(view);
+            if let Some((status, code)) = service {
+                poll = poll.refusal(status, code);
+            }
+            let server = StandIn::new(vec![poll]);
+            replay.store_pending(&server.base);
+            let ended = if none {
+                step("status", Value::Null, json!({"state": "none"}))
+            } else {
+                join_is_over(&replay)
+            };
+            resume(&replay, &server, vec![replay.adopt(), ended], what);
+            // The next run finds nothing to take up, so a new sign-in can start.
+            resume(&replay, &server, vec![], "nothing");
+            server.finish();
+        }
+    }
+}
+
+/// While the account still has the request, or doesn't answer, it stays saved.
+#[test]
+fn a_join_that_ended_alone_keeps_the_request() {
+    for answered in [true, false] {
+        let replay = PairReplay::new();
+        let poll = replay.pending_poll();
+        let server = StandIn::new(vec![if answered {
+            poll
+        } else {
+            poll.refusal(500, "internal_error")
+        }]);
+        replay.store_pending(&server.base);
+        let script = vec![replay.adopt(), join_is_over(&replay)];
+        let output = replay
+            .command(&server.base, script, None)
+            .arg("--resume")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        replay.finish_script();
+        assert_eq!(output.status.code(), Some(3));
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(shown.contains("join_ended"), "{shown}");
+        assert!(replay.run.paths.enrollment.exists());
+        server.finish();
+    }
+}
+
 /// The first try never got its answer. The next sign-in still gets the key it needs.
 #[test]
 fn a_lost_request_that_was_refused_never_becomes_a_new_sign_in() {
