@@ -50,7 +50,28 @@ pub async fn run(base_url: &str, name: &str) -> Result<i32, MachineError> {
             println!("{terminal}");
             return Ok(terminal.exit_code());
         }
-        Err(error) => report_device_failure(error),
+        Err(StepError::Refused { message, .. }) => {
+            println!("Connected Devices: rename refused: {}", one_line(&message));
+            3
+        }
+        Err(StepError::Unavailable { message, .. }) => {
+            println!(
+                "Connected Devices: unavailable: {}; {RETRY}.",
+                one_line(&message)
+            );
+            4
+        }
+        Err(StepError::Failed { message, .. }) => {
+            println!(
+                "Connected Devices: couldn't rename this computer: {}; {RETRY}.",
+                one_line(&message)
+            );
+            1
+        }
+        Err(StepError::Invalid) => {
+            println!("Connected Devices: couldn't read the rename result; {RETRY}.");
+            1
+        }
     };
 
     Ok(match (account, devices) {
@@ -110,34 +131,6 @@ fn report_account_failure(error: DevicesError) -> i32 {
         one_line(&message)
     );
     exit
-}
-
-fn report_device_failure(error: StepError) -> i32 {
-    match error {
-        StepError::Terminal(terminal) => terminal.exit_code(),
-        StepError::Refused { message, .. } => {
-            println!("Connected Devices: rename refused: {}", one_line(&message));
-            3
-        }
-        StepError::Unavailable { message, .. } => {
-            println!(
-                "Connected Devices: unavailable: {}; {RETRY}.",
-                one_line(&message)
-            );
-            4
-        }
-        StepError::Failed { message, .. } => {
-            println!(
-                "Connected Devices: couldn't rename this computer: {}; {RETRY}.",
-                one_line(&message)
-            );
-            1
-        }
-        StepError::Invalid => {
-            println!("Connected Devices: couldn't read the rename result; {RETRY}.");
-            1
-        }
-    }
 }
 
 fn one_line(message: &str) -> String {
