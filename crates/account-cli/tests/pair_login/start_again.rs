@@ -116,7 +116,7 @@ pub(super) fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
     let settled = saved_at_ms <= now && now - saved_at_ms < DAY_MS;
     fresh.run_after(
         replay,
-        if settled { vec![cancel()] } else { vec![] },
+        if settled { drops_keys() } else { vec![] },
         vec![
             replay.proofs(),
             replay.adopt(),
@@ -371,6 +371,31 @@ fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
     assert_eq!(fs::read(&replay.run.registration).unwrap(), saved);
 }
 
+/// The account refused the saved request for good. Meanwhile another program made a request of
+/// its own, or Connected Devices doesn't say what it waits for. Nothing of that is dropped.
+#[test]
+fn a_refused_request_does_not_stop_the_join_of_another_one() {
+    let another = json!({"state": "pending", "enrollment_id": "01K00000000000000000000F98"});
+    let mut by_hand = join_error("status", Value::Null, 3, "fed_join_refused", "waits");
+    by_hand["reply"]["error"]["detail"] = json!({"reason": "already_waiting"});
+    for status in [
+        step("status", Value::Null, another),
+        step("status", Value::Null, json!({"state": "pending"})),
+        by_hand,
+        join_error("status", Value::Null, 4, "not_running", "stopped"),
+    ] {
+        let replay = with_two_keys(SECOND_KEY_ID);
+        let server = StandIn::new(vec![repeat().refusal(409, "enroll_conflict")]);
+        save_lost_request(&replay, &server.base, after_the_challenge_expired());
+        Stream::start(&mut replay.command(&server.base, vec![status], Some(ACCOUNT)))
+            .finish(vec![resumed(), already_on_account()], 1);
+        replay.finish_script();
+        server.finish();
+        assert_eq!(asked_of_connected_devices(&replay), ["status"]);
+        assert!(!replay.run.registration.exists());
+    }
+}
+
 /// A sign-in without --pair came after the pair request, and its answer was lost, too. Only when
 /// the account has answered it, it stands in the place of the pair request.
 #[test]
@@ -493,7 +518,7 @@ fn after_an_active_computer_was_removed_the_next_run_joins_with_the_next_key() {
     let replay = with_two_keys(SECOND_KEY_ID);
     let server = StandIn::new(vec![repeat().refusal(409, "enroll_conflict")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
         .finish(vec![resumed(), already_on_account()], 1);
     replay.finish_script();
     server.finish();
@@ -522,7 +547,7 @@ fn a_cancelled_request_ends_the_run_and_the_next_one_joins_with_the_next_key() {
     let server = StandIn::new(vec![repeat().refusal(409, "enrollment_cancelled")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
     let cancelled = "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.";
-    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
         .finish(vec![refused("enrollment_cancelled", cancelled)], 3);
     replay.finish_script();
     server.finish();
@@ -705,7 +730,7 @@ fn a_full_queue_says_what_to_do_and_keeps_no_request() {
         .refusal(429, "pending_limit")
         .header("Retry-After", "60")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
         .finish(vec![resumed(), full()], 1);
     replay.finish_script();
     assert!(!replay.run.registration.exists());
@@ -754,7 +779,7 @@ fn a_second_refusal_in_the_same_run_ends_it() {
     save_lost_request(&replay, &fresh.server.base, after_the_challenge_expired());
     fresh.run_after(
         &replay,
-        vec![cancel()],
+        drops_keys(),
         vec![replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![refused("service_refused", "The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")],
@@ -773,7 +798,7 @@ fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     line["retry_after_s"] = cooldown["retry_after_s"].clone();
     let server = StandIn::new(vec![repeat().status(429).raw_reply(cooldown.to_string())]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
         .finish(vec![resumed(), line], 1);
     replay.finish_script();
     server.finish();
@@ -791,7 +816,7 @@ fn the_wait_after_a_cancellation_is_told_once_and_in_hours() {
         .raw_reply(cooldown.to_string())
         .header("Retry-After", "86285")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    let output = interactive::run_in_terminal(&replay, &server.base, vec![cancel()], "");
+    let output = interactive::run_in_terminal(&replay, &server.base, drops_keys(), "");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -829,12 +854,9 @@ fn a_terminal_run_says_that_the_first_try_did_not_get_through() {
             .refusal(503, "authentication_unavailable"),
     ]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    let output = interactive::run_in_terminal(
-        &replay,
-        &server.base,
-        vec![cancel(), replay.material(&server.base), cancel()],
-        "2\n1\n",
-    );
+    let mut script = drops_keys();
+    script.extend([replay.material(&server.base), cancel()]);
+    let output = interactive::run_in_terminal(&replay, &server.base, script, "2\n1\n");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.matches(FIRST_TRY_LOST).count(), 1, "{stdout}");
     replay.finish_script();
@@ -882,7 +904,7 @@ fn a_login_without_pair_starts_again_too_and_stops_at_a_key_an_account_has() {
             vec![Step::new("POST", "/v1/machine/keys", Value::Null).refusal(409, code)],
         );
         save_lost_request(&replay, &fresh.server.base, after_the_challenge_expired());
-        fs::write(replay.script_path(), json!([cancel()]).to_string()).unwrap();
+        fs::write(replay.script_path(), json!(drops_keys()).to_string()).unwrap();
         let output = plain_login(&replay, &fresh.server.base, &fresh.completion_code);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1166,7 +1188,7 @@ fn a_computer_that_is_still_in_another_account_stops_and_keeps_its_key() {
 
     let server = StandIn::new(vec![repeat().refusal(409, "enrolled_elsewhere")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
         .finish(vec![resumed(), refused("service_refused", message)], 1);
     replay.finish_script();
     server.finish();
@@ -1230,7 +1252,7 @@ fn a_full_account_says_what_to_do_and_keeps_no_request() {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![repeat().refusal(409, code)]);
         save_lost_request(&replay, &server.base, after_the_challenge_expired());
-        Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+        Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
             .finish(vec![resumed(), full()], 1);
         replay.finish_script();
         server.finish();

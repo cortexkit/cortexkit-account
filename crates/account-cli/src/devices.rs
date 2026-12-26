@@ -1030,7 +1030,7 @@ impl Devices<'_> {
         if view.installation_acknowledged {
             return Err(approval_refusal("enrollment_already_active"));
         }
-        print_enrollment(view, "Cancel this device request?");
+        print_enrollment(view, "Cancelling this device request.");
         let challenge = principal
             .challenge_enrollment(self.client, Action::Cancel, view)
             .await
@@ -1083,7 +1083,7 @@ impl Devices<'_> {
         let is_self = target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
-            return self.self_revoke(&session, None).await;
+            return self.self_revoke(&session, None, None).await;
         }
         if target == THIS_COMPUTER && session.is_pending() {
             return Err(session.waiting(self.client).await);
@@ -1137,15 +1137,17 @@ impl Devices<'_> {
                     own.unwrap_or("the one marked in `ck account devices list`"),
                 )));
             }
-            return self.self_revoke(&session, jwt).await;
+            let last = is_last_computer(keys, worker_jwt);
+            return self.self_revoke(&session, jwt, Some(last)).await;
         }
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
         let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
         if session.machine.key_id.as_deref() == Some(key_id) {
-            let last = live_keys(keys, worker_jwt).count() == 1;
+            let last = is_last_computer(keys, worker_jwt);
             confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
-            return self.self_revoke(&session, jwt).await;
+            // The question named it already.
+            return self.self_revoke(&session, jwt, Some(false)).await;
         }
         let subject = name.as_deref().unwrap_or("The other computer").to_owned();
         if keys
@@ -1319,10 +1321,14 @@ impl Devices<'_> {
             .is_ok_and(|keys| !live_keys(&keys.keys, jwt).any(|key| key.key_id == key_id))
     }
 
+    /// `say_last` is whether to say that this is the account's last computer. With `None`, the
+    /// account's list decides. The removal doesn't need the list, so a list that can't be read
+    /// only leaves the line out.
     async fn self_revoke(
         &self,
         session: &Session,
         jwt: Option<zeroize::Zeroizing<String>>,
+        say_last: Option<bool>,
     ) -> Result<(), DevicesError> {
         let principal = if let Some(jwt) = jwt {
             Principal {
@@ -1339,6 +1345,12 @@ impl Devices<'_> {
                         .unwrap_or_else(|| DevicesError::Usage(refusal.message))
                 })?
         };
+        let say_last = match say_last {
+            Some(say_last) => say_last,
+            None => status::read_keys(self.client, &principal.jwt)
+                .await
+                .is_ok_and(|list| is_last_computer(&list.keys, &principal.jwt)),
+        };
         let challenge = principal
             .self_removal_challenge(self.client)
             .await
@@ -1350,6 +1362,9 @@ impl Devices<'_> {
             "Removing this computer from account {}.",
             session.machine.account
         );
+        if say_last {
+            println!("It is the last computer in your account.");
+        }
         println!("{ONLY_THE_ACCOUNT_KEY}");
         let removal = principal
             .sign_removal(
@@ -1562,6 +1577,11 @@ fn live_keys<'a: 'j, 'j>(
             && validate_ulid("key_id", &key.key_id).is_ok()
             && !display::contains_secret(&key.key_id, &[jwt])
     })
+}
+
+/// Whether the account has only one computer left. The callers ask about the one that they run on.
+fn is_last_computer(keys: &[MachineKey], jwt: &str) -> bool {
+    live_keys(keys, jwt).count() == 1
 }
 
 /// One line for each computer that can still use the account, this computer first.

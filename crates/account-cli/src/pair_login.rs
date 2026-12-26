@@ -270,9 +270,9 @@ pub(crate) fn joined_otherwise(
 ///
 /// The question for the status isn't only a look: if a join was approved, Connected Devices
 /// finishes it then and answers `active`. It would do the same by itself a little later, for any
-/// request. Without the question, the join of another request could be cancelled. Another request
-/// can still take the place between the question and the cancellation, because `join cancel`
-/// can't name the request that it is meant for.
+/// request. Without the question, the join of another request could be cancelled. With a Connected
+/// Devices whose `join cancel` can't name a request, another one can still take the place between
+/// the question and the cancellation.
 pub fn stop_join(join: &impl JoinSteps, pending: &Pending) -> Option<&'static str> {
     pending.pair.as_ref()?;
     stop_request(join, &pending.device_id, &pending.account)
@@ -299,12 +299,16 @@ pub fn stop_request(
         Err(_) => return Some("Connected Devices on this computer didn't say whether it still waits to join. If it does, end that with `ck callosum join cancel`."),
     };
     if request.as_deref() != Some(request_id) || named.is_some_and(|named| named != account) {
-        return Some("Connected Devices on this computer may wait for another request, so that one was left alone. To end it, run `ck callosum join cancel`.");
+        return Some(ANOTHER_LEFT_ALONE);
     }
-    join.cancel()
-        .err()
-        .map(|_| "Connected Devices on this computer may still wait to join. To end that, run `ck callosum join cancel`.")
+    match join.cancel_request(request_id) {
+        Ok(()) => None,
+        Err(StepError::Refused { code, .. }) if code == "mismatch" => Some(ANOTHER_LEFT_ALONE),
+        Err(_) => Some("Connected Devices on this computer may still wait to join. To end that, run `ck callosum join cancel`."),
+    }
 }
+
+const ANOTHER_LEFT_ALONE: &str = "Connected Devices on this computer may wait for another request, so that one was left alone. To end it, run `ck callosum join cancel`.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
@@ -702,12 +706,22 @@ pub(crate) fn retire_registration(
 /// Connected Devices drops its keys first, so a run stopped in between still finds the
 /// saved registration and does both again. Its failure is ignored: a computer whose
 /// Connected Devices is stopped or gone must still get rid of the saved registration.
+///
+/// The account never answered this registration with a request, so Connected Devices has at most
+/// the keys for it and no request. If one waits there, it is another one, for example of a program
+/// that ran `ck callosum join enroll` meanwhile. It is left alone.
 fn drop_registration(
     join: &impl JoinSteps,
     registration: &PairRegistration,
     registration_path: &std::path::Path,
 ) -> Result<(), PairError> {
-    let _ = join.cancel();
+    use crate::join_enroll::State;
+    if matches!(
+        crate::join_enroll::ask(join),
+        Ok(State::Nothing | State::Over { .. })
+    ) {
+        let _ = join.cancel();
+    }
     crate::enrollment_state::clear_registration(registration_path, registration)?;
     Ok(())
 }

@@ -22,7 +22,9 @@
 //!   `account_login`, `repository_count`, and `binding_gen` when present), and
 //!   `repositories` is the total repository count across those installations (the same
 //!   count `relay status` reports as `repository_count`, known from the status/attempt
-//!   replies without another call).
+//!   replies without another call). `old_connection` is there only if this computer made a
+//!   connection earlier that this account can't end: `in_another_account` means that it may
+//!   still work in another CortexKit account, until this computer is removed there.
 //! - `refused`: last line on failure. `code` is one of the stable codes below and
 //!   `message` is the sentence a person sees today (`relay::Error` display text, keeping
 //!   its line break escaped in JSON and stripping other terminal control characters).
@@ -80,7 +82,7 @@ Events and their fields (each object has an event field):
   waiting: for (github), plus reason only when a pending poll reports a [a-z_]{1,64} reason for the first time or a changed reason (for example missing_code after the person left GitHub without finishing; the same link still works).
   resumed: no additional fields. An earlier saved attempt is picked up and waiting follows. There is no new link because its address is not kept: offer --restart to start again. If the service no longer knows the saved attempt, link and waiting for a new attempt follow in the same run.
   saving: GitHub is done and this machine's relay credential is being stored in the vault. Omitted when the existing vault credential is reused. It also follows when Service Connections says that the saved credential is refused.
-  done: state (connected or already_connected), installations (each with installation_id, account_login, repository_count, and binding_gen if present), repositories (total repository count across installations, the same number relay status reports as repository_count). The last line on success; exit code 0.
+  done: state (connected or already_connected), installations (each with installation_id, account_login, repository_count, and binding_gen if present), repositories (total repository count across installations, the same number relay status reports as repository_count), and old_connection only if this computer made a connection earlier that this account can't end (in_another_account: it may still work in another CortexKit account, until this computer is removed there). The last line on success; exit code 0.
   refused: code, message (the text a person sees on failure today). The last line on failure; exit code is the command's usual nonzero exit code (5 for account_deleted, 6 for account_deletion_pending, 1 otherwise).
 account_login_required means this computer is not signed in to a CortexKit account; offer ck account login. For github-apps, no browser step happens: saving (when storing) then done or refused.
 The last line is always done or refused. Closed stdout ends the program at once with exit code 1 and no panic. Closed stdin is ignored. Ctrl-C or SIGTERM stops the program; the unfinished attempt stays saved so a later run resumes it (unless the person cancels or expires it).
@@ -162,12 +164,15 @@ fn finish(result: Result<ConnectOutcome, cortexkit_account_cli::relay::Error>) -
     match result {
         Ok(outcome) => {
             let installations = serde_json::to_value(&outcome.installations).unwrap_or(Value::Null);
-            let value = json!({
+            let mut value = json!({
                 "event": "done",
                 "state": outcome.state,
                 "installations": installations,
                 "repositories": outcome.repository_count,
             });
+            if let Some(old) = outcome.old_connection {
+                value["old_connection"] = json!(old);
+            }
             if write_event(&value).is_err() {
                 return 1;
             }

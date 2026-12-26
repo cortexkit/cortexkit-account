@@ -154,7 +154,7 @@ fn a_request_of_a_deleted_account_makes_way_for_another_account() {
     );
     fresh.run_after(
         &replay,
-        vec![join, cancel()],
+        vec![join, cancel_request(&json!(pending.device_id))],
         until_joined(&replay),
         Some(ACCOUNT),
         vec![code_event(), approval_wait(), done()],
@@ -189,7 +189,7 @@ fn a_deleted_request_is_cleared_even_after_the_vault_loses_its_key() {
 
     fresh.run_after(
         &replay,
-        vec![replay.status("pending"), cancel()],
+        vec![replay.status("pending"), replay.cancel_own()],
         until_joined(&replay),
         Some(ACCOUNT),
         vec![code_event(), approval_wait(), done()],
@@ -220,7 +220,7 @@ fn a_request_of_a_deleted_account_ends_and_the_same_run_signs_in() {
             replay.adopt(),
             status,
             replay.status("pending"),
-            cancel(),
+            replay.cancel_own(),
             replay.material(&fresh.server.base),
         ];
         script.extend(until_joined(&replay));
@@ -277,7 +277,8 @@ fn a_person_reads_that_the_account_of_the_request_was_deleted() {
             .refusal(503, "authentication_unavailable"),
     ]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    let script = vec![cancel(), replay.material(&server.base), cancel()];
+    let mut script = drops_keys();
+    script.extend([replay.material(&server.base), cancel()]);
     let output = interactive::run_in_terminal(&replay, &server.base, script, "2\n3\n");
     let shown = String::from_utf8_lossy(&output.stdout);
     let gone = format!("The account that this computer asked to join was deleted, so its request is over: {ACCOUNT}.");
@@ -300,7 +301,7 @@ fn resume_drops_a_request_of_a_deleted_account_and_never_signs_in() {
         replay.adopt(),
         replay.status("pending"),
         replay.status("pending"),
-        cancel(),
+        replay.cancel_own(),
     ];
     let mut command = replay.command(&server.base, script, None);
     Stream::start(command.arg("--resume")).finish(

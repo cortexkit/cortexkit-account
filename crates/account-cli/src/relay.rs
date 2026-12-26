@@ -439,6 +439,33 @@ pub struct ConnectOutcome {
     pub repository_count: u64,
     /// Every linked installation, ordered by installation id.
     pub installations: Vec<Installation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_connection: Option<OldConnection>,
+}
+
+/// Where a connection that this computer made earlier may still work. Set only in the outcome that
+/// drops this computer's record of it, so that is the one time the person can be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OldConnection {
+    /// The account that this computer is in now can neither see that connection nor end it.
+    InAnotherAccount,
+}
+
+impl OldConnection {
+    /// What the person reads about it. `source` is the outcome's own.
+    pub fn warning(self, source: &str) -> String {
+        let Self::InAnotherAccount = self;
+        let label = Source::parse(source).unwrap_or(Source::Github).label();
+        format!("An old {label} connection of this computer may still work in another CortexKit account. To end it, look for this computer with `ck account devices list` on a computer of that account, and remove it there.")
+    }
+}
+
+/// What became of a credential that this computer has recorded.
+enum Removal {
+    Done,
+    /// It belongs to a key that this account never had, so only another account can end it.
+    InAnotherAccount,
 }
 
 #[derive(Debug, Serialize)]
@@ -619,6 +646,8 @@ pub struct DisconnectOutcome {
     /// events to CortexKit, but none of these computers receives them any more. Disconnect
     /// never uninstalls GitHub Apps.
     pub installations: Vec<Installation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_connection: Option<OldConnection>,
 }
 
 struct StateLock {
@@ -1164,13 +1193,15 @@ impl Relay {
             }
             installations.sort_by_key(|i| i.installation_id);
         }
+        let mut left_elsewhere = Vec::new();
         if rotate || !usable || !present {
             say(
                 &mut progress,
                 "Saving this machine's relay credential in the vault...",
             );
             progress(Progress::Saving);
-            self.mint_store(source, &jwt, &cleanup, &mut state, rotate || present)
+            left_elsewhere = self
+                .mint_store(source, &jwt, &cleanup, &mut state, rotate || present)
                 .await?;
         }
         if !readable {
@@ -1183,9 +1214,16 @@ impl Relay {
         // A connected attempt is no longer resumable once the local setup succeeds.
         if let Some(record) = state.sources.get_mut(source_name) {
             record.attempt = None;
+            // Nothing here can fail any more, so the person hears of these below.
+            for id in &left_elsewhere {
+                record.forget(id);
+            }
         }
         self.save(&state)?;
-        connect_outcome(source_name, installations, ConnectionState::Connected)
+        let mut outcome = connect_outcome(source_name, installations, ConnectionState::Connected)?;
+        outcome.old_connection =
+            (!left_elsewhere.is_empty()).then_some(OldConnection::InAnotherAccount);
+        Ok(outcome)
     }
 
     async fn authorize(
@@ -1357,6 +1395,8 @@ impl Relay {
         }
     }
 
+    /// Returns the recorded credentials that only another account can end. They stay recorded until
+    /// the caller has finished.
     async fn mint_store(
         &self,
         source: Source,
@@ -1364,7 +1404,7 @@ impl Relay {
         cleanup: &CleanupContext<'_>,
         state: &mut State,
         replace: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<String>, Error> {
         require_confirmed_mint(state, source)?;
         let source_name = source.as_str();
         let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
@@ -1509,16 +1549,22 @@ impl Relay {
                     .collect()
             })
             .unwrap_or_default();
+        let mut left_elsewhere = Vec::new();
         for id in stale {
-            self.revoke(
-                source,
-                jwt,
-                &id,
-                state,
-                cleanup.current_key_id,
-                Some(cleanup.remote),
-            )
-            .await?;
+            let removal = self
+                .revoke(
+                    source,
+                    jwt,
+                    &id,
+                    state,
+                    cleanup.current_key_id,
+                    Some(cleanup.remote),
+                )
+                .await?;
+            if let Removal::InAnotherAccount = removal {
+                left_elsewhere.push(id);
+                continue;
+            }
             state
                 .sources
                 .entry(source_name.into())
@@ -1526,7 +1572,7 @@ impl Relay {
                 .forget(&id);
             self.save(state)?;
         }
-        Ok(())
+        Ok(left_elsewhere)
     }
 
     async fn revoke(
@@ -1537,7 +1583,7 @@ impl Relay {
         state: &State,
         current_key_id: &str,
         snapshot: Option<&RemoteStatus>,
-    ) -> Result<(), Error> {
+    ) -> Result<Removal, Error> {
         let listed = snapshot.and_then(|status| status.credentials.iter().find(|c| c.id == id));
         // The journal proves this computer minted a legacy bearer. A different
         // non-null parent instead requires the original machine key to revoke it.
@@ -1548,27 +1594,62 @@ impl Relay {
             return Err(unconfirmed_revoke(&[id.into()], None));
         }
         safe_segment(id)?;
-        // With a status snapshot, a 404 is confirmed: the guard above has already
-        // refused another machine key's child, so the id is absent from status,
-        // this machine's child, or a parentless one it journaled. Callers pass no
-        // snapshot when revoking a credential minted after status was read (the
-        // rollback after a failed vault write), because that snapshot cannot list
-        // it. Then a 404 is accepted only if the journal records the current
-        // machine key as parent.
-        match wire::revoke(&self.client, jwt, &route(ROUTES.credential, source, id)).await? {
-            wire::Revocation::Revoked => Ok(()),
-            wire::Revocation::NotFound
-                if snapshot.is_some()
-                    || state
-                        .sources
-                        .get(source.as_str())
-                        .and_then(|s| s.parent_key_ids.get(id))
-                        .is_some_and(|parent| parent == current_key_id) =>
-            {
-                Ok(())
-            }
-            wire::Revocation::NotFound => Err(unconfirmed_revoke(&[id.into()], None)),
+        if let wire::Revocation::Revoked =
+            wire::revoke(&self.client, jwt, &route(ROUTES.credential, source, id)).await?
+        {
+            return Ok(Removal::Done);
         }
+        // The service doesn't know the credential in this account. That proves that it is gone if
+        // this account would show it. Callers pass no snapshot when revoking a credential minted
+        // after status was read (the rollback after a failed vault write), because that snapshot
+        // cannot list it.
+        let parent = state
+            .sources
+            .get(source.as_str())
+            .and_then(|s| s.parent_key_ids.get(id));
+        match (parent, snapshot) {
+            (Some(parent), _) if parent == current_key_id => Ok(Removal::Done),
+            // Older journals don't name the parent.
+            (None, Some(_)) => Ok(Removal::Done),
+            // This computer made it with an earlier key. In this account a credential ends with its
+            // key, and the status lists the ones that are left. But the computer can have changed
+            // the account together with the key, and this account knows nothing about another one.
+            (Some(parent), Some(_)) => match self.account_had_key(parent, current_key_id).await? {
+                Some(true) => Ok(Removal::Done),
+                Some(false) => Ok(Removal::InAnotherAccount),
+                None => Err(unconfirmed_revoke(&[id.into()], None)),
+            },
+            (_, None) => Err(unconfirmed_revoke(&[id.into()], None)),
+        }
+    }
+
+    /// Whether the account that this computer is in has or once had the machine key `key_id`. Its
+    /// list keeps the keys of removed computers. `None` means that the list settles nothing.
+    async fn account_had_key(
+        &self,
+        key_id: &str,
+        current_key_id: &str,
+    ) -> Result<Option<bool>, Error> {
+        let read = async {
+            let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
+            let client =
+                AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+            let jwt = self
+                .worker_token(&client, &machine, machine::ACCOUNT_AUD)
+                .await?;
+            crate::status::read_keys(&client, &jwt)
+                .await
+                .map_err(|error| machine_error(error.into()))
+        };
+        let keys = match read.await {
+            Ok(list) => list.keys,
+            Err(error) if error.terminal().is_some() => return Err(error),
+            Err(_) => return Ok(None),
+        };
+        let has = |id: &str| keys.iter().any(|key| key.key_id == id);
+        // A list without the key in use is incomplete, or it is another account's because this
+        // computer has signed in there meanwhile.
+        Ok(has(current_key_id).then(|| has(key_id)))
     }
 
     /// The sources whose current credential this computer made, as its own journal says.
@@ -1657,12 +1738,18 @@ impl Relay {
             .unwrap_or_default();
         let mut unconfirmed = Vec::new();
         let mut first_failure = None;
+        let mut old_connection = None;
         for id in ids {
             match self
                 .revoke(source, &jwt, &id, &state, &current_key_id, Some(&remote))
                 .await
             {
-                Ok(()) => {}
+                Ok(Removal::Done) => {}
+                // It stays recorded until everything else is done and the person hears of it.
+                Ok(Removal::InAnotherAccount) => {
+                    old_connection = Some(OldConnection::InAnotherAccount);
+                    continue;
+                }
                 Err(Error::Refused { reason, .. }) if reason == "credential_unconfirmed" => {
                     unconfirmed.push(id);
                     continue;
@@ -1708,6 +1795,7 @@ impl Relay {
             message: message.into(),
             state: StatusState::NotConnected,
             installations,
+            old_connection,
         })
     }
 }
@@ -1745,6 +1833,7 @@ fn connect_outcome(
         installation_count: installations.len(),
         repository_count,
         installations,
+        old_connection: None,
     })
 }
 

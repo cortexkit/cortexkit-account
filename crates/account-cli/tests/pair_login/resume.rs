@@ -227,7 +227,7 @@ fn a_lost_request_that_was_refused_never_becomes_a_new_sign_in() {
         let replay = with_two_keys(SECOND_KEY_ID);
         let server = StandIn::new(vec![repeat().refusal(status, code)]);
         save_lost_request(&replay, &server.base, after_the_challenge_expired());
-        resume(&replay, &server, vec![cancel()], sample);
+        resume(&replay, &server, drops_keys(), sample);
         assert_eq!(
             vault_keys(&replay).as_array().unwrap().len(),
             keys,

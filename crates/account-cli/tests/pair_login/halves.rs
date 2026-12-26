@@ -559,7 +559,7 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
         ),
     ]);
     replay.store_pending(&server.base);
-    let script = vec![replay.status("pending"), cancel()];
+    let script = vec![replay.status("pending"), replay.cancel_own()];
     let output = withdraw(&replay, &server, script);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout);

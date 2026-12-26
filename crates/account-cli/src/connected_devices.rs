@@ -272,8 +272,15 @@ pub trait JoinSteps {
     /// holds a bearer token, so it is never logged.
     fn adopt(&self, handoff: &Zeroizing<Vec<u8>>) -> Result<Adopted, StepError>;
     fn status(&self) -> Result<JoinStatus, StepError>;
-    /// Drops a join that was never handed over, with the keys staged for it.
+    /// Drops a join that was never handed over, with the keys staged for it. A request that waits
+    /// is withdrawn, whichever it is.
     fn cancel(&self) -> Result<(), StepError>;
+    /// Stops the join with the request `enrollment_id` and no other one, if Connected Devices can be
+    /// told which one is meant. Otherwise it is [`Self::cancel`], so ask for the status first.
+    fn cancel_request(&self, enrollment_id: &str) -> Result<(), StepError> {
+        let _ = enrollment_id;
+        self.cancel()
+    }
 }
 
 /// For a machine-only wait, which never hands anything to Connected Devices. A stored
@@ -326,6 +333,19 @@ impl JoinSteps for ConnectedDevices {
     }
     fn cancel(&self) -> Result<(), StepError> {
         self.run(CallosumStep::Join("cancel"), None).map(|_| ())
+    }
+    fn cancel_request(&self, enrollment_id: &str) -> Result<(), StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "cancel", "--enrollment", enrollment_id]);
+        let (status, stdout) = run_bounded(command, None, STEP_TIME, self.deadline)
+            .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &stdout)),
+            // A version without the option refuses it as a usage error, before it does anything.
+            Some(_) => self.cancel(),
+            None => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
     }
 }
 

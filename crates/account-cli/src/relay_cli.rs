@@ -4,7 +4,7 @@ use serde::Serialize;
 use cortexkit_account_cli::{
     flow::LoginMethod,
     plexus_relay,
-    relay::{self, Config, ConnectOptions, ConnectionState, Progress, Relay},
+    relay::{self, Config, ConnectOptions, ConnectionState, OldConnection, Progress, Relay},
 };
 
 use crate::relay_connect_output;
@@ -20,7 +20,7 @@ const DISCONNECT_SUMMARY: &str =
 const DISCONNECT_HELP: &str = "Disconnect a relay event source from this computer and the computers that share their keys with it, without uninstalling any GitHub Apps. GitHub goes on sending events to CortexKit until you uninstall the GitHub App in your GitHub settings.
 
 --json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
-After a successful disconnect, outcome.state is not_connected: this computer and the computers that share their keys with it no longer receive events. outcome.installations is the GitHub installations that still exist on GitHub; none of these computers receives their events any more. Each entry has installation_id, account_login, repository_count, and binding_gen if present.";
+After a successful disconnect, outcome.state is not_connected: this computer and the computers that share their keys with it no longer receive events. outcome.installations is the GitHub installations that still exist on GitHub; none of these computers receives their events any more. Each entry has installation_id, account_login, repository_count, and binding_gen if present. outcome.old_connection is there only if this computer made a connection earlier that this account can't end: in_another_account means that it may still work in another CortexKit account, until this computer is removed there.";
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -155,6 +155,7 @@ pub async fn run(
                     )
                     .await?;
                 let shown = output(json, &outcome.message, &outcome)?;
+                warn_of_old_connection(json, outcome.old_connection, &outcome.source);
                 if !json
                     && outcome.source == "github"
                     && matches!(outcome.state, ConnectionState::AlreadyConnected)
@@ -174,7 +175,9 @@ pub async fn run(
             }
             Command::Disconnect { source, .. } => {
                 let outcome = relay.disconnect(&source, &mut progress).await?;
-                output(json, &outcome.message, &outcome)
+                let shown = output(json, &outcome.message, &outcome)?;
+                warn_of_old_connection(json, outcome.old_connection, &outcome.source);
+                Ok(shown)
             }
         }
     }
@@ -198,6 +201,13 @@ pub async fn run(
             }
             Err(error)
         }
+    }
+}
+
+/// With --json, the outcome's own member says it.
+fn warn_of_old_connection(json: bool, old: Option<OldConnection>, source: &str) {
+    if let Some(old) = old.filter(|_| !json) {
+        println!("{}", old.warning(source));
     }
 }
 

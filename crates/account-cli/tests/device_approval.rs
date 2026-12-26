@@ -1371,6 +1371,7 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
     challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
     for refused in [false, true] {
         let mut steps = token_steps();
+        steps.push(keys_step(json!([])));
         let asked = Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -1407,6 +1408,58 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
     }
 }
 
+/// An exact ID asks nothing, so the person reads it before anything is signed. A list that can't
+/// be read doesn't stop the removal.
+#[test]
+fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
+    const LAST: &str = "It is the last computer in your account.\n";
+    let _home = StateHome::with_machine();
+    let mut challenge = reply_vector("D", Some("authorize"));
+    challenge["target_device_id"] = json!(KEY_ID);
+    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let own = || live_key(KEY_ID, "Local computer", None);
+    let other = |gone: bool| {
+        let mut key = live_key(OTHER_KEY_ID, "Work laptop", None);
+        if gone {
+            key["revoked_at_ms"] = json!(1);
+        }
+        key
+    };
+    for target in [KEY_ID, COMPUTER_PUBLIC, "this-computer"] {
+        for (answered, gone) in [(true, true), (true, false), (false, true)] {
+            // Without the list, nobody knows which computer the word means.
+            if target == "this-computer" && !answered {
+                continue;
+            }
+            let last = answered && gone;
+            let mut list = keys_step(json!([own(), other(gone)]));
+            if !answered {
+                list = list.refusal(503, "unavailable");
+            }
+            let mut steps = token_steps();
+            steps.push(list);
+            steps.push(Step::new(
+                "POST",
+                "/v1/machine/removals/self/challenge",
+                challenge.clone(),
+            ));
+            steps.push(
+                Step::new("POST", "/v1/machine/removals/self", Value::Null)
+                    .refusal(503, "approval_unavailable"),
+            );
+            let server = StandIn::new(steps);
+            let output = run_protected_removal(&server, &[target], "", false);
+            server.finish();
+            let text = String::from_utf8_lossy(&output.stdout);
+            let expected = format!(
+                "Removing this computer from account {ACCOUNT}.\n{}{ONLY_THE_ACCOUNT_KEY}\n",
+                if last { LAST } else { "" }
+            );
+            assert_eq!(text, expected, "{target}: {output:?}");
+        }
+    }
+}
+
 /// The other computers can depend on a connection that this one made, and nobody can ask them.
 #[test]
 fn removing_the_computer_that_made_the_connection_itself_says_what_the_others_can_do() {
@@ -1428,6 +1481,7 @@ fn removing_the_computer_that_made_the_connection_itself_says_what_the_others_ca
         )
         .unwrap();
         let mut steps = token_steps();
+        steps.push(keys_step(json!([])));
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -3091,9 +3145,7 @@ async fn reply_self_removal_is_bound_before_signing() {
             _ => {}
         }
         let mut steps = token_steps();
-        if matches!(mismatch, "matching-name" | "matching-word") {
-            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
-        }
+        steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -3226,6 +3278,45 @@ async fn reply_action_completion_requires_matching_identity_and_terminal_state()
             server.finish();
         }
     }
+}
+
+/// Nothing is asked before a cancellation, so nothing may read like a question.
+#[test]
+fn cancelling_a_request_says_what_happens_and_asks_nothing() {
+    let _home = StateHome::with_machine();
+    let challenge = reply_vector("A", Some("cancel"));
+    let id = challenge["enrollment_id"].as_str().unwrap();
+    let mut completed = reply_enrollment(&challenge, "cancelled");
+    completed["state_version"] = json!("99");
+    let mut steps = token_steps();
+    steps.extend(reply_only_list(
+        "approvals",
+        reply_enrollment(&challenge, "pending"),
+    ));
+    steps.push(Step::new(
+        "POST",
+        format!("/v1/machine/approvals/{id}/challenge"),
+        challenge.clone(),
+    ));
+    steps.push(Step::new(
+        "POST",
+        format!("/v1/machine/approvals/{id}/cancel"),
+        json!({"enrollment": completed}),
+    ));
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "cancel", id])
+        .output()
+        .unwrap();
+    server.finish();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.starts_with("Cancelling this device request.\n"),
+        "{text}"
+    );
+    assert!(text.contains("Cancelled the request for "), "{text}");
+    assert!(!text.contains('?'), "{text}");
 }
 
 #[tokio::test]

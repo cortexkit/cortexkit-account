@@ -218,7 +218,11 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
         assert_eq!(output.status.code(), Some(7), "{answer}: {output:?}");
         assert!(path.exists() && replay.run.paths.machine.exists());
     }
-    let output = forget(&replay, &server, vec![replay.status("pending"), cancel()]);
+    let output = forget(
+        &replay,
+        &server,
+        vec![replay.status("pending"), replay.cancel_own()],
+    );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(!path.exists() && !replay.run.paths.machine.exists());
     assert_eq!(super::start_again::vault_keys(&replay), json!([]));
@@ -325,7 +329,7 @@ fn forget_stops_only_the_join_of_the_deleted_account() {
         let active = status["reply"]["state"] == "active";
         let mut script = vec![status];
         if stopped {
-            script.push(cancel());
+            script.push(replay.cancel_own());
         }
         let output = forget(&replay, &server, script);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -367,7 +371,7 @@ fn an_account_key_that_was_asked_for_proves_the_deletion_too() {
         }
         let deleted = code == "account_deleted";
         let script = if deleted {
-            vec![replay.status("pending"), cancel()]
+            vec![replay.status("pending"), replay.cancel_own()]
         } else {
             vec![]
         };

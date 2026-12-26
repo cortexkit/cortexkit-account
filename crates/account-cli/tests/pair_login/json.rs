@@ -466,6 +466,10 @@ impl PairReplay {
         )
     }
 
+    fn cancel_own(&self) -> Value {
+        cancel_request(&self.registered()["enrollment"]["enrollment_id"])
+    }
+
     fn poll(&self, view: Value) -> Step {
         let bearer = format!(
             "Bearer {}",
@@ -567,6 +571,22 @@ fn step(name: &str, input: Value, reply: Value) -> Value {
 
 fn cancel() -> Value {
     step("cancel", Value::Null, json!({}))
+}
+
+/// The join of `request` is stopped, and no other one.
+fn cancel_request(request: &Value) -> Value {
+    let mut step = cancel();
+    step["enrollment"] = request.clone();
+    step
+}
+
+/// Connected Devices has at most keys for a request that the account never answered, so they are
+/// dropped.
+fn drops_keys() -> Vec<Value> {
+    vec![
+        step("status", Value::Null, json!({"state": "none"})),
+        cancel(),
+    ]
 }
 
 fn join_error(name: &str, input: Value, exit: i32, code: &str, message: &str) -> Value {

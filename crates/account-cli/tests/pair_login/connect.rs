@@ -61,7 +61,11 @@ fn answer_for(name: &str, account: &str) -> Value {
         (json!({"error": case["error"]}), 3)
     };
     let reply = reply.to_string().replace(RECORDED_ACCOUNT, account);
-    json!({"step": step, "input": input, "raw_reply": reply, "exit": exit})
+    let mut answer = json!({"step": step, "input": input, "raw_reply": reply, "exit": exit});
+    if step == "cancel" {
+        answer["enrollment"] = json!(REQUEST);
+    }
+    answer
 }
 
 fn answer(name: &str) -> Value {
@@ -751,6 +755,62 @@ fn a_waiting_request_is_withdrawn_on_its_own_computer() {
     server.finish();
 }
 
+/// A Connected Devices that can be told the request stops no other one, also if another one took
+/// the place after the question. An older one refuses the option before it does anything, and is
+/// then asked the old way.
+#[test]
+fn only_the_named_request_is_stopped_and_an_older_connected_devices_still_works() {
+    let recorded = |name: &str| {
+        let all: Value =
+            serde_json::from_str(include_str!("../fixtures/join-cancel-v1/cases.json")).unwrap();
+        let cases = all["cases"].as_array().unwrap();
+        let case = cases.iter().find(|case| case["name"] == name).unwrap();
+        let mut step = cancel_request(&json!(REQUEST));
+        if case["error"].is_null() {
+            step["reply"] = case["reply"].clone();
+        } else {
+            step["reply"] = json!({"error": case["error"]});
+            step["exit"] = json!(3);
+        }
+        step
+    };
+    let mut unknown_option = cancel_request(&json!(REQUEST));
+    unknown_option["usage_error"] = json!(true);
+    unknown_option["exit"] = json!(1);
+    let mut unavailable = join_error("cancel", Value::Null, 4, "not_running", "stopped");
+    unavailable["enrollment"] = json!(REQUEST);
+    for (stop, left) in [
+        (vec![recorded("this_join_waits")], None),
+        (vec![recorded("none_waits")], None),
+        (vec![unknown_option], None),
+        (
+            vec![recorded("another_join_waits")],
+            Some("that one was left alone"),
+        ),
+        (
+            vec![recorded("the_saved_request_cannot_be_read")],
+            Some("that one was left alone"),
+        ),
+        (vec![unavailable], Some("may still wait to join")),
+    ] {
+        let replay = in_the_account();
+        save_request(&replay, ACCOUNT, DUE);
+        let server = StandIn::new(vec![]);
+        let waits = || answer("status_while_it_waits");
+        let mut script = vec![waits(), waits()];
+        let older = stop[0]["usage_error"] == true;
+        script.extend(stop);
+        if older {
+            script.push(cancel());
+        }
+        let output = super::halves::withdraw(&replay, &server, script);
+        assert_eq!(output.status.success(), left.is_none(), "{output:?}");
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(left.is_none_or(|left| shown.contains(left)), "{shown}");
+        server.finish();
+    }
+}
+
 /// The account is deleted, so nobody could finish the request any more.
 #[test]
 fn forget_stops_a_waiting_request_of_the_deleted_account_only() {
@@ -938,16 +998,18 @@ async fn the_wait_ends_with_the_request() {
 
 #[test]
 fn the_recorded_cases_match_their_checksums() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/join-enroll-v1");
-    let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
-    let mut pinned = Vec::new();
-    for line in sums.lines() {
-        let (expected, name) = line.split_once("  ").unwrap();
-        let bytes = fs::read(dir.join(name)).unwrap();
-        assert_eq!(expected, hex(&Sha256::digest(bytes)), "{name}");
-        pinned.push(name);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for dir in ["join-enroll-v1", "join-cancel-v1"].map(|name| fixtures.join(name)) {
+        let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        let mut pinned = Vec::new();
+        for line in sums.lines() {
+            let (expected, name) = line.split_once("  ").unwrap();
+            let bytes = fs::read(dir.join(name)).unwrap();
+            assert_eq!(expected, hex(&Sha256::digest(bytes)), "{name}");
+            pinned.push(name);
+        }
+        assert_eq!(pinned, ["README.md", "cases.json"]);
     }
-    assert_eq!(pinned, ["README.md", "cases.json"]);
     let all: Value = serde_json::from_str(CASES).unwrap();
     for case in all["cases"].as_array().unwrap() {
         standin::exactly(

@@ -116,10 +116,14 @@ available to check the reported connection state.
 Each newly journaled credential id also records its parent machine key id in
 `parent_key_ids`; older string-id journals remain readable with unknown parentage.
 Disconnect never revokes a credential id belonging to another machine. A not-found
-reply confirms absence only when the recorded parent matches the key that obtained
-the current request's token. Otherwise disconnect retains that id, attempts cleanup
-of every other journaled id, and returns an unconfirmed refusal naming the retained
-ids. Rotation uses the same parent-bound not-found rule.
+reply confirms absence when the recorded parent is the key that obtained the current
+request's token, or an earlier key of this computer in the same account: a credential
+ends with its key. `GET /v1/machine/keys` tells which keys the account has or had. If it
+doesn't list the recorded parent, this computer was in another account then, and that
+credential may still work there. Disconnect and connect then finish their work in this
+account, drop the id and say so (`old_connection`). If the list can't be read, disconnect
+retains the id, attempts cleanup of every other journaled id, and returns an unconfirmed
+refusal naming the retained ids. Rotation uses the same not-found rule.
 It never unbinds installations. The separate `relay unbind <installation_id>`
 reads the authoritative binding generation and performs a fresh human step-up,
 using a per-ceremony signing key generated only in memory to prove possession of
@@ -208,7 +212,8 @@ ConnectEvent =
   { event: "resumed" } |
   { event: "saving" } |
   { event: "done", state: "connected" | "already_connected",
-    installations: Installation[], repositories: integer } |
+    installations: Installation[], repositories: integer,
+    old_connection?: "in_another_account" } |
   { event: "refused", code: ConnectRefusalCode, message: string }
 
 # status / disconnect --json (single object):
@@ -244,7 +249,7 @@ Consumer = {
 }
 Disconnect = {
   source: Source, message: string, state: "not_connected",
-  installations: Installation[]
+  installations: Installation[], old_connection?: "in_another_account"
 }
 ```
 
@@ -270,7 +275,10 @@ Disconnect = {
 - **`done`:** `installations` uses the outcome's `installations` members.
   `repositories` is the total repository count across those installations — the
   same number `relay status --json` reports as `outcome.repository_count`, computed
-  from the installation replies without an extra call.
+  from the installation replies without an extra call. `old_connection` is there only if this
+  computer made a connection earlier that this account can't end. `in_another_account` means
+  that it may still work in another CortexKit account, until this computer is removed there.
+  It is reported once.
 - **`refused`:** `message` is the text a person sees today (`relay::Error` display,
   keeping its line break escaped as `\n` and stripping other control characters).
   Exit code is today's: 5 for `account_deleted`, 6 for `account_deletion_pending`,

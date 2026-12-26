@@ -1,5 +1,7 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(feature = "test-seam")]
+#[path = "relay/other_account.rs"]
+mod other_account;
 #[path = "relay/shared_connection.rs"]
 mod shared_connection;
 mod support;
@@ -296,6 +298,18 @@ impl Harness {
                             continue;
                         };
                         let path = request.lines().next().unwrap().split(' ').nth(1).unwrap();
+                        if path == "/v1/machine/keys" {
+                            assert!(request.starts_with("GET "));
+                            match fs::read_to_string(log.with_file_name("account-keys.json")) {
+                                Ok(keys) => support::reply(&mut stream, 200, &keys),
+                                Err(_) => support::reply(
+                                    &mut stream,
+                                    503,
+                                    r#"{"error":"service_unavailable"}"#,
+                                ),
+                            }
+                            continue;
+                        }
                         if path.starts_with("/v1/machine/") {
                             writeln!(
                                 fs::OpenOptions::new()
@@ -3163,6 +3177,16 @@ mod connect_json_stream {
         source: &str,
         extra_args: &[&str],
     ) -> Command {
+        relay_command(h, state_home, "connect", source, extra_args)
+    }
+
+    pub(super) fn relay_command(
+        h: &Harness,
+        state_home: &Path,
+        verb: &str,
+        source: &str,
+        extra_args: &[&str],
+    ) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
         command
             .arg("--relay-base-url")
@@ -3170,7 +3194,7 @@ mod connect_json_stream {
             .arg("--base-url")
             .arg(&h.base)
             .arg("relay")
-            .arg("connect")
+            .arg(verb)
             .arg(source)
             .args(extra_args)
             .env(platform::STATE_ENV, state_home)

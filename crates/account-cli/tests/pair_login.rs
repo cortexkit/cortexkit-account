@@ -88,6 +88,8 @@ struct RecordedJoin {
     unavailable_first: Cell<bool>,
     states: Mutex<Vec<&'static str>>,
     status_calls: Cell<usize>,
+    /// The states before the hand-over. Without one, nobody may ask then.
+    before_hand_over: Cell<Option<&'static str>>,
     cancels: Cell<usize>,
 }
 
@@ -124,10 +126,16 @@ impl JoinSteps for RecordedJoin {
         })
     }
     fn status(&self) -> Result<JoinStatus, StepError> {
-        assert!(
-            !self.adopted.lock().unwrap().is_empty(),
-            "status is asked only after the hand-over"
-        );
+        if self.adopted.lock().unwrap().is_empty() {
+            let state = self.before_hand_over.get();
+            return Ok(JoinStatus {
+                state: state
+                    .expect("status is asked only after the hand-over")
+                    .into(),
+                enrollment_id: None,
+                account: None,
+            });
+        }
         self.status_calls.set(self.status_calls.get() + 1);
         let mut states = self.states.lock().unwrap();
         let state = if states.len() > 1 {
@@ -443,6 +451,7 @@ impl Replay {
             unavailable_first: Cell::new(unavailable_first),
             states: Mutex::new(states),
             status_calls: Cell::new(0),
+            before_hand_over: Cell::new(None),
             cancels: Cell::new(0),
         }
     }
@@ -836,6 +845,7 @@ async fn a_refusal_that_is_read_after_the_24_hours_proves_nothing() {
             let (run, server, join) = lost_request(&replay, vec![refusal]).await;
             let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
             let saved = saved_before(&run, if late { day } else { 0 });
+            join.before_hand_over.set((!late).then_some("none"));
             let sent = pair_login::send_registration(
                 &AccountClient::new(&server.base).unwrap(),
                 &pair_login::Rendezvous::new(&server.base).unwrap(),
