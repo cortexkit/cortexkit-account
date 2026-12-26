@@ -572,9 +572,13 @@ impl Relay {
         let account =
             AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
         let account_jwt = if requested_method.is_none() {
-            self.worker_token(&account, &machine, machine::ACCOUNT_AUD)
+            match self
+                .worker_token(&account, &machine, machine::ACCOUNT_AUD)
                 .await
-                .ok()
+            {
+                Err(error) if error.terminal().is_some() => return Err(error),
+                token => token.ok(),
+            }
         } else {
             None
         };

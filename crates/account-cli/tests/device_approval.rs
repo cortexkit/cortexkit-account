@@ -1644,6 +1644,80 @@ fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
     }
 }
 
+/// Only a list that was read can say that a name doesn't exist in it.
+#[test]
+fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
+    let _home = StateHome::with_machine();
+    let challenge = |step: fn(Step) -> Step| vec![step(token_steps().remove(0))];
+    let list = |step: fn(Step) -> Step| {
+        let mut steps = token_steps();
+        steps.push(step(keys_step(json!([]))));
+        steps
+    };
+    let unavailable = |step: Step| step.refusal(503, "account_check_unavailable");
+    let deleted = |step: Step| step.refusal(403, "account_deleted");
+    const NOT_FOUND: &str = "Computer not found.";
+    const NOT_LOOKED_UP: &str = "The computer was not looked up";
+    const DELETED: &str = "This account no longer exists.";
+    for (steps, target, code, text) in [
+        (list(|step| step), "Work laptop", 1, NOT_FOUND),
+        (challenge(unavailable), "Work laptop", 1, NOT_LOOKED_UP),
+        (list(unavailable), "Work laptop", 1, NOT_LOOKED_UP),
+        (list(Step::disconnect), "Work laptop", 1, NOT_LOOKED_UP),
+        (challenge(deleted), "Work laptop", 5, DELETED),
+        (list(deleted), "Work laptop", 5, DELETED),
+        (list(deleted), OTHER_KEY_ID, 5, DELETED),
+    ] {
+        let requests = steps.len();
+        let server = StandIn::new(steps);
+        let output = run_protected_removal(&server, &[target], "", false);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{error}");
+        assert!(error.contains(text), "{error}");
+        assert_eq!(error.contains(NOT_FOUND), text == NOT_FOUND, "{error}");
+        assert_eq!(server.requests().len(), requests, "no sign-in may start");
+        server.finish();
+    }
+}
+
+/// If the account's sign-in methods can't be read, the person is offered all of them. But a
+/// reply that the account is deleted ends the command.
+#[test]
+fn a_deleted_account_ends_a_removal_before_the_method_question() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend([
+        keys_step(json!([])),
+        account_methods_step(json!([])).refusal(403, "account_deleted"),
+    ]);
+    let server = StandIn::new(steps);
+    let output = run_protected_removal(&server, &[OTHER_KEY_ID], "", false);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    server.finish();
+}
+
+#[test]
+fn devices_list_ends_when_the_computer_list_says_that_the_account_is_deleted() {
+    let _home = StateHome::with_machine();
+    let mut steps = token_steps();
+    steps.extend(reply_roster(vec![], vec![]));
+    steps.extend([
+        Step::new(
+            "GET",
+            "/v1/machine/merges",
+            json!({"merges": [], "cursor": null}),
+        ),
+        keys_step(json!([])).refusal(403, "account_deleted"),
+    ]);
+    let server = StandIn::new(steps);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    server.finish();
+}
+
 #[tokio::test]
 async fn the_keys_union_decodes_all_three_shapes_and_refuses_a_number_or_extra_member() {
     let pending = machine_enrollment(ENROLLMENT_ID, &public_key(SEED), "pending");

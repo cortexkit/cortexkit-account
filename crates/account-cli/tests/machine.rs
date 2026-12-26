@@ -2432,6 +2432,21 @@ fn unbind_binary_uses_authoritative_generation_human_step_up_and_bodyless_delete
 }
 
 #[test]
+fn unbind_ends_when_reading_the_methods_shows_that_the_account_is_deleted() {
+    // The steps after the relay's status: a token for the account, then its methods.
+    for refused in [3, 5] {
+        let mut steps = unbind_reads(unbind_status(), Some(json!([])));
+        steps.truncate(refused + 1);
+        steps[refused]["reply"]["status"] = json!(403);
+        steps[refused]["reply"]["body"] = json!(r#"{"error":"account_deleted"}"#);
+        let server = Server::new(steps);
+        let output = run_unbind(&server, dir().path(), None, false, "");
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        server.finish();
+    }
+}
+
+#[test]
 fn unbind_uses_the_accounts_passkey_for_both_sign_ins() {
     full_unbind_step_up(
         "passkey",

@@ -20,6 +20,7 @@ use crate::{
         OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, RawReply},
+    deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
@@ -628,6 +629,7 @@ impl Devices<'_> {
         let own_key = session.machine.key_id.as_deref();
         let computers = match status::read_keys(self.client, &principal.jwt).await {
             Ok(keys) => computer_lines(&keys.keys, own_key, &principal.jwt),
+            Err(error @ ClientError::Terminal(_)) => return Err(error.into()),
             Err(_) => vec!["Could not read the computer list.".into()],
         };
         let page = device_list::page(
@@ -770,17 +772,28 @@ impl Devices<'_> {
         if is_self {
             return self.self_revoke(&session, None).await;
         }
-        let jwt = session
+        let exchanged = session
             .machine
             .exchange(self.client, &session.signer, machine::ACCOUNT_AUD)
-            .await
-            .ok();
-        let keys = match &jwt {
-            Some(jwt) => status::read_keys(self.client, jwt).await.ok(),
-            None => None,
+            .await;
+        let (jwt, listed) = match exchanged {
+            Ok(jwt) => {
+                let listed = status::read_keys(self.client, &jwt).await;
+                (Some(jwt), listed.map_err(DevicesError::from))
+            }
+            Err(error) => (None, Err(error.into())),
+        };
+        let keys = match listed {
+            Ok(list) => list.keys,
+            // An exact key ID needs the list only for the computer's name, and an older
+            // service has no list.
+            Err(error) if is_key_id(target) && TerminalRefusal::from_error(&error).is_none() => {
+                Vec::new()
+            }
+            Err(error) => return Err(lookup_failed(error)),
         };
         let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
-        let keys = keys.as_ref().map_or(&[][..], |keys| keys.keys.as_slice());
+        let keys = keys.as_slice();
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
         if session.machine.key_id.as_deref() == Some(key_id) {
@@ -1088,7 +1101,7 @@ fn resolve_computer<'a>(
 ) -> Result<Option<&'a MachineKey>, DevicesError> {
     let target = &machine::nfc_name(target);
     let mut keys = live_keys(keys, jwt);
-    if validate_ulid("key_id", target).is_ok() {
+    if is_key_id(target) {
         // The list is only used to add a name. An exact key ID works without it.
         return Ok(keys.find(|key| key.key_id == *target));
     }
@@ -1110,6 +1123,24 @@ fn resolve_computer<'a>(
         )));
     }
     Ok(Some(key))
+}
+
+fn is_key_id(target: &str) -> bool {
+    validate_ulid("key_id", target).is_ok()
+}
+
+/// A name that wasn't looked up says nothing about whether the computer exists.
+fn lookup_failed(error: DevicesError) -> DevicesError {
+    match &error {
+        DevicesError::Client(ClientError::Terminal(_))
+        | DevicesError::Machine(MachineError::Client(ClientError::Terminal(_))) => error,
+        DevicesError::Client(cause) | DevicesError::Machine(MachineError::Client(cause)) => {
+            DevicesError::Usage(format!(
+                "The computer was not looked up, because the list of your computers can't be read now ({cause}). Nothing was removed. Try again."
+            ))
+        }
+        _ => error,
+    }
 }
 
 fn unknown_computer() -> DevicesError {

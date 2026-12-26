@@ -2,7 +2,7 @@
 //! Cancelling a question never starts a sign-in. Flags that answer a question skip it.
 
 use crate::{
-    client::AccountClient,
+    client::{AccountClient, ClientError},
     flow::{prompt, terminal_assumed, FlowError, LoginMethod},
     status,
 };
@@ -126,10 +126,10 @@ pub(crate) async fn for_confirmation(
         return Ok(method);
     }
     let account = if let Some(jwt) = jwt {
-        status::read_account(client, jwt)
-            .await
-            .ok()
-            .filter(|account| account.account_id == account_id)
+        match status::read_account(client, jwt).await {
+            Err(error @ ClientError::Terminal(_)) => return Err(error.into()),
+            read => read.ok().filter(|account| account.account_id == account_id),
+        }
     } else {
         None
     };

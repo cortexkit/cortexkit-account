@@ -89,8 +89,8 @@ webhook relay (`hooks.cortexkit.io`).
   end time, so the latest of the planned time and the notice's own time counts. Only notices
   that the list shows are acknowledged. Remove
   takes an exact name or key ID from the list, or this computer's public key. If a name is
-  shared, use a key ID. Removing this computer uses its own key. Removing another computer
-  requires a fresh sign-in.
+  shared, use a key ID. A name needs the list; a key ID also works if the list can't be read.
+  Removing this computer uses its own key. Removing another computer requires a fresh sign-in.
 - **`relay connect | status | disconnect | unbind`:** connects the GitHub webhook relay. The
   relay credential is stored in the local vault as `relay:github` (`ck auth put --replace`,
   so Plexus keeps its read grant). Each mint is journaled before it is sent, so a lost reply
