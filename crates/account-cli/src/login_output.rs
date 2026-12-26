@@ -2,7 +2,10 @@
 //! - `link`: `url`, `comparison_phrase`, `sensitive: true`. Compare the phrase with
 //!   the one in the sign-in page before confirming.
 //! - `code`: `code`, `sensitive: true`. Enter this code on an approving device.
-//! - `waiting`: `for` is `sign_in` or `approval`.
+//! - `waiting`: `for` is `sign_in` or `approval`. If the person cancels the sign-in in the
+//!   browser, or the page ends with an error, the run doesn't hear of it and waits until the
+//!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
+//!   another try ends the first run before it starts the next one.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
 //!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
@@ -82,7 +85,9 @@ without it, refused has the code needs_account before any link. An earlier reque
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)
-  waiting: for (sign_in or approval)
+  waiting: for (sign_in or approval). A sign-in that ended in the browser with an error or was cancelled
+    there is still waited for, for up to 15 minutes. End this run before you start another one, which
+    is otherwise refused with enrollment_busy.
   resumed: no additional fields. If an earlier request can't be finished, link follows instead.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
   done: account (account identifier)

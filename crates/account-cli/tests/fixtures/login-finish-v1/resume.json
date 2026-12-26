@@ -3,5 +3,5 @@
   {"name": "cancelled", "lines": ["{\"event\":\"resumed\"}\n", "{\"code\":\"enrollment_cancelled\",\"event\":\"refused\",\"message\":\"This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.\"}\n"], "exit_code": 3},
   {"name": "cancelled_before_it_waited", "lines": ["{\"code\":\"enrollment_cancelled\",\"event\":\"refused\",\"message\":\"This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.\"}\n"], "exit_code": 3},
   {"name": "nothing", "lines": ["{\"code\":\"nothing_to_resume\",\"event\":\"refused\",\"message\":\"This computer has no request to go on with. Run `ck account login` to sign in.\"}\n"], "exit_code": 1},
-  {"name": "busy", "lines": ["{\"code\":\"enrollment_busy\",\"event\":\"refused\",\"message\":\"A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.\"}\n"], "exit_code": 1}
+  {"name": "busy", "lines": ["{\"code\":\"enrollment_busy\",\"event\":\"refused\",\"message\":\"Another command is still working on this computer's sign-in, so this one changed nothing. Let it finish. If that sign-in ended in the browser with an error, its command still waits: press Ctrl-C in its terminal, or cancel it in the app that started it. Then try again.\"}\n"], "exit_code": 1}
 ]

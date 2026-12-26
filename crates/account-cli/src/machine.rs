@@ -58,7 +58,7 @@ pub enum Error {
     ConnectedDevicesElsewhere,
     #[error("Saved enrollment cannot verify that --account names this account. Use the account ID with --account to resume or confirm the existing enrollment.")]
     UnprovenAccount,
-    #[error("A login is already changing enrollment state. Let it finish, or run `ck account login --pair` to resume a stopped pair login.")]
+    #[error("Another command is still working on this computer's sign-in, so this one changed nothing. Let it finish. If that sign-in ended in the browser with an error, its command still waits: press Ctrl-C in its terminal, or cancel it in the app that started it. Then try again.")]
     EnrollmentBusy,
     #[error(
         "This computer isn't on your account yet. Run `ck account login --pair` to see its code and how long it takes, or to finish if it was approved."
@@ -1762,7 +1762,7 @@ impl Handoff {
         if let Some(listener) = self.listener {
             opening
                 .during(show_link, async {
-                    println!("Waiting for you to approve in the browser. Press Ctrl-C to cancel.");
+                    println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
                     Self::wait_for_redirect(listener, start).await
                 })
                 .await
@@ -1770,6 +1770,7 @@ impl Handoff {
             if !opening.opened() {
                 show_link();
             }
+            println!("If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.");
             let code = crate::flow::prompt_secret(
                 "Paste the completion code from the confirmed browser page: ",
             )?;

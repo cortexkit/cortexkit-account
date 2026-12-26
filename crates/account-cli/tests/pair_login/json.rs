@@ -1328,7 +1328,12 @@ fn device_reconciliation_leaves_pair_state_owned_by_login() {
             let out = replay.cli(&server.base).args(&args).output().unwrap();
             let text = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{args:?}");
-            assert!(text.contains("ck account login --pair"), "{args:?}: {text}");
+            let next = if lock_held {
+                "press Ctrl-C in its terminal, or cancel it in the app that started it"
+            } else {
+                "ck account login --pair"
+            };
+            assert!(text.contains(next), "{args:?}: {text}");
             assert_eq!(fs::read(path).unwrap(), saved, "{args:?}");
         }
         server.finish();

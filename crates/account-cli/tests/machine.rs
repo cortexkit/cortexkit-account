@@ -1865,6 +1865,9 @@ fn check_recorded_method_enrollment(recording: &str) {
         output.lines().any(|line| line == expected_line),
         "{recording}: expected {expected_line:?} in stdout"
     );
+    // The page can end the sign-in without telling this command, which then still waits.
+    let stop = output.find("this command still waits: press Ctrl-C here to stop it");
+    assert!(stop.is_some() && stop < output.find("Paste the completion code"));
     assert!(output.contains(s(&reply, "comparison_phrase")));
     assert!(output.contains(s(&reply, "paste_user_code")));
     assert!(output.contains("Machine enrolled for account"));
