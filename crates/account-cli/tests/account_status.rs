@@ -632,6 +632,32 @@ fn status_unreachable_prints_local_part_and_json_error() {
 }
 
 #[test]
+fn status_that_cannot_read_this_computer_is_an_error_and_with_json_one_object() {
+    for (broken, code) in [("vault", "vault_error"), ("file", "state_error")] {
+        let mut home = StateHome::new(true);
+        if broken == "vault" {
+            home.vault = home.dir.path().join("no-such-vault");
+        } else {
+            let file = home.dir.path().join("cortexkit/account/machine.json");
+            fs::write(file, "{").unwrap();
+        }
+        let human = home.run(None, &["status"]);
+        assert_eq!(human.status.code(), Some(1), "{human:?}");
+        assert!(human.stdout.is_empty() && !human.stderr.is_empty());
+
+        let output = home.run(None, &["status", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["signed_in"], broken == "vault");
+        assert_eq!(value["reachable"], false);
+        assert_eq!(value["error"]["code"], code);
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(String::from_utf8_lossy(&human.stderr).contains(message));
+    }
+}
+
+#[test]
 fn bare_account_is_status_plus_one_help_line() {
     let home = StateHome::new(true);
     let methods = json!([{"kind":"email","label":"person@example.com"}]);

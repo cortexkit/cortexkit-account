@@ -124,6 +124,48 @@ fn finish_keeps_cancelled_enrollment_and_status_reports_it() {
     server.finish();
 }
 
+fn status_json(replay: &PairReplay, server: &StandIn, sample: &str) {
+    let mut command = replay.cli(&server.base);
+    assert_sample(sample, command.args(["status", "--json"]).output().unwrap());
+}
+
+#[test]
+fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
+    use super::start_again::{after_the_challenge_expired, repeat, save_lost_request};
+    let replay = PairReplay::new();
+    let mut view = replay.registered()["enrollment"].clone();
+    view["state"] = json!("cancelled");
+    let server = StandIn::new(vec![replay.poll(view)]);
+    replay.store_pending(&server.base);
+    let script = vec![replay.adopt(), replay.status("pending")];
+    let login = replay.command(&server.base, script, None).output().unwrap();
+    assert_eq!(login.status.code(), Some(3));
+    assert!(replay.run.paths.machine.exists());
+    status_json(&replay, &server, "status_none");
+    server.finish();
+
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![repeat().refusal(409, "account_deletion_pending")]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    status_json(&replay, &server, "status_unknown");
+    let login = replay
+        .command(&server.base, vec![cancel()], None)
+        .output()
+        .unwrap();
+    assert_eq!(login.status.code(), Some(6));
+    status_json(&replay, &server, "status_none");
+    let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
+    save_lost_request(&replay, &server.base, machine::now_ms() - day);
+    status_json(&replay, &server, "status_none");
+
+    // The reply to a request for the account key alone was lost.
+    let mut machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.enrollment_jti = Some("01ARZ3NDEKTSV4RRFFQ69G5FA1".into());
+    machine.save(&replay.run.paths.machine).unwrap();
+    status_json(&replay, &server, "status_unknown");
+    server.finish();
+}
+
 /// The person was signing in when the account was deleted. Only the service's own word clears
 /// the request, and then this computer can join another account.
 #[test]

@@ -46,8 +46,9 @@ const STATUS_LONG: &str = "Show the signed-in account and this computer.\n\n\
 With --json, prints one object with this shape (null fields remain present):\n\
 {\"signed_in\": bool, \"account_id\": string|null, \"methods\": [{\"kind\",\"label\"}]|null, \"computer\": {\"label\",\"key_id\",\"created_at_ms\",\"last_used_at_ms\",\"revoked\": bool}|null, \"deletion\": object|null, \"reachable\": bool, \"error\": {\"code\",\"message\"}|null}.\n\
 Times are Unix milliseconds or null when no live key record was read. A removed\n\
-computer or a service failure prints an error object and exits 1; no local machine\n\
-file prints signed_in=false and exits 0. A saved enrollment that has not finished\n\
+computer, a service failure, or files or a vault that can't be read print an error\n\
+object and exit 1. A computer without an account key and without a request prints\n\
+signed_in=false and exits 0. A saved enrollment that has not finished\n\
 also exits 0 with signed_in=false and a joining object: account_id, state (waiting,\n\
 approved, cancelled or unknown), and by_itself_at_ms when automatic approval has a time.\n\
 If only deletion status is unavailable, the\n\

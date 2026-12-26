@@ -480,16 +480,13 @@ pub(crate) fn retire_registration(
 }
 
 /// Drops a saved registration that is too old to be answered, and returns whether it
-/// did. A saved time in the future means the clock was set back, so the real age is
-/// unknown and the registration counts as too old.
+/// did.
 pub fn drop_if_too_late(
     join: &impl JoinSteps,
     registration: &PairRegistration,
     registration_path: &std::path::Path,
 ) -> Result<bool, PairError> {
-    let too_late = machine::now_ms()
-        .checked_sub(registration.saved_at_ms)
-        .is_none_or(|age| age >= crate::enrollment_state::PAIR_RETRY_WINDOW_MS);
+    let too_late = registration.is_too_late();
     if too_late {
         drop_registration(join, registration, registration_path)?;
     }
