@@ -506,7 +506,9 @@ impl<'a> Words<'a> {
                     "It joins by itself at {} unless cancelled.",
                     moment(&view.activate_after_ms)
                 ),
+                &view.activate_after_ms,
                 view.automatic_hold.as_deref(),
+                true,
             ));
             commands.push(format!(
                 "If you know it, run this and type the code from its screen: ck account devices approve {id}"
@@ -567,7 +569,9 @@ impl<'a> Words<'a> {
         let mut lines = vec![subject, requested];
         lines.extend(by_itself_lines(
             &what_happens,
+            &view.execute_after_ms,
             view.automatic_hold.as_deref(),
+            false,
         ));
         commands.push(format!(
             "{command}, run: ck account devices removal-cancel {}",
@@ -604,7 +608,9 @@ impl<'a> Words<'a> {
                 "It happens at {} unless cancelled.",
                 moment(&view.execute_after_ms)
             ),
+            &view.execute_after_ms,
             view.automatic_hold.as_deref(),
+            false,
         ));
         commands.push(format!(
             "To stop it, run: ck account link cancel {}",

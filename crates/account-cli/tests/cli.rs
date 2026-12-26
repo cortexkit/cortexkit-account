@@ -933,7 +933,7 @@ fn a_link_that_waits_says_when_it_happens_and_how_to_stop_it() {
     let (success, stdout, _) = run("pending", &merge);
     assert!(success);
     assert!(
-        stdout.contains("Waiting alone isn't enough now"),
+        stdout.contains("One of your devices never showed a warning, so this can't finish by itself. Write to help@cortexkit.io."),
         "{stdout}"
     );
     assert!(!stdout.contains("by themselves"), "{stdout}");

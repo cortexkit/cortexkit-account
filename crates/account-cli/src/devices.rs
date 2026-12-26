@@ -562,7 +562,9 @@ fn timer_lines(what: &str, enrollment: &EnrollmentView) -> Vec<String> {
             "{what} by itself at {} unless cancelled.",
             activate_text(enrollment)
         ),
+        &enrollment.activate_after_ms,
         enrollment.automatic_hold.as_deref(),
+        true,
     )
 }
 
