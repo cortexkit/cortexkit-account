@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cortexkit_account_cli::relay::{Config, ConnectOptions, Error, Progress, Relay, ROUTES};
+use cortexkit_account_cli::relay::{
+    Config, ConnectOptions, ConnectionState, Error, Progress, Relay, ROUTES,
+};
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -1894,6 +1896,40 @@ async fn add_repositories_reopens_browser_but_never_mints() {
         .await
         .unwrap();
     assert_eq!(h.browser.load(Ordering::SeqCst), 1);
+    assert!(!h.log().contains("/credentials"));
+    h.finish();
+}
+
+/// The interrupted run told the person to use `--restart`, so that must give a new link also
+/// when the connection already works. Without a saved attempt there is nothing to restart.
+#[tokio::test]
+async fn restart_starts_a_saved_attempt_anew_on_a_working_connection() {
+    let mut h = Harness::new(vec![
+        step("GET", "/status", 200, status(&[ID], true, true)),
+        start(),
+        step("GET", "/connect/attempt_1", 200, attempt("connected")),
+        step("GET", "/status", 200, status(&[ID], true, true)),
+    ]);
+    h.record(ID);
+    h.vault(true, true, false);
+    let mut state = h.state();
+    state["sources"]["github"]["attempt"] =
+        json!({"attempt_id": "old_attempt", "expires_at": EXPIRY});
+    h.write_journal(&state);
+    let restart = ConnectOptions {
+        restart: true,
+        ..ConnectOptions::default()
+    };
+
+    let outcome = h.relay().connect("github", restart, |_| {}).await.unwrap();
+    assert!(matches!(outcome.state, ConnectionState::Connected));
+    assert_eq!(h.browser.load(Ordering::SeqCst), 1);
+    assert!(h.state()["sources"]["github"]["attempt"].is_null());
+
+    let outcome = h.relay().connect("github", restart, |_| {}).await.unwrap();
+    assert!(matches!(outcome.state, ConnectionState::AlreadyConnected));
+    assert_eq!(h.browser.load(Ordering::SeqCst), 1);
+    assert!(!h.log().contains("old_attempt"));
     assert!(!h.log().contains("/credentials"));
     h.finish();
 }

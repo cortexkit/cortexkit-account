@@ -1035,13 +1035,16 @@ impl Relay {
             .as_ref()
             .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
         let mut installations = remote.installations.clone();
-        if live
-            && present
-            && granted
-            && (source == Source::GithubApps || !installations.is_empty())
-            && !options.rotate
-            && !options.add_repositories
-        {
+        // A saved attempt belongs to a page that the person may have closed. They then ask
+        // for a new one, also when the connection itself works.
+        let start_anew = options.restart
+            && state
+                .sources
+                .get(source_name)
+                .is_some_and(|s| s.attempt.is_some());
+        let authorize = source == Source::Github
+            && (installations.is_empty() || options.add_repositories || start_anew);
+        if live && present && granted && !authorize && !options.rotate {
             return connect_outcome(
                 source_name,
                 installations,
@@ -1049,7 +1052,7 @@ impl Relay {
             );
         }
 
-        if source == Source::Github && (installations.is_empty() || options.add_repositories) {
+        if authorize {
             let result = self
                 .authorize(&jwt, &mut state, options.restart, &mut progress)
                 .await?;

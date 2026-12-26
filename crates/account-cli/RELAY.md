@@ -70,7 +70,7 @@ setup without a new browser attempt. A provisioned connection reuses its
 credential and exact Plexus read grant. `--add-repositories` authorizes again
 without minting. A rerun after an interrupted connect resumes the saved attempt
 and says so. Finish in the original browser tab or use `--restart` to start a new
-attempt. Authorization URLs are never saved in `relay.json`, and never appear in
+attempt, also when the connection already works. Authorization URLs are never saved in `relay.json`, and never appear in
 `Progress` events either, so serializing `Progress` values cannot leak the link.
 In addition to human `Progress::Message` lines, the library emits typed `Progress`
 milestones (`Waiting`, `Resumed`, `Saving`) for stream callers; the text CLI ignores
