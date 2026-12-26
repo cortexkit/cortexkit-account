@@ -380,9 +380,10 @@ fn the_help_names_the_commands_whose_link_needs_paste_on_another_device() {
     }
     let help = Home::new().login("http://127.0.0.1:1", &["--help"], false, "");
     let help = help.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    // clap leaves out the period at the end of a help text.
     for text in [
-        "For `login`, `devices remove` and `relay unbind`, the page returns to this computer. To open their link on another device, add --paste. All other links work on any device.",
-        "The page then doesn't return to this computer. Only for `login`, `devices remove` and `relay unbind`.",
+        "For `login`, `devices remove` and `relay unbind`, the page returns to this computer. To open their link on another device, add --paste. All other links work on any device",
+        "The page then doesn't return to this computer. Only for `login`, `devices remove` and `relay unbind`",
     ] {
         assert!(help.contains(text), "{help}");
     }
