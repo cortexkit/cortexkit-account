@@ -775,13 +775,22 @@ impl From<reqwest::Error> for ClientError {
     }
 }
 
-/// The host whose untrusted issuer certificate failed verification, when `error`
-/// (anywhere in its chain) is an `UnknownIssuer` refusal from rustls.
-pub(crate) fn untrusted_certificate_host(error: &reqwest::Error) -> Option<&str> {
-    if is_unknown_issuer(error) {
-        error.url().and_then(|url| url.host_str())
-    } else {
-        None
+/// What to tell a person when this computer refused the certificate of the other side and the
+/// reason is one that they can do something about.
+pub(crate) fn certificate_fault_text(error: &reqwest::Error) -> Option<String> {
+    use rustls::CertificateError as Reason;
+    let host = error.url().and_then(|url| url.host_str())?;
+    match refused_certificate(error)? {
+        Reason::UnknownIssuer => Some(format!(
+            "This computer doesn't trust the certificate of {host}."
+        )),
+        Reason::Expired
+        | Reason::ExpiredContext { .. }
+        | Reason::NotValidYet
+        | Reason::NotValidYetContext { .. } => Some(format!(
+            "By this computer's clock, the certificate of {host} isn't valid. Check the date, the time and the time zone of this computer."
+        )),
+        _ => None,
     }
 }
 
@@ -816,8 +825,8 @@ pub(crate) fn proxy_fault_text(error: &reqwest::Error) -> Option<&'static str> {
 }
 
 fn transport_error_text(error: &reqwest::Error) -> String {
-    if let Some(host) = untrusted_certificate_host(error) {
-        return format!("This computer doesn't trust the certificate of {host}.");
+    if let Some(text) = certificate_fault_text(error) {
+        return text;
     }
     if let Some(text) = proxy_fault_text(error) {
         return text.into();
@@ -832,16 +841,16 @@ fn transport_error_text(error: &reqwest::Error) -> String {
     )
 }
 
-fn is_unknown_issuer(root: &(dyn std::error::Error + 'static)) -> bool {
+/// Why rustls refused the certificate, if that is the cause anywhere in the chain of `root`.
+fn refused_certificate<'a>(
+    root: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a rustls::CertificateError> {
     let mut pending = vec![root];
     while let Some(error) = pending.pop() {
-        if matches!(
-            error.downcast_ref::<rustls::Error>(),
-            Some(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::UnknownIssuer
-            ))
-        ) {
-            return true;
+        if let Some(rustls::Error::InvalidCertificate(reason)) =
+            error.downcast_ref::<rustls::Error>()
+        {
+            return Some(reason);
         }
         // `io::Error::source` returns the boxed error's source rather than the boxed
         // error itself, so follow `get_ref` too to reach the rustls error inside it.
@@ -855,7 +864,7 @@ fn is_unknown_issuer(root: &(dyn std::error::Error + 'static)) -> bool {
             pending.push(source);
         }
     }
-    false
+    None
 }
 
 // `reqwest::Url` re-exports the `url` type but not its error module through a stable path.
@@ -869,18 +878,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_unknown_issuer_is_called_untrusted() {
+    fn the_reason_for_a_refused_certificate_is_found_inside_other_errors() {
         use rustls::CertificateError::{Expired, NotValidForName, UnknownIssuer};
-        for (reason, untrusted) in [
-            (UnknownIssuer, true),
-            (NotValidForName, false),
-            (Expired, false),
-        ] {
+        for reason in [UnknownIssuer, NotValidForName, Expired] {
             let tls = rustls::Error::InvalidCertificate(reason.clone());
             // The way a failed handshake arrives: the TLS error inside an I/O error.
             let error = std::io::Error::other(tls);
-            assert_eq!(is_unknown_issuer(&error), untrusted, "{reason:?}");
+            assert_eq!(refused_certificate(&error), Some(&reason));
         }
+        let other = std::io::Error::other(rustls::Error::DecryptError);
+        assert_eq!(refused_certificate(&other), None);
     }
 
     #[test]

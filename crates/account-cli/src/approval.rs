@@ -1080,12 +1080,12 @@ impl Enrollment {
             || challenge.enrollment_id != self.enrollment_id
             || target_ed25519 != self.ed25519_pubkey_hex
             || challenge.target_approval_fingerprint != self.state.approval_fingerprint
-            || !crate::machine::challenge_still_live(
-                &challenge.expires_at_ms,
-                crate::machine::now_ms(),
-            )
         {
             return Err(ApprovalError::Invalid);
+        }
+        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, crate::machine::now_ms())
+        {
+            return Err(ApprovalError::Machine(crate::machine::Error::WrongClock));
         }
         let target_machine_key_id = match (&self.state.pair, &challenge.machine) {
             (None, None) if challenge.target_roster == "machine" => &challenge.target_device_id,

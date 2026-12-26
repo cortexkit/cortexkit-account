@@ -428,7 +428,7 @@ pub async fn register(
         return Err(PairError::Mismatch);
     }
     if !machine::challenge_still_live(&challenge.expires_at_ms, machine::now_ms()) {
-        return Err(PairError::Mismatch);
+        return Err(Error::WrongClock.into());
     }
     let keys = staged.keys(public);
     let metadata = staged.metadata(label);

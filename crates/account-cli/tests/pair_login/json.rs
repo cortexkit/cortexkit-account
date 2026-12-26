@@ -1220,7 +1220,7 @@ fn expired_possession_challenge_does_not_send_collect() {
             json!({"event": "resumed"}),
             refused(
                 "invalid_machine_response",
-                "Invalid machine proof or server response.",
+                "This computer's clock is wrong, so the sign-in can't go on. Set the right date, time and time zone, then try again.",
             ),
         ],
         1,

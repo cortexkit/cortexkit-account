@@ -89,11 +89,9 @@ pub trait Terminal {
 fn no_answer_text(cause: &ClientError) -> String {
     match cause {
         ClientError::Transport(error) => {
-            let reason = crate::client::untrusted_certificate_host(error)
-                .map(|host| format!(" This computer doesn't trust the certificate of {host}."))
-                .or_else(|| {
-                    crate::client::proxy_fault_text(error).map(|text| format!(" {text}"))
-                })
+            let reason = crate::client::certificate_fault_text(error)
+                .or_else(|| crate::client::proxy_fault_text(error).map(str::to_owned))
+                .map(|text| format!(" {text}"))
                 .unwrap_or_default();
             format!("There is no connection to CortexKit right now.{reason} Your request is safe, and this goes on by itself as soon as there is a connection.")
         }

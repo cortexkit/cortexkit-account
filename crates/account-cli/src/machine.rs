@@ -72,6 +72,9 @@ pub enum Error {
     VaultProcess(#[source] crate::helper_io::RunError),
     #[error("The sign-in wasn't finished in the browser in time. Start it again.")]
     Timeout,
+    /// Something that the account service made a moment ago has ended by this computer's clock.
+    #[error("This computer's clock is wrong, so the sign-in can't go on. Set the right date, time and time zone, then try again.")]
+    WrongClock,
     #[error("The server does not report the installation binding generation; unbind refused.")]
     MissingGeneration,
     #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
@@ -1939,6 +1942,10 @@ impl Handoff {
         ask_before_opening: bool,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
+        let redirect = match self.listener {
+            Some(listener) => Some((listener, time_left(start.expires_at_ms)?)),
+            None => None,
+        };
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
         // focus. Opening the browser at once hid it behind the new window.
@@ -1960,11 +1967,11 @@ impl Handoff {
             crate::flow::start_browser(&url)
         };
         let show_link = || println!("Open this page in a browser: {url}");
-        if let Some(listener) = self.listener {
+        if let Some((listener, limit)) = redirect {
             opening
                 .during(show_link, async {
                     println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
-                    Self::wait_for_redirect(listener, start).await
+                    Self::wait_for_redirect(listener, start, limit).await
                 })
                 .await
         } else {
@@ -1990,22 +1997,29 @@ impl Handoff {
     ) -> Result<Zeroizing<String>, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
+        let limit = time_left(start.expires_at_ms)?;
         show_link(&url, &start.comparison_phrase)?;
-        Self::wait_for_redirect(listener, start).await
+        Self::wait_for_redirect(listener, start, limit).await
     }
 
     async fn wait_for_redirect(
         listener: Loopback,
         start: &Start,
+        limit: Duration,
     ) -> Result<Zeroizing<String>, Error> {
         listener
-            .wait(
-                &start.flow_id,
-                Duration::from_millis(start.expires_at_ms.saturating_sub(now_ms()))
-                    .min(Duration::from_secs(900)),
-            )
+            .wait(&start.flow_id, limit)
             .await
             .map(Zeroizing::new)
+    }
+}
+
+/// How long to wait for the browser. The sign-in is new, so if it has ended already by this
+/// computer's clock, the clock is wrong. That is said before a page opens in vain.
+fn time_left(expires_at_ms: u64) -> Result<Duration, Error> {
+    match expires_at_ms.saturating_sub(now_ms()) {
+        0 => Err(Error::WrongClock),
+        left => Ok(Duration::from_millis(left).min(Duration::from_secs(900))),
     }
 }
 
@@ -2085,6 +2099,8 @@ pub fn now_ms() -> u64 {
 
 /// A signing challenge can be rejected locally even before the service checks its
 /// one-use proof. Allow only 30 seconds for clock disagreement around its deadline.
+/// The callers have just received it, so a refusal here means that this computer's clock
+/// is wrong.
 pub(crate) fn challenge_still_live(expires: &str, now: u64) -> bool {
     expires
         .parse::<u64>()
@@ -2696,5 +2712,15 @@ mod computer_name_tests {
         subc_os::windows_acl::test_support::apply_sddl(&name_path, "D:P(A;;FA;;;WD)", false)
             .unwrap();
         assert_eq!(load_computer_name_from(&name_path), None);
+    }
+
+    #[test]
+    fn a_new_sign_in_that_has_ended_already_means_a_wrong_clock() {
+        assert!(matches!(time_left(now_ms() - 1), Err(Error::WrongClock)));
+        let minute = time_left(now_ms() + 60_000).unwrap();
+        assert!(minute <= Duration::from_secs(60) && minute > Duration::from_secs(30));
+        // A clock that is far behind doesn't make the wait any longer.
+        let year = now_ms() + 365 * 24 * 60 * 60 * 1000;
+        assert_eq!(time_left(year).unwrap(), Duration::from_secs(900));
     }
 }

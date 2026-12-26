@@ -371,7 +371,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
     match error {
         Error::NotEnrolled => "not_enrolled",
         Error::EnrollmentCancelled => "enrollment_cancelled",
-        Error::Invalid => "invalid_machine_response",
+        Error::Invalid | Error::WrongClock => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
         Error::NeedsAccount => "needs_account",
