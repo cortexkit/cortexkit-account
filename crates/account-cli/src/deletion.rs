@@ -31,6 +31,8 @@ pub const EXIT_ACCOUNT_DELETED: i32 = 5;
 pub const EXIT_DELETION_PENDING: i32 = 6;
 pub const EXIT_FORGET_REFUSED: i32 = 7;
 
+const TOKEN_FILE: &str = "account.jwt";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CompletedSignIn {
@@ -581,13 +583,31 @@ pub async fn computer(
     Ok(reply.deletion)
 }
 
+/// The account that a saved account token names, if it can be read.
+fn token_account(path: &Path) -> Option<String> {
+    let bytes = crate::secret_file::with_state_file(path, |file| {
+        crate::secret_file::read_state(&file, crate::secret_file::MAX_STATE_BYTES)
+            .map(Zeroizing::new)
+            .map_err(crate::machine::Error::Io)
+    })
+    .ok()?;
+    let token = std::str::from_utf8(&bytes).ok()?.trim_end();
+    let claims = crate::machine::jwt_claims(token).ok()?;
+    claims["account_id"].as_str().map(str::to_owned)
+}
+
 /// The saved requests beside `machine_path` that belong to another account or another key than
-/// `machine`. One that can't be read names neither, so it isn't in the list: it is removed,
-/// because it would stop every later sign-in.
-fn foreign_requests(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<&'static str> {
+/// `machine`, and an account token of another account. One that can't be read names neither, so
+/// it isn't in the list: it is removed, because a request would stop every later sign-in.
+fn foreign_files(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<&'static str> {
     use crate::enrollment_state::{load, load_registration, registration_belongs_to};
     let (enrollment, registration) = ("enrollment.json", "pair-registration.json");
     let mut found = Vec::new();
+    if token_account(&machine_path.with_file_name(TOKEN_FILE))
+        .is_some_and(|account| account != machine.account)
+    {
+        found.push(TOKEN_FILE);
+    }
     if let Ok(Some(saved)) = load(&machine_path.with_file_name(enrollment)) {
         if saved.account != machine.account || saved.ed25519_pubkey_hex != machine.public_key_hex {
             found.push(enrollment);
@@ -608,8 +628,8 @@ fn foreign_requests(machine_path: &Path, machine: &crate::machine::Machine) -> V
 }
 
 /// Remove only the fixed files owned by this CLI, never files from --output or other tools. A
-/// saved request of another account or key stays, and the returned list names it. `None` means
-/// that this computer's record isn't `expected` any more, so nothing was removed.
+/// saved request or token of another account or key stays, and the returned list names it. `None`
+/// means that this computer's record isn't `expected` any more, so nothing was removed.
 /// The caller holds the `TransitionLock`, so no login changes a saved request meanwhile.
 pub fn remove_account_files(
     machine_path: &Path,
@@ -618,7 +638,7 @@ pub fn remove_account_files(
     use crate::machine::Machine;
 
     // Before the folder is locked below, because reading these files can take the same lock.
-    let kept = foreign_requests(machine_path, expected);
+    let kept = foreign_files(machine_path, expected);
 
     #[cfg(unix)]
     let (parent, machine_leaf) = crate::secret_file::open_existing_parent(machine_path)?;
@@ -643,7 +663,7 @@ pub fn remove_account_files(
     // can't be removed. If one of these two can't be removed, a second `forget` could no longer
     // prove the deletion, so the message names the steps that are left instead.
     for name in [
-        "account.jwt",
+        TOKEN_FILE,
         "pair-registration.json",
         crate::join_enroll::FILE_NAME,
         "relay.json",

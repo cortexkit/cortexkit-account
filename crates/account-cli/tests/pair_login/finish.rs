@@ -183,8 +183,8 @@ fn status_is_one_object_after_a_request_ended_or_got_no_answer() {
     server.finish();
 }
 
-/// The person was signing in when the account was deleted. Only the service's own word clears
-/// the request, and then this computer can join another account.
+/// The person was signing in when the account was deleted. Only the service's own word lets
+/// `forget` clear the request, and then this computer can join another account.
 #[test]
 fn a_request_of_a_deleted_account_can_be_forgotten() {
     let replay = PairReplay::new();
@@ -192,7 +192,6 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
     let start = Step::new("POST", "/v1/machine/enroll/start", Value::Null)
         .refusal(503, "authentication_unavailable");
     let server = StandIn::new(vec![
-        deleted(),
         deleted(),
         deleted().disconnect(),
         replay.pending_poll(),
@@ -211,18 +210,8 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
     assert_eq!(status.status.code(), Some(5));
     assert_eq!(report["signed_in"], false);
     assert_eq!(report["error"]["code"], "account_deleted");
-    assert_eq!(report["error"]["message"], deletion::DELETED_MESSAGE);
+    assert_eq!(report["error"]["message"], asked_to_join_a_deleted_one());
     assert!(report.get("joining").is_none());
-
-    let script = vec![replay.adopt(), replay.status("pending")];
-    Stream::start(&mut replay.command(&server.base, script, None)).finish(
-        vec![
-            json!({"event": "resumed"}),
-            refused("account_deleted", deletion::DELETED_MESSAGE),
-        ],
-        5,
-    );
-    replay.finish_script();
 
     for answer in ["none", "the account is there"] {
         let output = forget(&replay, &server, vec![]);
@@ -239,6 +228,23 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
     let output = login.output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     replay.finish_script();
+    server.finish();
+}
+
+/// What a person reads about the request of a deleted account.
+pub(super) fn asked_to_join_a_deleted_one() -> String {
+    machine::Error::RequestAccountGone(deletion::TerminalRefusal::Deleted).to_string()
+}
+
+/// The run in the background only tells of the end. The next login clears the request.
+#[test]
+fn finish_reports_a_request_of_a_deleted_account_as_over() {
+    let replay = PairReplay::new();
+    let poll = replay.pending_poll().refusal(403, "account_deleted");
+    let server = StandIn::new(vec![poll]);
+    replay.store_pending(&server.base);
+    run_quiet(&replay, &server, vec![], "cancelled");
+    assert!(replay.run.paths.enrollment.exists());
     server.finish();
 }
 

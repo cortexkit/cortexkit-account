@@ -15,7 +15,10 @@
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
 //!   service has retired this computer's key and the sign-in has to use a new one.
 //!   They can follow `resumed` too, if this computer was approved and then removed from the
-//!   account before its earlier request was finished.
+//!   account before its earlier request was finished, or if that account was deleted.
+//!   A saved computer of a deleted account is cleared, and the same run signs in with a new
+//!   key. No event tells of that. `account_deleted` still ends a run with `--resume`, a sign-in
+//!   to a deleted account, and a request of which only Connected Devices says so yet.
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
@@ -80,7 +83,7 @@ use thiserror::Error;
 
 use crate::{error_text, exit_code, retry_after_s, AppError};
 
-pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the previous account was deleted, run `ck account forget` first, then `ck account login` to sign in again.
+pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
 
 In a terminal, a new sign-in asks two questions:
   1. Where to open the sign-in page:
@@ -120,7 +123,9 @@ Events and their fields:
   resumed: no additional fields. If an earlier request can't be finished, link follows instead, or
     refused with enrollment_cancelled if somebody cancelled it.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
-They also follow resumed, if this computer was removed from the account before it was done.
+They also follow resumed, if this computer was removed from the account before it was done, or if
+that account was deleted. A deleted account is cleared from this computer and the sign-in goes on.
+--resume, and a sign-in to a deleted account, still end with account_deleted.
   done: account (account identifier)
   refused: code, message (human error message), and retry_after_s if the service said how many
     seconds to wait before the next try
@@ -420,7 +425,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::NotEnrolled => "not_enrolled",
         // An app has to do the same for both. Only the message differs.
         Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
-        Error::Invalid | Error::WrongClock => "invalid_machine_response",
+        Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
         Error::NeedsAccount => "needs_account",
@@ -429,7 +434,9 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::UnprovenAccount => "unproven_account",
         Error::EnrollmentBusy => "enrollment_busy",
         Error::ResumePair => "resume_pair",
-        Error::AccountGone(terminal) => terminal_code(*terminal),
+        Error::AccountGone(terminal) | Error::RequestAccountGone(terminal) => {
+            terminal_code(*terminal)
+        }
         Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
             "vault_error"
         }

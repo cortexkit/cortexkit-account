@@ -1058,7 +1058,6 @@ impl Enrollment {
         client: &AccountClient,
         signer: &impl MachineSigner,
         purpose: &str,
-        now_ms: u64,
     ) -> Result<SignedPossession> {
         self.state.check_origin(client)?;
         let challenge: PossessionChallenge = client
@@ -1084,9 +1083,8 @@ impl Enrollment {
         {
             return Err(ApprovalError::Invalid);
         }
-        if !crate::machine::challenge_still_live(&challenge.expires_at_ms, now_ms) {
-            return Err(ApprovalError::Machine(crate::machine::Error::WrongClock));
-        }
+        // The end of the challenge isn't compared with this computer's clock, which can be wrong.
+        // The service refuses an old one itself.
         let target_machine_key_id = match (&self.state.pair, &challenge.machine) {
             (None, None) if challenge.target_roster == "machine" => &challenge.target_device_id,
             (Some(pair), Some(machine))
@@ -1126,9 +1124,8 @@ impl Enrollment {
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
-        now_ms: u64,
     ) -> Result<()> {
-        let signed = self.possession(client, signer, "refresh", now_ms).await?;
+        let signed = self.possession(client, signer, "refresh").await?;
         let reply: RefreshReply = client
             .machine_request(
                 Method::POST,
@@ -1157,9 +1154,8 @@ impl Enrollment {
         &mut self,
         client: &AccountClient,
         signer: &impl MachineSigner,
-        now_ms: u64,
     ) -> Result<String> {
-        let signed = self.possession(client, signer, "collect", now_ms).await?;
+        let signed = self.possession(client, signer, "collect").await?;
         let first = self
             .state
             .pair
@@ -1229,9 +1225,8 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
-        now_ms: u64,
     ) -> Result<EnrollmentView> {
-        let signed = self.possession(client, signer, "withdraw", now_ms).await?;
+        let signed = self.possession(client, signer, "withdraw").await?;
         let reply: EnrollmentReply = client
             .machine_request(
                 Method::POST,

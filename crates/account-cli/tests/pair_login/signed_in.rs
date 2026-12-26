@@ -121,6 +121,22 @@ fn the_first_computer_joins_at_once_without_a_browser() {
     assert_eq!(machine.signin_method.as_deref(), Some("email"));
 }
 
+/// The app has just signed the person in to a new account, and has no terminal for `forget`.
+#[test]
+fn a_computer_of_a_deleted_account_joins_with_the_apps_sign_in() {
+    let mut replay = signed_in(super::deleted::in_a_deleted_account());
+    replay.active = true;
+    let mut steps = vec![
+        super::deleted::key_answer(403, "account_deleted"),
+        replay.first_step(),
+    ];
+    steps.extend(join_steps(&replay));
+    let script = joined_script(&replay);
+    run(&replay, steps, script, "joined.jsonl", 0);
+    assert_joined(&replay);
+    assert_eq!(vault_keys(&replay), json!([SECOND_KEY_ID]));
+}
+
 #[test]
 fn the_first_computer_can_wait_for_approval() {
     let replay = signed_in(PairReplay::new());

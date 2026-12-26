@@ -57,8 +57,8 @@ approved, cancelled or unknown), and by_itself_at_ms when automatic approval has
 If only deletion status is unavailable, the\n\
 account details are still shown and the command exits 0. A deletion request shows when\n\
 it can start and how to cancel, or why it was cancelled. A deleted account\n\
-prints signed_in=false and exits 5. Run `ck account forget` to clear it before\n\
-running `ck account login` again.";
+prints signed_in=false and exits 5. `ck account login` clears it and signs in anew,\n\
+and `ck account forget` only clears it.";
 const LOGIN_SUMMARY: &str =
     "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access";
 const RENAME_SUMMARY: &str = "Rename this computer on your account and in Connected Devices";
@@ -279,6 +279,7 @@ fn error_text(error: &AppError) -> String {
     let met_at_sign_in = matches!(
         error,
         AppError::Machine(machine::Error::AccountGone(_))
+            | AppError::Machine(machine::Error::RequestAccountGone(_))
             | AppError::Pair(PairError::AccountGone(_))
     );
     if let AppError::FirstComputer(ClientError::Terminal(gone @ TerminalRefusal::Deleted)) = error {
@@ -676,6 +677,8 @@ async fn login(
     // Set if the account key of such a request works, but its Connected Devices half is over.
     let mut lost_other_half = false;
     let mut previous_account = None;
+    // Set once the account of an earlier request turned out to be deleted.
+    let mut new_signer = None;
     let resumed = resume_pair(
         client,
         &join,
@@ -719,6 +722,15 @@ async fn login(
                 // The run ends with that below.
                 pair_login::Ended::Cancelled => {}
                 pair_login::Ended::KeyRetired => output.human_line(format_args!("{NEW_KEY}")),
+                // Said below, once the account is cleared.
+                pair_login::Ended::AccountDeleted => {}
+            }
+            if ended == pair_login::Ended::AccountDeleted {
+                new_signer = Some(deletion_cli::clear_for_login(&signer, &paths, output)?);
+                if resume {
+                    return Err(machine::Error::RequestAccountGone(TerminalRefusal::Deleted).into());
+                }
+                output.human_line(format_args!("{NEW_KEY}"));
             }
             if matches!(
                 ended,
@@ -798,6 +810,11 @@ async fn login(
                         signer = next_machine_signer(&signer, output)?;
                         None
                     }
+                    Err(error) if machine::account_was_deleted(&error) && !resume => {
+                        signer = deletion_cli::clear_for_login(&signer, &paths, output)?;
+                        output.human_line(format_args!("{NEW_KEY}"));
+                        None
+                    }
                     Err(machine::Error::VaultKeyGone) if !resume => {
                         (previous_account, signer) = replace_lost_key(&signer, &paths, output)?;
                         None
@@ -809,7 +826,10 @@ async fn login(
             }
         }
         Err(machine::Error::NotEnrolled) => {
-            signer = signer.for_machine(None)?;
+            signer = match new_signer {
+                Some(new) => new,
+                None => signer.for_machine(None)?,
+            };
             None
         }
         Err(e) => return Err(e.into()),
@@ -857,6 +877,10 @@ async fn login(
             Err(error) if machine::key_was_removed(&error) => {
                 previous_account = Some(state.account.clone());
                 signer = next_machine_signer(&signer, output)?;
+            }
+            Err(error) if machine::account_was_deleted(&error) && !resume => {
+                signer = deletion_cli::clear_for_login(&signer, &paths, output)?;
+                output.human_line(format_args!("{NEW_KEY}"));
             }
             Err(machine::Error::VaultKeyGone) if !resume => {
                 (previous_account, signer) = replace_lost_key(&signer, &paths, output)?;
@@ -1333,7 +1357,17 @@ async fn resume_pair(
         }
     }
     let mut state = Machine::load(&paths.machine)?;
-    machine_identity::require_saved_account(expected_account, &state.account)?;
+    if let Err(other) = machine_identity::require_saved_account(expected_account, &state.account) {
+        // Somebody who comes back after a deletion names the new account. The request for the
+        // deleted one can never finish, so it doesn't stand in the way.
+        if state
+            .asked_to_join_a_deleted_account(client, &paths.enrollment)
+            .await?
+        {
+            return Ok(Resumed::StartAgain(pair_login::Ended::AccountDeleted));
+        }
+        return Err(other.into());
+    }
     let signer = signer.for_machine(state.vault_key_id.as_deref())?;
     if let Some(pending) = &pending {
         pending.check_origin(client)?;
@@ -1411,9 +1445,15 @@ async fn resume_pair(
     {
         Ok(()) => Ok(Resumed::Finished(state.account)),
         Err(machine::Error::OtherHalfEnded) => Ok(Resumed::OnlyAccountKey),
-        // The request is gone and its removed key is saved, so the login goes on as it does for
-        // every computer that was removed from the account.
-        Err(error) if machine::key_was_removed(&error) && state.key_id.is_some() => {
+        Err(machine::Error::RequestAccountGone(_)) => {
+            Ok(Resumed::StartAgain(pair_login::Ended::AccountDeleted))
+        }
+        // The request is gone and its key is saved, so the login goes on as it does for every
+        // computer that was removed from the account, or whose account was deleted.
+        Err(error)
+            if (machine::key_was_removed(&error) || machine::account_was_deleted(&error))
+                && state.key_id.is_some() =>
+        {
             Ok(Resumed::Nothing)
         }
         Err(error) => Err(error.into()),
@@ -1507,17 +1547,7 @@ fn replace_lost_key(
         enrollment_state::clear_registration(&registration_path, &sent)?;
     }
     join_enroll::forget(&state.account);
-    // A restored vault has the keys of an earlier time, maybe of another computer. The new key
-    // comes after all of them, because the account may know those already.
-    let saved = signer.for_machine(state.vault_key_id.as_deref())?;
-    let latest = signer.for_machine(None)?;
-    let last = if machine_key_number(latest.credential_id())?
-        > machine_key_number(saved.credential_id())?
-    {
-        latest
-    } else {
-        saved
-    };
+    let last = last_machine_key(signer, state.vault_key_id.as_deref())?;
     save_next_key(&last, &paths.machine, output)?;
     let was_in = state.key_id.is_some();
     output.human_line(format_args!(
@@ -1529,6 +1559,17 @@ fn replace_lost_key(
         }
     ));
     Ok((was_in.then_some(state.account), last.next_machine()?))
+}
+
+/// The last key that this computer had, by its record (`saved`) and by the vault. A restored vault
+/// has the keys of an earlier time, maybe of another computer. A new key comes after all of them,
+/// because the account service may know those already.
+fn last_machine_key(signer: &VaultSigner, saved: Option<&str>) -> Result<VaultSigner, AppError> {
+    let saved = signer.for_machine(saved)?;
+    let latest = signer.for_machine(None)?;
+    let newer =
+        machine_key_number(latest.credential_id())? > machine_key_number(saved.credential_id())?;
+    Ok(if newer { latest } else { saved })
 }
 
 /// Creates the vault key after `current`, if needed, and records it as this computer's key.

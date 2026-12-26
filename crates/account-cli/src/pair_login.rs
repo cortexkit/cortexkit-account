@@ -363,8 +363,10 @@ pub enum PairError {
     TooManyDevices,
     #[error("Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again.")]
     TooManyWaiting(#[source] Option<Pause>),
-    /// The account service can give this answer also to a repeat of a request that it accepted.
-    #[error("CortexKit can't add a computer right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
+    /// `approval_unavailable` doesn't prove that the account has nothing of the request. The service
+    /// gives this answer also if a step after the acceptance failed, and to a repeat of a request
+    /// that it accepted. So the request stays saved, and a repeat finds out what became of it.
+    #[error("CortexKit can't add a computer to this account right now. This can be because two accounts are being linked to one, which can take up to 48 hours. This computer's request is kept. Run `ck account login --pair` again later.")]
     NotReady(#[source] Option<Pause>),
     #[error("CortexKit is getting too many requests right now. This computer's request is kept. Wait a little, then run `ck account login --pair` again.")]
     TooManyRequests(#[source] Option<Pause>),
@@ -501,9 +503,8 @@ pub async fn register(
     if challenge.account != account || challenge.flow_id != flow_id {
         return Err(PairError::Mismatch);
     }
-    if !machine::challenge_still_live(&challenge.expires_at_ms, machine::now_ms()) {
-        return Err(Error::WrongClock.into());
-    }
+    // The end of the challenge isn't compared with this computer's clock, which can be wrong. The
+    // service refuses an old one itself.
     let keys = staged.keys(public);
     let metadata = staged.metadata(label);
     // Refuses a challenge whose fingerprint or metadata hash differs from what this
@@ -616,6 +617,8 @@ pub enum Ended {
     Cancelled,
     /// Its vault key was removed from an account, and the service never accepts it again.
     KeyRetired,
+    /// Its account was deleted.
+    AccountDeleted,
 }
 
 /// Sends the body an earlier run saved, resending the same bytes once if the reply is
@@ -660,6 +663,8 @@ pub async fn send_registration(
         Ok(Resent::StartAgain(Ended::Cancelled))
     } else if key_retired(&error) {
         Ok(Resent::StartAgain(Ended::KeyRetired))
+    } else if matches!(error, ClientError::Terminal(TerminalRefusal::Deleted)) {
+        Ok(Resent::StartAgain(Ended::AccountDeleted))
     } else {
         Err(refusal(error))
     }

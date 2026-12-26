@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 
 use cortexkit_account_cli::{
-    client::{AccountClient, ClientError},
+    client::AccountClient,
     connected_devices::ConnectedDevices,
     deletion::{
         self, AppleRevocation, DeletionError, DeletionView, PersonReply, State, TerminalRefusal,
@@ -15,7 +15,7 @@ use cortexkit_account_cli::{
     pair_login,
 };
 
-use crate::{choose_method, AppError};
+use crate::{choose_method, login_output::Output, AppError};
 
 pub const DELETE_SUMMARY: &str = "Request or cancel deletion of your account";
 pub const DELETE_HELP: &str = "Request deletion of the account that you sign in to. After the sign-in you see which account it is, and nothing is deleted until you type delete. It works on any computer, also on one that is in another account or in none.\n\n\
@@ -23,7 +23,7 @@ You normally have 48 hours after notices are delivered to cancel. Run `ck accoun
 To see the current state, use `ck account status` on a computer that is in the same account. Cancelling uses that computer's connection and does not ask you to sign in again.";
 pub const FORGET_SUMMARY: &str = "Clear a deleted account from this computer";
 pub const FORGET_HELP: &str = "Clear the local account files and proven deleted computer key from this computer, also if it was still waiting to join that account.\n\n\
-Requires a terminal, typed confirmation, and confirmation from the account service that this computer's account was deleted. Other vault credentials and local data are not removed. After forgetting, use `ck account login` to sign in again.";
+Requires a terminal, typed confirmation, and confirmation from the account service that this computer's account was deleted. Other vault credentials and local data are not removed. To sign in again, use `ck account login`. It clears a deleted account by itself, so you don't need this command first.";
 
 fn require_terminal(verb: &str) -> Result<(), AppError> {
     #[cfg(feature = "test-seam")]
@@ -377,46 +377,125 @@ fn account_is_gone(error: &AppError) -> bool {
         || TerminalRefusal::from_error(error) == Some(TerminalRefusal::Deleted)
 }
 
+/// What this computer has of the account in its record: the files, and maybe its key in the
+/// vault. `forget` and a login that goes on after a deletion both clear it with this.
+struct OnThisComputer {
+    saved: Machine,
+    signer: VaultSigner,
+    /// The key can be gone with an earlier vault, for example after a fresh start of CortexKit.
+    /// The files still name it, and the account service says that an account is deleted before it
+    /// asks for a signature.
+    key_is_here: bool,
+    /// Every computer key in the vault.
+    inventory: Vec<String>,
+}
+
+/// What `OnThisComputer::clear` left behind.
+struct Cleared {
+    /// What a person has to know about the files that stayed and about Connected Devices.
+    lines: Vec<String>,
+    /// Whether the vault gave up the key, if it had it.
+    key: Result<(), machine::Error>,
+}
+
+impl OnThisComputer {
+    fn find(saved: Machine, vault: &VaultSigner) -> Result<Self, AppError> {
+        let signer = vault.for_machine(saved.vault_key_id.as_deref())?;
+        let mut found = Self {
+            saved,
+            signer,
+            key_is_here: false,
+            inventory: Vec::new(),
+        };
+        found.key_is_here = found.has_key()?;
+        found.inventory = found.signer.machine_inventory()?;
+        let id = found.signer.credential_id();
+        if found.key_is_here && !found.inventory.iter().any(|entry| entry == id) {
+            return Err(AppError::ForgetRefused);
+        }
+        Ok(found)
+    }
+
+    fn has_key(&self) -> Result<bool, machine::Error> {
+        match self.signer.is_key(&self.saved.public_key_hex) {
+            Err(machine::Error::VaultKeyGone) => Ok(false),
+            known => known,
+        }
+    }
+
+    /// Clears the files and the vault key. The caller has the account service's own word that the
+    /// account was deleted, about this record's key or request, and holds the `TransitionLock`.
+    fn clear(&self, paths: &machine::Paths) -> Result<Cleared, AppError> {
+        // Connected Devices keeps its own record of an unfinished join and refuses a new one
+        // while it has it. The account's files are cleared also if Connected Devices is stopped.
+        let join_left = enrollment_state::load(&paths.enrollment)
+            .ok()
+            .flatten()
+            .filter(|pending| enrollment_state::belongs_to(pending, &self.saved))
+            .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending))
+            // A computer with an account key can wait with Connected Devices alone.
+            .or_else(|| {
+                let waiting = join_enroll::load(&join_enroll::path().ok()?)
+                    .filter(|waiting| waiting.account == self.saved.account)?;
+                pair_login::stop_request(
+                    &ConnectedDevices::default(),
+                    &waiting.enrollment_id,
+                    &waiting.account,
+                )
+            });
+        if self.has_key()? != self.key_is_here {
+            return Err(AppError::ForgetRefused);
+        }
+        let kept = deletion::remove_account_files(&paths.machine, &self.saved)?
+            .ok_or(AppError::ForgetRefused)?;
+        let mut lines: Vec<String> = kept
+            .into_iter()
+            .map(|name| format!("Kept {}, because it belongs to another account or key. If the next `ck account login` fails, delete that file and try again.", paths.machine.with_file_name(name).display()))
+            .collect();
+        lines.extend(join_left.map(str::to_owned));
+        let key = if self.key_is_here {
+            self.signer.remove_machine_record()
+        } else {
+            Ok(())
+        };
+        Ok(Cleared { lines, key })
+    }
+}
+
 pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     require_terminal("forget")?;
-    let path = machine::state_path()?;
-    let enrollment_path = enrollment_state::path()?;
+    let paths = machine::Paths {
+        machine: machine::state_path()?,
+        enrollment: enrollment_state::path()?,
+    };
     // Asking the service can renew a waiting request's token and save it. Without the lock,
     // that could put back a request that another program has just finished or replaced.
-    let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
-    let saved = match Machine::load(&path) {
+    let _transition = enrollment_state::TransitionLock::acquire(&paths.enrollment)?;
+    let saved = match Machine::load(&paths.machine) {
         Ok(saved) => saved,
         Err(machine::Error::NotEnrolled) => return Err(AppError::ForgetRefused),
         Err(error) => return Err(error.into()),
     };
-    let signer = VaultSigner::from_env()?.for_machine(saved.vault_key_id.as_deref())?;
-    // The key can be gone with an earlier vault, for example after a fresh start of CortexKit. The
-    // files still name it, and the account service says that an account is deleted before it asks
-    // for a signature.
-    let has_key = || match signer.is_key(&saved.public_key_hex) {
-        Err(machine::Error::VaultKeyGone) => Ok(false),
-        known => known,
-    };
-    let key_is_here = has_key()?;
-    let inventory = signer.machine_inventory()?;
+    let found = OnThisComputer::find(saved, &VaultSigner::from_env()?)?;
+    let OnThisComputer {
+        saved,
+        signer,
+        key_is_here,
+        inventory,
+    } = &found;
     let id = signer.credential_id();
-    if key_is_here && !inventory.iter().any(|entry| entry == id) {
-        return Err(AppError::ForgetRefused);
-    }
     // Earlier computer keys left in the vault after a key replacement have no saved
     // server account or key IDs, so only the saved key can make a token exchange and
     // be proved deleted. A computer that never got a key ID proves it with its unfinished
     // request instead.
     let deleted = if saved.key_id.is_some() {
-        matches!(
-            saved.exchange(client, &signer, machine::ACCOUNT_AUD).await,
-            Err(machine::Error::Client(ClientError::Terminal(
-                TerminalRefusal::Deleted
-            )))
-        )
+        saved
+            .exchange(client, signer, machine::ACCOUNT_AUD)
+            .await
+            .is_err_and(|error| machine::account_was_deleted(&error))
     } else {
         saved
-            .unfinished_request_was_deleted(client, &signer, &enrollment_path)
+            .unfinished_request_was_deleted(client, signer, &paths.enrollment)
             .await?
     };
     if !deleted {
@@ -427,7 +506,7 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         return Err(AppError::ForgetRefused);
     }
 
-    if key_is_here {
+    if *key_is_here {
         println!("This removes the local account files and this vault record: {id}. Other vault records and local data are not removed.");
     } else {
         println!("This removes the local account files. This computer's key for that account isn't in the vault any more, so no vault record is removed.");
@@ -437,46 +516,68 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
             "Clearing the local account was not confirmed.".into(),
         ));
     }
-    // Connected Devices keeps its own record of an unfinished join and refuses a new one
-    // while it has it. The account's files are cleared also if Connected Devices is stopped.
-    let join_left = enrollment_state::load(&enrollment_path)
-        .ok()
-        .flatten()
-        .filter(|pending| enrollment_state::belongs_to(pending, &saved))
-        .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending))
-        // A computer with an account key can wait with Connected Devices alone.
-        .or_else(|| {
-            let waiting = join_enroll::load(&join_enroll::path().ok()?)
-                .filter(|waiting| waiting.account == saved.account)?;
-            pair_login::stop_request(
-                &ConnectedDevices::default(),
-                &waiting.enrollment_id,
-                &waiting.account,
-            )
-        });
-    if has_key()? != key_is_here {
-        return Err(AppError::ForgetRefused);
-    }
-    let kept_requests =
-        deletion::remove_account_files(&path, &saved)?.ok_or(AppError::ForgetRefused)?;
-    for name in kept_requests {
-        println!("Kept {}, because it belongs to another account or key. If the next `ck account login` fails, delete that file and try again.", path.with_file_name(name).display());
-    }
-    if let Some(line) = join_left {
+    let cleared = found.clear(&paths)?;
+    for line in &cleared.lines {
         println!("{line}");
     }
-    let removed = if key_is_here {
-        signer.remove_machine_record()
-    } else {
-        Ok(())
-    };
     for kept in inventory
         .iter()
-        .filter(|entry| entry.as_str() != id || !key_is_here || removed.is_err())
+        .filter(|entry| entry.as_str() != id || !key_is_here || cleared.key.is_err())
     {
         println!("Kept vault record {kept}. To remove it yourself: ck auth remove --id {kept}");
     }
-    removed?;
+    cleared.key?;
     println!("Cleared the deleted account from this computer.");
     Ok(())
+}
+
+/// Clears the deleted account of this computer's record for a login that goes on with a new
+/// sign-in. The caller has the account service's own word for the deletion. The person has just
+/// asked for a sign-in, and an app has no terminal, so nothing is asked here. Returns the signer
+/// for a key that this computer never had.
+pub fn clear_for_login(
+    vault: &VaultSigner,
+    paths: &machine::Paths,
+    output: &Output,
+) -> Result<VaultSigner, AppError> {
+    let saved = Machine::load(&paths.machine)?;
+    let account = &saved.account;
+    if saved.key_id.is_some() {
+        output.human_line(format_args!(
+            "The account that this computer was in was deleted: {account}."
+        ));
+    } else {
+        output.human_line(format_args!("The account that this computer asked to join was deleted, so its request is over: {account}."));
+    }
+    let last = crate::last_machine_key(vault, saved.vault_key_id.as_deref())?;
+    // The name was given to this computer and says nothing about an account. It stays for the
+    // next sign-in, as `ck account rename` promises.
+    let name = machine::saved_computer_name();
+    // Both refusals of `forget` are about something else here: a vault that signs with a key which
+    // it doesn't list, and a record that another command has changed in between.
+    let found = OnThisComputer::find(saved, vault).map_err(|error| match error {
+        AppError::ForgetRefused => machine::Error::Vault.into(),
+        error => error,
+    })?;
+    let cleared = found.clear(paths).map_err(|error| match error {
+        AppError::ForgetRefused => machine::Error::EnrollmentBusy.into(),
+        error => error,
+    })?;
+    if let Some(name) = name {
+        machine::save_computer_name(&name)?;
+    }
+    for line in &cleared.lines {
+        output.human_line(format_args!("{line}"));
+    }
+    output.human_line(format_args!(
+        "Everything that this computer kept for that account was removed."
+    ));
+    if cleared.key.is_err() {
+        // The old key opens nothing any more, so it doesn't stop the sign-in.
+        output.human_line(format_args!(
+            "Only its old key is still in the vault. To remove it yourself: ck auth remove --id {}",
+            found.signer.credential_id()
+        ));
+    }
+    Ok(last.next_machine()?)
 }

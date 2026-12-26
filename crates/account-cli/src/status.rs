@@ -279,7 +279,17 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     {
         let joining = devices::joining(client, &machine, &enrollment_path, pending).await;
         return Ok(joining.map_or_else(
-            |error| service_failure(Report::signed_out(), error),
+            |error| match error {
+                // This computer was never in that account.
+                ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
+                    Report::signed_out().failure(
+                        crate::deletion::ACCOUNT_DELETED,
+                        machine::what_ended_request(&error).to_string(),
+                        true,
+                    )
+                }
+                error => service_failure(Report::signed_out(), error),
+            },
             Report::joining,
         ));
     }

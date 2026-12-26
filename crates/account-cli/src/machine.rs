@@ -26,7 +26,8 @@ use std::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-/// How long the page of a sign-in can be used at most.
+/// How long the page of a sign-in can be used. The account service says so as a time of day, too,
+/// but this computer's clock can be wrong, so it is never compared with that.
 const LONGEST_SIGN_IN: Duration = Duration::from_secs(15 * 60);
 /// How long the account service adds a computer with a finished sign-in.
 const SIGN_IN_ADDS_COMPUTERS: Duration = Duration::from_secs(5 * 60);
@@ -84,9 +85,6 @@ pub enum Error {
     VaultProcess(#[source] crate::helper_io::RunError),
     #[error("The sign-in wasn't finished in the browser in time. Start it again.")]
     Timeout,
-    /// Something that the account service made a moment ago has ended by this computer's clock.
-    #[error("This computer's clock is wrong, so the sign-in can't go on. Set the right date, time and time zone, then try again.")]
-    WrongClock,
     #[error("The server does not report the installation binding generation; unbind refused.")]
     MissingGeneration,
     #[error("The installation changed. Run unbind again to read its current generation and approve a fresh step-up.")]
@@ -106,6 +104,10 @@ pub enum Error {
     /// that `ck account forget` could clear.
     #[error("This account no longer exists, so this computer didn't join it. To join another account, run `ck account login`.")]
     AccountGone(#[source] crate::deletion::TerminalRefusal),
+    /// The account service said that the account of this computer's own request is deleted. Nobody
+    /// could ever finish that request, so it isn't kept.
+    #[error("The account that this computer asked to join was deleted, so its request is over and nothing waits any more. To join another account, run `ck account login`.")]
+    RequestAccountGone(#[source] crate::deletion::TerminalRefusal),
     /// Both halves of a pair can leave the account by themselves. The working account key is
     /// saved as this computer's own before this error is returned.
     #[error("This computer is in your account, but its Connected Devices isn't any more. Run `ck account login --pair` to see how to sign it in.")]
@@ -472,11 +474,12 @@ impl Machine {
                             return self.finish_join(key_id, enrollment_path, &enrollment, terminal)
                         }
                         Ok(()) => told_no_answer = None,
-                        Err(error) if key_was_removed(&error) => {
+                        Err(error) if key_was_removed(&error) || account_was_deleted(&error) => {
                             if quiet.is_some() {
                                 return Ok(JoinOutcome::Cancelled);
                             }
-                            // From here on this is a removed computer like any other.
+                            // From here on this is a removed computer, or one of a deleted
+                            // account, like any other. The key proves that from now on.
                             self.keep_key(key_id, enrollment_path, &enrollment)?;
                             return Err(error);
                         }
@@ -540,7 +543,7 @@ impl Machine {
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
                     enrollment.remember_target(&view);
-                    let key_id = match enrollment.collect(client, signer, terminal.now_ms()).await {
+                    let key_id = match enrollment.collect(client, signer).await {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
@@ -687,7 +690,8 @@ impl Machine {
     ///
     /// An account key that works stands for itself, whatever became of the request. The saved
     /// request is of no use any more once Connected Devices says that it has no such join, so the
-    /// key is kept as this computer's own.
+    /// key is kept as this computer's own. So is one that was removed or whose account is deleted,
+    /// because the next login then goes on as for every such computer.
     ///
     /// Returns only if Connected Devices says that and the account has approved the request. The
     /// caller then collects the key.
@@ -706,9 +710,9 @@ impl Machine {
         if let Some(key_id) = collected.as_ref().filter(|_| !key_is_fresh) {
             match self.try_key(client, signer, key_id).await {
                 Ok(()) => {}
-                Err(removed) if key_was_removed(&removed) => {
+                Err(over) if key_was_removed(&over) || account_was_deleted(&over) => {
                     self.keep_key(key_id.clone(), enrollment_path, enrollment)?;
-                    return Err(removed);
+                    return Err(over);
                 }
                 Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(_) => return Err(error),
@@ -731,9 +735,12 @@ impl Machine {
                     "active" if has_no_join => return Ok(()),
                     _ => return Err(error),
                 },
-                Err(ended @ Error::Client(ClientError::Terminal(_))) => return Err(ended),
                 Err(asked) => match end_of_request(&asked, true) {
                     Some(ended) => Some(ended),
+                    // The account waits for its deletion.
+                    None if matches!(asked, Error::Client(ClientError::Terminal(_))) => {
+                        return Err(asked)
+                    }
                     None => return Err(error),
                 },
             };
@@ -781,7 +788,7 @@ impl Machine {
         };
         match self.try_key(client, signer, key_id).await {
             Ok(()) => Ok(Some(key_id.to_owned())),
-            Err(missing) if key_was_removed(&missing) => Ok(None),
+            Err(missing) if key_was_removed(&missing) || account_was_deleted(&missing) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -869,6 +876,26 @@ impl Machine {
             .await?)
     }
 
+    /// Whether the account of this computer's saved request was deleted. This only reads, and signs
+    /// nothing, so it can also be asked while the person wants to join another account. Any other
+    /// answer, and none, says no.
+    pub async fn asked_to_join_a_deleted_account(
+        &self,
+        client: &AccountClient,
+        enrollment_path: &Path,
+    ) -> Result<bool, Error> {
+        let Some(pending) = crate::enrollment_state::load(enrollment_path)?
+            .filter(|pending| crate::enrollment_state::belongs_to(pending, self))
+        else {
+            return Ok(false);
+        };
+        let enrollment =
+            crate::approval::Enrollment::from_stored(pending, enrollment_path.to_path_buf())
+                .for_machine(self);
+        let answer = enrollment.status(client).await.map_err(approval_error);
+        Ok(answer.is_err_and(|error| account_was_deleted(&error)))
+    }
+
     /// Whether the service says that the account of this computer's unfinished request was
     /// deleted. Without such a request, and with any other answer, there is no proof. A pair
     /// that has its account key already, or that asked for it without getting an answer, can
@@ -896,14 +923,8 @@ impl Machine {
                 .await
                 .map(|_| ())
         };
-        let deleted = |answer: &Result<(), Error>| {
-            matches!(
-                answer,
-                Err(Error::Client(ClientError::Terminal(
-                    crate::deletion::TerminalRefusal::Deleted
-                )))
-            )
-        };
+        let deleted =
+            |answer: &Result<(), Error>| matches!(answer, Err(error) if account_was_deleted(error));
         if let Some(key_id) = key_id.filter(|_| !deleted(&answer)) {
             answer = self.try_key(client, signer, &key_id).await;
         }
@@ -1239,7 +1260,7 @@ pub(crate) async fn refresh_join_token(
         .token_nears_expiry(crate::approval::ENROLLMENT_TOKEN_LIFETIME_MS, now_ms)
     {
         enrollment
-            .refresh(client, signer, now_ms)
+            .refresh(client, signer)
             .await
             .map_err(approval_error)?;
     }
@@ -1260,10 +1281,11 @@ pub(crate) async fn read_request(
 /// Whether the refusal says that the request is over for good. Reading its state reports a
 /// cancellation as a state, but renewing the token refuses it. An account that doesn't use device
 /// approval doesn't find a request for the account key alone, so only a pair is over when it
-/// isn't found.
+/// isn't found. A deleted account refuses all its requests for good. One that only waits for its
+/// deletion can still be kept.
 pub(crate) fn refusal_ends_request(refusal: &ClientError, pair: bool) -> bool {
     let ClientError::Api { status, code, .. } = refusal else {
-        return false;
+        return is_deletion(refusal);
     };
     match code.as_str() {
         "enrollment_cancelled" => *status == reqwest::StatusCode::CONFLICT,
@@ -1289,9 +1311,23 @@ fn end_of_request(error: &Error, pair: bool) -> Option<Error> {
 /// The same, for a refusal that is known to end the request.
 pub(crate) fn what_ended_request(refusal: &ClientError) -> Error {
     match refusal {
+        ClientError::Terminal(gone) => Error::RequestAccountGone(*gone),
         ClientError::Api { code, .. } if code == "enrollment_not_found" => Error::EnrollmentMissing,
         _ => Error::EnrollmentCancelled,
     }
+}
+
+fn is_deletion(refusal: &ClientError) -> bool {
+    matches!(
+        refusal,
+        ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted)
+    )
+}
+
+/// Whether the account service refused an account key or a request because its account was
+/// deleted, which is final. A deletion that only waits doesn't count.
+pub fn account_was_deleted(error: &Error) -> bool {
+    matches!(error, Error::Client(refusal) if is_deletion(refusal))
 }
 
 /// The account isn't usable at the moment, but can be again. The service says so in another
@@ -1373,12 +1409,13 @@ fn collected_key(enrollment: &crate::approval::Enrollment, machine: &Machine) ->
     pair.collected_key_id.clone().or_else(saved_before)
 }
 
-/// Whether the error says that Connected Devices can't finish the join it was asked about.
+/// Whether the error says that Connected Devices can't finish the join it was asked about. It can
+/// also hear of the account's deletion first.
 fn ends_the_join(error: &Error) -> bool {
     matches!(
         error,
         Error::JoinEnded { .. } | Error::JoinRefused { .. } | Error::JoinUnreadable
-    )
+    ) || account_was_deleted(error)
 }
 
 /// Hands a pair's Connected Devices half over while it is still held here, and returns
@@ -2174,12 +2211,7 @@ impl Handoff {
         read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
-        let limit = match time_left(start.expires_at_ms) {
-            // The service checks a pasted code itself, so that works with a wrong clock, too.
-            Err(Error::WrongClock) if self.listener.is_none() => LONGEST_SIGN_IN,
-            limit => limit?,
-        };
-        let deadline = now() + limit;
+        let deadline = now() + LONGEST_SIGN_IN;
         // The approval page asks the person to confirm only if it shows the same code
         // as this terminal, so the code must be on screen BEFORE the browser takes the
         // focus. Opening the browser at once hid it behind the new window.
@@ -2243,7 +2275,7 @@ impl Handoff {
     ) -> Result<Zeroizing<String>, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
-        let deadline = now() + time_left(start.expires_at_ms)?;
+        let deadline = now() + LONGEST_SIGN_IN;
         show_link(&url, &start.comparison_phrase)?;
         // A reader that takes its time to accept the link uses up the time of the sign-in.
         let left = still_open(deadline, now())?;
@@ -2259,15 +2291,6 @@ impl Handoff {
             .wait(&start.flow_id, limit)
             .await
             .map(Zeroizing::new)
-    }
-}
-
-/// How long a sign-in that has just been started can be finished. If it has ended already by
-/// this computer's clock, the clock is wrong. That is said before a page opens in vain.
-fn time_left(expires_at_ms: u64) -> Result<Duration, Error> {
-    match expires_at_ms.saturating_sub(now_ms()) {
-        0 => Err(Error::WrongClock),
-        left => Ok(Duration::from_millis(left).min(LONGEST_SIGN_IN)),
     }
 }
 
@@ -2362,15 +2385,6 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A signing challenge can be rejected locally even before the service checks its
-/// one-use proof. Allow only 30 seconds for clock disagreement around its deadline.
-/// The callers have just received it, so a refusal here means that this computer's clock
-/// is wrong.
-pub(crate) fn challenge_still_live(expires: &str, now: u64) -> bool {
-    expires
-        .parse::<u64>()
-        .is_ok_and(|deadline| deadline.saturating_add(30_000) > now)
-}
 pub fn random_secret() -> String {
     let mut b = [0; 32];
     OsRng.fill_bytes(&mut b);
@@ -2979,16 +2993,6 @@ mod computer_name_tests {
         assert_eq!(load_computer_name_from(&name_path), None);
     }
 
-    #[test]
-    fn a_new_sign_in_that_has_ended_already_means_a_wrong_clock() {
-        assert!(matches!(time_left(now_ms() - 1), Err(Error::WrongClock)));
-        let minute = time_left(now_ms() + 60_000).unwrap();
-        assert!(minute <= Duration::from_secs(60) && minute > Duration::from_secs(30));
-        // A clock that is far behind doesn't make the wait any longer.
-        let year = now_ms() + 365 * 24 * 60 * 60 * 1000;
-        assert_eq!(time_left(year).unwrap(), Duration::from_secs(900));
-    }
-
     const FLOW: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 
     /// A sign-in that ends in ten minutes, on a clock that the test moves.
@@ -3023,7 +3027,7 @@ mod computer_name_tests {
     #[test]
     fn a_sign_in_that_ended_before_the_link_was_taken_is_not_waited_for() {
         let start_time = Instant::now();
-        for (minutes, waits) in [(9, true), (11, false)] {
+        for (minutes, waits) in [(14, true), (16, false)] {
             let (client, start, handoff) = started(false);
             let passed = Cell::new(Duration::ZERO);
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3057,34 +3061,65 @@ mod computer_name_tests {
             &start,
             true,
             false,
-            || start_time + Duration::from_secs(660 * looks.replace(looks.get() + 1)),
+            || start_time + Duration::from_secs(960 * looks.replace(looks.get() + 1)),
             |_| panic!("nothing is pasted here"),
         ));
         assert!(matches!(result, Some(Err(Error::Timeout))));
         assert_eq!(looks.get(), 2, "it ended before the browser step");
+    }
 
-        // A clock that is far ahead is named before anything is shown.
-        let (client, mut start, handoff) = started(false);
-        start.expires_at_ms = now_ms() - 1;
-        let result = at_once(handoff.receive_with(
-            &client,
-            &start,
-            true,
-            false,
-            || panic!("no step of the sign-in begins"),
-            |_| panic!("nothing is pasted here"),
-        ));
-        assert!(matches!(result, Some(Err(Error::WrongClock))));
+    /// By a clock that is ahead, the sign-in ends soon or ended long ago. The redirect of the
+    /// browser is waited for all the same, for as long as the page can be used.
+    #[test]
+    fn a_clock_that_is_ahead_still_waits_for_the_browser() {
+        let start_time = Instant::now();
+        for (minutes, waits) in [(14, true), (16, false)] {
+            for (json, ends_at_ms) in [
+                (true, now_ms() - 3_600_000),
+                (false, now_ms() - 3_600_000),
+                (true, now_ms() + 60_000),
+                (false, now_ms() + 60_000),
+            ] {
+                let (client, mut start, handoff) = started(false);
+                start.expires_at_ms = ends_at_ms;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _inside = runtime.enter();
+                // The first look at the clock is when the sign-in starts.
+                let looks = Cell::new(0);
+                let now = || {
+                    let passed = if looks.replace(looks.get() + 1) == 0 {
+                        0
+                    } else {
+                        minutes * 60
+                    };
+                    start_time + Duration::from_secs(passed)
+                };
+                let result = if json {
+                    at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
+                } else {
+                    at_once(
+                        handoff.receive_with(&client, &start, true, false, now, |_| {
+                            panic!("nothing is pasted here")
+                        }),
+                    )
+                };
+                assert_eq!(result.is_none(), waits, "{minutes} minutes, json {json}");
+                assert!(waits || matches!(result, Some(Err(Error::Timeout))));
+            }
+        }
     }
 
     #[test]
     fn a_pasted_code_is_used_only_while_the_sign_in_is_open() {
         let start_time = Instant::now();
         let secret = URL_SAFE_NO_PAD.encode([2; 32]);
-        // A clock that is far ahead calls the sign-in over at once. The code still works then.
+        // By a clock that is far ahead the sign-in is over at once. The code still works then.
         for (minutes, clock_ahead, used) in [
-            (9, false, true),
-            (11, false, false),
+            (14, false, true),
+            (16, false, false),
             (14, true, true),
             (16, true, false),
         ] {
