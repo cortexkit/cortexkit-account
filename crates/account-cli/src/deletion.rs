@@ -628,8 +628,8 @@ fn foreign_files(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<
 }
 
 /// Remove only the fixed files owned by this CLI, never files from --output or other tools. A
-/// saved request or token of another account or key stays, and the returned list names it. `None` means
-/// that this computer's record isn't `expected` any more, so nothing was removed.
+/// saved request or token of another account or key stays, and the returned list names it. `None`
+/// means that this computer's record isn't `expected` any more, so nothing was removed.
 /// The caller holds the `TransitionLock`, so no login changes a saved request meanwhile.
 pub fn remove_account_files(
     machine_path: &Path,

@@ -2101,8 +2101,13 @@ async fn deleted_account_stops_enrollment_reads_and_collect() {
             TerminalRefusal::from_error(&error),
             Some(TerminalRefusal::Deleted)
         );
+        assert!(
+            matches!(error, machine::Error::RequestAccountGone(_)),
+            "{error}"
+        );
         assert_eq!(server.requests().len(), if collect { 3 } else { 1 });
-        assert!(home.enrollment_path().exists());
+        // Nobody can ever finish the request, so nothing is kept that a later login would take up.
+        assert!(!home.enrollment_path().exists());
         server.finish();
     }
 }
@@ -3466,6 +3471,18 @@ async fn a_computer_whose_saved_key_still_waits_can_withdraw_its_request() {
     server.finish();
 }
 
+/// Such a request is over already, so nothing has to be confirmed by the service.
+#[tokio::test]
+async fn a_request_of_a_deleted_account_can_be_withdrawn() {
+    let server = StandIn::new(vec![withdraw_challenge().refusal(403, "account_deleted")]);
+    let home = waiting_home(&server.client());
+    cancel_or_withdraw(&server, None, &["y"]).await.unwrap();
+    assert!(!home.enrollment_path().exists());
+    let machine = Machine::load(&home.machine_path()).unwrap();
+    assert!(machine.key_id.is_none() && machine.enrollment_jti.is_none());
+    server.finish();
+}
+
 /// Reading the request shows a cancellation as its state, but a token that has to be renewed
 /// first is refused. The list drops the request in both cases, and only then.
 #[tokio::test]
@@ -3473,6 +3490,8 @@ async fn a_cancellation_that_only_the_renewal_names_clears_the_request() {
     use cortexkit_account_cli::{devices::Session, enrollment_state};
     for (status, code, over) in [
         (409, "enrollment_cancelled", true),
+        (403, "account_deleted", true),
+        (409, "account_deletion_pending", false),
         (404, "enrollment_not_found", false),
         (503, "enrollment_cancelled", false),
     ] {

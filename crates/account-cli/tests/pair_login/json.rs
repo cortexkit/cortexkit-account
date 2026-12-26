@@ -6,6 +6,8 @@
 mod account_key;
 #[path = "connect.rs"]
 mod connect;
+#[path = "deleted.rs"]
+mod deleted;
 #[path = "finish.rs"]
 mod finish;
 #[path = "halves.rs"]
@@ -915,7 +917,8 @@ fn explicit_account_must_match_saved_pair_and_active_machine() {
     for pair_pending in [true, false] {
         let replay = PairReplay::new();
         let server = StandIn::new(if pair_pending {
-            vec![]
+            // Only a deleted account would let the request make way for another one.
+            vec![replay.pending_poll()]
         } else {
             vec![Step::new(
                 "POST",
@@ -1689,20 +1692,13 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 
 #[test]
 fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
-    let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
     let ended = refused("join_ended", &join_over("ended"));
-    for answer in ["pending", "lost", "busy", "deleted"] {
+    for answer in ["pending", "lost", "busy"] {
         let replay = PairReplay::new();
         let poll = match answer {
             "lost" => replay.pending_poll().disconnect(),
             "busy" => replay.pending_poll().refusal(503, "approval_unavailable"),
-            "deleted" => replay.pending_poll().refusal(403, "account_deleted"),
             _ => replay.pending_poll(),
-        };
-        let (last, exit) = if answer == "deleted" {
-            (deleted.clone(), 5)
-        } else {
-            (ended.clone(), 3)
         };
         let server = StandIn::new(vec![poll]);
         replay.store_pending(&server.base);
@@ -1711,7 +1707,7 @@ fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
             join_error("status", Value::Null, 3, "ended", "the join ended"),
         ];
         Stream::start(&mut replay.command(&server.base, script, None))
-            .finish(vec![json!({"event": "resumed"}), last], exit);
+            .finish(vec![json!({"event": "resumed"}), ended.clone()], 3);
         replay.finish_script();
         assert!(replay.run.paths.enrollment.exists());
         server.finish();

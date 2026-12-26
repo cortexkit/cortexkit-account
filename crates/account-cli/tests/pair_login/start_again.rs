@@ -11,7 +11,6 @@ const SAVED_BODY: &str = r#"{"saved": "by an earlier run"}"#;
 pub(super) const SECOND_KEY_ID: &str = "signing:ck-account-machine:2";
 const DAY_MS: u64 = enrollment_state::PAIR_RETRY_WINDOW_MS;
 const FIRST_TRY_UNKNOWN: &str = "It isn't known whether this computer's first try to join arrived. If it did, signing in to the same account goes on with it.";
-const ACCOUNT_GONE: &str = "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.";
 const FIRST_TRY_LOST: &str =
     "The first try to join this computer didn't get through. Starting a new sign-in.";
 
@@ -764,39 +763,22 @@ fn a_second_refusal_in_the_same_run_ends_it() {
     assert!(!replay.run.registration.exists());
 }
 
-/// None of these can be helped by another sign-in now, so the run ends, but the request
-/// is gone and can't stop a later run.
+/// Another sign-in can't help now, so the run ends, but the request is gone and can't stop a
+/// later run.
 #[test]
 fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 5 * 3600});
-    for (step, code, message, exit) in [
-        (
-            repeat().refusal(403, "account_deleted"),
-            "account_deleted",
-            ACCOUNT_GONE,
-            5,
-        ),
-        (
-            repeat().status(429).raw_reply(cooldown.to_string()),
-            "service_refused",
-            "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.",
-            1,
-        ),
-    ] {
-        let replay = PairReplay::new();
-        let mut line = refused(code, message);
-        if code == "service_refused" {
-            line["retry_after_s"] = cooldown["retry_after_s"].clone();
-        }
-        let server = StandIn::new(vec![step]);
-        save_lost_request(&replay, &server.base, after_the_challenge_expired());
-        Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
-            .finish(vec![resumed(), line], exit);
-        replay.finish_script();
-        server.finish();
-        assert!(!replay.run.registration.exists(), "{code}");
-        assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]), "{code}");
-    }
+    let replay = PairReplay::new();
+    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.");
+    line["retry_after_s"] = cooldown["retry_after_s"].clone();
+    let server = StandIn::new(vec![repeat().status(429).raw_reply(cooldown.to_string())]);
+    save_lost_request(&replay, &server.base, after_the_challenge_expired());
+    Stream::start(&mut replay.command(&server.base, vec![cancel()], Some(ACCOUNT)))
+        .finish(vec![resumed(), line], 1);
+    replay.finish_script();
+    server.finish();
+    assert!(!replay.run.registration.exists());
+    assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
 }
 
 /// A person reads the wait once, in hours. The service also sends it in seconds, in a header.

@@ -9,6 +9,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_account_cli::{
     deletion::DeletionView,
     device_transcript::{MachineApprovalFingerprint, PairApprovalFingerprint},
@@ -1606,20 +1607,18 @@ fn a_computer_that_never_got_a_key_learns_that_the_account_is_deleted_and_can_fo
             }
         };
         let list = if pair { read() } else { read_or_renew() };
-        let server = StandIn::new(vec![read(), list, read_or_renew()]);
+        let server = StandIn::new(vec![read(), read_or_renew(), list]);
         let mut request = saved_request(&server.base, support::ACCOUNT, pair);
         request.token_expires_at_ms = expired.then_some(1);
         enrollment_state::save(&enrollment, &request).unwrap();
 
-        for args in [["status", "--json"], ["devices", "list"]] {
-            let out = home.run(&server, &args, false, "");
-            assert_exit(&out, 5);
-            assert_line(
-                &out,
-                "This account no longer exists. Run `ck account forget`",
-            );
-            assert!(state.exists() && enrollment.exists());
-        }
+        let out = home.run(&server, &["status", "--json"], false, "");
+        assert_exit(&out, 5);
+        assert_line(
+            &out,
+            "The account that this computer asked to join was deleted, so its request is over",
+        );
+        assert!(state.exists() && enrollment.exists());
         let out = home.run(&server, &["forget"], true, "forget\n");
         assert_exit(&out, 0);
         assert!(!state.exists() && !enrollment.exists());
@@ -1631,12 +1630,29 @@ fn a_computer_that_never_got_a_key_learns_that_the_account_is_deleted_and_can_fo
             "{}",
             text(&out)
         );
+
+        // The list drops such a request itself. A pair is left to `login` and `forget`, because
+        // Connected Devices has a half of it.
+        machine.save(&state).unwrap();
+        enrollment_state::save(&enrollment, &request).unwrap();
+        let out = home.run(&server, &["devices", "list"], false, "");
+        assert_exit(&out, if pair { 5 } else { 1 });
+        assert_line(
+            &out,
+            if pair {
+                "This account no longer exists. Run `ck account forget`"
+            } else {
+                "The account that this computer asked to join was deleted, so its request is over"
+            },
+        );
+        assert!(!text(&out).contains("was cancelled"), "{}", text(&out));
+        assert_eq!(enrollment.exists(), pair);
         server.finish();
     }
 }
 
 /// A saved request can be from another account than the deleted one. Nobody else could finish
-/// or withdraw it.
+/// or withdraw it. A saved account token can be of another account, too.
 #[test]
 fn forget_keeps_the_saved_requests_of_another_account() {
     for own in [true, false] {
@@ -1669,6 +1685,9 @@ fn forget_keeps_the_saved_requests_of_another_account() {
             },
         )
         .unwrap();
+        let token = home.account_dir().join("account.jwt");
+        let claims = URL_SAFE_NO_PAD.encode(json!({"account_id": account}).to_string());
+        write_secret_atomic(&token, format!("header.{claims}.signature").as_bytes()).unwrap();
         let out = home.run(&server, &["forget"], true, "forget\n");
         assert_exit(&out, 0);
         assert!(!home.account_dir().join("machine.json").exists());
@@ -1683,7 +1702,7 @@ fn forget_keeps_the_saved_requests_of_another_account() {
             assert_line(&next, "[authentication_unavailable]");
             assert_eq!(read(), saved);
         }
-        for file in [enrollment, registration] {
+        for file in [enrollment, registration, token] {
             assert_eq!(file.exists(), !own, "{}", file.display());
             let name = file.file_name().unwrap().to_str().unwrap();
             let kept = format!("{name}, because it belongs to another account or key.");
@@ -1780,23 +1799,65 @@ fn enrollment_ceremony() -> (Vec<Step>, String) {
     (steps, code)
 }
 
+/// The key was in the deleted account, or its request got no answer. Either way the service says
+/// that the account is deleted, and the same run signs in with a key that it doesn't know yet.
 #[test]
-fn deleted_login_stops_then_forget_allows_a_fresh_enrollment() {
+fn a_login_clears_a_deleted_account_and_enrolls_with_a_new_key() {
+    const NEXT_KEY: &str = "signing:ck-account-machine:3";
+    for lost_reply in [false, true] {
+        let home = Home::enrolled(&[DELETED_KEY]);
+        let path = home.account_dir().join("machine.json");
+        let mut old = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
+        old.account = NOTICE_ID.into();
+        if lost_reply {
+            old.key_id = None;
+            old.enrollment_jti = Some(DELETION_ID.into());
+        }
+        old.save(&path).unwrap();
+        let relay = home.account_dir().join("relay.json");
+        write_secret_atomic(&relay, b"{}").unwrap();
+        let name = home.account_dir().join("computer-name.json");
+        write_secret_atomic(&name, br#"{"name":"Vector workstation"}"#).unwrap();
+
+        let (ceremony, code) = enrollment_ceremony();
+        let mut steps = vec![if lost_reply {
+            Step::new("POST", "/v1/machine/keys/recover/challenge", Value::Null)
+                .refusal(403, "account_deleted")
+        } else {
+            deleted_challenge()
+        }];
+        steps.extend(ceremony);
+        let server = StandIn::new(steps);
+        let out = home.run(
+            &server,
+            &["login", "--paste", "--account", "Vector-Owner"],
+            false,
+            &format!("{code}\n"),
+        );
+        assert_exit(&out, 0);
+        let first = if lost_reply {
+            "The account that this computer asked to join was deleted"
+        } else {
+            "The account that this computer was in was deleted"
+        };
+        assert!(text(&out).starts_with(first), "{}", text(&out));
+        assert_line(&out, "Machine enrolled for account");
+        let machine = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
+        assert_ne!(machine.account, old.account);
+        assert_eq!(machine.vault_key_id.as_deref(), Some(NEXT_KEY));
+        assert_eq!(home.keys(), json!([NEXT_KEY]));
+        assert!(!relay.exists());
+        // A name that somebody gave this computer stays its name.
+        assert!(name.exists());
+        server.finish();
+    }
+}
+
+#[test]
+fn after_forget_a_login_enrolls_like_a_new_computer() {
     let home = Home::enrolled(&[DELETED_KEY]);
     let path = home.account_dir().join("machine.json");
-    let mut retired = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
-    retired.account = NOTICE_ID.into();
-    retired.save(&path).unwrap();
-    let server = StandIn::new(vec![deleted_challenge(), deleted_challenge()]);
-    let out = home.run(
-        &server,
-        &["login", "--paste", "--account", "Vector-Owner"],
-        false,
-        "",
-    );
-    assert_exit(&out, 5);
-    assert_line(&out, "ck account forget");
-    assert!(path.exists());
+    let server = StandIn::new(vec![deleted_challenge()]);
     let out = home.run(&server, &["forget"], true, "forget\n");
     assert_exit(&out, 0);
     assert!(!path.exists());
@@ -1813,7 +1874,6 @@ fn deleted_login_stops_then_forget_allows_a_fresh_enrollment() {
     assert_exit(&out, 0);
     assert_line(&out, "Machine enrolled for account");
     let machine = cortexkit_account_cli::machine::Machine::load(&path).unwrap();
-    assert_ne!(machine.account, retired.account);
     assert_eq!(machine.vault_key_id.as_deref(), Some(OLDER_KEY));
     server.finish();
 }

@@ -17,8 +17,8 @@
 //!   They can follow `resumed` too, if this computer was approved and then removed from the
 //!   account before its earlier request was finished, or if that account was deleted.
 //!   A saved computer of a deleted account is cleared, and the same run signs in with a new
-//!   key. No event tells of that. Only `--resume`, and a sign-in to a deleted account, end with
-//!   `account_deleted`.
+//!   key. No event tells of that. `account_deleted` still ends a run with `--resume`, a sign-in
+//!   to a deleted account, and a request of which only Connected Devices says so yet.
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
@@ -124,8 +124,8 @@ Events and their fields:
     refused with enrollment_cancelled if somebody cancelled it.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
 They also follow resumed, if this computer was removed from the account before it was done, or if
-that account was deleted. A deleted account is cleared from this computer and the sign-in goes on. Only
---resume, and a sign-in to a deleted account, end with account_deleted.
+that account was deleted. A deleted account is cleared from this computer and the sign-in goes on.
+--resume, and a sign-in to a deleted account, still end with account_deleted.
   done: account (account identifier)
   refused: code, message (human error message), and retry_after_s if the service said how many
     seconds to wait before the next try
