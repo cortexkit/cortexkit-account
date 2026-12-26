@@ -89,6 +89,24 @@ impl Staged {
         })
     }
 
+    /// [`Self::fetch`] for a sign-in that starts while this computer has no request of its
+    /// own any more. A join that Connected Devices still keeps has then lost its other
+    /// half, for example because the request was cancelled in the account. Nobody could
+    /// finish it, and it would refuse every new sign-in, so it is dropped once.
+    pub fn fetch_anew(
+        join: &impl JoinSteps,
+        machine_key_id: &str,
+        machine_public: &str,
+    ) -> Result<Self, PairError> {
+        match Self::fetch(join, machine_key_id, machine_public) {
+            Err(PairError::Step(StepError::Refused { code, .. })) if code == "already_waiting" => {
+                join.cancel().map_err(PairError::Step)?;
+                Self::fetch(join, machine_key_id, machine_public)
+            }
+            staged => staged,
+        }
+    }
+
     /// Validate the rendezvous origin before starting the sign-in.
     pub fn rendezvous(&self) -> Result<Rendezvous, PairError> {
         Rendezvous::new(&self.material.rendezvous_url)
