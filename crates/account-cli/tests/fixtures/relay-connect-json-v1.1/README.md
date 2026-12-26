@@ -19,11 +19,12 @@ appears in any file, and tests assert that none of the stand-in's secrets appear
 any recorded line. Public credential ids reported by `relay status` (for example in
 `outcome.live_credential_ids`) are identifiers, not bearer secrets.
 
-Version 1.1 differs from version 1 only in `disconnected.json`: `outcome.message` now says
+Version 1.1 differs from version 1 in `disconnected.json`: `outcome.message` now says
 that the computers that share their keys with this one get no GitHub events any more either,
 and that GitHub goes on sending events to CortexKit while the GitHub App is installed. The
-progress line before it no longer says "this machine's connection". No member was added,
-removed or renamed, and all other samples are unchanged.
+progress line before it no longer says "this machine's connection". Two samples
+are new: `status-shared.json` and `status-standing-by.json`, the latter with the new member
+`outcome.watched_by_other_computer`. All other samples are unchanged.
 
 Rules the `.jsonl` files show:
 
@@ -111,6 +112,13 @@ that `refused` carries as `code`):
   `availability: "unavailable"` in this offline run because no local Plexus bus is
   connected, and `outcome.state` is still `connected` because the relay credential,
   grant and installations are all in place.)
+- `status-shared.json`: the same on a computer that didn't make the connection itself and
+  got it from the vault. `credential_recorded` and `credential_live` are `false`, and
+  everything works: `outcome.state` is `"connected"`.
+- `status-standing-by.json`: the same while another computer receives the events.
+  `outcome.state` is `"connected"`, `outcome.watched_by_other_computer` is `true`, and
+  `outcome.message` ends with a sentence that says so. Without the member nobody else is
+  known to receive them; it is never `false`.
 - `status-no-answer.json`: `relay status github --json` when the relay service cannot
   be reached (connection drops without an answer). `stdout` is one object with `ok`
   `false`, `error` `"transport_error"` and `message` `"Could not reach the webhook

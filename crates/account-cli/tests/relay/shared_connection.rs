@@ -22,7 +22,10 @@ fn vault_with_declared_access(h: &Harness) {
 }
 
 /// Answers one question about the relay the way Service Connections does over the local bus.
-fn service_connections(dir: &Path, state: &'static str) -> (PathBuf, thread::JoinHandle<()>) {
+pub(super) fn service_connections(
+    dir: &Path,
+    state: &'static str,
+) -> (PathBuf, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let info = ConnectionInfo {

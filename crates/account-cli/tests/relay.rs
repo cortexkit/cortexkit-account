@@ -4480,7 +4480,7 @@ mod connect_json_stream {
         }
 
         let json_plans = single_object_samples();
-        assert_eq!(json_plans.len(), 5);
+        assert_eq!(json_plans.len(), 7);
         for (file, plan) in &json_plans {
             let stdout = run_single_object_sample(plan);
             write_or_compare(&dir, file, &stdout);
@@ -4502,6 +4502,8 @@ mod connect_json_stream {
         journal: Option<Value>,
         exit: i32,
         expected_state: Option<&'static str>,
+        /// What Service Connections reports. `None`: it can't be asked.
+        service: Option<&'static str>,
     }
 
     fn single_object_samples() -> Vec<(&'static str, SingleObjectPlan)> {
@@ -4510,6 +4512,18 @@ mod connect_json_stream {
             {"installation_id": 123, "account_login": "example-org", "repository_count": 3},
             {"installation_id": 124, "account_login": "example-user", "repository_count": 2}
         ]);
+        // The first computer made the credential, and the vault brought it to this one.
+        let mut shared_status = two_status.clone();
+        shared_status["credentials"] = json!([child(OLD, Some("first_computer"), None)]);
+        let shares = |state| SingleObjectPlan {
+            verb: "status",
+            steps: vec![step("GET", "/status", 200, shared_status.clone())],
+            vault: (true, true, false),
+            journal: None,
+            exit: 0,
+            expected_state: Some("connected"),
+            service: Some(state),
+        };
         vec![
             (
                 "status-not-connected.json",
@@ -4520,6 +4534,7 @@ mod connect_json_stream {
                     journal: None,
                     exit: 0,
                     expected_state: Some("not_connected"),
+                    service: None,
                 },
             ),
             (
@@ -4531,6 +4546,7 @@ mod connect_json_stream {
                     journal: Some(json!({"sources":{}})),
                     exit: 0,
                     expected_state: Some("not_connected"),
+                    service: None,
                 },
             ),
             (
@@ -4542,8 +4558,11 @@ mod connect_json_stream {
                     journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
                     exit: 0,
                     expected_state: Some("connected"),
+                    service: None,
                 },
             ),
+            ("status-shared.json", shares("connected")),
+            ("status-standing-by.json", shares("not_home")),
             (
                 "status-no-answer.json",
                 SingleObjectPlan {
@@ -4553,6 +4572,7 @@ mod connect_json_stream {
                     journal: None,
                     exit: 1,
                     expected_state: None,
+                    service: None,
                 },
             ),
             (
@@ -4567,6 +4587,7 @@ mod connect_json_stream {
                     journal: Some(json!({"sources":{"github":{"current":ID,"ids":[ID]}}})),
                     exit: 0,
                     expected_state: Some("not_connected"),
+                    service: None,
                 },
             ),
         ]
@@ -4579,6 +4600,14 @@ mod connect_json_stream {
         if let Some(journal) = &plan.journal {
             write_journal(&state_home.join("cortexkit/account"), journal);
         }
+        let (connection_file, service) = match plan.service {
+            Some(state) => {
+                let (path, asked) =
+                    super::shared_connection::service_connections(h.dir.path(), state);
+                (path, Some(asked))
+            }
+            None => (h.dir.path().join("absent.connection"), None),
+        };
         let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
             .args([
                 "--relay-base-url",
@@ -4593,12 +4622,12 @@ mod connect_json_stream {
             .stdin(Stdio::null())
             .env(platform::STATE_ENV, &state_home)
             .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
-            .env(
-                "SUBC_CONNECTION_FILE",
-                h.dir.path().join("absent.connection"),
-            )
+            .env("SUBC_CONNECTION_FILE", connection_file)
             .output()
             .unwrap();
+        if let Some(service) = service {
+            service.join().unwrap();
+        }
         assert_eq!(output.status.code(), Some(plan.exit), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();

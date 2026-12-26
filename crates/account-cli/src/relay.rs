@@ -476,6 +476,9 @@ pub struct StatusOutcome {
     pub consumer: Consumer,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plexus: Option<crate::plexus_relay::Status>,
+    /// The connection works, and another of the person's computers receives the events now.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub watched_by_other_computer: bool,
 }
 
 impl StatusOutcome {
@@ -496,6 +499,7 @@ impl StatusOutcome {
     fn summarize(&mut self) {
         let source = Source::parse(&self.source).unwrap_or(Source::Github);
         let label = source.label();
+        self.watched_by_other_computer = false;
         if let Some(message) = &self.pending_mint_message {
             self.state = StatusState::NeedsAttention;
             self.message = format!("{label} needs attention ({message})");
@@ -544,7 +548,9 @@ impl StatusOutcome {
             ),
             Source::GithubApps => format!("{label}: connected"),
         };
-        if works && plexus.is_some_and(|s| s.another_computer_watches()) {
+        self.watched_by_other_computer =
+            works && plexus.is_some_and(|s| s.another_computer_watches());
+        if self.watched_by_other_computer {
             self.message
                 .push_str(". Another of your computers watches GitHub right now.");
         }
@@ -930,6 +936,7 @@ impl Relay {
             },
             consumer: remote.consumer.sanitized(),
             plexus: None,
+            watched_by_other_computer: false,
         };
         outcome.summarize();
         say(
@@ -1926,6 +1933,7 @@ mod plexus_status_tests {
             }))
             .unwrap(),
             plexus: None,
+            watched_by_other_computer: false,
         }
     }
 
@@ -1988,9 +1996,12 @@ mod plexus_status_tests {
         ungranted.plexus_grant = false;
         let status = ungranted.with_plexus(reported("connected"));
         assert_eq!(status.message, "GitHub: connected (3 repositories)");
+        let value = serde_json::to_value(&status).unwrap();
+        assert!(value.get("watched_by_other_computer").is_none());
 
         let status = second_computer().with_plexus(reported("not_home"));
         assert!(matches!(status.state, StatusState::Connected));
+        assert!(status.watched_by_other_computer);
         assert_eq!(
             status.message,
             "GitHub: connected (3 repositories). Another of your computers watches GitHub right now."
