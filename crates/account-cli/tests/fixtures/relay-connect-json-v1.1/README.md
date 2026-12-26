@@ -19,6 +19,12 @@ appears in any file, and tests assert that none of the stand-in's secrets appear
 any recorded line. Public credential ids reported by `relay status` (for example in
 `outcome.live_credential_ids`) are identifiers, not bearer secrets.
 
+Version 1.1 differs from version 1 only in `disconnected.json`: `outcome.message` now says
+that the computers that share their keys with this one get no GitHub events any more either,
+and that GitHub goes on sending events to CortexKit while the GitHub App is installed. The
+progress line before it no longer says "this machine's connection". No member was added,
+removed or renamed, and all other samples are unchanged.
+
 Rules the `.jsonl` files show:
 
 - `link` (`url`, `sensitive: true`) comes before `waiting` and before the first poll.
@@ -36,7 +42,8 @@ Rules the `.jsonl` files show:
   then emits `link` and `waiting`.)
 - `saving` means GitHub is done and the relay credential is being stored in the vault.
   It is absent when no mint/store runs (`already-connected.jsonl`, and
-  `added-repositories.jsonl` where `--add-repositories` reuses the vault credential).
+  `added-repositories.jsonl` where `--add-repositories` reuses the vault credential). It is
+  there, also for a connection that looks complete, if the relay refuses the saved credential.
 - The last line is `done` or `refused`. `done` carries `state` (`connected` or
   `already_connected`), `installations` (each with `account_login`, `installation_id`,
   `repository_count`, and `binding_gen` when the service reports one), and
@@ -113,5 +120,5 @@ that `refused` carries as `code`):
 - `disconnected.json`: `relay disconnect github --json` after disconnecting. `ok` is
   `true`, `outcome.state` is `"not_connected"`, `outcome.message` is the usual
   disconnect sentence, and `outcome.installations` lists the GitHub installations that
-  still exist on GitHub (`example-org` here) — this computer no longer receives their
-  events. Exit code 0, stderr empty.
+  still exist on GitHub (`example-org` here). Neither this computer nor the computers that
+  share their keys with it receive their events any more. Exit code 0, stderr empty.

@@ -3,23 +3,24 @@ use serde::Serialize;
 
 use cortexkit_account_cli::{
     flow::LoginMethod,
-    relay::{self, Config, ConnectOptions, Progress, Relay},
+    plexus_relay,
+    relay::{self, Config, ConnectOptions, ConnectionState, Progress, Relay},
 };
 
 use crate::relay_connect_output;
 
-const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach this machine";
-const STATUS_HELP: &str = "Show whether events from a relay source can reach this machine.
+const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach your computers";
+const STATUS_HELP: &str = "Show whether events from a relay source can reach your computers. Computers that share their keys share one connection, and one of them at a time receives the events.
 
 --json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
-In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (needs_attention means part of the connection needs attention; not_connected also when the GitHub App is still installed at GitHub). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
+In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (connected also when another computer made the connection or receives the events now; needs_attention means part of the connection needs attention; not_connected also when the GitHub App is still installed at GitHub). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
 
 const DISCONNECT_SUMMARY: &str =
-    "Disconnect a relay event source from this machine without uninstalling any GitHub Apps";
-const DISCONNECT_HELP: &str = "Disconnect a relay event source from this machine without uninstalling any GitHub Apps.
+    "Disconnect a relay event source from your computers without uninstalling any GitHub Apps";
+const DISCONNECT_HELP: &str = "Disconnect a relay event source from this computer and the computers that share their keys with it, without uninstalling any GitHub Apps. GitHub goes on sending events to CortexKit until you uninstall the GitHub App in your GitHub settings.
 
 --json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
-After a successful disconnect, outcome.state is not_connected: this computer no longer receives events. outcome.installations is the GitHub installations that still exist on GitHub; this computer no longer receives their events. Each entry has installation_id, account_login, repository_count, and binding_gen if present.";
+After a successful disconnect, outcome.state is not_connected: this computer and the computers that share their keys with it no longer receive events. outcome.installations is the GitHub installations that still exist on GitHub; none of these computers receives their events any more. Each entry has installation_id, account_login, repository_count, and binding_gen if present.";
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -148,16 +149,24 @@ pub async fn run(
                             rotate,
                             add_repositories,
                             restart,
+                            credential_refused: !rotate
+                                && plexus_relay::credential_refused(&source).await,
                         },
                         &mut progress,
                     )
                     .await?;
-                output(json, &outcome.message, &outcome)
+                let shown = output(json, &outcome.message, &outcome)?;
+                if !json
+                    && outcome.source == "github"
+                    && matches!(outcome.state, ConnectionState::AlreadyConnected)
+                {
+                    println!("To connect another GitHub account or an organization, run `ck account relay connect github --add-repositories`.");
+                }
+                Ok(shown)
             }
             Command::Status { source, .. } => {
                 let outcome = relay.status(&source, &mut progress).await?;
-                let plexus =
-                    cortexkit_account_cli::plexus_relay::status_for_source(&outcome.source).await;
+                let plexus = plexus_relay::status_for_source(&outcome.source).await;
                 if let Some(message) = plexus.detail_line() {
                     progress(Progress::Message { message });
                 }

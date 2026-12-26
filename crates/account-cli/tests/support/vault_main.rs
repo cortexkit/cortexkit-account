@@ -132,6 +132,12 @@ fn main() {
         }
         "pair-login" => machine(root, &config, &args),
         "relay" => relay(root, &config, &args),
+        // Without the file this vault answers only `sign`.
+        "device" if root.join("vault-ids.json").exists() => {
+            let ids: Vec<String> =
+                serde_json::from_slice(&fs::read(root.join("vault-ids.json")).unwrap()).unwrap();
+            list(&args, ids);
+        }
         _ => panic!("unexpected fixture command"),
     }
 }
@@ -326,6 +332,17 @@ fn relay(root: &Path, config: &Value, args: &[String]) {
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     match args[0].as_str() {
         "list" => list(args, (state["present"] == true).then_some(id)),
+        "grants" if args.len() > 1 => {
+            // A ck-auth from before declared grants refuses the option.
+            if args != ["grants", "--declared"] || state["declared"].is_null() {
+                std::process::exit(2);
+            }
+            println!("declared grants (last declaration each module presented):");
+            println!("MODULE  SELECTOR KIND  SELECTOR      OP    REACHES  FIRST SEEN");
+            if state["declared"] == true {
+                println!("plexus  exact          {id}  read  1        2026-12-24 20:26:37");
+            }
+        }
         "grants" => {
             if state["grant"] == true {
                 println!(

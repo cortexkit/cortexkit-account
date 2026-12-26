@@ -22,6 +22,12 @@ pub async fn status_for_source(source: &str) -> Status {
     status_at_for_source(None, TIMEOUT, source).await
 }
 
+/// Whether Service Connections says that the relay refuses the credential it read from the
+/// vault. Without an answer nothing is known, so that counts as no.
+pub async fn credential_refused(source: &str) -> bool {
+    status_for_source(source).await.credential_refused()
+}
+
 #[cfg(test)]
 async fn status_at(path: Option<&Path>, timeout: Duration) -> Status {
     status_at_for_source(path, timeout, RelaySource::Github).await
@@ -193,8 +199,22 @@ impl Status {
         }
     }
 
-    pub(crate) fn is_connected(&self) -> bool {
-        matches!(self, Self::Reported { state, .. } if state == "connected")
+    fn reports(&self, name: &str) -> bool {
+        matches!(self, Self::Reported { state, .. } if state == name)
+    }
+
+    /// Whether GitHub events reach the person: this computer watches GitHub, or it stands by
+    /// because another of their computers does.
+    pub(crate) fn events_arrive(&self) -> bool {
+        self.reports("connected") || self.reports("not_home")
+    }
+
+    pub(crate) fn another_computer_watches(&self) -> bool {
+        self.reports("not_home") || self.attention().as_deref() == Some(SUPERSEDED)
+    }
+
+    pub(crate) fn credential_refused(&self) -> bool {
+        self.reports("credential_rejected")
     }
 
     pub(crate) fn attention(&self) -> Option<String> {
@@ -330,6 +350,11 @@ fn decode(value: serde_json::Value) -> Status {
     decode_source(value, RelaySource::Github)
 }
 
+// Older Plexus versions signal a superseded connection with a sentence rather than a separate
+// state. Only that exact sentence is recognized.
+const SUPERSEDED: &str =
+    "The relay was superseded by another machine also acting as connector home.";
+
 fn decode_source(value: serde_json::Value, source: RelaySource) -> Status {
     if let Some(error) = value.get("error") {
         return decode_error(error.clone());
@@ -362,10 +387,6 @@ fn decode_source(value: serde_json::Value, source: RelaySource) -> Status {
     if source.state.is_empty() {
         return Status::unavailable(UnavailableReason::Unreadable);
     }
-    // Older Plexus versions signal a superseded connection with a sentence rather
-    // than a separate state. Recognize that exact sentence without forwarding it.
-    const SUPERSEDED: &str =
-        "The relay was superseded by another machine also acting as connector home.";
     let (state, message) = match source.state.as_str() {
         "connected" => (
             "connected",
@@ -604,7 +625,7 @@ mod tests {
             {"source":"github","state":"connected","last_event_at":null,"message":null},
             {"source":"github-apps","state":"no_credential","last_event_at":null,"message":"No Apps credential"}
         ]}});
-        assert!(decode(reply.clone()).is_connected());
+        assert!(decode(reply.clone()).reports("connected"));
         let apps = decode_source(reply, RelaySource::GithubApps);
         assert_eq!(
             apps.attention().as_deref(),
@@ -619,7 +640,7 @@ mod tests {
             {"source":"github","state":"connected","last_event_at":null,"message":null}
         ]}});
         let apps = decode_source(reply.clone(), RelaySource::GithubApps);
-        assert!(!apps.is_connected());
+        assert!(!apps.reports("connected"));
         assert_eq!(
             apps.attention().as_deref(),
             Some("Plexus has not found its GitHub Apps relay credential yet.")
@@ -640,7 +661,7 @@ mod tests {
         let status = sample(
             r#"{"result":{"sources":[{"source":"github","state":"connected","last_event_at":"2026-10-08T21:00:00.123+02:00","message":null,"future":true}]}}"#,
         );
-        assert!(status.is_connected());
+        assert!(status.reports("connected"));
         assert_eq!(
             status.detail_line().as_deref(),
             Some("Plexus: connected (last event 2026-10-08T21:00:00.123+02:00)")
@@ -661,7 +682,7 @@ mod tests {
         let status = sample(
             r#"{"result":{"sources":[{"last_event_at":"2026-10-24T09:49:24.806Z","message":null,"source":"github","state":"connected"}]}}"#,
         );
-        assert!(status.is_connected());
+        assert!(status.reports("connected"));
         assert_eq!(status.attention(), None);
         assert_eq!(
             status.detail_line().as_deref(),
@@ -674,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_but_superseded_needs_attention() {
+    fn connected_but_superseded_means_that_another_computer_watches() {
         let status = sample(
             r#"{"result":{"sources":[{"source":"github","state":"connected","last_event_at":null,"message":"The relay was superseded by another machine also acting as connector home."}]}}"#,
         );
@@ -682,6 +703,7 @@ mod tests {
             status.attention().as_deref(),
             Some("The relay was superseded by another machine also acting as connector home.")
         );
+        assert!(status.events_arrive() && status.another_computer_watches());
     }
 
     #[test]
@@ -725,7 +747,7 @@ mod tests {
             ),
         ] {
             let status = sample(text);
-            assert!(!status.is_connected(), "{state}");
+            assert!(!status.reports("connected"), "{state}");
             assert_eq!(status.attention().as_deref(), Some(message), "{state}");
             assert_eq!(serde_json::to_value(status).unwrap()["state"], state);
         }

@@ -441,7 +441,15 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
         }
         Command::Login { .. } => unreachable!("login reports its own account client errors"),
         Command::Devices { command } => {
-            devices_cli::run(command, &client, base_url, cli.no_browser, cli.paste).await?;
+            devices_cli::run(
+                command,
+                &client,
+                base_url,
+                relay_base_url,
+                cli.no_browser,
+                cli.paste,
+            )
+            .await?;
         }
         Command::Link {
             command: Some(LinkCommand::Cancel { merge_id }),
@@ -450,6 +458,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             let devices = Devices {
                 client: &client,
                 base_url,
+                relay_base_url,
                 no_browser: cli.no_browser,
                 paste: cli.paste,
             };

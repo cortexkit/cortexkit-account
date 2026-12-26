@@ -86,6 +86,18 @@ impl Vault<'_> {
     pub fn granted(&self, id: &str) -> Result<bool, Error> {
         parse_grants(&self.command(&["grants"], None)?, id)
     }
+
+    /// Whether Service Connections may read `id`: by a grant that somebody made, or because
+    /// it declares the access itself. An older ck-auth doesn't know declared grants and
+    /// refuses the question, so any failure to read them means that there is none.
+    pub fn readable(&self, id: &str) -> Result<bool, Error> {
+        Ok(self.granted(id)?
+            || self
+                .command(&["grants", "--declared"], None)
+                .is_ok_and(|text| {
+                    crate::vault_grants::declared(&text, "plexus", id, "read") == Some(true)
+                }))
+    }
 }
 
 fn unrecognizable() -> Error {
