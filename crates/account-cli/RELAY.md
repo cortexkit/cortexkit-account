@@ -30,8 +30,11 @@ pub fn StatusOutcome::with_consumer(self, consumer: Consumer) -> StatusOutcome;
 pub fn StatusOutcome::with_plexus(self, status: plexus_relay::Status) -> StatusOutcome;
 ```
 
-`ConnectOptions` contains `rotate`, `add_repositories` and `restart` booleans, all false
-by default. `Config` supplies the relay and account origins, machine/state paths,
+`ConnectOptions` contains `rotate`, `add_repositories`, `restart` and `credential_refused`
+booleans, all false by default. `credential_refused` says that Service Connections reported
+the saved credential as refused, and makes a new one like `rotate` does. The CLI asks for
+this before every connect without `--rotate`; no answer changes nothing.
+`Config` supplies the relay and account origins, machine/state paths,
 poll interval, poll timeout and a browser callback. Defaults are
 `https://hooks.cortexkit.io`, `https://account.cortexkit.io`, non-secret `machine.json`, adjacent
 `relay.json`, two seconds and fifteen minutes. The CLI runs the checked `ck-auth` binary
@@ -45,7 +48,7 @@ Use `ck account relay connect github-apps` to provision the relay credential
 for agent GitHub App events. There is no browser authorization or installation
 binding for this source. The credential lives at `relay:github-apps` with an
 exact `read` grant for `reserved:plexus`. Use `status github-apps` and
-`disconnect github-apps` to inspect or remove this machine's connection. Both
+`disconnect github-apps` to inspect or remove the connection. Both
 sources support `--rotate`; `--add-repositories` and `--restart` apply only to
 GitHub installation authorization. A `github-apps` status reply without a
 `credentials` array stops credential provisioning rather than minting blindly.
@@ -61,13 +64,31 @@ tolerate unknown fields from newer relays. The CortexKit webhook relay's account
 GitHub installation ids, UTC millisecond timestamps and a nested consumer socket
 status. These shapes are pinned in that module rather than inferred by callers.
 
+## One connection for all computers
+
+The vault syncs `relay:github` and `relay:github-apps` to the person's other computers, also
+when the record is replaced or removed. So all computers that share their keys use one
+credential, whichever computer made it, and one of them at a time watches GitHub. The others
+report `not_home` and are healthy. The credential is a child of the account key of the
+computer that made it, and ends when that key is removed. Therefore:
+
+- `status` doesn't ask who made the credential or which grant exists if Service Connections
+  reports `connected` or `not_home`.
+- `disconnect` ends the events of all these computers. It revokes only this computer's own
+  credentials.
+- `ck account devices remove` looks, after another computer is removed, whether any other
+  credential is live for a source in this vault. If not, it names the command that connects it
+  again. A failure of this look is silent and never changes the outcome.
+
 All six relay route templates are in `relay::ROUTES`: connect, attempt, status,
 credential mint, credential revoke and installation unbind. Tests use recorded
 service replies without contacting the live relay or vault.
 
 A bound installation without a locally usable live credential resumes local
 setup without a new browser attempt. A provisioned connection reuses its
-credential and exact Plexus read grant. `--add-repositories` authorizes again
+credential and exact Plexus read grant. Read access that Service Connections declares itself
+(`ck auth grants --declared`) counts like a grant that somebody made, so no second grant is
+made beside it. A `ck-auth` that doesn't know the option counts as "not declared". `--add-repositories` authorizes again
 without minting. A rerun after an interrupted connect resumes the saved attempt
 and says so. Finish in the original browser tab or use `--restart` to start a new
 attempt, also when the connection already works. Authorization URLs are never saved in `relay.json`, and never appear in
@@ -109,8 +130,10 @@ changed: it is reported once, never retried with the old attestation. Unbinding
 affects every machine; incoming unbound events drop, not pause.
 
 Connect's already-connected result confirms a live credential in the vault and
-a Plexus vault grant, plus at least one installation for `github`. It does not
-confirm whether events are flowing. The library's
+Plexus read access, plus at least one installation for `github`. The CLI doesn't give it if
+Service Connections reports the saved credential as refused. It does not
+confirm whether events are flowing. In text mode, `github` adds a line that names
+`--add-repositories` for another GitHub account or an organization. The library's
 `Relay::status` also includes the account service's consumer socket view;
 `with_consumer` can replace that snapshot without a bus call.
 
@@ -125,18 +148,23 @@ Plexus: connected (last event 2026-10-08T21:00:00Z)
 GitHub: connected (3 repositories)
 ```
 
-If Plexus has not recorded an event yet, the last event is `not recorded`. Any
+If Plexus has not recorded an event yet, the last event is `not recorded`. With a record in
+the vault, `connected` and `not_home` both mean connected; `not_home` adds that another of the
+person's computers watches GitHub. Only a missing GitHub installation still needs attention
+then. `credential_rejected` says that the saved connection doesn't work any more and names the
+connect command. Any
 other reported state produces `GitHub needs attention (<message>)`, using
-Plexus's own sentence rather than the account service's socket state. Supported
+a sentence about that state rather than the account service's socket state. Supported
 states are `connected`, `reconnecting`, `not_home`, `no_credential`,
 `credential_rejected` and `source_not_served`. A future state remains visible
 as `GitHub needs attention (<state>: <message>)` instead of failing decoding.
 Plexus's reported state takes precedence over the account service's consumer
-socket view; provisioning checks still apply to a connected result.
+socket view.
 
 If Plexus cannot be asked, one additional plain line explains why its status
 isn't available. The account-service result is retained, not treated as proof of
-Plexus connectivity. An older Plexus gets `Plexus status isn't available: Plexus
+Plexus connectivity. A record in the vault is fine then if any credential of the account is
+live, also one that another computer made. An older Plexus gets `Plexus status isn't available: Plexus
 doesn't report relay status yet`. A malformed reply gets `Plexus status isn't
 available: Plexus sent an unreadable status`. Bus failures, a stopped Plexus and
 timeouts are also non-fatal: a successfully checked relay credential still exits
@@ -236,7 +264,8 @@ Disconnect = {
   emits `link` and `waiting` later.
 - **`saving`:** emitted right before minting/storing the relay credential in the
   vault. Omitted when the existing vault credential is reused (for example
-  `already_connected` or `--add-repositories` with a live vault credential).
+  `already_connected` or `--add-repositories` with a live vault credential). A credential
+  that the relay refuses is replaced, so `saving` is emitted then.
 - **`done`:** `installations` uses the outcome's `installations` members.
   `repositories` is the total repository count across those installations — the
   same number `relay status --json` reports as `outcome.repository_count`, computed
@@ -257,8 +286,8 @@ Disconnect = {
 `not_connected`) and `outcome.installations`; `needs_attention` means part of the
 connection needs attention. After a successful `disconnect`, `outcome.state` is
 `not_connected` and `outcome.installations` lists the GitHub installations that
-still exist on GitHub — this computer no longer receives their events (disconnect
-does not uninstall GitHub Apps). All pre-existing members of `status` and
+still exist on GitHub. Neither this computer nor the ones that share their keys with it
+receive their events any more (disconnect does not uninstall GitHub Apps). All pre-existing members of `status` and
 `disconnect` objects are unchanged.
 
 ### `connect --json` refusal codes
@@ -298,7 +327,7 @@ RFC 3339 UTC millisecond representation.
 outcomes omit it until merged with `with_plexus`.
 
 Recorded examples of every connect stream case plus the `status`/`disconnect`
-single-object replies are in `tests/fixtures/relay-connect-json-v1/` (real runs
+single-object replies are in `tests/fixtures/relay-connect-json-v1.1/` (real runs
 checked byte-for-byte by `recorded_samples_match_real_cli_runs`). Example
 `already-connected.jsonl` line:
 
@@ -328,9 +357,9 @@ Connect a relay event source, check its status, or disconnect it
 Usage: ck account relay [OPTIONS] <COMMAND>
 
 Commands:
-  connect     Connect a relay event source to this machine
-  status      Show whether events from a relay source can reach this machine
-  disconnect  Disconnect a relay event source from this machine without uninstalling any GitHub Apps
+  connect     Connect a relay event source to your computers
+  status      Show whether events from a relay source can reach your computers
+  disconnect  Disconnect a relay event source from your computers without uninstalling any GitHub Apps
 
 Options:
       --base-url <BASE_URL>
@@ -346,7 +375,7 @@ Options:
 ### `ck account relay connect --help`
 
 ```text
-Connect a relay event source to this machine
+Connect a relay event source to your computers
 
 Usage: ck account relay connect [OPTIONS] <SOURCE>
 
@@ -375,7 +404,7 @@ Options:
 ### `ck account relay status --help`
 
 ```text
-Show whether events from a relay source can reach this machine
+Show whether events from a relay source can reach your computers
 
 Usage: ck account relay status [OPTIONS] [SOURCE]
 
@@ -398,7 +427,7 @@ Options:
 ### `ck account relay disconnect --help`
 
 ```text
-Disconnect a relay event source from this machine without uninstalling any GitHub Apps
+Disconnect a relay event source from your computers without uninstalling any GitHub Apps
 
 Usage: ck account relay disconnect [OPTIONS] <SOURCE>
 

@@ -1,5 +1,7 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(feature = "test-seam")]
+#[path = "relay/shared_connection.rs"]
+mod shared_connection;
 mod support;
 
 use std::{
@@ -581,6 +583,12 @@ if verb == 'list':
     assert args == ['list', '--json']
     credentials = [{'id': 'relay:github', 'state': 'active'}] if s['present'] else []
     print(json.dumps({'v': 1, 'credentials': credentials}))
+elif verb == 'grants' and args[1:]:
+    # A ck-auth from before declared grants refuses the option.
+    if args != ['grants', '--declared'] or 'declared' not in s: sys.exit(2)
+    print('declared grants (last declaration each module presented):')
+    print('MODULE  SELECTOR KIND  SELECTOR      OP    REACHES  FIRST SEEN')
+    if s['declared']: print('plexus  exact          relay:github  read  1        2026-12-24 20:26:37')
 elif verb == 'grants':
     if s['grant']:
         print('KIND      PRINCIPAL  SELECTOR KIND  SELECTOR      OP    REACHES  GRANTED')
@@ -934,6 +942,7 @@ async fn rotate_replaces_then_records_then_revokes_old() {
                 rotate: true,
                 add_repositories: false,
                 restart: false,
+                ..ConnectOptions::default()
             },
             |_| {},
         )
@@ -1024,6 +1033,7 @@ async fn rotate_also_revokes_ids_stranded_by_an_earlier_failed_revoke() {
                 rotate: true,
                 add_repositories: false,
                 restart: false,
+                ..ConnectOptions::default()
             },
             |_| {},
         )
@@ -1054,6 +1064,7 @@ async fn rotate_put_failure_preserves_old_credential() {
                 rotate: true,
                 add_repositories: false,
                 restart: false,
+                ..ConnectOptions::default()
             },
             |_| {},
         )
@@ -1300,6 +1311,10 @@ async fn github_apps_connect_status_rotate_and_disconnect_use_recorded_vectors()
     assert_eq!(h.state()["sources"][GITHUB_APPS]["ids"], json!([ID]));
     let outcome = relay.disconnect(GITHUB_APPS, |_| {}).await.unwrap();
     assert_eq!(outcome.source, GITHUB_APPS);
+    assert_eq!(
+        outcome.message,
+        "Disconnected GitHub Apps. This computer and the computers that share their keys with it get no events from them any more. GitHub goes on sending their events to CortexKit until you uninstall the apps there."
+    );
     assert!(h.state()["sources"].get(GITHUB_APPS).is_none());
     assert_eq!(h.state()["sources"]["github"]["current"], "github-only");
     let status = relay.status(GITHUB_APPS, |_| {}).await.unwrap();
@@ -1408,6 +1423,10 @@ fn cli_github_apps_add_repositories_is_refused_without_network_or_vault() {
         .env("USERPROFILE", home.path())
         .env(platform::STATE_ENV, state_home)
         .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+        .env(
+            "SUBC_CONNECTION_FILE",
+            h.dir.path().join("absent.connection"),
+        )
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -1661,7 +1680,7 @@ async fn disconnect_twice_is_idempotent_and_never_revokes_unrecorded_ids() {
     h.record(ID);
     h.vault(true, true, false);
     let first = h.relay().disconnect("github", |_| {}).await.unwrap();
-    assert_eq!(first.message,"Disconnected. The GitHub App is still installed in your GitHub settings; uninstall it there if you no longer want it.");
+    assert_eq!(first.message,"Disconnected. This computer gets no GitHub events any more, and neither do the computers that share their keys with it. The GitHub App is still installed, so GitHub goes on sending its events to CortexKit until you uninstall it in your GitHub settings.");
     assert!(h.state()["sources"]["github"].is_null());
     let before = h.log();
     let second = h.relay().disconnect("github", |_| {}).await.unwrap();
@@ -1890,6 +1909,7 @@ async fn add_repositories_reopens_browser_but_never_mints() {
                 rotate: false,
                 add_repositories: true,
                 restart: false,
+                ..ConnectOptions::default()
             },
             |_| {},
         )
@@ -2061,6 +2081,10 @@ fn cli_help_and_json_outcome_are_machine_readable() {
         ])
         .env(platform::STATE_ENV, state_home)
         .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+        .env(
+            "SUBC_CONNECTION_FILE",
+            h.dir.path().join("absent.connection"),
+        )
         .output()
         .unwrap();
     assert!(
@@ -2132,6 +2156,10 @@ fn cli_connect_prints_actual_sample_transcript_without_secrets() {
         ])
         .env(platform::STATE_ENV, state_home)
         .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+        .env(
+            "SUBC_CONNECTION_FILE",
+            h.dir.path().join("absent.connection"),
+        )
         .output()
         .unwrap();
     assert!(
@@ -2668,6 +2696,10 @@ fn cli_json_documents_machine_errors() {
         ])
         .env(platform::STATE_ENV, state_home)
         .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+        .env(
+            "SUBC_CONNECTION_FILE",
+            h.dir.path().join("absent.connection"),
+        )
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -3107,7 +3139,7 @@ mod connect_json_stream {
         }
     }
 
-    fn cli_state_home(h: &Harness, signed_in: bool) -> PathBuf {
+    pub(super) fn cli_state_home(h: &Harness, signed_in: bool) -> PathBuf {
         // Harness looks for a CLI journal under xdg/cortexkit/account as well as at its root.
         let state_home = h.dir.path().join("xdg");
         let account = state_home.join("cortexkit/account");
@@ -3125,7 +3157,7 @@ mod connect_json_stream {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
-    fn connect_command(
+    pub(super) fn connect_command(
         h: &Harness,
         state_home: &Path,
         source: &str,
@@ -3159,10 +3191,10 @@ mod connect_json_stream {
     }
 
     #[derive(Debug)]
-    struct RunResult {
-        code: Option<i32>,
-        stdout: String,
-        stderr: String,
+    pub(super) struct RunResult {
+        pub(super) code: Option<i32>,
+        pub(super) stdout: String,
+        pub(super) stderr: String,
         lines: Vec<Value>,
     }
 
@@ -3467,7 +3499,7 @@ mod connect_json_stream {
         h.finish();
     }
 
-    fn run_text(mut command: Command) -> RunResult {
+    pub(super) fn run_text(mut command: Command) -> RunResult {
         let output = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -4064,7 +4096,7 @@ mod connect_json_stream {
         assert_eq!(result["outcome"]["installations"], one_installation());
         assert_eq!(
             result["outcome"]["message"],
-            "Disconnected. The GitHub App is still installed in your GitHub settings; uninstall it there if you no longer want it."
+            "Disconnected. This computer gets no GitHub events any more, and neither do the computers that share their keys with it. The GitHub App is still installed, so GitHub goes on sending its events to CortexKit until you uninstall it in your GitHub settings."
         );
         assert!(result["outcome"].get("source").is_some());
         assert_no_secrets(&stdout);
@@ -4111,7 +4143,8 @@ mod connect_json_stream {
 
         let disconnect_help = run_help(&["relay", "disconnect", "--help"]);
         assert!(disconnect_help.contains("still exist on GitHub"));
-        assert!(disconnect_help.contains("no longer receives their events"));
+        assert!(disconnect_help.contains("computers that share their keys with it"));
+        assert!(disconnect_help.contains("receives their events any more"));
         assert!(disconnect_help.contains("not_connected"));
         assert!(disconnect_help.contains("installations"));
 
@@ -4415,11 +4448,11 @@ mod connect_json_stream {
         run.stdout
     }
 
-    /// Produces and pins every file of `fixtures/relay-connect-json-v1/`.
+    /// Produces and pins every file of `fixtures/relay-connect-json-v1.1/`.
     #[test]
     fn recorded_samples_match_real_cli_runs() {
         let dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1.1");
         let plans = sample_plans();
         assert_eq!(plans.len(), 11);
         for (file, plan) in &plans {
@@ -4625,7 +4658,7 @@ mod connect_json_stream {
     #[test]
     fn recorded_samples_sha256sums_cover_readme_and_every_jsonl() {
         let dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/relay-connect-json-v1.1");
         let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
         let mut pinned = BTreeSet::new();
         for line in sums.lines() {

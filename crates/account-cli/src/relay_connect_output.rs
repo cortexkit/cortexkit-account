@@ -15,6 +15,8 @@
 //! - `saving`: GitHub authorization is done and this machine's relay credential is being
 //!   stored in the vault. Omitted when no mint/store is needed (already-connected with a
 //!   live vault credential and grant, or `--add-repositories` that reuses the vault credential).
+//!   If Service Connections says that the relay refuses the saved credential, a new one is
+//!   stored even though the connection looks complete.
 //! - `done`: last line on success. `state` is `connected` or `already_connected`,
 //!   `installations` is the outcome's `installations` array (`installation_id`,
 //!   `account_login`, `repository_count`, and `binding_gen` when present), and
@@ -33,8 +35,9 @@
 //! `{ok, outcome, progress}` object (and `{ok: false, ...}` on failure). `status`'s `outcome`
 //! has `state` (`connected`, `needs_attention`, `not_connected`) and `installations`;
 //! `disconnect`'s `outcome` has `state` (`not_connected` after success) and `installations`,
-//! which after a disconnect are the GitHub installations that still exist on GitHub — this
-//! computer no longer receives their events (disconnect never uninstalls GitHub Apps).
+//! which after a disconnect are the GitHub installations that still exist on GitHub. Neither
+//! this computer nor the ones that share their keys with it receive their events any more, but
+//! GitHub still sends them to CortexKit (disconnect never uninstalls GitHub Apps).
 //!
 //! Signals and pipes: Ctrl-C and SIGTERM stop the process by default disposition, just as
 //! in pair login; the attempt was saved to `relay.json` before `link`, so the next run
@@ -59,14 +62,14 @@
 use std::io::{self, Write};
 
 use cortexkit_account_cli::{
-    display,
+    display, plexus_relay,
     relay::{connect_refusal_code, Config, ConnectOptions, ConnectOutcome, Progress, Relay},
 };
 use serde_json::{json, Value};
 
-pub const CONNECT_SUMMARY: &str = "Connect a relay event source to this machine";
+pub const CONNECT_SUMMARY: &str = "Connect a relay event source to your computers";
 
-pub const CONNECT_HELP: &str = "Connect a relay event source to this machine.
+pub const CONNECT_HELP: &str = "Connect a relay event source to this computer and the computers that share their keys with it.
 
 With --json, streams one flushed JSON object per stdout line while it runs, for apps such as the desktop app. Without --json, text output and opening a browser are unchanged.
 
@@ -76,13 +79,13 @@ Events and their fields (each object has an event field):
   link: url, sensitive: true. Open this page.
   waiting: for (github), plus reason only when a pending poll reports a [a-z_]{1,64} reason for the first time or a changed reason (for example missing_code after the person left GitHub without finishing; the same link still works).
   resumed: no additional fields. An earlier saved attempt is picked up and waiting follows. There is no new link because its address is not kept: offer --restart to start again. If the service no longer knows the saved attempt, link and waiting for a new attempt follow in the same run.
-  saving: GitHub is done and this machine's relay credential is being stored in the vault. Omitted when the existing vault credential is reused.
+  saving: GitHub is done and this machine's relay credential is being stored in the vault. Omitted when the existing vault credential is reused. It also follows when Service Connections says that the saved credential is refused.
   done: state (connected or already_connected), installations (each with installation_id, account_login, repository_count, and binding_gen if present), repositories (total repository count across installations, the same number relay status reports as repository_count). The last line on success; exit code 0.
   refused: code, message (the text a person sees on failure today). The last line on failure; exit code is the command's usual nonzero exit code (5 for account_deleted, 6 for account_deletion_pending, 1 otherwise).
 account_login_required means this computer is not signed in to a CortexKit account; offer ck account login. For github-apps, no browser step happens: saving (when storing) then done or refused.
 The last line is always done or refused. Closed stdout ends the program at once with exit code 1 and no panic. Closed stdin is ignored. Ctrl-C or SIGTERM stops the program; the unfinished attempt stays saved so a later run resumes it (unless the person cancels or expires it).
 
-relay status <source> --json and relay disconnect <source> --json keep their single JSON object {ok, outcome, progress} (or {ok: false, error, message, progress} on failure). In outcome, state tells connected, needs_attention or not_connected (not_connected after a successful disconnect), and installations lists the GitHub installations. After disconnect, installations are the GitHub installations that still exist on GitHub; this computer no longer receives their events.
+relay status <source> --json and relay disconnect <source> --json keep their single JSON object {ok, outcome, progress} (or {ok: false, error, message, progress} on failure). In outcome, state tells connected, needs_attention or not_connected (not_connected after a successful disconnect), and installations lists the GitHub installations. After disconnect, installations are the GitHub installations that still exist on GitHub; neither this computer nor the computers that share their keys with it receive their events any more.
 
 Refusal codes: account_deleted, account_deletion_pending, account_inactive,
 account_login_required, account_status_unavailable, account_unavailable,
@@ -145,6 +148,7 @@ pub async fn connect_json(
                     rotate,
                     add_repositories,
                     restart,
+                    credential_refused: !rotate && plexus_relay::credential_refused(source).await,
                 },
                 progress,
             )

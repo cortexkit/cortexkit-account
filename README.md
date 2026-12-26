@@ -29,7 +29,7 @@ installation, after checking their ownership and permissions, and never searches
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer. Use the exact name or key ID from the list. Removing another computer needs a fresh sign-in. For this very computer, use `this-computer`. |
 | `ck-account rename <name>` | Rename this computer. |
 | `ck-account link` | Add another way to sign in to your account, or merge a second account into it. |
-| `ck-account relay connect github` | Connect GitHub event delivery. |
+| `ck-account relay connect github` | Connect GitHub event delivery for this computer and the computers that share their keys with it. |
 | `ck-account relay unbind <installation-id> [--method <method>]` | Unbind a GitHub installation for every computer on the account. This needs a fresh sign-in. |
 | `ck-account publisher-key --scope <name>` | Register or recover a catalog publisher key. |
 | `ck-account delete` | Request account deletion. |
