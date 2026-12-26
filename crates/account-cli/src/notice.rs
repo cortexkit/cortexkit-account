@@ -673,13 +673,15 @@ impl MergeView {
     }
 }
 
-/// When the request turns on by itself, unless something holds it back for longer than that. A
-/// time that has passed is left out: the request then turns on at any moment.
+/// When the request turns on by itself, unless something holds it back for longer than that.
+/// Without a hold a time that has passed is given too, because the request then turns on at any
+/// moment. With a hold it's no promise any more, so it is left out.
 pub(crate) fn by_itself_at_ms(enrollment: &EnrollmentView, now_ms: u64) -> Option<u64> {
     if waiting_is_not_enough(enrollment.automatic_hold.as_deref()) {
         return None;
     }
-    planned_time(&enrollment.activate_after_ms).filter(|planned| *planned > now_ms)
+    planned_time(&enrollment.activate_after_ms)
+        .filter(|planned| enrollment.automatic_hold.is_none() || *planned > now_ms)
 }
 
 fn waiting_is_not_enough(hold: Option<&str>) -> bool {
@@ -896,11 +898,11 @@ mod tests {
     }
 
     #[test]
-    fn a_program_gets_no_time_that_has_passed() {
+    fn a_program_gets_no_passed_time_while_something_holds_the_request_back() {
         for (hold, at, named) in [
             (Value::Null, NOW + 1, true),
-            (Value::Null, NOW, false),
-            (Value::Null, NOW - 1, false),
+            (Value::Null, NOW, true),
+            (Value::Null, NOW - 1, true),
             (json!("coverage_incomplete"), NOW + 3_600_000, true),
             (json!("coverage_incomplete"), NOW - 1, false),
             (json!("capacity_unavailable"), NOW - 1, false),

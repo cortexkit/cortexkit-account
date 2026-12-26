@@ -16,7 +16,9 @@ When present, `joining` describes a saved request, not a signed-in account.
 `approved` means the service has let the computer in but local completion is
 not done, `cancelled` means the request is no longer eligible, and `unknown`
 means the client could not read its state. `by_itself_at_ms` is a Unix time in
-milliseconds and is present for `waiting` when the service can name a time.
+milliseconds and is present for `waiting` when the service can name a time. If it has passed,
+the computer is let in at any moment. It is missing when nobody can say when the computer is
+let in without an approval, for example because something holds the request back.
 
 `resume.json` holds every line of `ck account login --pair --json --resume`, in order, with
 the exit code. The command goes on with a request that this computer already made, for
