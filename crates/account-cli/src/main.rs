@@ -89,13 +89,13 @@ struct Cli {
     #[cfg(feature = "test-seam")]
     #[arg(long, default_value = RELAY_ORIGIN, global = true)]
     relay_base_url: String,
-    /// Print browser links instead of opening them, for a computer without a browser. Open
-    /// the link on any device.
+    /// Print browser links instead of opening them. For `login`, `devices remove` and
+    /// `relay unbind`, the page returns to this computer. To open their link on another
+    /// device, add --paste. All other links work on any device.
     #[arg(long, global = true)]
     no_browser: bool,
-    /// Type the code from the browser page here instead of letting the page return to this
-    /// computer. Only for adding, approving and removing a computer; `human-token` always
-    /// works this way.
+    /// Type the code from the browser page here. The page then doesn't return to this
+    /// computer. Only for `login`, `devices remove` and `relay unbind`.
     #[arg(long, global = true)]
     paste: bool,
     #[command(subcommand)]
