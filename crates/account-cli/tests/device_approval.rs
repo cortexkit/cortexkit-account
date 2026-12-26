@@ -724,6 +724,10 @@ fn devices_list_starts_with_the_live_computers_and_sanitizes_their_names() {
     server.finish();
 }
 
+/// A cursor is opaque: each of its characters has to arrive, also those with a meaning in a
+/// query.
+const SPECIAL_CURSOR: &str = "seq+7&accept=?";
+
 /// The notice cursor is a resume position that the server returns with every page,
 /// including the empty one after the last notice. Reading stops at that empty page;
 /// following the cursor until it disappears would repeat the request without end.
@@ -747,13 +751,13 @@ fn devices_list_stops_reading_notices_at_the_first_empty_page() {
         Step::new(
             "GET",
             "/v1/machine/notices?accept=account-deletion-v1",
-            json!({"notices": [notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor": "seq-7"}),
+            json!({"notices": [notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor": SPECIAL_CURSOR}),
         )
         .expect(|request| assert_eq!(request.query.as_deref(), Some("accept=account-deletion-v1"))),
         Step::new(
             "GET",
-            "/v1/machine/notices?accept=account-deletion-v1&cursor=seq-7",
-            json!({"notices": [], "cursor": "seq-7"}),
+            "/v1/machine/notices?accept=account-deletion-v1&cursor=seq%2B7%26accept%3D%3F",
+            json!({"notices": [], "cursor": SPECIAL_CURSOR}),
         ),
         Step::new(
             "GET",
@@ -805,9 +809,9 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         Step::new("GET", "/v1/machine/removals", json!({"removals":[], "cursor":null})),
         reject_notice_opt_in(),
         Step::new("GET", "/v1/machine/notices", json!({
-            "notices":[notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor":"seq-7"
+            "notices":[notice("device-approval-v1", enrollment, ENROLLMENT_ID, "1")], "cursor":SPECIAL_CURSOR
         })).expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
-        Step::new("GET", "/v1/machine/notices?cursor=seq-7", json!({"notices":[], "cursor":"seq-7"})),
+        Step::new("GET", "/v1/machine/notices?cursor=seq%2B7%26accept%3D%3F", json!({"notices":[], "cursor":SPECIAL_CURSOR})),
         Step::new("GET", "/v1/machine/merges", json!({"merges":[], "cursor":null})),
         keys_step(json!([])),
         Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), json!({

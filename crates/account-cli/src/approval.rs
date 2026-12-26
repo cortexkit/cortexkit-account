@@ -215,13 +215,16 @@ impl PageBudget {
 fn page_path(route: &str, cursor: Option<&Cursor>) -> String {
     match cursor {
         None => route.to_owned(),
-        Some(next) => {
-            // Treat the cursor as a single opaque value, not additional query syntax.
-            let mut query = url_query();
-            query.query_pairs_mut().append_pair("cursor", next.as_str());
-            format!("{route}?{}", query.query().unwrap_or_default())
-        }
+        Some(next) => with_query(route, &[("cursor", next.as_str())]),
     }
+}
+
+/// Encodes each value, so that an opaque cursor arrives as the service sent it and never
+/// adds query syntax of its own.
+fn with_query(route: &str, members: &[(&str, &str)]) -> String {
+    let mut url = url_query();
+    url.query_pairs_mut().extend_pairs(members);
+    format!("{route}?{}", url.query().unwrap_or_default())
 }
 
 fn url_query() -> reqwest::Url {
@@ -576,19 +579,14 @@ impl Principal {
         let mut accept_deletion = true;
         for _ in 0..MAX_NOTICE_PAGES {
             let page: NoticeList = loop {
-                let mut path = "/v1/machine/notices".to_owned();
-                if accept_deletion {
-                    path.push_str("?accept=");
-                    path.push_str(crate::deletion::NOTICE_KIND);
-                }
-                if let Some(next) = &cursor {
-                    path.push_str(if accept_deletion {
-                        "&cursor="
-                    } else {
-                        "?cursor="
-                    });
-                    path.push_str(next.as_str());
-                }
+                let route = "/v1/machine/notices";
+                let path = if accept_deletion {
+                    let mut members = vec![("accept", crate::deletion::NOTICE_KIND)];
+                    members.extend(cursor.as_ref().map(|next| ("cursor", next.as_str())));
+                    with_query(route, &members)
+                } else {
+                    page_path(route, cursor.as_ref())
+                };
                 match self.send(client, Method::GET, &path, None).await {
                     Err(ApprovalError::Client(ClientError::Api { status, code }))
                         if accept_deletion
