@@ -943,6 +943,31 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
     server.finish();
 }
 
+#[test]
+fn forget_that_cannot_remove_a_file_can_be_run_again() {
+    let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY]);
+    let state = home.account_dir();
+    let name = state.join("computer-name.json");
+    fs::create_dir(&name).unwrap();
+    let server = StandIn::new(vec![deleted_challenge(), deleted_challenge()]);
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 1);
+    assert_line(&out, "computer-name.json");
+    assert_line(
+        &out,
+        "Remove it yourself, then run `ck account forget` again.",
+    );
+    assert!(state.join("machine.json").exists());
+    assert_eq!(home.keys(), json!([DELETED_KEY, OLDER_KEY]));
+
+    fs::remove_dir(&name).unwrap();
+    let out = home.run(&server, &["forget"], true, "forget\n");
+    assert_exit(&out, 0);
+    assert!(!state.join("machine.json").exists());
+    assert_eq!(home.keys(), json!([OLDER_KEY]));
+    server.finish();
+}
+
 fn enrollment_ceremony() -> (Vec<Step>, String) {
     let vectors: Value =
         serde_json::from_str(include_str!("fixtures/machine-key/vectors.json")).unwrap();
