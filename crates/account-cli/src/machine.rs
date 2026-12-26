@@ -570,10 +570,12 @@ impl Machine {
             Ok(status) if status.enrollment.state == "cancelled" => {
                 self.cancelled_enrollment(enrollment_path, &enrollment)
             }
-            Err(Error::Client(ClientError::Api {
-                status: reqwest::StatusCode::NOT_FOUND,
-                code,
-            })) if code == "enrollment_not_found" => {
+            Err(Error::Client(ClientError::Api { code, .. }))
+                if matches!(
+                    code.as_str(),
+                    "enrollment_cancelled" | "enrollment_not_found"
+                ) =>
+            {
                 self.cancelled_enrollment(enrollment_path, &enrollment)
             }
             Err(ended @ Error::Client(ClientError::Terminal(_))) => Err(ended),
