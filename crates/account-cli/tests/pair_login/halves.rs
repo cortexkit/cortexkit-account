@@ -7,6 +7,10 @@ use super::finish::{assert_sample, collected, key_works, quiet, run_quiet, statu
 use super::resume::join_is_over;
 use super::start_again::{resumed, vault_keys};
 use super::*;
+use cortexkit_account_cli::{
+    client::ClientError,
+    devices::{DevicesError, Terminal},
+};
 
 const NOTHING: &str =
     "This computer has no request to go on with. Run `ck account login` to sign in.";
@@ -30,26 +34,25 @@ fn waiting(steps: impl FnOnce(&PairReplay) -> Vec<Step>) -> (PairReplay, StandIn
     (replay, server, key_id)
 }
 
-/// The request is over for the account, but the key is a computer of its own by now. Dropping
-/// the request without saving the key would sign this computer out for good.
+/// The key is a computer of its own by now, whatever the account says about the request.
+/// Dropping the request without saving the key would sign this computer out for good.
 #[test]
 fn a_working_key_is_kept_when_only_connected_devices_was_removed() {
-    for (found, resume) in [(true, false), (false, false), (true, true)] {
+    for (none, resume) in [(false, false), (true, false), (false, true)] {
         let (replay, server, key_id) = waiting(|replay| {
             let mut steps = Vec::from(key_works(replay));
-            let poll = replay.poll(cancelled_view(replay));
-            steps.push(if found {
-                poll
-            } else {
-                poll.refusal(404, "enrollment_not_found")
-            });
             steps.extend(key_works(replay));
             steps.extend(key_works(replay));
             steps
         });
+        let lost = if none {
+            step("status", Value::Null, json!({"state": "none"}))
+        } else {
+            join_is_over(&replay)
+        };
         let script = vec![
-            join_is_over(&replay),
-            join_is_over(&replay),
+            lost.clone(),
+            lost,
             replay.material("https://rdv.cortexkit.io"),
             cancel(),
         ];
@@ -91,17 +94,27 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
     let after = |installed: Option<bool>| {
         let (replay, mut steps) = lost();
         steps.push(replay.poll(cancelled_view(&replay)));
+        // A key that works is asked for once more, before Connected Devices is asked.
+        let mut script = vec![replay.status("active")];
         match installed {
-            Some(true) => steps.extend(key_works(&replay)),
+            Some(true) => {
+                steps.extend(key_works(&replay));
+                steps.extend(key_works(&replay));
+                script.extend([
+                    join_is_over(&replay),
+                    replay.material("https://rdv.cortexkit.io"),
+                    cancel(),
+                ]);
+            }
             Some(false) => steps.push(key_is("machine_not_found")),
             None => steps.push(key_is("machine_not_found").disconnect()),
         }
         let server = StandIn::new(steps);
         replay.store_pending(&server.base);
         run_quiet(&replay, &server, vec![replay.adopt()], "unfinished");
-        let mut command = replay.command(&server.base, vec![replay.status("active")], None);
-        command.arg("--resume");
-        let output = command.stdin(Stdio::null()).output().unwrap();
+        let mut command = replay.command(&server.base, script, None);
+        let output = output_of(command.arg("--resume"));
+        replay.finish_script();
         server.finish();
         let machine = Machine::load(&replay.run.paths.machine).unwrap();
         let waits = replay.run.paths.enrollment.exists();
@@ -124,6 +137,72 @@ fn a_key_whose_answer_was_lost_outlives_its_request() {
     assert!(
         key_id.is_none() && waits,
         "nobody knows whether the key works"
+    );
+}
+
+/// Takes no time to wait, and keeps why the person was told that there is no answer.
+#[derive(Default)]
+struct Reasons(Mutex<Vec<&'static str>>);
+
+impl Terminal for Reasons {
+    fn prompt(&self, _: &str) -> Result<String, DevicesError> {
+        Err(DevicesError::NeedsTerminal)
+    }
+    fn now_ms(&self) -> u64 {
+        machine::now_ms()
+    }
+    async fn wait(&self, _: u64) {}
+    fn enrollment_progress(
+        &self,
+        progress: machine::EnrollmentProgress<'_>,
+    ) -> Result<(), machine::Error> {
+        if let machine::EnrollmentProgress::NoAnswer(cause) = progress {
+            self.0.lock().unwrap().push(match cause {
+                ClientError::Transport(_) => "no connection",
+                _ => "account paused",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The request can be read while its key can't be collected. The person hears once why nothing
+/// goes on, and again only when the reason is another one.
+#[tokio::test]
+async fn a_missing_answer_is_told_once_for_each_reason() {
+    let replay = PairReplay::new();
+    let paused = || {
+        let [poll, proof, collect] = replay.collect_steps();
+        let collect = Step::new("POST", collect.path, Value::Null);
+        [poll, proof, collect.refusal(403, "account_not_active")]
+    };
+    let mut steps = Vec::from(paused());
+    steps.extend(paused());
+    steps.push(replay.pending_poll().disconnect());
+    steps.push(replay.pending_poll().refusal(403, "account_not_active"));
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    // One look at Connected Devices comes before each of the five tries.
+    let mut states = vec!["pending"; 5];
+    states.push("active");
+    let join = replay.replay.join(false, states);
+    let reasons = Reasons::default();
+    Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &server.client(),
+            &crate::VectorSigner(replay.key()),
+            &replay.run.paths.enrollment,
+            &reasons,
+            &join,
+        )
+        .await
+        .unwrap();
+    server.finish();
+    assert_eq!(
+        *reasons.0.lock().unwrap(),
+        ["account paused", "no connection", "account paused"]
     );
 }
 
@@ -178,10 +257,21 @@ fn a_removed_key_leads_to_a_new_sign_in_in_the_same_run() {
     let mut material = replay.material(&server.base);
     material["input"]["machine_key_id"] = json!("signing:ck-account-machine:2");
     script.extend([material, cancel()]);
-    let output = replay.command(&server.base, script, None).output().unwrap();
+    let output = output_of(&mut replay.command(&server.base, script, Some(ACCOUNT)));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout);
     assert!(shown.contains("[authentication_unavailable]"), "{shown}");
+    replay.finish_script();
+    server.finish();
+
+    // Without somebody who can confirm the account, no sign-in starts.
+    let (replay, server, _) =
+        waiting(|_| vec![key_is("machine_revoked"), key_is("machine_revoked")]);
+    let script = vec![replay.status("active")];
+    let needs_account = machine::Error::NeedsAccount.to_string();
+    Stream::start(&mut replay.command(&server.base, script, None))
+        .finish(vec![resumed(), refused("needs_account", &needs_account)], 1);
+    replay.finish_script();
     server.finish();
 }
 
@@ -248,12 +338,18 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
     let not_running = |replay: &PairReplay| {
         join_error("adopt", replay.handoff(), 4, "not_running", "not running")
     };
-    for (status, code) in [(409, "enrollment_cancelled"), (404, "enrollment_not_found")] {
+    use machine::Error::{EnrollmentCancelled, EnrollmentMissing};
+    for (status, code, ended) in [
+        (409, "enrollment_cancelled", EnrollmentCancelled),
+        (404, "enrollment_not_found", EnrollmentMissing),
+    ] {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![renewal(&replay, status, code)]);
         replay.store_pending(&server.base);
         old_token(&replay);
-        let ended = machine::Error::EnrollmentCancelled.to_string();
+        let ended = ended.to_string();
+        // Only after a cancellation the account makes the next request wait.
+        assert_eq!(ended.contains("24 hours"), status == 409);
         let script = vec![not_running(&replay)];
         Stream::start(replay.command(&server.base, script, None).arg("--resume"))
             .finish(vec![resumed(), refused("enrollment_cancelled", &ended)], 3);
@@ -296,6 +392,36 @@ fn programs_learn_whether_an_unanswered_pair_can_still_go_on() {
     }
 }
 
+/// These commands only read the request, which doesn't tell whether the account key or
+/// Connected Devices still works. So they claim neither, and both say the same.
+#[test]
+fn the_commands_that_only_read_leave_open_which_half_works() {
+    let stderr = |output: std::process::Output| String::from_utf8(output.stderr).unwrap();
+    for (cancelled, sentence) in [
+        (true, "This computer's request is over, but a part of it may still work. Run `ck account login --pair` to see what is left."),
+        (false, "This computer was approved, but hasn't finished joining yet. Run `ck account login --pair` to finish it, or to see what is missing."),
+    ] {
+        let (replay, server, _) = waiting(|replay| {
+            let view = if cancelled {
+                cancelled_view(replay)
+            } else {
+                replay.active_view()
+            };
+            vec![replay.poll(view.clone()), replay.poll(view)]
+        });
+        let status = output_of(replay.cli(&server.base).arg("status"));
+        assert_eq!(status.status.code(), Some(0), "{status:?}");
+        assert_eq!(
+            String::from_utf8(status.stdout).unwrap(),
+            format!("{sentence}\n")
+        );
+        let list = output_of(replay.cli(&server.base).args(["devices", "list"]));
+        assert_eq!(list.status.code(), Some(1), "{list:?}");
+        assert_eq!(stderr(list), format!("ck account: {sentence}\n"));
+        server.finish();
+    }
+}
+
 fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::process::Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay
@@ -310,7 +436,7 @@ fn withdraw(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> std::p
         .unwrap();
     // A run that refuses early may not read this.
     let _ = child.stdin.take().unwrap().write_all(b"y\n");
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     replay.finish_script();
     output
 }

@@ -565,7 +565,7 @@ impl PairRegistration {
 
     /// Whether the server can't be expected to answer a retry any more. A clock that was set
     /// back is no proof of that, so such a request is sent again and the server decides.
-    pub(crate) fn is_too_late(&self) -> bool {
+    pub fn is_too_late(&self) -> bool {
         self.age_ms().is_some_and(|age| age >= PAIR_RETRY_WINDOW_MS)
     }
 }

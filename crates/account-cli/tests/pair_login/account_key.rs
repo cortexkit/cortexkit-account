@@ -2,9 +2,14 @@
 //! already, so that only the account key can be missing. The runs that apps test against
 //! are recorded in `fixtures/login-pair-account-key-v1`.
 
-use super::start_again::{join_steps, vault_keys, with_two_keys, SECOND_KEY_ID};
+use super::interactive::run_in_terminal;
+use super::start_again::{join_steps, plain_login, vault_keys, with_two_keys, SECOND_KEY_ID};
 use super::*;
 use crate::support::standin;
+use cortexkit_account_cli::{
+    client::Pause,
+    machine_identity::{Confirmation, Confirmer},
+};
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Output};
 
@@ -171,11 +176,16 @@ fn s_at(call: &Value, index: usize) -> &str {
 }
 
 /// The approval can take two days. Connected Devices can leave the account in that time, or
-/// join another one, and then the run must not say that both halves are there.
+/// join another one, and then the run must not say that both halves are there. Without an answer
+/// nobody knows it.
 #[test]
 fn connected_devices_that_left_before_the_end_is_noticed() {
     let elsewhere = "01K00000000000000000000F99";
-    for (gone, message) in [(false, ELSEWHERE), (true, OTHER_HALF_MISSING)] {
+    for (last, code, message, exit) in [
+        ("elsewhere", "connected_devices_refused", ELSEWHERE, 3),
+        ("gone", "connected_devices_refused", OTHER_HALF_MISSING, 3),
+        ("silent", "connected_devices_unavailable", NOT_AVAILABLE, 4),
+    ] {
         let replay = removed_from(ACCOUNT);
         let pending = json!({"status": "pending", "enrollment": waiting_view(&replay, "pending"),
             "enrollment_token": "key.token", "retry_after_s": 1});
@@ -184,19 +194,152 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         let earlier = vec![key_is_revoked()];
         let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, REDIRECT);
         let mut script = joined_and_still(&replay, ACCOUNT, elsewhere);
-        if gone {
-            script.pop();
-            script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]);
+        match last {
+            "gone" => {
+                script.pop();
+                script.extend([replay.material("https://rdv.cortexkit.io"), cancel()]);
+            }
+            "silent" => {
+                script.truncate(1);
+                script.push(join_error(
+                    "status",
+                    Value::Null,
+                    4,
+                    "not_running",
+                    "not running",
+                ));
+            }
+            _ => {}
         }
         let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
-        let mut stream = replay.stream(command);
+        let mut stream = replay.stream(without_a_usable_temp_folder(command));
         fresh.hand_back(&stream);
-        stream.finish(vec![refused("connected_devices_refused", message)], 3);
+        stream.finish(vec![refused(code, message)], exit);
         replay.finish_script();
         fresh.server.finish();
         // The account key was added all the same, and stays.
         let machine = Machine::load(&replay.run.paths.machine).unwrap();
         assert_eq!(machine.key_id.as_deref(), Some(NEW_KEY_ID));
+    }
+}
+
+/// Keeps what a person would read.
+#[derive(Default)]
+struct Shown(Mutex<Vec<String>>);
+
+impl Confirmer for Shown {
+    fn interactive(&self) -> bool {
+        false
+    }
+    fn show(&self, line: &str) -> Result<(), machine::Error> {
+        self.0.lock().unwrap().push(line.into());
+        Ok(())
+    }
+    fn prompt(&self, question: &str) -> Result<String, machine::Error> {
+        panic!("the account is named already: {question}")
+    }
+}
+
+/// How an enrollment without --pair ended that the service answered with `answers`, the waits
+/// before its repeat, which take no time here, and what it said.
+async fn enrolls(
+    replay: &PairReplay,
+    answers: Vec<Step>,
+) -> (Result<(), machine::Error>, Vec<Duration>, String) {
+    let fresh = Fresh::build_plain(replay, vec![], answers);
+    let client = fresh.server.client();
+    let signer = crate::VectorSigner(replay.key());
+    let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex");
+    let label = s(replay.replay.computer(), "name");
+    let start: machine::Start = client
+        .post(
+            START,
+            &json!({"method": "github", "ed25519_pubkey_hex": public, "label": label,
+                "replaces": null, "platform": test_platform(), "handoff_mode": "paste"}),
+        )
+        .await
+        .unwrap();
+    let shown = Shown::default();
+    let waits = Mutex::new(vec![]);
+    let result = machine::enroll_with_wait(
+        &client,
+        &signer,
+        public,
+        label,
+        &start,
+        &fresh.completion_code,
+        &replay.run.paths,
+        &Confirmation {
+            confirmer: &shown,
+            expected_account: Some(ACCOUNT),
+            previous_account: None,
+            expected_method: None,
+            connected_devices_account: None,
+        },
+        |delay| {
+            waits.lock().unwrap().push(delay);
+            std::future::ready(())
+        },
+    )
+    .await;
+    fresh.server.finish();
+    let said = shown.0.into_inner().unwrap().join("\n");
+    (result.map(|_| ()), waits.into_inner().unwrap(), said)
+}
+
+fn not_prepared(replay: &PairReplay, retry_after: &str) -> Step {
+    keys_step(replay, Value::Null)
+        .refusal(503, "approval_unavailable")
+        .header("Retry-After", retry_after)
+}
+
+#[tokio::test]
+async fn an_account_that_is_being_prepared_is_asked_again_after_the_wait_that_it_names() {
+    for (seconds, said) in [(1_u64, "in 1 second."), (37, "in 37 seconds.")] {
+        let replay = PairReplay::new();
+        let answers = vec![
+            not_prepared(&replay, &seconds.to_string()),
+            keys_step(&replay, key_added()),
+        ];
+        let (result, waits, shown) = enrolls(&replay, answers).await;
+        result.unwrap();
+        assert_eq!(waits, [Duration::from_secs(seconds)]);
+        assert!(shown.contains(said), "{shown}");
+    }
+
+    // The service takes this sign-in for five minutes only. Whoever waits longer signs in anew,
+    // and is told how long to wait. The account may have the key by then.
+    let replay = PairReplay::new();
+    let (result, waits, shown) = enrolls(&replay, vec![not_prepared(&replay, "300")]).await;
+    let error = result.unwrap_err();
+    assert_eq!(Pause::from_error(&error), Some(Pause(300)));
+    assert!(waits.is_empty());
+    assert!(!shown.contains("Retrying"), "{shown}");
+    assert!(recovery_is_saved(&replay));
+}
+
+fn recovery_is_saved(replay: &PairReplay) -> bool {
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    machine.enrollment_jti.is_some()
+}
+
+/// The service tells of a deletion that waits before it looks for an earlier request. So this
+/// proves nothing about a request that was sent before, and everything about the first one.
+#[tokio::test]
+async fn a_waiting_deletion_ends_an_enrollment_but_not_a_request_that_may_have_arrived() {
+    for repeated in [true, false] {
+        let replay = PairReplay::new();
+        let mut answers =
+            vec![keys_step(&replay, Value::Null).refusal(409, "account_deletion_pending")];
+        if repeated {
+            answers.insert(0, not_prepared(&replay, "1"));
+        }
+        let (result, _, _) = enrolls(&replay, answers).await;
+        assert_eq!(
+            deletion::TerminalRefusal::from_error(&result.unwrap_err()),
+            Some(deletion::TerminalRefusal::Pending)
+        );
+        assert_eq!(recovery_is_saved(&replay), repeated);
     }
 }
 
@@ -480,7 +623,7 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
     let mut stdin = child.stdin.take().unwrap();
     write!(stdin, "2\n1\n{}\n", fresh.completion_code).unwrap();
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     let left = fs::read_to_string(replay.script_path()).unwrap();
     assert_eq!(left, "[]", "{output:?}");
     output
@@ -523,7 +666,7 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, "{}", fresh.completion_code).unwrap();
     drop(stdin);
-    let output = child.wait_with_output().unwrap();
+    let output = finished(child);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let told = stdout.find("in its own window on this computer's screen");
@@ -532,6 +675,35 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
         "{stdout}"
     );
     fresh.server.finish();
+}
+
+/// Making this computer's key is the first thing that the vault can ask about, also without
+/// --pair. This vault makes no key that can be used, so the runs end right after it was asked.
+#[test]
+fn the_vault_is_announced_before_it_makes_a_key() {
+    let announced = |output: &Output| {
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let notice = "The Credential Vault may now ask you to confirm";
+        stdout.matches(notice).count()
+    };
+    let mut replay = PairReplay::new();
+    let root = replay.run._dir.path();
+    let config = json!({"mode": "pair-login", "metadata": "no key"});
+    replay.ck = platform::native_vault(root, config);
+    fs::write(root.join("key-present"), "[]").unwrap();
+    let server = StandIn::new(vec![]);
+    let output = run_in_terminal(&replay, &server.base, vec![], "2\n1\n");
+    assert_eq!(announced(&output), 1, "{output:?}");
+    let output = plain_login(&replay, &server.base, "");
+    assert_eq!(announced(&output), 1, "{output:?}");
+
+    // A program gets only its own lines.
+    Stream::start(&mut replay.command(&server.base, vec![], Some(ACCOUNT))).finish(
+        vec![refused("vault_error", &machine::Error::Vault.to_string())],
+        1,
+    );
+    server.finish();
 }
 
 #[test]

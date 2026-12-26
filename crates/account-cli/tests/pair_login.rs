@@ -14,8 +14,12 @@ use std::{
     cell::Cell,
     net::TcpListener,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
+    time::Duration,
 };
 
 use cortexkit_account_cli::{
@@ -23,6 +27,7 @@ use cortexkit_account_cli::{
     connected_devices::{
         Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
+    deletion::TerminalRefusal,
     devices::{pending_text, DevicesError, Terminal},
     enrollment_state,
     machine::{self, hex, Completed, Error, Machine, Paths},
@@ -137,6 +142,9 @@ impl JoinSteps for RecordedJoin {
                 detail: None,
             });
         }
+        if state == "account-held" {
+            return Err(StepError::Terminal(TerminalRefusal::Pending));
+        }
         // An active join names its enrollment and account, as Connected Devices does;
         // the test can also script a status for another account.
         let adopted = self.adopted.lock().unwrap();
@@ -208,19 +216,37 @@ impl Terminal for Reader {
 }
 
 /// A stand-in serving recorded replies in order and checking each request against its
-/// recording: method and path, the bearer when one was recorded, and the JSON body.
+/// recording: method and path, the bearer when one was recorded, and the JSON body or at
+/// least the account key that it asks about.
 struct Recorded {
     base: String,
+    stopped: Arc<AtomicBool>,
     task: thread::JoinHandle<()>,
 }
 
 impl Recorded {
     fn new(steps: Vec<(Value, Option<(u16, String)>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stopped);
         let task = thread::spawn(move || {
             for (step, replacement) in steps {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                !stopping.load(Ordering::SeqCst),
+                                "nobody asked for {}",
+                                step["name"]
+                            );
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                };
                 let request = read_http(&mut stream);
                 let request_line = request.lines().next().unwrap();
                 assert_eq!(
@@ -257,6 +283,11 @@ impl Recorded {
                         );
                     }
                 }
+                if let Some(key_id) = step["request"]["key_id"].as_str() {
+                    let actual = request.split_once("\r\n\r\n").unwrap().1;
+                    let actual: Value = serde_json::from_str(actual).unwrap();
+                    assert_eq!(actual["key_id"], key_id, "{}", step["name"]);
+                }
                 let (status, text) = replacement.unwrap_or_else(|| {
                     (
                         step["reply"]["status"].as_u64().unwrap() as u16,
@@ -270,10 +301,16 @@ impl Recorded {
                 }
             }
         });
-        Self { base, task }
+        Self {
+            base,
+            stopped,
+            task,
+        }
     }
 
+    /// Fails for a step that nobody asked for.
     fn finish(self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.task.join().unwrap();
     }
 }
@@ -297,12 +334,13 @@ fn status_step(enrollment_id: &str, token: &str, view: &Value) -> (Value, Option
     )
 }
 
-/// A step of the exchange that shows whether an account key works.
-fn exchange_step(path: &str, reply: Value) -> (Value, Option<(u16, String)>) {
+/// A step of the exchange that shows whether the account key `key_id` works.
+fn exchange_step(path: &str, key_id: &Value, reply: Value) -> (Value, Option<(u16, String)>) {
     (
         json!({
             "name": path,
-            "request": {"method": "POST", "path": path, "authorization": null, "body": null}
+            "request": {"method": "POST", "path": path, "authorization": null, "body": null,
+                "key_id": key_id}
         }),
         Some((200, reply.to_string())),
     )
@@ -319,6 +357,7 @@ fn token_challenge_step(view: &Value) -> (Value, Option<(u16, String)>) {
     );
     exchange_step(
         "/v1/machine/token/challenge",
+        &view["machine"]["key_id"],
         json!({"challenge": sealed, "expires_at_ms": machine::now_ms() + 60_000}),
     )
 }
@@ -697,7 +736,7 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
 }
 
 #[tokio::test]
-async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
+async fn a_saved_registration_is_too_late_only_outside_its_24_hours() {
     let replay = Replay {
         flow: flow(),
         mode: "off",
@@ -716,7 +755,7 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
     server.finish();
     let now = machine::now_ms();
     let day = enrollment_state::PAIR_RETRY_WINDOW_MS;
-    for (saved_at_ms, dropped) in [
+    for (saved_at_ms, too_late) in [
         (now, false),
         (now - day + 60_000, false),
         (now - day, true),
@@ -727,17 +766,7 @@ async fn a_saved_registration_is_dropped_only_outside_its_24_hours() {
             .unwrap()
             .unwrap();
         saved.saved_at_ms = saved_at_ms;
-        let saved = enrollment_state::save_registration(&run.registration, saved).unwrap();
-        assert_eq!(
-            pair_login::drop_if_too_late(&saved, &run.registration).unwrap(),
-            dropped
-        );
-        let kept = enrollment_state::load_registration(&run.registration).unwrap();
-        assert_eq!(kept.is_none(), dropped);
-        // The account gives an accepted request back only to the keys that are staged there.
-        assert_eq!(join.cancels.get(), 0);
-        // Put a dropped one back, so that every case starts with a saved registration.
-        enrollment_state::save_registration(&run.registration, saved).unwrap();
+        assert_eq!(saved.is_too_late(), too_late, "{saved_at_ms}");
     }
 }
 
@@ -774,22 +803,24 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
     let registered = replay.registered();
     let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
     let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
-    // First run: the vault key is collected but Connected Devices then stops
-    // answering, so the run ends with the join still open.
+    // First run: the vault key is collected, but Connected Devices then says that the
+    // account can't go on for now, so the run ends with the join still open.
     let server = Recorded::new(vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
         status_step(enrollment_id, machine_token, &registered["enrollment"]),
         (replay.case("machine collect challenge").clone(), None),
         (replay.case("machine collect").clone(), None),
-        // The account still has the request, so it stays saved for the later run.
-        status_step(enrollment_id, machine_token, &registered["enrollment"]),
         // The later run asks whether the collected key still works.
         token_challenge_step(&registered["enrollment"]),
-        exchange_step("/v1/machine/token", json!({"jwt": "worker.account.jwt"})),
+        exchange_step(
+            "/v1/machine/token",
+            &registered["enrollment"]["machine"]["key_id"],
+            json!({"jwt": "worker.account.jwt"}),
+        ),
     ]);
     let run = run_dir();
-    let join = replay.join(false, vec!["pending", "ended"]);
+    let join = replay.join(false, vec!["pending", "account-held"]);
     register(&replay, &server.base, &join, &run).await.unwrap();
     let client = AccountClient::new(&server.base).unwrap();
     let signer = VectorSigner(seed(
@@ -809,7 +840,10 @@ async fn a_later_run_after_the_vault_key_is_in_only_waits_for_connected_devices(
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, Error::JoinEnded { .. }), "{error}");
+    assert_eq!(
+        TerminalRefusal::from_error(&error),
+        Some(TerminalRefusal::Pending)
+    );
     let stored = enrollment_state::load(&run.paths.enrollment)
         .unwrap()
         .unwrap();
@@ -874,7 +908,6 @@ async fn an_answered_refusal_keeps_nothing_to_resend() {
 
 #[tokio::test]
 async fn deleted_or_pending_account_is_terminal_at_push_pair_registration() {
-    use cortexkit_account_cli::deletion::TerminalRefusal;
     for (http, code, terminal) in [
         (403, "account_deleted", TerminalRefusal::Deleted),
         (409, "account_deletion_pending", TerminalRefusal::Pending),

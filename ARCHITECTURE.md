@@ -54,18 +54,22 @@ webhook relay (`hooks.cortexkit.io`).
   "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
 - **`login --pair` after a lost reply:** the request is saved before it is sent, and a later
   login sends the same bytes again (`pair_login.rs`). The service answers a repeat of an
-  accepted request for 24 hours. If it refuses the repeat for good, or the 24 hours are over,
+  accepted request for 24 hours. If it refuses the repeat for good,
   the saved request is dropped and the same run starts one new sign-in, except where a sign-in
   can't help either, as with a full account or 429 `pending_limit`. A temporary fault (no
-  connection, 5xx, 429 `rate_limited`) keeps it. After 24 hours nobody can tell whether the
-  first try arrived. The new sign-in therefore uses the same vault key and the same Connected
-  Devices keys, because the service then goes on with the first request, if it has one.
-  `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`.
+  connection, 5xx, 429 `rate_limited`) and an account whose deletion waits keep it. After
+  24 hours nobody can tell whether the first try arrived. The new sign-in therefore uses the same
+  vault key and the same Connected Devices keys, because the service then goes on with the first
+  request, if it has one. The saved request stays until the new one replaces it.
+  `enrollment_cancelled` and `enroll_conflict` move on to key `<n+1>`. A cancelled request ends
+  the run: the next one starts the new sign-in.
 - **`login --pair` when one half left:** both halves are approved together, but each can be
   removed by itself, also between the collection of the account key and the end of the join.
   Before a collected key is dropped with its request, or called a success, the account service
   is asked for a token with it (`machine.rs`). A key that works is saved first, and the run
-  says that Connected Devices is missing. A removed key makes this a removed computer.
+  says that Connected Devices is missing. A removed key makes this a removed computer. If
+  Connected Devices has no such join although the account approved the request, the run collects
+  the account key and then says the same.
 - **`login --pair` with Connected Devices already joined:** a computer that removed itself with
   `devices remove` has lost only its account key, because each half leaves with its own key.
   Connected Devices then refuses `join material` with `already_joined` before the browser
@@ -76,7 +80,7 @@ webhook relay (`hooks.cortexkit.io`).
   `--account` or the question to the person. Without a valid `account_id`, and with
   `--signed-in`, the run stops.
 - **`login --pair` with only the account key here:** the run is done only if Connected Devices is
-  in the same account. `join status` knows only joins that ran together with an account key, so
+  in the same account, also right after a sign-in that added the key. No answer is exit code 4. `join status` knows only joins that ran together with an account key, so
   another answer than `active` is checked with `join material`, which names the account of a
   computer that joined in another way; keys that it stages are dropped again. The service
   refuses a pair for an account key that it already has. A missing half therefore ends with

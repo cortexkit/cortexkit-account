@@ -37,10 +37,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{Ipv4Addr, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -157,6 +157,49 @@ impl Stream {
         assert!(!stderr.contains(PHRASE));
         assert_no_app_secret(&stderr);
     }
+}
+
+/// What the program printed and how it ended. One that never ends is stopped and fails the test.
+fn finished(mut child: Child) -> Output {
+    fn read(mut pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    }
+    drop(child.stdin.take());
+    let stdout = read(child.stdout.take().unwrap());
+    let stderr = read(child.stderr.take().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the program never ended");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+/// `Command::output` for a run that could wait for ever if it is wrong.
+fn output_of(command: &mut Command) -> Output {
+    finished(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 impl Drop for Stream {
@@ -1259,42 +1302,152 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
 
 /// The saved request is still alive, so nobody is told to start over.
 fn join_over(code: &str) -> String {
-    format!("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If that doesn't help, withdraw the request with `ck account devices cancel`.")
+    format!("Connected Devices on this computer says that this join is over ({code}). Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes. If `ck account status` says then that this computer still waits for approval, you can withdraw the request with `ck account devices cancel`.")
 }
 
+fn join_ended() -> Value {
+    join_error(
+        "status",
+        Value::Null,
+        3,
+        "join_cancelled",
+        "the join was cancelled",
+    )
+}
+
+fn active_key_id(replay: &PairReplay) -> String {
+    s(&replay.active_view()["machine"], "key_id").to_owned()
+}
+
+/// What the end of a run asks Connected Devices when only the account key is there.
+fn has_no_other_half(replay: &PairReplay) -> [Value; 3] {
+    [
+        join_ended(),
+        replay.material("https://rdv.cortexkit.io"),
+        cancel(),
+    ]
+}
+
+/// The run ends with the advice for a computer that has only its account key, which is saved.
+fn ends_with_only_the_account_key(replay: &PairReplay, server: &StandIn, script: Vec<Value>) {
+    let mut command =
+        account_key::without_a_usable_temp_folder(replay.command(&server.base, script, None));
+    let missing = refused("connected_devices_refused", account_key::OTHER_HALF_MISSING);
+    Stream::start(&mut command).finish(vec![json!({"event": "resumed"}), missing], 3);
+    replay.finish_script();
+    assert!(!replay.run.paths.enrollment.exists());
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(machine.key_id, Some(active_key_id(replay)));
+}
+
+/// Connected Devices lost its half right after the account key arrived. The account still shows
+/// the request as active, but nobody could finish or withdraw it, so the person learns how to
+/// sign in Connected Devices, and that leads to a computer that is done.
 #[test]
-fn streams_connected_devices_ending_after_vault_collect_then_resumes() {
+fn a_join_lost_after_the_account_key_leaves_a_computer_with_only_that_key() {
     let replay = PairReplay::new();
     let mut steps = Vec::from(replay.collect_steps());
-    // The request itself is still active, so it stays saved.
-    steps.push(replay.poll(replay.active_view()));
-    // A later run asks whether the key that this one collected still works.
-    let key_id = replay.active_view()["machine"]["key_id"].clone();
-    steps.extend(account_key::key_works(key_id.as_str().unwrap()));
+    steps.extend(account_key::key_works(&active_key_id(&replay)));
+    steps.extend(account_key::key_works(&active_key_id(&replay)));
     let server = StandIn::new(steps);
     replay.store_pending(&server.base);
-    let script = vec![
-        replay.adopt(),
-        replay.status("pending"),
-        join_error(
-            "status",
-            Value::Null,
-            3,
-            "join_cancelled",
-            "the join was cancelled",
-        ),
-    ];
-    Stream::start(&mut replay.command(&server.base, script, None)).finish(
-        vec![
-            json!({"event": "resumed"}),
-            refused("join_ended", &join_over("join_cancelled")),
-        ],
-        3,
-    );
-    replay.finish_script();
+    let mut script = vec![replay.adopt(), replay.status("pending"), join_ended()];
+    script.extend(has_no_other_half(&replay));
+    ends_with_only_the_account_key(&replay, &server, script);
+
     let script = vec![replay.status("active")];
-    Stream::start(&mut replay.command(&server.base, script, None))
-        .finish(vec![json!({"event": "resumed"}), done()], 0);
+    Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![done()], 0);
+    replay.finish_script();
+    server.finish();
+}
+
+/// The account approved the request, but Connected Devices has no such join any more. The
+/// request can't be withdrawn then, so the account key is collected all the same.
+#[test]
+fn a_join_lost_after_the_approval_still_brings_the_account_key() {
+    let none = || step("status", Value::Null, json!({"state": "none"}));
+    for lost in [join_ended(), none()] {
+        let replay = PairReplay::new();
+        let mut steps = vec![replay.poll(replay.active_view())];
+        steps.extend(replay.collect_steps());
+        steps.extend(account_key::key_works(&active_key_id(&replay)));
+        let server = StandIn::new(steps);
+        replay.store_pending(&server.base);
+        let mut script = vec![replay.adopt(), lost];
+        script.extend(has_no_other_half(&replay));
+        ends_with_only_the_account_key(&replay, &server, script);
+        server.finish();
+    }
+
+    // The answer to the collection is lost, too. The next run finds the key that it asked for.
+    let replay = PairReplay::new();
+    let [poll, proof, collect] = replay.collect_steps();
+    let mut steps = vec![
+        replay.poll(replay.active_view()),
+        poll,
+        proof,
+        collect.disconnect(),
+    ];
+    steps.extend(account_key::key_works(&active_key_id(&replay)));
+    steps.extend(account_key::key_works(&active_key_id(&replay)));
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    let script = vec![replay.adopt(), join_ended()];
+    let output = output_of(&mut replay.command(&server.base, script, None));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    replay.finish_script();
+    let mut script = vec![join_ended()];
+    script.extend(has_no_other_half(&replay));
+    ends_with_only_the_account_key(&replay, &server, script);
+    server.finish();
+}
+
+/// An answer that can't be used says nothing about the join, so an approved request waits.
+#[test]
+fn an_unreadable_answer_after_the_approval_changes_nothing() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![replay.poll(replay.active_view())]);
+    replay.store_pending(&server.base);
+    let unnamed = step("status", Value::Null, json!({"state": "active"}));
+    let script = vec![replay.adopt(), unnamed];
+    let output = output_of(&mut replay.command(&server.base, script, None));
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains("join_unreadable"), "{shown}");
+    replay.finish_script();
+    let pending = enrollment_state::load(&replay.run.paths.enrollment)
+        .unwrap()
+        .unwrap();
+    assert!(!pending.pair.unwrap().collect_sent);
+    let machine = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(machine.key_id, None);
+    server.finish();
+}
+
+/// By a clock that is far ahead the new sign-in is over already. No link is shown for it.
+#[test]
+fn a_wrong_clock_is_named_before_any_link() {
+    let replay = PairReplay::new();
+    let flow_id = replay.replay.flow_id();
+    let token = URL_SAFE_NO_PAD.encode([33; 32]);
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .reply_with(move |request| {
+        let base = format!("http://{}", request.header("host").unwrap());
+        json!({"flow_id": flow_id, "open_token": token,
+            "approval_url": approval_url(&base, &flow_id, &token),
+            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() - 60_000})
+    })]);
+    let script = vec![replay.material(&server.base), cancel()];
+    Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT))).finish(
+        vec![refused(
+            "invalid_machine_response",
+            &machine::Error::WrongClock.to_string(),
+        )],
+        1,
+    );
     replay.finish_script();
     server.finish();
 }
@@ -1459,7 +1612,6 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
             json!({"state": "ended", "reason": "cancelled"}),
         ),
     ];
-    let cancelled = machine::Error::EnrollmentCancelled.to_string();
     for answer in answers {
         for found in [true, false] {
             let replay = PairReplay::new();
@@ -1475,10 +1627,15 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
             let server = StandIn::new(vec![poll, start]);
             replay.store_pending(&server.base);
             let script = vec![replay.adopt(), answer.clone()];
+            let ended = if found {
+                machine::Error::EnrollmentCancelled
+            } else {
+                machine::Error::EnrollmentMissing
+            };
             Stream::start(&mut replay.command(&server.base, script, None)).finish(
                 vec![
                     json!({"event": "resumed"}),
-                    refused("enrollment_cancelled", &cancelled),
+                    refused("enrollment_cancelled", &ended.to_string()),
                 ],
                 3,
             );
@@ -1500,10 +1657,9 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 fn a_join_that_connected_devices_ended_stays_saved_without_the_accounts_word() {
     let deleted = refused("account_deleted", deletion::DELETED_MESSAGE);
     let ended = refused("join_ended", &join_over("ended"));
-    for answer in ["pending", "active", "lost", "busy", "deleted"] {
+    for answer in ["pending", "lost", "busy", "deleted"] {
         let replay = PairReplay::new();
         let poll = match answer {
-            "active" => replay.poll(replay.active_view()),
             "lost" => replay.pending_poll().disconnect(),
             "busy" => replay.pending_poll().refusal(503, "approval_unavailable"),
             "deleted" => replay.pending_poll().refusal(403, "account_deleted"),

@@ -33,7 +33,7 @@ use cortexkit_account_cli::{
     login_choice,
     machine::{self, Handoff, Machine, Start},
     machine_identity,
-    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
+    machine_signer::{MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
     secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
@@ -303,8 +303,9 @@ fn retry_after_s(error: &AppError) -> Option<u64> {
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
 /// Devices refused its half) or when Connected Devices is in an account already
 /// and the account key can't be added there, or isn't in the account that the key is in,
-/// 4 when Connected Devices was unavailable before
-/// any sign-in started. Every other failure is 1, and running the command again
+/// 4 when Connected Devices was unavailable: before any sign-in started, or at the very end,
+/// when the account key is saved already and only its own half couldn't be confirmed.
+/// Every other failure is 1, and running the command again
 /// finishes a request that is still in flight.
 ///
 /// 3 is also the exit code if Connected Devices alone says that the join is over
@@ -323,6 +324,7 @@ fn exit_code(error: &AppError) -> i32 {
         }
         AppError::Machine(
             machine::Error::EnrollmentCancelled
+            | machine::Error::EnrollmentMissing
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
             | machine::Error::OtherHalfEnded
@@ -653,7 +655,8 @@ async fn login(
     let registration_path = enrollment_state::registration_path()?;
     // A computer-pair request in flight is finished before anything else, with or
     // without --pair, so a plain login never starts a second request beside it. One
-    // that can never finish is dropped, and this run goes on to a new sign-in.
+    // that can never finish is dropped, and this run goes on to a new sign-in, unless somebody
+    // cancelled it: the person hears of that before anything starts again.
     let mut got_new_key = false;
     // Set if the account key of such a request works, but its Connected Devices half is over.
     let mut lost_other_half = false;
@@ -682,18 +685,17 @@ async fn login(
             if ended == pair_login::Ended::Unknown {
                 output.human_line(format_args!("{FIRST_TRY_UNKNOWN}"));
             }
-            if !resume {
-                output.human_line(format_args!(
-                    "{}",
-                    match ended {
-                        pair_login::Ended::NotReceived =>
-                            "The first try to join this computer didn't get through. Starting a new sign-in.",
-                        pair_login::Ended::Unknown => "Starting a new sign-in.",
-                        pair_login::Ended::Cancelled =>
-                            "This computer's request was cancelled, and cancellation is final. Starting a new sign-in.",
-                        pair_login::Ended::KeyRetired => NEW_KEY,
-                    }
-                ));
+            match ended {
+                _ if resume => {}
+                pair_login::Ended::NotReceived => output.human_line(format_args!(
+                    "The first try to join this computer didn't get through. Starting a new sign-in."
+                )),
+                pair_login::Ended::Unknown => {
+                    output.human_line(format_args!("Starting a new sign-in."));
+                }
+                // The run ends with that below.
+                pair_login::Ended::Cancelled => {}
+                pair_login::Ended::KeyRetired => output.human_line(format_args!("{NEW_KEY}")),
             }
             if matches!(
                 ended,
@@ -702,18 +704,18 @@ async fn login(
                 // A cancelled computer may have been active before it was removed.
                 let saved = Machine::load(&path)?.vault_key_id;
                 let old = signer.for_machine(saved.as_deref())?;
-                use_next_key(&old, &path)?;
+                use_next_key(&old, &path, output)?;
                 if ended == pair_login::Ended::Cancelled {
                     retired_key_line(output, old.credential_id());
                 }
                 got_new_key = ended == pair_login::Ended::KeyRetired;
             }
             // Only now, so that the next sign-in already has the key it needs.
+            if ended == pair_login::Ended::Cancelled {
+                return Err(Refusal::CancelledBeforeItWaited.into());
+            }
             if resume {
-                return Err(match ended {
-                    pair_login::Ended::Cancelled => Refusal::CancelledBeforeItWaited.into(),
-                    _ => Refusal::NothingToResume.into(),
-                });
+                return Err(Refusal::NothingToResume.into());
             }
             true
         }
@@ -725,16 +727,6 @@ async fn login(
         }
         Ok::<_, AppError>(account)
     };
-    // For the end of a sign-in that added only the account key. Connected Devices was asked
-    // before it, and can have left its account or joined another one since. If it doesn't
-    // answer now, what it said then still counts.
-    let still_both_halves =
-        |account: String, signer: &VaultSigner| match both_halves(account.clone(), signer) {
-            Err(AppError::Pair(pair_login::PairError::Step(StepError::Unavailable { .. }))) => {
-                Ok(account)
-            }
-            result => result,
-        };
     let mut previous_account = None;
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -775,8 +767,6 @@ async fn login(
                         }
                         None
                     }
-                    // A new sign-in follows, unless this run may not start one.
-                    Err(machine::Error::EnrollmentCancelled) if !resume => None,
                     Err(error) if machine::key_was_removed(&error) => {
                         previous_account = Some(state.account.clone());
                         signer = next_machine_signer(&signer, output)?;
@@ -890,10 +880,10 @@ async fn login(
     let mut connected_devices_account: Option<String> = None;
     loop {
         let result: Result<String, AppError> = async {
-            let public = signer.ensure_key()?;
+            let public = signer.ensure_key(|| output.vault_may_ask())?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
-                output.human_line(format_args!("{VAULT_MAY_ASK}"));
+                output.vault_may_ask();
                 signer.grant_connected_devices_read()?;
                 // Connected Devices stages its keys before the browser opens, so a stopped
                 // Connected Devices fails before the person signs in.
@@ -970,10 +960,19 @@ async fn login(
                 }
                 .await;
                 if let Err(error) = signed_up {
-                    if !matches!(&error, AppError::Pair(e) if e.may_be_committed()) {
+                    let committed =
+                        matches!(&error, AppError::Pair(error) if error.may_be_committed());
+                    let error = replace_refused_key(error, &signer, &path, pair, output);
+                    // A request from an earlier run that may have arrived is still saved here
+                    // until a new one replaces it. The account gives it back only to the same keys.
+                    let earlier = !matches!(
+                        enrollment_state::load_registration(&registration_path),
+                        Ok(None)
+                    );
+                    if !committed && !earlier {
                         let _ = join.cancel();
                     }
-                    return Err(match replace_refused_key(error, &signer, &path, pair) {
+                    return Err(match error {
                         AppError::Pair(error) if started_again && error.is_auth_failed() => {
                             pair_login::PairError::RefusedAgain.into()
                         }
@@ -1033,7 +1032,7 @@ async fn login(
                     Ok::<_, AppError>(outcome)
                 }
                 .await
-                .map_err(|error| replace_refused_key(error, &signer, &path, pair))?;
+                .map_err(|error| replace_refused_key(error, &signer, &path, pair, output))?;
                 match outcome {
                     machine::EnrollmentOutcome::Active(state) => {
                         output.human_line(format_args!(
@@ -1041,13 +1040,15 @@ async fn login(
                      Ordinary commands will not ask you to log in again.",
                             state.account
                         ));
-                        still_both_halves(state.account, &signer)
+                        // Connected Devices can have left its account since it was asked, and
+                        // without an answer now nobody knows. The account key stays saved.
+                        both_halves(state.account, &signer)
                     }
                     machine::EnrollmentOutcome::Pending(_) => {
                         let account =
                             wait_for_approval(client, &signer, &path, &enrollment_path, output)
                                 .await?;
-                        still_both_halves(account, &signer)
+                        both_halves(account, &signer)
                     }
                 }
             }
@@ -1139,13 +1140,35 @@ async fn resume_pair(
         .map(|saved| pair_login::Rendezvous::new(&saved.rendezvous_origin).map(|rdv| (saved, rdv)))
         .transpose()?;
     let pending = enrollment_state::load(&paths.enrollment)?;
+    // A pair request is saved for a computer without a key and without a recovery ID. So one of
+    // them, or a request without a pair, comes from a later sign-in without --pair, which
+    // replaced the pair request.
+    let replaced = |saved: &enrollment_state::PairRegistration| {
+        pending.as_ref().map_or_else(
+            || {
+                Machine::load(&paths.machine).is_ok_and(|state| {
+                    state.public_key_hex == saved.machine_ed25519_pubkey_hex
+                        && (state.key_id.is_some() || state.enrollment_jti.is_some())
+                })
+            },
+            |pending| pending.pair.is_none(),
+        )
+    };
+    let registration = match registration {
+        Some((saved, _)) if replaced(&saved) => {
+            enrollment_state::clear_registration(registration_path, &saved)?;
+            None
+        }
+        registration => registration,
+    };
     if registration.is_none() && pending.as_ref().is_none_or(|p| p.pair.is_none()) {
         return Ok(Resumed::Nothing);
     }
     // This comes before the check of --account: nothing is sent for a request that is
-    // too old, and the new sign-in checks the account it was given.
+    // too old, and the new sign-in checks the account it was given. The account can have accepted
+    // the request all the same, so it stays saved until the new sign-in has replaced it.
     if let (Some((registration, _)), None) = (&registration, &pending) {
-        if pair_login::drop_if_too_late(registration, registration_path)? {
+        if registration.is_too_late() {
             return Ok(Resumed::StartAgain(pair_login::Ended::Unknown));
         }
     }
@@ -1201,6 +1224,7 @@ async fn resume_pair(
                     &signer,
                     &paths.machine,
                     pair,
+                    output,
                 ));
             }
             // The reply can name another sign-in method than this run loaded.
@@ -1234,6 +1258,7 @@ fn replace_refused_key(
     signer: &VaultSigner,
     path: &std::path::Path,
     pair: bool,
+    output: &login_output::Output,
 ) -> AppError {
     // The route for an app's sign-in doesn't prove whether a key is known, so it never
     // reports a key as taken or retired; only the registration after it does.
@@ -1253,16 +1278,26 @@ fn replace_refused_key(
     } else {
         return error;
     };
-    let _ = use_next_key(signer, path);
+    let _ = use_next_key(signer, path, output);
     error
 }
 
 /// Creates the vault key after `current`, if needed, and records it as this computer's
 /// key for the next sign-in. The current key stays in the vault. Without saved machine
 /// state there is nothing to record: a sign-in then uses the newest key in the vault.
-fn use_next_key(current: &VaultSigner, path: &std::path::Path) -> Result<(), AppError> {
+/// The account has settled the current key, so a request that is still saved for it is over.
+fn use_next_key(
+    current: &VaultSigner,
+    path: &std::path::Path,
+    output: &login_output::Output,
+) -> Result<(), AppError> {
+    use cortexkit_account_cli::enrollment_state;
+    let registration_path = enrollment_state::registration_path()?;
+    if let Some(saved) = enrollment_state::load_registration(&registration_path)? {
+        enrollment_state::clear_registration(&registration_path, &saved)?;
+    }
     let next = current.next_machine()?;
-    let public = next.ensure_key()?;
+    let public = next.ensure_key(|| output.vault_may_ask())?;
     let mut state = match Machine::load(path) {
         Err(machine::Error::NotEnrolled) => return Ok(()),
         loaded => loaded?,

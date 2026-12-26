@@ -361,7 +361,7 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
         let keys = refused_first(vec![step], code, message, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
-    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined on another device. The account accepts a new one in 5 hours. Run the same command again then.");
+    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.");
     line["retry_after_s"] = json!(5 * 3600);
     let step = first_route().status(429).raw_reply(cooldown.to_string());
     assert_eq!(

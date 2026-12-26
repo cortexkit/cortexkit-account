@@ -2,12 +2,16 @@
 //! - `link`: `url`, `comparison_phrase`, `sensitive: true`. Compare the phrase with
 //!   the one in the sign-in page before confirming.
 //! - `code`: `code`, `sensitive: true`. Enter this code on an approving device.
-//! - `waiting`: `for` is `sign_in` or `approval`. If the person cancels the sign-in in the
+//! - `waiting`: `for` is `sign_in` or `approval`. `approval` comes once and covers every wait
+//!   after the sign-in: also the time after the approval in which both halves are installed, and
+//!   the time in which the account service gives no answer. No event tells them apart; the run
+//!   goes on by itself. If the person cancels the sign-in in the
 //!   browser, or the page ends with an error, the run doesn't hear of it and waits until the
 //!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
 //!   another try ends the first run before it starts the next one.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
-//!   finish, there is no `resumed`: the same run starts a new sign-in with `link`.
+//!   finish, there is no `resumed`: the same run starts a new sign-in with `link`. Only if
+//!   somebody cancelled it, the run ends with `enrollment_cancelled` instead.
 //!   `link` and the `sign_in` wait can also come a second time in one run, if the
 //!   service has retired this computer's key and the sign-in has to use a new one.
 //!   They can follow `resumed` too, if this computer was approved and then removed from the
@@ -15,7 +19,9 @@
 //!   With `--signed-in` there is no `link` and no `sign_in` wait, unless the account has or
 //!   had a computer already; then both follow as without the flag.
 //! - `done`: `account` is the account identifier. This computer's key and its Connected
-//!   Devices are both in that account.
+//!   Devices are both in that account. If Connected Devices gives no answer at the end, the run
+//!   ends with `connected_devices_unavailable`. The account key stays saved, and a new run asks
+//!   again.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
 //!
@@ -29,8 +35,12 @@
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
 //!
 //! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
-//! with the join while the account still has the request. The request stays saved, and a new
-//! run goes on with it, so an app must not call it a new start.
+//! with the join, and that the account didn't say that the request is over. The request stays
+//! saved, and a new run goes on with it, so an app must not call it a new start.
+//!
+//! `enrollment_busy` means that another command works on this computer's sign-in. That can be a
+//! short run in the background, or a login that waits for a person or for the approval, which has
+//! no time limit.
 //!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
@@ -62,6 +72,7 @@ use cortexkit_account_cli::{
     first_computer::{known_refusal, InputError},
     machine::{self, EnrollmentProgress, Handoff, Start},
     machine_identity::{Confirmer, LiveConfirmer},
+    machine_signer::VAULT_MAY_ASK,
     pair_login::PairError,
 };
 use serde_json::{json, Value};
@@ -89,16 +100,20 @@ Open the link yourself and compare the phrase shown by the sign-in page before c
 Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
 without it, refused has the code needs_account before any link. An earlier request goes on without it.
 
-Before the link, the Credential Vault may ask the person to confirm in its own window on this
-computer's screen. The run waits up to 5 minutes for that and then ends with vault_error.
+Before the link, the Credential Vault may ask the person to confirm: in its own window on this
+computer's screen, or on another device. It can ask twice, for a new key and to let Connected Devices
+read it. The run waits up to 5 minutes for each answer and then ends with vault_error. No event tells
+of these questions.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)
   waiting: for (sign_in or approval). A sign-in that ended in the browser with an error or was cancelled
     there is still waited for, for up to 15 minutes. End this run before you start another one, which
-    is otherwise refused with enrollment_busy.
-  resumed: no additional fields. If an earlier request can't be finished, link follows instead.
+    is otherwise refused with enrollment_busy. approval comes once, for every wait after the sign-in,
+    also while the approved computer is installed or the account service doesn't answer.
+  resumed: no additional fields. If an earlier request can't be finished, link follows instead, or
+    refused with enrollment_cancelled if somebody cancelled it.
 link and waiting for sign_in can come twice in one run, if this computer needs a new key: open the new link.
 They also follow resumed, if this computer was removed from the account before it was done.
   done: account (account identifier)
@@ -119,17 +134,24 @@ malformed_response, malformed_signin_context, service_refused, transport_error, 
 If Connected Devices is already signed in on this computer, only the account key is added. The events
 are the same. connected_devices_refused then means that it is in another account than the sign-in, or
 that this version of Connected Devices doesn't say which account it is in.
+If Connected Devices gives no answer at the end, the code is connected_devices_unavailable. The account
+key is saved then: run the command again to check Connected Devices.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
 
-join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join
-while the account still has the request. The request stays saved: run the command again to go on with it.
+join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join, and
+that the account didn't say that the request is over. The request stays saved: run the command again to
+go on with it.
+
+enrollment_busy means that another command works on this computer's sign-in right now. A short run in the
+background ends within 90 seconds. A login that waits for a person or for the approval has no time limit:
+let it finish, or end it.
 
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
 restart. The events are the same, but there is never a link: if no request waits, refused has the code
-nothing_to_resume, and enrollment_cancelled if it was cancelled. enrollment_busy means that another
-program is finishing the request right now; try again in a minute. A computer that is in the account
+nothing_to_resume, and enrollment_cancelled if it was cancelled or the account doesn't have it any more
+(message says which). A computer that is in the account
 already prints done, if Connected Devices is in that account too.
 
 Notes for --signed-in:
@@ -151,6 +173,7 @@ pub struct Output {
     json: bool,
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
+    announced_vault: Cell<bool>,
 }
 
 impl Output {
@@ -159,6 +182,7 @@ impl Output {
             json,
             showed_code: Cell::new(false),
             showed_approval_wait: Cell::new(false),
+            announced_vault: Cell::new(false),
         }
     }
 
@@ -169,6 +193,14 @@ impl Output {
     pub fn human_line(&self, line: fmt::Arguments<'_>) {
         if !self.json {
             println!("{line}");
+        }
+    }
+
+    /// Says once, before the first vault command that may ask the person, that a question can
+    /// come.
+    pub fn vault_may_ask(&self) {
+        if !self.announced_vault.replace(true) {
+            self.human_line(format_args!("{VAULT_MAY_ASK}"));
         }
     }
 
@@ -334,11 +366,13 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Mismatch => "pair_mismatch",
             PairError::UntrustedRendezvous => "untrusted_rendezvous",
             PairError::ReplyLost => "pair_reply_lost",
-            PairError::ReplyUnconfirmed
+            PairError::ReplyUnconfirmed(_)
             | PairError::NotReady(_)
             | PairError::TooManyRequests(_)
             | PairError::UnknownConflict(_) => "pair_reply_unconfirmed",
-            PairError::AccountGone(terminal) => terminal_code(*terminal),
+            PairError::AccountGone(terminal) | PairError::HeldByDeletion(terminal) => {
+                terminal_code(*terminal)
+            }
             PairError::TooManyComputers | PairError::TooManyDevices => "account_full",
             PairError::AlreadyOnAccount
             | PairError::EnrolledElsewhere
@@ -370,7 +404,8 @@ fn machine_code(error: &machine::Error) -> &'static str {
     use machine::Error;
     match error {
         Error::NotEnrolled => "not_enrolled",
-        Error::EnrollmentCancelled => "enrollment_cancelled",
+        // An app has to do the same for both. Only the message differs.
+        Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
         Error::Invalid | Error::WrongClock => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",

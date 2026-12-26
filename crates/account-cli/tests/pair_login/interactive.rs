@@ -3,7 +3,6 @@
 //! Connected Devices stages anything. `--pair --json` never asks.
 
 use super::*;
-use std::process::Output;
 
 const WHERE: &str = "Where should the sign-in page open?";
 const WHICH: &str = "Sign in with:";
@@ -42,7 +41,7 @@ pub(super) fn run_in_terminal(
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    child.wait_with_output().unwrap()
+    finished(child)
 }
 
 #[test]

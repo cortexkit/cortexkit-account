@@ -22,7 +22,8 @@ pub const KEY_ID: &str = "signing:ck-account-machine:1";
 /// Linux without a screen, polkit asks in this terminal itself.
 pub const VAULT_MAY_ASK: &str = "The Credential Vault may now ask you to confirm: in its own window on this computer's screen, or on another device of yours. On a server without a screen, it asks here for this computer's password.";
 
-/// How long a vault command that may ask the person for confirmation can take.
+/// How long one vault command that may ask the person for confirmation can take. A login can run
+/// two of them: one makes this computer's key, the other lets Connected Devices read it.
 const PERSON_ANSWERS: Duration = Duration::from_secs(5 * 60);
 /// How long one that only reads can take.
 const VAULT_ANSWERS: Duration = Duration::from_secs(120);
@@ -217,9 +218,12 @@ impl VaultSigner {
         self.grant("reserved:callosum", "read")
     }
 
-    pub fn ensure_key(&self) -> Result<String, Error> {
+    /// This key's public half. The key is made first if it doesn't exist. The vault may ask the
+    /// person before it makes one, so `announce` shows `VAULT_MAY_ASK` then.
+    pub fn ensure_key(&self, announce: impl FnOnce()) -> Result<String, Error> {
         let present = self.vault().present(&self.id).map_err(vault_error)?;
         if !present {
+            announce();
             let output = self.run(
                 &["mint-signing-key", "--id", &self.id, "--operator-sign"],
                 PERSON_ANSWERS,
