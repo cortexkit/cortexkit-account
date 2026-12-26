@@ -122,6 +122,13 @@ enum DeletionPoll {
     Waiting(Box<FlowResult>),
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeletionVerify {
+    Complete(CompletedSignIn),
+    Refused(Box<VerifyResult>),
+}
+
 fn deletion_authenticated(result: CompletedSignIn) -> Authenticated {
     let (token, attestation) = result.credentials();
     Authenticated {
@@ -333,15 +340,39 @@ async fn passkey_flow(
     verify_code(client, &started.login_handle, binding).await
 }
 
+/// Asks for the code that the browser or the email shows, again after a typing mistake. The
+/// service ends the sign-in after too many wrong ones.
 async fn verify_code(
     client: &AccountClient,
     login_handle: &str,
     binding: Binding<'_>,
 ) -> Result<Authenticated, FlowError> {
-    let code = prompt_secret("CortexKit confirmation code: ")?;
-    if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(FlowError::InvalidCode);
+    let mut mistake = None;
+    loop {
+        let code = prompt_secret("CortexKit confirmation code: ")?;
+        // The input ended, or the person gave up.
+        if code.is_empty() {
+            return Err(mistake.unwrap_or(FlowError::InvalidCode));
+        }
+        let wrong = if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            FlowError::InvalidCode
+        } else {
+            match verify_once(client, login_handle, &code, &binding).await {
+                Err(FlowError::WrongCode) => FlowError::WrongCode,
+                other => return other,
+            }
+        };
+        println!("{wrong} Type it again, or press Enter to stop.");
+        mistake = Some(wrong);
     }
+}
+
+async fn verify_once(
+    client: &AccountClient,
+    login_handle: &str,
+    code: &str,
+    binding: &Binding<'_>,
+) -> Result<Authenticated, FlowError> {
     #[derive(serde::Serialize)]
     struct Verify<'a> {
         login_handle: &'a str,
@@ -353,7 +384,7 @@ async fn verify_code(
     }
     let mut body = Verify {
         login_handle,
-        code: &code,
+        code,
         client_nonce: None,
         client_signature: None,
     };
@@ -363,7 +394,7 @@ async fn verify_code(
         key,
         claims,
         ..
-    } = &binding
+    } = binding
     {
         proof = key.sign(
             ProofAction::SecondaryConfirm,
@@ -374,19 +405,29 @@ async fn verify_code(
         body.client_nonce = Some(&proof.client_nonce);
         body.client_signature = Some(&proof.client_signature);
     }
-    if matches!(binding, Binding::AccountDelete) {
-        return Ok(deletion_authenticated(
-            client
-                .post("/v1/login/verify", &body)
-                .await
-                .map_err(deletion_sign_in_error)?,
-        ));
+    let result: VerifyResult = if matches!(binding, Binding::AccountDelete) {
+        match client
+            .post("/v1/login/verify", &body)
+            .await
+            .map_err(deletion_sign_in_error)?
+        {
+            DeletionVerify::Complete(result) => return Ok(deletion_authenticated(result)),
+            DeletionVerify::Refused(result) if result.status == "complete" => {
+                return Err(FlowError::InvalidDeletionCompletion);
+            }
+            DeletionVerify::Refused(result) => *result,
+        }
+    } else {
+        client.post("/v1/login/verify", &body).await?
+    };
+    match result.status.as_str() {
+        "complete" => token_from_verify(result, binding),
+        "invalid" => Err(FlowError::WrongCode),
+        "too_many_attempts" => Err(FlowError::TooManyCodes),
+        // The service doesn't say which of the two it is.
+        "expired" => Err(FlowError::CodeExpired),
+        _ => Err(FlowError::Denied(result.status)),
     }
-    let result: VerifyResult = client.post("/v1/login/verify", &body).await?;
-    if result.status != "complete" {
-        return Err(FlowError::Denied(result.status));
-    }
-    token_from_verify(result, &binding)
 }
 
 fn add_binding(
@@ -710,8 +751,14 @@ pub enum FlowError {
     InputTooLong,
     #[error("terminal input is not UTF-8")]
     InvalidInputEncoding,
-    #[error("confirmation code must contain exactly eight digits")]
+    #[error("The confirmation code has exactly eight digits.")]
     InvalidCode,
+    #[error("This code isn't right.")]
+    WrongCode,
+    #[error("The code was wrong too many times. Run the command again to get a new one.")]
+    TooManyCodes,
+    #[error("This code has expired or belongs to another sign-in. Run the command again to get a new one.")]
+    CodeExpired,
     #[error("account service omitted the expected token kind")]
     MissingExpectedToken,
     #[error("the account service returned an invalid deletion sign-in reply")]

@@ -991,3 +991,82 @@ fn a_committed_link_with_a_live_primary_still_prints_success_and_saves_the_sessi
         format!("{}\n", recorded["account_jwt"].as_str().unwrap())
     );
 }
+
+/// A mistyped code costs one more line, not the whole sign-in. Each answer that the service has
+/// for a code has a sentence of its own.
+#[test]
+fn a_wrong_code_is_asked_for_again_and_every_refusal_says_why() {
+    const AGAIN: &str = "This code isn't right. Type it again, or press Enter to stop.";
+    for (typed, replies, said, ended) in [
+        (
+            "1234\n11111111\n22222222\n",
+            &["invalid", "complete"][..],
+            &["The confirmation code has exactly eight digits. Type it again", AGAIN][..],
+            None,
+        ),
+        ("11111111\n\n", &["invalid"], &[AGAIN], Some("This code isn't right.")),
+        ("11111111\n", &["invalid"], &[AGAIN], Some("This code isn't right.")),
+        (
+            "11111111\n",
+            &["too_many_attempts"],
+            &[],
+            Some("The code was wrong too many times. Run the command again to get a new one."),
+        ),
+        (
+            "11111111\n",
+            &["expired"],
+            &[],
+            Some("This code has expired or belongs to another sign-in. Run the command again to get a new one."),
+        ),
+        ("\n", &[], &[], Some("The confirmation code has exactly eight digits.")),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let replies = replies.to_vec();
+        let server = thread::spawn(move || {
+            let (mut start, _) = listener.accept().unwrap();
+            read_request(&mut start);
+            respond(
+                &mut start,
+                r#"{"login_handle":"human-flow","status":"sent","expires_in":600}"#,
+            );
+            for status in replies {
+                let (mut verify, _) = listener.accept().unwrap();
+                read_request(&mut verify);
+                let body = if status == "complete" {
+                    format!(r#"{{"status":"complete","account_jwt":"{TOKEN}"}}"#)
+                } else {
+                    format!(r#"{{"status":"{status}"}}"#)
+                };
+                respond(&mut verify, &body);
+            }
+        });
+        let home = platform::tempdir();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &format!("http://{address}"), "human-token"])
+            .args(["--method", "email", "--email", "person@example.com"])
+            .arg("--output")
+            .arg(home.path().join("nested/account.jwt"))
+            .env("HOME", home.path())
+            .env("LOCALAPPDATA", home.path())
+            .env_remove("XDG_STATE_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(typed.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        server.join().unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        let error = String::from_utf8_lossy(&output.stderr);
+        for line in said {
+            assert!(shown.contains(line), "{typed:?}: {shown}");
+        }
+        assert_eq!(output.status.success(), ended.is_none(), "{typed:?}: {error}");
+        assert!(ended.is_none_or(|ended| error.contains(ended)), "{typed:?}: {error}");
+        assert!(!error.contains("doesn't know the reason"), "{error}");
+    }
+}
