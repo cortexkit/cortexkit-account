@@ -182,7 +182,14 @@ impl DeletionView {
         )
     }
 
+    /// For a computer that is in this account.
     pub fn lines(&self) -> Vec<String> {
+        self.lines_with("To cancel, run `ck account delete --cancel`.")
+    }
+
+    /// `cancel` is the line about cancelling. It depends on where the person reads it,
+    /// because `ck account delete --cancel` works only on a computer of the same account.
+    pub fn lines_with(&self, cancel: &str) -> Vec<String> {
         let mut lines = match self.state {
             State::Pending => vec![format!(
                 "Account deletion is pending (not before {}).",
@@ -216,7 +223,7 @@ impl DeletionView {
                     "{reason} The deletion time moves once the last hold clears."
                 ));
             }
-            lines.push("To cancel, run `ck account delete --cancel`.".into());
+            lines.push(cancel.into());
         }
         lines
     }
