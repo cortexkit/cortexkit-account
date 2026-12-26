@@ -1476,6 +1476,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
         "{text}"
     );
     assert!(!text.contains(ONLY_THE_ACCOUNT_KEY), "{text}");
+    assert!(text.contains("`ck callosum devices remove`"), "{text}");
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
     assert_eq!(server.requests().len(), 9);

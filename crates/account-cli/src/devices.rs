@@ -678,6 +678,9 @@ fn bounded_name(name: &str) -> String {
     crate::display::text(name, 64)
 }
 
+/// Said after every removal of another computer, also while it waits: the two lists live apart.
+const ONLY_THE_ACCOUNT: &str = "Connected Devices keeps its own list. Remove the computer there too, with `ck callosum devices remove`. Until then it still gets shared logins and keys.";
+
 /// Shown before and after this computer removes itself, because each half of its sign-in
 /// leaves the account with its own key.
 const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Connected Devices stays signed in here; to remove that, too, run `ck callosum devices remove this-computer`.";
@@ -1221,6 +1224,7 @@ impl Devices<'_> {
             DeleteReply::Pending(removal) => {
                 show_removal(&removal, &session.machine);
                 println!("The removal is pending. It has not happened yet.");
+                println!("{ONLY_THE_ACCOUNT}");
             }
             DeleteReply::Retiring(removal) => {
                 show_removal(&removal, &session.machine);
@@ -1244,12 +1248,13 @@ impl Devices<'_> {
                 });
                 let subject = name.as_deref().unwrap_or("The other computer");
                 println!("The removal is recorded. {subject} is retired once the record shows it is removed.");
+                println!("{ONLY_THE_ACCOUNT}");
             }
             DeleteReply::Revoked => {
                 // The key stopped working when the service answered. Only the relay for
                 // GitHub events hears about it a little later.
                 println!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
-                println!("Connected Devices keeps its own list. To remove it there too, use `ck callosum devices remove`.");
+                println!("{ONLY_THE_ACCOUNT}");
             }
         }
         Ok(())

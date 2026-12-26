@@ -389,12 +389,19 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         Err(error) => return Err(error.into()),
     };
     let signer = VaultSigner::from_env()?.for_machine(saved.vault_key_id.as_deref())?;
-    if !signer.is_key(&saved.public_key_hex)? {
-        return Err(AppError::ForgetRefused);
+    // The key can be gone with an earlier vault, for example after a fresh start of CortexKit. The
+    // files still name it, and the account service answers for its ID without a signature.
+    let has_key = || match signer.is_key(&saved.public_key_hex) {
+        Err(machine::Error::VaultKeyGone) => Ok(false),
+        known => known,
+    };
+    let key_is_here = has_key()?;
+    if !key_is_here && saved.key_id.is_none() {
+        return Err(machine::Error::VaultKeyGone.into());
     }
     let inventory = signer.machine_inventory()?;
     let id = signer.credential_id();
-    if !inventory.iter().any(|entry| entry == id) {
+    if key_is_here && !inventory.iter().any(|entry| entry == id) {
         return Err(AppError::ForgetRefused);
     }
     // Earlier computer keys left in the vault after a key replacement have no saved
@@ -417,7 +424,11 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         return Err(AppError::ForgetRefused);
     }
 
-    println!("This removes the local account files and this vault record: {id}. Other vault records and local data are not removed.");
+    if key_is_here {
+        println!("This removes the local account files and this vault record: {id}. Other vault records and local data are not removed.");
+    } else {
+        println!("This removes the local account files. This computer's key for that account isn't in the vault any more, so no vault record is removed.");
+    }
     if prompt("Type forget to continue: ")? != "forget" {
         return Err(AppError::Usage(
             "Clearing the local account was not confirmed.".into(),
@@ -430,7 +441,7 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
         .flatten()
         .filter(|pending| enrollment_state::belongs_to(pending, &saved))
         .and_then(|pending| pair_login::stop_join(&ConnectedDevices::default(), &pending));
-    if !signer.is_key(&saved.public_key_hex)? {
+    if has_key()? != key_is_here {
         return Err(AppError::ForgetRefused);
     }
     let kept_requests =
@@ -441,10 +452,14 @@ pub async fn forget(client: &AccountClient) -> Result<(), AppError> {
     if let Some(line) = join_left {
         println!("{line}");
     }
-    let removed = signer.remove_machine_record();
+    let removed = if key_is_here {
+        signer.remove_machine_record()
+    } else {
+        Ok(())
+    };
     for kept in inventory
         .iter()
-        .filter(|entry| entry.as_str() != id || removed.is_err())
+        .filter(|entry| entry.as_str() != id || !key_is_here || removed.is_err())
     {
         println!("Kept vault record {kept}. To remove it yourself: ck auth remove --id {kept}");
     }

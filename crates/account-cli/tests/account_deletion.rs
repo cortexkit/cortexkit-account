@@ -1402,6 +1402,38 @@ fn forget_removes_only_fixed_files_and_proven_deleted_key_after_confirmation() {
     server.finish();
 }
 
+/// The vault was moved away or is another one, and the account is deleted. `login` sends the
+/// person to `forget`, so `forget` must not send them back to `login`.
+#[test]
+fn forget_clears_a_deleted_account_whose_key_went_with_the_vault() {
+    for (keys, seed) in [
+        (json!([OLDER_KEY]), None),
+        (json!([DELETED_KEY]), Some("43")),
+    ] {
+        let home = Home::enrolled(&[]);
+        fs::write(home.root.path().join("key-present"), keys.to_string()).unwrap();
+        let config = home.root.path().join("native-vault.json");
+        let mut vault: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        vault["only_its_keys"] = json!(true);
+        if let Some(seed) = seed {
+            vault["seeds"][DELETED_KEY] = json!(seed.repeat(32));
+        }
+        fs::write(&config, vault.to_string()).unwrap();
+
+        let server = StandIn::new(vec![deleted_challenge()]);
+        let out = home.run(&server, &["forget"], true, "forget\n");
+        assert_exit(&out, 0);
+        assert_line(&out, "no vault record is removed");
+        assert_line(
+            &out,
+            &format!("ck auth remove --id {}", keys[0].as_str().unwrap()),
+        );
+        assert!(!home.account_dir().join("machine.json").exists());
+        assert_eq!(home.keys(), keys);
+        server.finish();
+    }
+}
+
 #[test]
 fn forget_that_cannot_remove_a_file_can_be_run_again() {
     let home = Home::enrolled(&[DELETED_KEY, OLDER_KEY]);
