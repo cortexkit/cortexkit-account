@@ -262,7 +262,9 @@ impl Machine {
         enrollment_path: &Path,
         terminal: &impl Terminal,
     ) -> Result<(), Error> {
-        if load_pending(enrollment_path)?.is_some_and(|pending| pending.pair.is_some()) {
+        if crate::enrollment_state::load(enrollment_path)?
+            .is_some_and(|pending| pending.pair.is_some())
+        {
             return Err(Error::ResumePair);
         }
         self.wait_for_join(
@@ -303,7 +305,7 @@ impl Machine {
         join: &impl crate::connected_devices::JoinSteps,
         quiet_approved: Option<&Cell<bool>>,
     ) -> Result<JoinOutcome, Error> {
-        let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
+        let pending = crate::enrollment_state::load(enrollment_path)?.ok_or(Error::NotEnrolled)?;
         pending.check_origin(client)?;
         if !crate::enrollment_state::belongs_to(&pending, self) {
             return Err(Error::EnrollmentIdentityMismatch);
@@ -530,7 +532,7 @@ impl Machine {
         enrollment_path: &Path,
         expected_account: Option<&str>,
     ) -> Result<EnrollmentOutcome, Error> {
-        let loaded_pending = load_pending(enrollment_path)?;
+        let loaded_pending = crate::enrollment_state::load(enrollment_path)?;
         if loaded_pending
             .as_ref()
             .is_some_and(|pending| pending.pair.is_some())
@@ -978,10 +980,6 @@ fn join_active(
     }
 }
 
-fn load_pending(path: &Path) -> Result<Option<crate::enrollment_state::Pending>, Error> {
-    crate::enrollment_state::load(path)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {
@@ -1263,7 +1261,7 @@ where
     W: FnOnce(Duration) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let loaded_pending = load_pending(&paths.enrollment)?;
+    let loaded_pending = crate::enrollment_state::load(&paths.enrollment)?;
     let ConfirmedEnrollment {
         account,
         method,
