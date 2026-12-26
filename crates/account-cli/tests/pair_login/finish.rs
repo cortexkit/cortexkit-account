@@ -389,6 +389,86 @@ fn finish_waits_for_connected_devices_and_resumes_from_the_saved_collect() {
     server.finish();
 }
 
+fn activation_pending(replay: &PairReplay, seconds: &str) -> Step {
+    let case = replay.replay.case("after approval: machine collect");
+    Step::new("POST", s(&case["request"], "path"), Value::Null)
+        .refusal(503, "activation_pending")
+        .header("Retry-After", seconds)
+}
+
+/// A quick answer that asks for a longer pause than this run has left ends the run at once.
+/// The next run goes on from what was saved.
+#[test]
+fn finish_never_begins_a_pause_that_it_cannot_end() {
+    for reason in ["still pending", "not running", "still installing"] {
+        let replay = PairReplay::new();
+        let [poll, proof, collect] = replay.collect_steps();
+        let active = replay.status("active");
+        let (steps, first, second, collected) = match reason {
+            "still pending" => (
+                vec![poll, proof, collect, replay.poll(replay.active_view())],
+                vec![replay.adopt(), replay.status("pending")],
+                vec![active],
+                true,
+            ),
+            "not running" => (
+                vec![replay.poll(replay.active_view()), poll, proof, collect],
+                vec![join_error(
+                    "adopt",
+                    replay.handoff(),
+                    4,
+                    "not_running",
+                    "not running",
+                )],
+                vec![replay.adopt(), active],
+                false,
+            ),
+            _ => {
+                let mut steps = vec![poll, proof, activation_pending(&replay, "600")];
+                steps.extend(replay.collect_steps());
+                (steps, vec![replay.adopt()], vec![active], false)
+            }
+        };
+        let server = StandIn::new(steps);
+        replay.store_pending(&server.base);
+        let waits = replay.run._dir.path().join("waits");
+        let output = quiet(&replay, &server, first)
+            .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits)
+            .env("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "10000")
+            .output()
+            .unwrap();
+        assert_sample("unfinished", output);
+        replay.finish_script();
+        assert!(!waits.exists(), "{reason}: began to wait");
+        let path = &replay.run.paths.enrollment;
+        let pair = enrollment_state::load(path).unwrap().unwrap().pair.unwrap();
+        assert_eq!(pair.collected_key_id.is_some(), collected, "{reason}");
+        run_quiet(&replay, &server, second, "finished");
+        assert!(!path.exists());
+        server.finish();
+    }
+}
+
+#[test]
+fn finish_takes_a_short_pause_that_the_service_asks_for() {
+    let replay = PairReplay::new();
+    let [poll, proof, _] = replay.collect_steps();
+    let [_, second_proof, collect] = replay.collect_steps();
+    let pending = activation_pending(&replay, "5");
+    let server = StandIn::new(vec![poll, proof, pending, second_proof, collect]);
+    replay.store_pending(&server.base);
+    let waits = replay.run._dir.path().join("waits");
+    let script = vec![replay.adopt(), replay.status("active")];
+    let output = quiet(&replay, &server, script)
+        .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits)
+        .output()
+        .unwrap();
+    assert_sample("finished", output);
+    replay.finish_script();
+    assert_eq!(fs::read_to_string(waits).unwrap(), "5\n");
+    server.finish();
+}
+
 #[test]
 fn finish_recovers_when_machine_was_saved_but_enrollment_was_not_cleared() {
     let replay = PairReplay::new();

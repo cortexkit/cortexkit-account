@@ -12,7 +12,7 @@ use crate::{
     connected_devices::ConnectedDevices,
     devices::{DevicesError, Terminal},
     enrollment_state::{self, TransitionLock},
-    machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine},
+    machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine, Quiet},
     machine_signer::VaultSigner,
 };
 
@@ -40,11 +40,13 @@ enum Reply {
 
 pub async fn run(base_url: &str) -> i32 {
     let deadline = Instant::now() + finish_time();
-    let approved = Cell::new(false);
-    let result =
-        tokio::time::timeout_at(deadline.into(), finish(base_url, deadline, &approved)).await;
+    let quiet = Quiet {
+        deadline,
+        approved: Cell::new(false),
+    };
+    let result = tokio::time::timeout_at(deadline.into(), finish(base_url, &quiet)).await;
     let incomplete = || {
-        if approved.get() {
+        if quiet.approved.get() {
             Reply::Unfinished
         } else {
             Reply::Unreachable
@@ -85,7 +87,7 @@ fn failure_code(error: &Error) -> &'static str {
     }
 }
 
-async fn finish(base_url: &str, deadline: Instant, approved: &Cell<bool>) -> Result<Reply, Error> {
+async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
     let path = enrollment_state::path()?;
     let _transition = TransitionLock::acquire(&path)?;
     if enrollment_state::load(&path)?.is_none() {
@@ -94,19 +96,12 @@ async fn finish(base_url: &str, deadline: Instant, approved: &Cell<bool>) -> Res
     let client = AccountClient::new(base_url)?;
     let mut machine = Machine::load(&machine::state_path()?)?;
     let signer = VaultSigner::from_env()?
-        .until(deadline)
+        .until(quiet.deadline)
         .for_machine(machine.vault_key_id.as_deref())?;
-    let join = ConnectedDevices::until(deadline);
+    let join = ConnectedDevices::until(quiet.deadline);
     Ok(
         match machine
-            .wait_for_join_with(
-                &client,
-                &signer,
-                &path,
-                &QuietTerminal,
-                &join,
-                Some(approved),
-            )
+            .wait_for_join_with(&client, &signer, &path, &QuietTerminal, &join, Some(quiet))
             .await?
         {
             JoinOutcome::Waiting(by_itself_at_ms) => Reply::Waiting { by_itself_at_ms },
@@ -114,6 +109,7 @@ async fn finish(base_url: &str, deadline: Instant, approved: &Cell<bool>) -> Res
                 account_id: machine.account,
             },
             JoinOutcome::Cancelled => Reply::Cancelled,
+            JoinOutcome::Unfinished => Reply::Unfinished,
         },
     )
 }
@@ -141,6 +137,17 @@ impl Terminal for QuietTerminal {
     }
 
     async fn wait(&self, seconds: u64) {
+        // Tests read here which waits a run began.
+        #[cfg(feature = "test-seam")]
+        if let Some(log) = std::env::var_os("CK_ACCOUNT_TEST_WAIT_LOG") {
+            use std::io::Write;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .expect("the wait log opens");
+            writeln!(log, "{seconds}").expect("the wait log is written");
+        }
         tokio::time::sleep(Duration::from_secs(seconds)).await;
     }
 

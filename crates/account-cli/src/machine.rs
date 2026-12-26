@@ -103,6 +103,26 @@ pub(crate) enum JoinOutcome {
     Finished,
     Waiting(Option<u64>),
     Cancelled,
+    /// The next try would come after a quiet run has to be over. Everything is saved.
+    Unfinished,
+}
+
+/// A run without a person at it, which has to be over at `deadline`.
+pub(crate) struct Quiet {
+    pub deadline: std::time::Instant,
+    /// Set once the account service says that the request is approved.
+    pub approved: Cell<bool>,
+}
+
+/// Waits before the next try and returns true. A quiet run that has less time left than
+/// that doesn't wait at all.
+async fn pause(quiet: Option<&Quiet>, terminal: &impl Terminal, seconds: u64) -> bool {
+    let next = std::time::Instant::now() + Duration::from_secs(seconds);
+    if quiet.is_some_and(|quiet| next >= quiet.deadline) {
+        return false;
+    }
+    terminal.wait(seconds).await;
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -300,7 +320,7 @@ impl Machine {
         enrollment_path: &Path,
         terminal: &impl Terminal,
         join: &impl crate::connected_devices::JoinSteps,
-        quiet_approved: Option<&Cell<bool>>,
+        quiet: Option<&Quiet>,
     ) -> Result<JoinOutcome, Error> {
         let pending = load_pending(enrollment_path)?.ok_or(Error::NotEnrolled)?;
         pending.check_origin(client)?;
@@ -324,7 +344,7 @@ impl Machine {
         let mut shown = None;
         // `login --finish` must see approval before handing over the Connected Devices
         // credential or collecting the vault key. Keep that view for collection retries.
-        let quiet_view = if let Some(approved) = quiet_approved {
+        let quiet_view = if let Some(quiet) = quiet {
             refresh_join_token(&mut enrollment, client, signer, terminal.now_ms()).await?;
             let view = enrollment
                 .status(client)
@@ -333,7 +353,7 @@ impl Machine {
                 .enrollment;
             match view.state.as_str() {
                 "active" => {
-                    approved.set(true);
+                    quiet.approved.set(true);
                     crate::pair_login::retire_registration(client, &enrollment)?;
                     Some(view)
                 }
@@ -369,7 +389,9 @@ impl Machine {
                     return self.finish_join(enrollment_path, &enrollment, terminal);
                 }
                 terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                    return Ok(JoinOutcome::Unfinished);
+                }
                 continue;
             }
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
@@ -403,7 +425,9 @@ impl Machine {
                 // the computer never ends up on the account without Connected Devices.
                 "active" if !handed_over => {
                     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                    if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                        return Ok(JoinOutcome::Unfinished);
+                    }
                 }
                 "active" => {
                     let had_target = enrollment.state.target_machine_key_id.is_some();
@@ -412,9 +436,13 @@ impl Machine {
                         Ok(id) => id,
                         Err(ApprovalError::ActivationPending(seconds)) => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                            terminal
-                                .wait(seconds.clamp(crate::devices::ERROR_POLL_SECONDS, 300))
-                                .await;
+                            let seconds = seconds.clamp(
+                                crate::devices::MIN_POLL_SECONDS,
+                                crate::devices::MAX_POLL_SECONDS,
+                            );
+                            if !pause(quiet, terminal, seconds).await {
+                                return Ok(JoinOutcome::Unfinished);
+                            }
                             continue;
                         }
                         Err(ApprovalError::Client(ClientError::Api {
@@ -422,7 +450,9 @@ impl Machine {
                             code,
                         })) if code == "challenge_expired" || code == "challenge_spent" => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                            terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+                            if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                                return Ok(JoinOutcome::Unfinished);
+                            }
                             continue;
                         }
                         Err(ApprovalError::Client(ClientError::Api {
