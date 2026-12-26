@@ -827,11 +827,21 @@ fn streams_resume_without_signing_in_again() {
 }
 
 #[test]
-fn streams_missing_expected_account_instead_of_prompting_for_consent() {
+fn a_new_sign_in_without_an_account_is_refused_before_any_link() {
     let replay = PairReplay::new();
-    Fresh::new(&replay, false, vec![]).run(&replay, vec![cancel()], None,
-        vec![refused("needs_account", "Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")], 1);
+    let server = StandIn::new(vec![]);
+    Stream::start(&mut replay.command(&server.base, vec![], None)).finish(
+        vec![refused(
+            "needs_account",
+            &machine::Error::NeedsAccount.to_string(),
+        )],
+        1,
+    );
+    replay.finish_script();
+    assert!(server.requests().is_empty());
+    assert!(!replay.run._dir.path().join("callosum-called").exists());
     assert!(!replay.run.paths.machine.exists());
+    server.finish();
 }
 
 #[test]
@@ -1386,7 +1396,7 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
             "blocked",
             "fixture refusal",
         )];
-        Stream::start(&mut replay.command(&server.base, script, None))
+        Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
             .finish(vec![refused(code, message)], exit);
         replay.finish_script();
         server.finish();
@@ -1462,7 +1472,8 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
 
             // The next run is free to sign in again.
             let script = vec![replay.material(&server.base), cancel()];
-            let output = replay.command(&server.base, script, None).output().unwrap();
+            let mut again = replay.command(&server.base, script, Some(ACCOUNT));
+            let output = again.output().unwrap();
             assert!(!String::from_utf8_lossy(&output.stdout).contains("resumed"));
             replay.finish_script();
             server.finish();
@@ -1518,7 +1529,7 @@ fn a_vault_that_does_not_answer_ends_the_login() {
             fs::write(root.join("key-present"), "[]").unwrap();
         }
         let server = StandIn::new(vec![]);
-        let mut command = replay.command(&server.base, vec![], None);
+        let mut command = replay.command(&server.base, vec![], Some(ACCOUNT));
         command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
         Stream::start(&mut command).finish(
             vec![refused("vault_error", &machine::Error::Vault.to_string())],

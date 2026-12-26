@@ -172,7 +172,7 @@ fn json_pair_login_never_asks_even_in_a_terminal() {
     // Every stdout line must be a JSON event, so a question would fail the stream.
     Stream::start(
         replay
-            .command(&server.base, script, None)
+            .command(&server.base, script, Some(ACCOUNT))
             .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1"),
     )
     .finish(

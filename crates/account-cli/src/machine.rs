@@ -48,7 +48,7 @@ pub enum Error {
     EnrollmentIdentityMismatch,
     #[error("No computer was joined. If you did not expect this account, someone else may have opened the link. Run `ck account login` again.")]
     JoinDeclined,
-    #[error("Enrollment needs stdin and stdout terminals, or --account matching the signed-in account; refusing to sign.")]
+    #[error("This computer was not joined, because nobody can confirm the account here. Run `ck account login` in a terminal, or add `--account` with your GitHub name, your email address or your account ID.")]
     NeedsAccount,
     #[error(
         "Account mismatch: expected {}, but the sign-in used {}; refusing to sign.", crate::display::text(.expected, 254), crate::display::text(.actual, 254)

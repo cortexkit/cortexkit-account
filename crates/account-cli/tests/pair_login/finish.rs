@@ -236,7 +236,8 @@ fn a_request_of_a_deleted_account_can_be_forgotten() {
     assert_eq!(super::start_again::vault_keys(&replay), json!([]));
 
     let script = vec![replay.material(&server.base), cancel()];
-    let output = replay.command(&server.base, script, None).output().unwrap();
+    let mut login = replay.command(&server.base, script, Some(ACCOUNT));
+    let output = login.output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     replay.finish_script();
     server.finish();

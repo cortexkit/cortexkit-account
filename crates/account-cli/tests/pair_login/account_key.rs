@@ -270,21 +270,34 @@ fn a_sign_in_to_another_account_registers_and_saves_nothing() {
 /// `--account` decides where to sign in, and Connected Devices' account never replaces it.
 #[test]
 fn the_account_of_connected_devices_does_not_stand_in_for_the_persons_choice() {
-    for (named, code) in [
-        (None, "needs_account"),
-        (Some("01K00000000000000000000F99"), "account_mismatch"),
-    ] {
-        let replay = with_two_keys(MACHINE_KEY_ID);
-        let fresh = Fresh::build_mode(&replay, vec![], false, vec![], ACCOUNT, REDIRECT);
-        let script = vec![joined_in(&replay, ACCOUNT)];
-        let mut stream = replay.stream(replay.command(&fresh.server.base, script, named));
-        fresh.hand_back(&stream);
-        let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["code"], code);
-        stream.finish(vec![], 1);
-        fresh.server.finish();
-        assert!(!replay.run.paths.machine.exists());
-    }
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let fresh = Fresh::build_mode(&replay, vec![], false, vec![], ACCOUNT, REDIRECT);
+    let script = vec![joined_in(&replay, ACCOUNT)];
+    let another = Some("01K00000000000000000000F99");
+    let mut stream = replay.stream(replay.command(&fresh.server.base, script, another));
+    fresh.hand_back(&stream);
+    let line = stream.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    let line: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(line["code"], "account_mismatch");
+    stream.finish(vec![], 1);
+    fresh.server.finish();
+    assert!(!replay.run.paths.machine.exists());
+
+    // Without a choice nothing starts, so Connected Devices isn't even asked.
+    let replay = with_two_keys(MACHINE_KEY_ID);
+    let server = StandIn::new(vec![]);
+    replay
+        .stream(replay.command(&server.base, vec![], None))
+        .finish(
+            vec![refused(
+                "needs_account",
+                &machine::Error::NeedsAccount.to_string(),
+            )],
+            1,
+        );
+    replay.finish_script();
+    server.finish();
+    assert!(!replay.run.paths.machine.exists());
 }
 
 /// A run that ends with Connected Devices' answer to the first step, `ck callosum join

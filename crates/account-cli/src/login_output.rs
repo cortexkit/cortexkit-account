@@ -13,6 +13,9 @@
 //!   Devices are both in that account.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!
+//! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
+//! `needs_account` before any `link`. An earlier request goes on without them.
+//!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
 //! person signs in to another account, or if Connected Devices doesn't name its account.
@@ -73,7 +76,8 @@ Without a terminal nothing is asked, and GitHub is the default.
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
 Open the link yourself and compare the phrase shown by the sign-in page before confirming.
-Sign-in returns via the local redirect; --paste is refused. New sign-ins need a matching --account.
+Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
+without it, refused has the code needs_account before any link. An earlier request goes on without it.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true

@@ -48,7 +48,8 @@ ck account human-token [--method github|google|email|apple|passkey]
   first question with its usual meaning, and `--method` skips the second. An empty answer,
   end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
-  `--pair --json`, nothing is asked and GitHub stays the default.
+  `--pair --json`, nothing is asked and GitHub stays the default. A new sign-in then needs
+  `--account` or `--signed-in`, and without them it is refused before any link is made.
 - `--pair` on a computer whose Connected Devices is in an account already adds only the account
   key, if Connected Devices names its account and the person signs in to the same one. Otherwise
   it stops with exit code 3 and nothing is registered or saved.

@@ -793,6 +793,13 @@ async fn login(
         return Err(Refusal::InvalidMachineName.into());
     }
     let label = label.as_str();
+    // Somebody has to say which account this computer joins: `--account` now, or a person at
+    // the terminal after the sign-in. With neither, the sign-in could only be refused at its
+    // end, so it doesn't start.
+    let interactive = login_choice::interactive(output.is_json());
+    if expected_account.is_none() && !interactive {
+        return Err(machine::Error::NeedsAccount.into());
+    }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
     // have run, but the questions come before any new key, Connected Devices step,
@@ -808,7 +815,7 @@ async fn login(
             paste,
             no_browser,
         },
-        login_choice::interactive(output.is_json()),
+        interactive,
         &mut login_choice::LiveTerminal,
     )
     .map_err(|error| match error {

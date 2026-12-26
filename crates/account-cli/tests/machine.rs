@@ -392,19 +392,11 @@ fn completion_identity_refusals_are_enforced_by_the_transcript() {
 }
 
 #[test]
-fn login_without_a_terminal_refuses_completion_and_enrollment_signing() {
-    let server = Server::new_guarded(
-        ["enrollment:start", "enrollment:challenge"]
-            .map(observation)
-            .to_vec(),
-    );
+fn a_new_login_without_a_terminal_or_an_account_starts_and_signs_nothing() {
+    let server = Server::new_guarded(vec![]);
     let dir = dir();
     let auth = fake_vault(dir.path(), false);
-    let code = body(&observation("enrollment:complete"), "request")["completion_code"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
             "--base-url",
             &server.base,
@@ -415,27 +407,16 @@ fn login_without_a_terminal_refuses_completion_and_enrollment_signing() {
         .env("CK_ACCOUNT_TEST_SYSTEM_NAME", "Vector workstation")
         .env("CK_AUTH_BIN", auth)
         .env(platform::STATE_ENV, dir.path().join("state"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stdin(Stdio::null())
+        .output()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
-    let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
-    let messages = fs::read_to_string(dir.path().join("signed-messages.jsonl")).unwrap();
-    assert!(
-        !messages
-            .lines()
-            .map(|line| serde_json::from_str::<String>(line).unwrap())
-            .any(|message| message.starts_with("cortexkit-machine-complete|")
-                || message.starts_with("cortexkit-machine-enroll|")),
-        "signed messages: {messages}"
-    );
+    // Without this file the vault never signed anything.
+    assert!(!dir.path().join("signed-messages.jsonl").exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--account"));
-    assert!(server
-        .bodies("POST /v1/machine/complete HTTP/1.1")
-        .is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("http"), "a link was shown: {stdout}");
+    assert!(server.requests.lock().unwrap().is_empty());
     assert!(!dir
         .path()
         .join("state/cortexkit/account/machine.json")
