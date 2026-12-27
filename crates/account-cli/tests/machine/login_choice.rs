@@ -15,6 +15,8 @@ const LINK_STEPS: &str = "To sign in on another device:";
 const PRESS_ENTER: &str = "Press Enter to open your browser...";
 const PRINTED_URL: &str = "Open this page in a browser: ";
 const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
+const PAIR_HINT: &str =
+    "If this computer doesn’t appear on your other devices, run `ck account login --pair`.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {
@@ -226,6 +228,8 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
         assert!(!run.has(PRESS_ENTER));
         assert!(run.has(&format!("{PRINTED_URL}{url}")));
         assert!(run.has("Machine enrolled for account"));
+        assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 1);
         assert!(!run.has(&ceremony.code));
         assert_eq!(home.browser_log(), None);
         ceremony.check_enrolled(&home);
@@ -267,6 +271,8 @@ fn an_enrolled_computer_is_not_asked_again() {
     );
     second.succeeded();
     assert!(second.has("already enrolled"));
+    assert_eq!(second.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(second.stdout.matches(PAIR_HINT).count(), 1);
     assert!(!second.has(WHERE) && !second.has(WHICH));
     server.finish();
 }
@@ -453,6 +459,7 @@ fn without_a_terminal_nothing_is_asked_and_github_is_the_default() {
     server.finish();
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(WHICH) && !run.has(PRESS_ENTER));
+    assert!(!run.has(PAIR_HINT));
     ceremony.check_enrolled(&home);
 }
 
@@ -491,6 +498,7 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         let home = Home::new();
         let run = home.login(&server.base, args, true, input);
         assert_eq!(run.status, Some(1), "{args:?} {input:?}: {}", run.stderr);
+        assert!(!run.has(PAIR_HINT));
         assert!(
             run.stderr.contains(refusal),
             "{args:?} {input:?}: {}",

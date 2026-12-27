@@ -429,6 +429,7 @@ fn what_is_known_before_the_sign_in_asks_for_none() {
         assert_eq!(ended, Some(exit), "{stdout}\n{stderr}");
         assert!(format!("{stdout}{stderr}").contains(text), "{stderr}");
         assert!(!stdout.contains(ONE_MORE), "{stdout}");
+        assert!(!stdout.contains("ck account login --pair"), "{stdout}");
         assert!(!saved.exists());
         replay.finish_script();
         server.finish();

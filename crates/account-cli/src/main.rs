@@ -407,6 +407,11 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 login(&client, options).await
             }
             .await;
+            if result.is_ok() && !pair && login_choice::interactive(json) {
+                output.human_line(format_args!(
+                    "If this computer doesn’t appear on your other devices, run `ck account login --pair`."
+                ));
+            }
             return output.finish(result);
         }
         Some(command) => command,
