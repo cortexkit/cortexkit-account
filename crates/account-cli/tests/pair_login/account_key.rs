@@ -664,7 +664,7 @@ fn a_retired_key_is_replaced_without_asking_connected_devices_again() {
 
 /// `login --pair` for a person who chooses the link and GitHub, then pastes the completion
 /// code.
-fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> Output {
+pub(super) fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay
         .cli(&fresh.server.base)

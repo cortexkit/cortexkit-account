@@ -152,6 +152,8 @@ If Connected Devices gives no answer at the end, the code is connected_devices_u
 key is saved then: run the command again to check Connected Devices.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
+If another computer took this one's place, connected_devices_refused means the account refused
+the new request. CortexKit may still be running here. Follow the message instead of signing in again.
 
 join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join, and
 that the account didn't say that the request is over. The request stays saved: run the command again to

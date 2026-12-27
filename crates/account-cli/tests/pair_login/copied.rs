@@ -311,6 +311,44 @@ fn a_replaced_computer_stops_at_the_challenge_and_keeps_its_join() {
 }
 
 #[test]
+fn the_terminal_explains_that_the_replaced_copy_is_still_running() {
+    let mut replay = PairReplay::new();
+    replay.copy = Some(recorded_copy());
+    let refusal = replay.challenge_step(json!({
+        "error": "device_replaced",
+        "replaced_by": {"at_ms": "1800000060000", "same_key": true}
+    }));
+    let asked = Asked {
+        pair: true,
+        paste: true,
+    };
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        true,
+        vec![refusal.status(409)],
+        ACCOUNT,
+        asked,
+    );
+    let script = vec![replay.material(&fresh.server.base), recorded("with_facts")];
+    let output = super::account_key::run_for_a_person(&replay, &fresh, script);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert_eq!(stderr.trim_end(), format!("ck account: {REPLACED}"));
+    assert_no_copy(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(
+        callosum_calls(&replay),
+        [
+            json!(["callosum", "join", "material"]),
+            json!(["callosum", "join", "copy"]),
+        ]
+    );
+    assert!(no_registration(&replay));
+    assert_only_the_challenge_has(&fresh.server.requests(), replay.copy.as_deref());
+    fresh.server.finish();
+}
+
+#[test]
 fn another_refusal_of_the_challenge_still_drops_the_join() {
     let unknown = "This version of ck account doesn't know the reason.";
     for (status, code, shown) in [
