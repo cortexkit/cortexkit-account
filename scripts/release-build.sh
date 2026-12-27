@@ -102,6 +102,7 @@ if [[ "$version" != "ck-account "*" ($rev)" ]]; then
   echo "REFUSING: staged binary reports '$version', expected revision $rev." >&2
   exit 1
 fi
+python3 scripts/release_causes.py probe "$smoke" "$rev"
 rm -rf "${smoke%/*}"
 
 printf 'Staged %s: %s\n' "$stage/$bin" "$version"

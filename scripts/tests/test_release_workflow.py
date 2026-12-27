@@ -1,10 +1,12 @@
 """Exercise the release workflow's actual shell blocks with local fixtures."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -23,6 +25,30 @@ RUNNERS = {
     'windows-arm64': ('windows-11-arm', 'ARM64', 'aarch64-pc-windows-msvc'),
 }
 SHA = 'a' * 40
+CAUSES = 'causes-account.json'
+SAMPLE_CAUSES = '{ "sample": "réseau" }\n'.encode('utf-8')
+
+
+def commit_fixture(root, filename):
+    git = ['git', '-C', str(root), '-c', 'core.autocrlf=false']
+    subprocess.run([*git, 'init', '-q'], check=True)
+    subprocess.run([*git, 'add', filename], check=True)
+    subprocess.run([*git, '-c', 'user.name=Release Test', '-c', 'user.email=test@example.invalid',
+                    '-c', 'commit.gpgsign=false', 'commit', '-qm', f'Fixture {filename}'], check=True)
+    return subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+
+
+def commit_causes(root):
+    (root / CAUSES).write_bytes(SAMPLE_CAUSES)
+    return commit_fixture(root, CAUSES)
+
+
+def zip_payload(platform, payload):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, 'w') as archive:
+        archive.writestr('ck-account.exe' if platform.startswith('windows-') else 'ck-account', payload)
+        archive.writestr('THIRD-PARTY-NOTICES.md', 'sample notices\n')
+    return data.getvalue()
 
 
 def steps():
@@ -51,8 +77,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         path.chmod(0o700)
         return path
 
+    def copy_scripts(self, *names):
+        for name in names:
+            path = self.root / 'scripts' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / 'scripts' / name, path)
+
     def run_step(self, name, cwd=None, **env):
-        body = step(name).split('        run: |\n', 1)[1]
+        body = step(name).split('        run: ', 1)[1].removeprefix('|\n')
         return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', textwrap.dedent(body)],
                               cwd=cwd or self.root, env=dict(self.env, **env), text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
@@ -107,6 +139,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_linux_build_targets_glibc_2_28_and_checks_the_binary_before_packaging(self):
         rows = json.loads(self.release_matrix())['include']
+        self.copy_scripts('release-paths.py')
         self.executable('cargo', 'printf "%s\n" "$CK_BUILD_REV" "$@" "CFLAGS=$CFLAGS"')
         # aws-lc doesn't remove its folder from its C code itself on Windows.
         c_flags = {'windows-x64': '-d1trimfile:/cargo-home',
@@ -119,11 +152,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(platform=platform):
                 result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
                                        CK_BUILD_REV=SHA, CARGO_HOME='/cargo-home', CFLAGS='',
-                                       TEST_HOST=row['host'], cwd=ROOT)
+                                       TEST_HOST=row['host'])
                 self.assert_ok(result)
                 config = ['--config', 'target/release-paths.toml']
                 # Without the static runtime the Windows programs need Microsoft's installed.
-                written = (ROOT / config[1]).read_text()
+                written = (self.root / config[1]).read_text()
                 self.assertEqual('+crt-static' in written, runner_os == 'Windows')
                 self.assertIn('--remap-path-prefix=/toolchain=/rust', written)
                 args = (['zigbuild', *config, '--locked', '--release', '--target', f'{target}.2.28'] if target else
@@ -166,7 +199,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ordered = (
             'Generate third-party notices', 'Import Developer ID certificate (macOS)',
             'Sign, package, notarize and verify macOS archive', 'Remove signing credentials (macOS)',
-            'Check third-party notices in the archive', 'Verify packaged versions and revisions',
+            'Verify the platform archive inventory', 'Check third-party notices in the archive',
+            'Verify packaged versions and revisions',
             'Upload rehearsal archives',
         )
         positions = [labels.index(label) for label in ordered]
@@ -262,9 +296,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("    if: ${{ !cancelled() && !inputs.rehearse && !inputs.rehearse_publish && "
                       "needs.verify.result == 'success' }}\n", publish)
         self.assertIn('    needs: [prepare, verify]\n', publish)
-        for label in ('Upload rehearsal manifest', 'Upload rehearsal archives', 'Download rehearsal artifacts'):
+        for label in ('Upload rehearsal manifest', 'Upload rehearsal causes', 'Upload rehearsal archives',
+                      'Download rehearsal artifacts'):
             self.assertIn('        if: inputs.rehearse\n', step(label))
-        for label in ('Build release binaries', 'Verify packaged versions and revisions',
+        for label in ('Build release binaries', 'Verify the platform archive inventory', 'Verify packaged versions and revisions',
                       'Verify uploaded asset names and checksums'):
             self.assertNotIn('        if:', step(label))
         self.assertIn("        if: runner.os != 'macOS'\n", step('Package assets'))
@@ -330,22 +365,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assert_ok(self.run_step(label, CHECKED_SHA=SHA, GITHUB_OUTPUT=str(output)))
 
     def test_packaged_binary_has_the_expected_version_and_full_checked_revision(self):
-        library = self.root / 'scripts/lib'
-        library.mkdir(parents=True)
-        shutil.copyfile(ROOT / 'scripts/check_windows_imports.py', library.parent / 'check_windows_imports.py')
+        self.copy_scripts('check_windows_imports.py', 'lib/ckdev-binary.sh', 'release_causes.py', 'tested-run.py')
+        revision_at_head = commit_causes(self.root)
+        self.env['STUB_CAUSES'] = SAMPLE_CAUSES.decode('utf-8')
         self.executable('dumpbin.exe', '''test -f "$3" || exit 99
 printf 'File Type: EXECUTABLE IMAGE\\nImage has the following dependencies:\\nKERNEL32.dll\\nImage has the following delay load dependencies:\\n%s\\nSummary\\n' "${STUB_DLL:-USER32.dll}"''')
-        shutil.copyfile(ROOT / 'scripts/lib/ckdev-binary.sh', library / 'ckdev-binary.sh')
-        self.executable('git', f'[[ "$*" == "rev-parse HEAD" ]] && echo {SHA}')
         notices = self.root / 'target/notices/THIRD-PARTY-NOTICES.md'
         notices.parent.mkdir(parents=True)
         notices.write_text('license texts\n')
         for runner, platform, ext in (('Linux', 'linux-x64', ''), ('Windows', 'windows-arm64', '.exe')):
             with self.subTest(platform=platform):
-                binary = self.executable('ck-account' + ext, '''[ "$*" = --version ] || exit 99
-printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
+                binary = self.executable('ck-account' + ext, '''case "$*" in
+--version) printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV" ;;
+--causes) printf '%s' "$STUB_CAUSES" ;;
+*) exit 99 ;;
+esac''')
                 self.assert_ok(self.run_step('Package assets', RUNNER_OS=runner, PLATFORM=platform,
                                              RELEASE_DIR=str(binary.parent)))
+                self.assert_ok(self.run_step('Verify the platform archive inventory', PLATFORM=platform))
                 archive = self.root / 'dist' / f'ck-account-{platform}.zip'
                 with zipfile.ZipFile(archive) as zipped:
                     self.assertEqual(sorted(zipped.namelist()), sorted([binary.name, notices.name]))
@@ -357,14 +394,14 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                                  [archive.name, archive.name + '.sha256'])
                 if runner == 'Windows':
                     result = self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
-                                           CRATE_VERSION='1.2.3', STUB_VERSION='1.2.3', STUB_REV=SHA,
+                                           CRATE_VERSION='1.2.3', STUB_VERSION='1.2.3', STUB_REV=revision_at_head,
                                            STUB_DLL='VCRUNTIME140.dll')
                     self.assert_refused(result, 'non-inbox VC runtime imports')
                 for version, revision, refusal in (
-                    ('1.2.3', SHA, None),
-                    ('1.2.30', SHA, 'does not report crate version'),
+                    ('1.2.3', revision_at_head, None),
+                    ('1.2.30', revision_at_head, 'does not report crate version'),
                     ('1.2.3', 'unknown', 'cannot name its own revision'),
-                    ('1.2.3', SHA[:7] + 'b' * 33, 'not the checked-out source'),
+                    ('1.2.3', 'b' * 40, 'not the checked-out source'),
                 ):
                     with self.subTest(version=version, revision=revision):
                         result = self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
@@ -373,7 +410,51 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                             self.assert_refused(result, refusal)
                         else:
                             self.assert_ok(result)
+                self.assert_refused(self.run_step('Verify packaged versions and revisions', RUNNER_OS=runner,
+                                                  CRATE_VERSION='1.2.3', STUB_VERSION='1.2.3', STUB_REV=revision_at_head,
+                                                  STUB_CAUSES=self.env['STUB_CAUSES'].rstrip('\n')),
+                                    '--causes does not match causes-account.json byte for byte')
                 shutil.rmtree(self.root / 'dist')
+
+    def test_platform_gate_refuses_standalone_or_zipped_causes_in_dist(self):
+        self.copy_scripts('release_causes.py', 'tested-run.py')
+        dist = self.root / 'dist'
+        dist.mkdir()
+        archive = dist / 'ck-account-darwin-arm64.zip'
+        archive.write_bytes(zip_payload('darwin-arm64', b'sample binary'))
+        sidecar = archive.with_suffix('.zip.sha256')
+
+        def rehash():
+            sidecar.write_text(f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
+
+        rehash()
+        gate = 'Verify the platform archive inventory'
+        self.assert_ok(self.run_step(gate, PLATFORM='darwin-arm64'))
+        (dist / CAUSES).write_bytes(SAMPLE_CAUSES)
+        self.assert_refused(self.run_step(gate, PLATFORM='darwin-arm64'), f'unexpected {CAUSES}')
+        (dist / CAUSES).unlink()
+        with zipfile.ZipFile(archive, 'a') as zipped:
+            zipped.writestr(CAUSES, SAMPLE_CAUSES)
+        rehash()
+        self.assert_refused(self.run_step(gate, PLATFORM='darwin-arm64'), 'must contain exactly')
+
+    def test_causes_artifact_is_from_the_committed_blob_with_a_standard_sidecar(self):
+        self.copy_scripts('release_causes.py')
+        stage_name = 'Stage rehearsal causes'
+        self.assert_refused(self.run_step(stage_name), f'cannot read {CAUSES} from the source revision')
+        self.assertFalse((self.root / 'release-causes').exists())
+        commit_causes(self.root)
+        (self.root / CAUSES).write_bytes(b'wrong checkout bytes\r\n')
+        self.assert_ok(self.run_step(stage_name))
+        output = self.root / 'release-causes'
+        self.assertCountEqual([path.name for path in output.iterdir()], [CAUSES, f'{CAUSES}.sha256'])
+        self.assertEqual((output / CAUSES).read_bytes(), SAMPLE_CAUSES)
+        self.assertEqual((output / f'{CAUSES}.sha256').read_bytes(),
+                         f'{hashlib.sha256(SAMPLE_CAUSES).hexdigest()}  {CAUSES}\n'.encode('ascii'))
+        check = subprocess.run(['sha256sum', '-c', f'{CAUSES}.sha256'], cwd=output,
+                               capture_output=True, text=True, check=True)
+        self.assertEqual(check.stdout, f'{CAUSES}: OK\n')
+        self.assertIn('name: rehearsal-causes\n          path: release-causes/', step('Upload rehearsal causes'))
 
     def test_manifest_has_the_exact_workspace_core_floor_shape(self):
         output = self.root / 'core-output'
@@ -430,17 +511,52 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
         self.assert_ok(self.run_step(create, **env))
         self.assertEqual(capture.read_text(), captured)
 
+    def test_old_tag_cannot_be_redrafted_even_with_explicit_replacement(self):
+        legacy = self.root / 'scripts/tested-run.py'
+        legacy.parent.mkdir()
+        legacy.write_text('print(1234)\n')  # The legacy selector does not require the causes artifact.
+        old = commit_fixture(self.root, 'scripts/tested-run.py')
+        subprocess.run(['git', '-c', 'tag.gpgSign=false', 'tag', 'v0.1.0', old], cwd=self.root, check=True)
+        current = commit_causes(self.root)
+        self.assert_ok(self.run_step('Require causes source in the checked commit', CHECKED_SHA=current))
+        subprocess.run(['git', 'checkout', '-q', '--detach', 'v0.1.0'], cwd=self.root, check=True)
+        (self.root / CAUSES).write_bytes(SAMPLE_CAUSES)  # Only the checked Git object counts.
+
+        self.executable('gh', '''printf '%s\n' "$*" >> "$HOME/gh-calls"
+if [[ "$*" == *'--json isDraft'* ]]; then echo false; fi''')
+        output = self.root / 'prepare-output'
+        env = dict(CHECKED_SHA=old, GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY='scratch/repo',
+                   TAG='v0.1.0', TITLE='Old release', REPLACE_PUBLISHED='true')
+        release_steps = {'Require causes source in the checked commit', 'Find the tested run',
+                         'Refuse to replace a published release', 'Create the release if it does not exist'}
+        result = None
+        for label, _ in steps():
+            name = label.removeprefix('name: ')
+            if name in release_steps:
+                result = self.run_step(name, **env)
+                if result.returncode:
+                    break
+        assert result is not None
+        self.assert_refused(result, 'the checked commit has no tracked causes-account.json')
+        self.assertFalse(output.exists())
+        self.assertFalse((self.root / 'gh-calls').exists())
+
     def uploaded_release(self):
+        self.copy_scripts('release_causes.py', 'tested-run.py')
+        commit_causes(self.root)
         assets = self.root / 'uploaded'
         assets.mkdir()
         for platform in RUNNERS:
             name = f'ck-account-{platform}.zip'
-            payload = (name + ' uploaded bytes').encode()
+            payload = zip_payload(platform, (name + ' uploaded bytes').encode())
             (assets / name).write_bytes(payload)
             digest = hashlib.sha256(payload).hexdigest()
             (assets / (name + '.sha256')).write_text(f'{digest}  {name}\n')
         (assets / 'release-manifest.json').write_text('{"requires_core":"9.8.7"}\n')
-        return assets, dict(ASSET_DIR=str(assets), ASSET_MATRIX=self.release_matrix(), REQUIRES_CORE='9.8.7')
+        (assets / CAUSES).write_bytes(SAMPLE_CAUSES)
+        (assets / f'{CAUSES}.sha256').write_text(f'{hashlib.sha256(SAMPLE_CAUSES).hexdigest()}  {CAUSES}\n')
+        return assets, dict(ASSET_DIR=str(assets), ASSET_MATRIX=self.release_matrix(), REQUIRES_CORE='9.8.7',
+                            GROUPED_ARTIFACTS='false')
 
     def test_asset_gate_requires_all_uploaded_files_and_checks_their_bytes(self):
         assets, env = self.uploaded_release()
@@ -451,9 +567,9 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
                 original = asset.read_bytes()
                 asset.unlink()
                 self.assert_refused(self.run_step(label, **env), f'missing {asset.name}')
-                if asset.suffix == '.zip':
+                if asset.suffix == '.zip' or asset.name == CAUSES:
                     asset.write_bytes(original + b'changed after upload')
-                    self.assert_refused(self.run_step(label, **env), f'{asset.name}: FAILED')
+                    self.assert_refused(self.run_step(label, **env), f"{asset.name} doesn't match its checksum file")
                 asset.write_bytes(original)
         self.assert_ok(self.run_step(label, **env))
 
@@ -500,24 +616,30 @@ printf 'ck-account %s (%s)\n' "$STUB_VERSION" "$STUB_REV"''')
 
     def test_local_staging_refuses_dirty_source_and_hashes_after_signing(self):
         scripts = self.root / 'scripts'
-        (scripts / 'lib').mkdir(parents=True)
-        for relative in ('release-build.sh', 'lib/ckdev-binary.sh'):
-            shutil.copyfile(ROOT / 'scripts' / relative, scripts / relative)
+        self.copy_scripts('release-build.sh', 'lib/ckdev-binary.sh', 'release_causes.py')
+        sha = commit_causes(self.root)
+        git_path = shutil.which('git')
+        assert git_path is not None
+        real_git = shlex.quote(git_path)
         self.executable('uname', '[[ "$*" == -s ]] && echo Darwin')
         self.executable('git', f'''case "$*" in
             'status --porcelain') [ "$DIRTY" = false ] || echo ' M changed' ;;
             'status --short'|'fetch --quiet origin master'|'merge-base --is-ancestor '*) exit 0 ;;
             'symbolic-ref -q --short HEAD') echo master ;;
-            'rev-parse HEAD') echo {SHA} ;;
+            'rev-parse HEAD') echo {sha} ;;
+            'cat-file blob '*) exec {real_git} "$@" ;;
             *) exit 99 ;;
         esac''')
-        self.executable('cargo', fr'''[ "$CK_BUILD_REV" = {SHA} ]
+        self.executable('cargo', fr'''[ "$CK_BUILD_REV" = {sha} ]
 [ "$*" = 'build --locked --release --bin ck-account' ]
 mkdir -p "$CARGO_TARGET_DIR/release"
 cat > "$CARGO_TARGET_DIR/release/ck-account" <<EOF
 #!/bin/bash
-[ "\$*" = --version ] || exit 99
-echo 'ck-account 1.2.3 ($CK_BUILD_REV)'
+case "\$*" in
+  --version) echo 'ck-account 1.2.3 ($CK_BUILD_REV)' ;;
+  --causes) printf '%s' "\$STUB_CAUSES" ;;
+  *) exit 99 ;;
+esac
 EOF
 chmod +x "$CARGO_TARGET_DIR/release/ck-account"
 ''')
@@ -527,17 +649,20 @@ chmod +x "$CARGO_TARGET_DIR/release/ck-account"
             *) exit 99 ;;
         esac''')
 
-        def stage(dirty, runtime):
+        def stage(dirty, runtime, causes=SAMPLE_CAUSES.decode('utf-8')):
             return subprocess.run(['bash', str(scripts / 'release-build.sh')], cwd=self.root,
-                                  env=dict(self.env, DIRTY=dirty, RUNTIME=runtime), text=True,
+                                  env=dict(self.env, DIRTY=dirty, RUNTIME=runtime, STUB_CAUSES=causes), text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
 
         self.assert_refused(stage('true', 'runtime'), 'tree has uncommitted changes')
         self.assertFalse((self.root / 'target').exists())
         self.assert_refused(stage('false', 'none'), 'signed without the hardened runtime')
         self.assertEqual(list((self.root / 'target/staged').iterdir()), [])
+        self.assert_refused(stage('false', 'runtime', 'wrong probe'), '--causes does not match causes-account.json')
+        self.assertEqual(list((self.root / 'target/staged').iterdir()), [])
         self.assert_ok(stage('false', 'runtime'))
-        binary, = (self.root / 'target/staged').glob(f'{SHA}.*/ck-account')
+        binary, = (self.root / 'target/staged').glob(f'{sha}.*/ck-account')
+        self.assertCountEqual([path.name for path in binary.parent.iterdir()], ['ck-account', 'ck-account.sha256'])
         self.assertTrue(binary.read_bytes().endswith(b'# signed\n'))
         self.assertEqual(binary.with_suffix('.sha256').read_text(),
                          f'{hashlib.sha256(binary.read_bytes()).hexdigest()}  ck-account\n')

@@ -4,7 +4,6 @@
 The jobs of release.yml run here with their own conditions and commands. A stub `gh`
 answers from a scratch folder, so nothing reaches GitHub.
 """
-import fnmatch
 import hashlib
 import json
 import os
@@ -17,13 +16,12 @@ import unittest
 
 import yaml
 
-from test_release_workflow import ROOT, RUNNERS, WORKFLOW
+from test_release_workflow import CAUSES, ROOT, RUNNERS, SAMPLE_CAUSES, WORKFLOW, commit_causes, zip_payload
 
 JOBS = yaml.safe_load(WORKFLOW)['jobs']
-SHA = 'a' * 40
 RUN = 51772777788
 MATRIX = json.dumps({'include': [{'platform': platform} for platform in RUNNERS]})
-ARTIFACTS = ['rehearsal-manifest', *(f'rehearsal-{platform}' for platform in RUNNERS)]
+ARTIFACTS = ['rehearsal-manifest', 'rehearsal-causes', *(f'rehearsal-{platform}' for platform in RUNNERS)]
 MANIFEST = '{"requires_core":"1.2.3"}\n'
 
 RELEASE = {}
@@ -60,8 +58,8 @@ if args[0] == "api":
         print(json.dumps(named[0]))
 elif args[:2] == ["run", "download"]:
     names, target = values("--name"), Path(values("--dir")[0])
-    for name in names:
-        shutil.copytree(root / "artifacts" / name, target / name if len(names) > 1 else target,
+    for name in names or [path.name for path in (root / "artifacts").iterdir()]:
+        shutil.copytree(root / "artifacts" / name, target if len(names) == 1 else target / name,
                         dirs_exist_ok=True)
 elif args[:2] == ["release", "upload"]:
     (root / "draft").mkdir(exist_ok=True)
@@ -139,11 +137,14 @@ class TestedRun(unittest.TestCase):
         gh.chmod(0o755)
         self.work = self.root / 'work'
         (self.work / 'scripts').mkdir(parents=True)
-        shutil.copy(ROOT / 'scripts/tested-run.py', self.work / 'scripts')
+        for script in ('tested-run.py', 'release_causes.py'):
+            shutil.copy(ROOT / 'scripts' / script, self.work / 'scripts')
+        self.sha = commit_causes(self.work)
         (self.work / 'release-manifest.json').write_text(MANIFEST)
 
-        for name in (f'ck-account-{platform}.zip' for platform in RUNNERS):
-            data = f'tested bytes of {name}'.encode()
+        for platform in RUNNERS:
+            name = f'ck-account-{platform}.zip'
+            data = zip_payload(platform, f'tested bytes of {name}'.encode())
             self.artifact_file(name).parent.mkdir(parents=True, exist_ok=True)
             self.artifact_file(name).write_bytes(data)
             self.artifact_file(name + '.sha256').write_text(f'{digest(data)}  {name}\n')
@@ -152,21 +153,30 @@ class TestedRun(unittest.TestCase):
         crlf.write_bytes(crlf.read_bytes().replace(b'  ', b' *').replace(b'\n', b'\r\n'))
         (self.root / 'artifacts/rehearsal-manifest').mkdir()
         self.artifact_file('release-manifest.json').write_text(MANIFEST)
+        (self.root / 'artifacts/rehearsal-causes').mkdir()
+        self.write_causes(SAMPLE_CAUSES)
         self.set_runs((self.run_of(RUN), self.artifacts_of(*ARTIFACTS)))
 
     def artifact_file(self, name):
         if name == 'release-manifest.json':
             artifact = 'rehearsal-manifest'
+        elif name in (CAUSES, f'{CAUSES}.sha256'):
+            artifact = 'rehearsal-causes'
         else:
             artifact = 'rehearsal-' + re.sub(r'^ck-account-|\.zip.*$', '', name)
         return self.root / 'artifacts' / artifact / name
+
+    def write_causes(self, data, directory=None):
+        path = self.artifact_file(CAUSES) if directory is None else directory / CAUSES
+        path.write_bytes(data)
+        path.with_suffix('.json.sha256').write_bytes(f'{digest(data)}  {CAUSES}\n'.encode('ascii'))
 
     def package_files(self):
         return {path.name: path.read_bytes() for path in (self.root / 'artifacts').rglob('*') if path.is_file()}
 
     def run_of(self, run_id, **changes):
         return {'id': run_id, 'path': '.github/workflows/release.yml', 'event': 'workflow_dispatch',
-                'head_sha': SHA, 'status': 'completed', 'conclusion': 'success', **changes}
+                'head_sha': self.sha, 'status': 'completed', 'conclusion': 'success', **changes}
 
     def artifacts_of(self, *names, expired=()):
         return [{'name': name, 'expired': name in expired} for name in names]
@@ -183,7 +193,8 @@ class TestedRun(unittest.TestCase):
     def shell(self, step, expressions):
         env = dict(os.environ, PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", STUB_ROOT=os.fspath(self.root),
                    GITHUB_REPOSITORY='scratch/repo', GITHUB_OUTPUT=os.fspath(self.root / 'output'),
-                   GITHUB_STEP_SUMMARY=os.fspath(self.root / 'summary'), ASSET_DIR=JOBS['verify']['env']['ASSET_DIR'])
+                   GITHUB_STEP_SUMMARY=os.fspath(self.root / 'summary'), ASSET_DIR=JOBS['verify']['env']['ASSET_DIR'],
+                   GROUPED_ARTIFACTS=expressions.get('grouped_artifacts', 'false'))
         # An expression this test doesn't know raises instead of reaching the shell.
         env.update({key: expressions[value] if value.startswith('${{') else value
                     for key, value in (step.get('env') or {}).items()})
@@ -193,7 +204,7 @@ class TestedRun(unittest.TestCase):
     def pick(self, tested_run=''):
         step = next(step for step in JOBS['prepare']['steps'] if step.get('id') == 'tested')
         return self.shell(step, {
-            '${{ secrets.GITHUB_TOKEN }}': 'token', '${{ steps.checked.outputs.sha }}': SHA,
+            '${{ secrets.GITHUB_TOKEN }}': 'token', '${{ steps.checked.outputs.sha }}': self.sha,
             '${{ steps.platforms.outputs.matrix }}': MATRIX, '${{ inputs.tested_run }}': tested_run})
 
     def run_job(self, name, inputs, tested=''):
@@ -202,7 +213,8 @@ class TestedRun(unittest.TestCase):
             '${{ secrets.GITHUB_TOKEN }}': 'token', '${{ inputs.tag || github.ref_name }}': 'v1.2.3',
             '${{ needs.prepare.outputs.tested_run }}': str(RUN), '${{ needs.prepare.outputs.asset_matrix }}': MATRIX,
             '${{ needs.prepare.outputs.requires_core }}': '1.2.3',
-            '${{ needs.tested_packages.outputs.sha256 }}': tested}
+            '${{ needs.tested_packages.outputs.sha256 }}': tested,
+            'grouped_artifacts': str(holds(JOBS['verify']['env']['GROUPED_ARTIFACTS'], inputs)).lower()}
         result = None
         for step in JOBS[name]['steps']:
             if not holds(step.get('if', 'True'), inputs):
@@ -212,14 +224,16 @@ class TestedRun(unittest.TestCase):
                 if result.returncode:
                     return result
             elif step['uses'].startswith('actions/download-artifact@'):
-                self.assertEqual(step['with']['run-id'], '${{ needs.prepare.outputs.tested_run }}')
+                if inputs is TRIAL:
+                    self.assertEqual(step['with']['run-id'], '${{ needs.prepare.outputs.tested_run }}')
+                self.assertNotIn('pattern', step['with'])
+                self.assertNotIn('name', step['with'])
+                self.assertFalse(step['with'].get('merge-multiple'))
                 target = self.work / JOBS['verify']['env']['ASSET_DIR']
-                target.mkdir()
-                for artifact in fnmatch.filter(ARTIFACTS, step['with']['pattern']):
-                    for path in (self.root / 'artifacts' / artifact).iterdir():
-                        shutil.copy(path, target)
+                shutil.copytree(self.root / 'artifacts', target)
             else:
                 self.assertTrue(step['uses'].startswith('actions/checkout@'), step['uses'])
+        assert result is not None, f'{name} ran no shell steps'
         return result
 
     def assert_no_run_picked(self, result, message):
@@ -260,9 +274,13 @@ class TestedRun(unittest.TestCase):
                     self.assert_no_run_picked(self.pick(), 'run a rehearsal of that commit first')
                     self.assert_no_run_picked(self.pick(str(RUN)), artifact)
 
+    def test_a_run_with_an_extra_artifact_is_refused(self):
+        self.set_runs((self.run_of(RUN), self.artifacts_of(*ARTIFACTS, 'notes')))
+        self.assert_no_run_picked(self.pick(str(RUN)), 'unexpected artifacts: notes')
+
     def test_several_rehearsals_need_a_named_one(self):
         self.set_runs(*((self.run_of(run_id), self.artifacts_of(*ARTIFACTS)) for run_id in (11, 22)))
-        self.assert_no_run_picked(self.pick(), f'several rehearsals of {SHA} qualify: 11, 22')
+        self.assert_no_run_picked(self.pick(), f'several rehearsals of {self.sha} qualify: 11, 22')
         result = self.pick('22')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.root / 'output').read_text(), 'run=22\n')
@@ -279,6 +297,34 @@ class TestedRun(unittest.TestCase):
                 self.artifact_file('release-manifest.json').write_text(body)
                 self.assert_no_run_picked(self.pick(), 'says something else than this commit')
 
+    def test_wrong_causes_with_a_matching_checksum_are_refused_against_the_source(self):
+        # Identical JSON values are not enough: the release preserves the source bytes.
+        wrong = SAMPLE_CAUSES.rstrip(b'\n')
+        refusal = f'{CAUSES} does not match the source revision byte for byte'
+        self.write_causes(wrong)
+        self.assert_no_run_picked(self.pick(), refusal)
+        for job, inputs in (('tested_packages', RELEASE), ('tested_packages', TRIAL), ('verify', REHEARSAL)):
+            with self.subTest(job=job, inputs=inputs):
+                result = self.run_job(job, inputs)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(refusal, result.stdout)
+        self.assertEqual(self.calls(['release']), [])
+        self.assertFalse((self.work / 'tested-packages').exists())
+        shutil.rmtree(self.work / JOBS['verify']['env']['ASSET_DIR'])
+
+        self.write_causes(SAMPLE_CAUSES)
+        result = self.run_job('tested_packages', RELEASE)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        digests = (self.root / 'output').read_text()[len('sha256='):]
+        self.write_causes(wrong)
+        self.write_causes(wrong, self.root / 'draft')
+        for inputs in (TRIAL, RELEASE):
+            with self.subTest(inputs=inputs):
+                result = self.run_job('verify', inputs, digests)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(refusal, result.stdout)
+                shutil.rmtree(self.work / JOBS['verify']['env']['ASSET_DIR'])
+
     def test_a_release_uploads_the_tested_files_and_verifies_them(self):
         tested = self.package_files()
         result = self.run_job('tested_packages', RELEASE)
@@ -286,6 +332,8 @@ class TestedRun(unittest.TestCase):
         uploaded = {path.name: path.read_bytes() for path in (self.root / 'draft').iterdir()}
         self.assertEqual(uploaded, tested)
         self.assertIn('release-manifest.json', uploaded)
+        self.assertEqual(uploaded[CAUSES], SAMPLE_CAUSES)
+        self.assertEqual(uploaded[f'{CAUSES}.sha256'], f'{digest(SAMPLE_CAUSES)}  {CAUSES}\n'.encode('ascii'))
         summary = (self.root / 'summary').read_text()
         self.assertIn(str(RUN), summary)
         for name, data in tested.items():
@@ -308,11 +356,16 @@ class TestedRun(unittest.TestCase):
         def other_sidecar():
             shutil.copy(self.artifact_file('ck-account-linux-x64.zip.sha256'), self.artifact_file('ck-account-linux-arm64.zip.sha256'))
 
+        def extra_artifact():
+            (self.root / 'artifacts/notes').mkdir()
+            (self.root / 'artifacts/notes/unexpected').write_text('not a release asset')
+
         cases = [(extra, 'unexpected rehearsal-linux-x64/notes.txt'), (moved, 'missing rehearsal-linux-x64/ck-account-linux-x64.zip'),
-                 (other_sidecar, 'ck-account-linux-arm64.zip.sha256 must describe ck-account-linux-arm64.zip')]
+                 (other_sidecar, 'ck-account-linux-arm64.zip.sha256 must describe ck-account-linux-arm64.zip'),
+                 (extra_artifact, 'unexpected notes')]
         for name in self.package_files():
             cases.append((lambda name=name: self.artifact_file(name).unlink(), f'/{name}'))
-            if name.endswith('.zip'):
+            if name.endswith('.zip') or name == CAUSES:
                 cases.append((lambda name=name: self.artifact_file(name).write_bytes(b'damaged'),
                               f"{name} doesn't match its checksum file"))
         good = self.root / 'good'
@@ -337,8 +390,9 @@ class TestedRun(unittest.TestCase):
 
         def replaced():
             # The checksum file matches the new bytes, so only the tested run gives it away.
-            (draft / name).write_bytes(b'built again')
-            (draft / (name + '.sha256')).write_text(f"{digest(b'built again')}  {name}\n")
+            rebuilt = zip_payload('linux-x64', b'built again')
+            (draft / name).write_bytes(rebuilt)
+            (draft / (name + '.sha256')).write_text(f'{digest(rebuilt)}  {name}\n')
 
         cases = ((replaced, digests, f'other bytes than the tested run for {name}'),
                  (lambda: (draft / 'ck-account-darwin-x64.zip').write_bytes(b'left over'), digests, 'unexpected ck-account-darwin-x64.zip'),
@@ -355,6 +409,17 @@ class TestedRun(unittest.TestCase):
                 result = self.run_job('verify', RELEASE, tested)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(message, result.stdout)
+
+    def test_rehearsal_checks_inventory_before_any_artifact_is_flattened(self):
+        result = self.run_job('verify', REHEARSAL)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        shutil.rmtree(self.work / JOBS['verify']['env']['ASSET_DIR'])
+        # With a merged download this duplicate would overwrite the right file with identical bytes.
+        duplicate = self.root / 'artifacts/rehearsal-manifest' / CAUSES
+        duplicate.write_bytes(SAMPLE_CAUSES)
+        result = self.run_job('verify', REHEARSAL)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f'unexpected rehearsal-manifest/{CAUSES}', result.stdout)
 
     def test_a_trial_checks_everything_and_only_reports(self):
         self.assertEqual(self.pick().returncode, 0)
