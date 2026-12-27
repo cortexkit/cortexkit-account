@@ -131,6 +131,16 @@ jobs:
           echo "commit $(git rev-parse --short HEAD) is on master"
           echo "sha=$checked_sha" >> "$GITHUB_OUTPUT"
 
+      # A manual dispatch can check out an older tag, whose scripts may not require causes.
+      - name: Require causes source in the checked commit
+        env:
+          CHECKED_SHA: ${{ steps.checked.outputs.sha }}
+        run: |
+          if [[ "$(git cat-file -t "$CHECKED_SHA:causes-account.json" 2>/dev/null)" != blob ]]; then
+            echo "REFUSING: the checked commit has no tracked causes-account.json; this workflow cannot re-cut it." >&2
+            exit 1
+          fi
+
       # Verify assets for the same platforms the matrix builds in either mode.
       # The Mac program is built and started on macOS 15, the oldest supported version.
       - name: Define release platforms
@@ -300,6 +310,19 @@ jobs:
         with:
           name: rehearsal-manifest
           path: release-manifest.json
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Stage rehearsal causes
+        if: inputs.rehearse
+        run: python3 scripts/release_causes.py stage release-causes
+
+      - name: Upload rehearsal causes
+        if: inputs.rehearse
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-causes
+          path: release-causes/
           if-no-files-found: error
           overwrite: true
 
@@ -570,6 +593,11 @@ jobs:
           # Everything left in dist is uploaded.
           rm "$out/$notices"
 
+      - name: Verify the platform archive inventory
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: python3 scripts/tested-run.py verify-platform dist
+
       - name: Check third-party notices in the archive
         uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
@@ -649,6 +677,7 @@ jobs:
               echo "  built at: $built_rev"
               exit 1
             fi
+            python3 scripts/release_causes.py probe "$smoke_binary" "$built_rev"
           done
           finished=1
 
@@ -719,9 +748,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ASSET_DIR: verified-assets
+      GROUPED_ARTIFACTS: ${{ inputs.rehearse || inputs.rehearse_publish || false }}
     steps:
       - uses: actions/checkout@v5
-        if: ${{ !inputs.rehearse }}
         with:
           ref: ${{ needs.prepare.outputs.checked_sha }}
           persist-credentials: false
@@ -735,13 +764,13 @@ jobs:
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$ASSET_DIR"
 
+      # Keep the artifact folders separate so the same filename in two artifacts fails
+      # verification instead of being overwritten when downloading.
       - name: Download rehearsal artifacts
         if: inputs.rehearse
         uses: actions/download-artifact@v4
         with:
-          pattern: rehearsal-*
           path: ${{ env.ASSET_DIR }}
-          merge-multiple: true
 
       # A trial has no draft, so a second download of the tested run stands in for it.
       - name: Download the tested packages in place of a draft
@@ -750,48 +779,13 @@ jobs:
         with:
           run-id: ${{ needs.prepare.outputs.tested_run }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: rehearsal-*
           path: ${{ env.ASSET_DIR }}
-          merge-multiple: true
 
       - name: Verify uploaded asset names and checksums
         env:
           ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}
           REQUIRES_CORE: ${{ needs.prepare.outputs.requires_core }}
-        run: |
-          set -euo pipefail
-          platforms=$(jq -er '.include[].platform' <<< "$ASSET_MATRIX")
-          cd "$ASSET_DIR"
-          checksum_prefix='^[[:xdigit:]]{64} [ *]'
-          require_file() {
-            if [ ! -f "$1" ]; then
-              echo "REFUSING: missing $1" >&2
-              exit 1
-            fi
-          }
-          checksummed_assets=()
-          while IFS= read -r platform; do
-            checksummed_assets+=("ck-account-$platform.zip")
-          done <<< "$platforms"
-          for file in "${checksummed_assets[@]}"; do
-            require_file "$file"
-            require_file "$file.sha256"
-            # A valid sidecar for a different file must not satisfy this check.
-            checksum=$(< "$file.sha256")
-            checksum=${checksum%$'\r'}
-            if [[ ! "$checksum" =~ $checksum_prefix"$file"$ ]]; then
-              echo "REFUSING: $file.sha256 must describe $file." >&2
-              exit 1
-            fi
-            # Check the line just validated, without the CR a Windows leg may write.
-            # Not every sha256sum strips it, so the file itself is never passed to -c.
-            printf '%s\n' "$checksum" | sha256sum -c -
-          done
-          require_file release-manifest.json
-          if ! jq -es --arg core "$REQUIRES_CORE" 'length == 1 and .[0].requires_core == $core' release-manifest.json >/dev/null; then
-            echo "REFUSING: release-manifest.json does not match the minimum core version $REQUIRES_CORE." >&2
-            exit 1
-          fi
+        run: python3 scripts/tested-run.py verify "$ASSET_DIR"
 
       # The checksum files come from the same draft, so a changed archive with a matching
       # checksum file would pass the step above.
