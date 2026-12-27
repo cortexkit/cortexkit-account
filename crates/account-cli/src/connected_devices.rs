@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn every_recorded_answer_to_join_enroll_can_be_read() {
         let all: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v1/cases.json"))
+            serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v2/cases.json"))
                 .unwrap();
         let cases = all["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 19);

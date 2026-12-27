@@ -1,6 +1,6 @@
 //! `ck account login --pair` in a terminal, on a computer whose account key works but whose
 //! Connected Devices isn't signed in: one more sign-in finishes it. The answers of Connected
-//! Devices are the recorded ones in `fixtures/join-enroll-v1`; only the account in them differs.
+//! Devices come from `fixtures/join-enroll-v2`; only the account in them differs.
 
 use super::account_key::{
     joined_in, key_works, with_the_account_key, without_a_usable_temp_folder, ELSEWHERE,
@@ -20,7 +20,8 @@ use cortexkit_account_cli::{
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, path::Path};
 
-const CASES: &str = include_str!("../fixtures/join-enroll-v1/cases.json");
+const CASES: &str = include_str!("../fixtures/join-enroll-v2/cases.json");
+const EARLIER_CASES: &str = include_str!("../fixtures/join-enroll-v1/cases.json");
 /// The account and the request in the recorded answers.
 const RECORDED_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const REQUEST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -33,8 +34,8 @@ const ONE_MORE: &str = "This computer is in your account, but its Connected Devi
 const FINAL_WORDS: &str = "This computer was approved and is on your account now.\n";
 const WITHDRAW: &str = "To withdraw it, press Ctrl-C and run `ck account devices cancel`.";
 
-fn recorded(name: &str) -> Value {
-    let all: Value = serde_json::from_str(CASES).unwrap();
+fn recorded(recording: &str, name: &str) -> Value {
+    let all: Value = serde_json::from_str(recording).unwrap();
     let cases = all["cases"].as_array().unwrap();
     let case = cases.iter().find(|case| case["name"] == name);
     case.unwrap_or_else(|| panic!("recorded case {name}"))
@@ -43,7 +44,11 @@ fn recorded(name: &str) -> Value {
 
 /// The answer `name` of Connected Devices, for a computer in `account`.
 fn answer_for(name: &str, account: &str) -> Value {
-    let case = recorded(name);
+    recorded_answer(CASES, name, account)
+}
+
+fn recorded_answer(recording: &str, name: &str, account: &str) -> Value {
+    let case = recorded(recording, name);
     let method = s(&case["request"], "method").to_owned();
     let step = method.strip_prefix("callosum.join_").unwrap();
     let input = match (step, name) {
@@ -290,6 +295,7 @@ fn choosing_no_method_starts_no_sign_in() {
 #[test]
 fn every_refusal_of_the_sign_in_is_said_in_words() {
     let said = |error: PairError| error.to_string();
+    let stop = "Don't sign in on this computer, and ask for help at cortexkit.io/support.";
     let own = answer("a_persons_own_request_waits");
     let mut own_status = own.clone();
     own_status["step"] = json!("status");
@@ -317,9 +323,16 @@ fn every_refusal_of_the_sign_in_is_said_in_words() {
             said(PairError::ServiceBusy),
             4,
         ),
+        (vec![answer("the_account_has_another_key")], stop.into(), 3),
+        // The join-enroll-v1 message suggested accepting a changed key. Both
+        // versions must stop sign-in and direct the person to support instead.
         (
-            vec![answer("the_account_has_another_key")],
-            "Don't sign in on this computer, and ask for help at cortexkit.io/support.".into(),
+            vec![recorded_answer(
+                EARLIER_CASES,
+                "the_account_has_another_key",
+                ACCOUNT,
+            )],
+            stop.into(),
             3,
         ),
         (
@@ -1050,7 +1063,9 @@ async fn the_wait_ends_with_the_request() {
 #[test]
 fn the_recorded_cases_match_their_checksums() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for dir in ["join-enroll-v1", "join-cancel-v1"].map(|name| fixtures.join(name)) {
+    for dir in
+        ["join-enroll-v1", "join-enroll-v2", "join-cancel-v1"].map(|name| fixtures.join(name))
+    {
         let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
         let mut pinned = Vec::new();
         for line in sums.lines() {
