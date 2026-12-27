@@ -6,6 +6,8 @@
 mod account_key;
 #[path = "connect.rs"]
 mod connect;
+#[path = "copied.rs"]
+mod copied;
 #[path = "deleted.rs"]
 mod deleted;
 #[path = "finish.rs"]
@@ -56,6 +58,8 @@ const PHRASE: &str = "0123-4567-89ab";
 /// The two secrets of an app's sign-in: the signature of its token, and its context.
 const APP_TOKEN_SIGNATURE: &str = "YXBwLXRva2VuLXNpZ25hdHVyZQ";
 const SIGNIN_CONTEXT: &str = "YXBwLXNpZ25pbi1jb250ZXh0.c2VhbA";
+/// The part of the recorded copy that identifies the computer. Only the account service gets it.
+const COPY_ID: &str = "5fe2c0cc4b013abf7e4901c328829eb1";
 
 /// The account token of an app's sign-in, in the shape the service issues.
 fn app_token(account: &str) -> String {
@@ -80,6 +84,10 @@ fn assert_no_app_secret(text: &str) {
     for secret in [APP_TOKEN_SIGNATURE, SIGNIN_CONTEXT] {
         assert!(!text.contains(secret), "{text}");
     }
+}
+
+fn assert_no_copy(text: &str) {
+    assert!(!text.to_lowercase().contains(COPY_ID), "{text}");
 }
 
 fn refused(code: &str, message: &str) -> Value {
@@ -143,6 +151,7 @@ impl Stream {
             });
         assert!(line.ends_with('\n'));
         assert_no_app_secret(&line);
+        assert_no_copy(&line);
         let actual: Value = serde_json::from_str(&line).unwrap();
         assert_declared(&actual);
         assert_eq!(actual, expected);
@@ -163,6 +172,7 @@ impl Stream {
         assert!(!stderr.contains(CODE));
         assert!(!stderr.contains(PHRASE));
         assert_no_app_secret(&stderr);
+        assert_no_copy(&stderr);
     }
 }
 
@@ -229,6 +239,8 @@ struct PairReplay {
     key_id: &'static str,
     /// What an app writes to stdin, for a run with `--signed-in`.
     app_input: Option<String>,
+    /// The `CK-Device-Copy` header that the request for the challenge must have.
+    copy: Option<String>,
 }
 
 impl PairReplay {
@@ -263,6 +275,7 @@ impl PairReplay {
             active: false,
             key_id: MACHINE_KEY_ID,
             app_input: None,
+            copy: None,
         }
     }
 
@@ -360,8 +373,11 @@ impl PairReplay {
     fn challenge_step(&self, reply: Value) -> Step {
         let mut request = body(self.replay.case("pair challenge"), "request");
         request["platform"] = json!(test_platform());
-        Step::new("POST", "/v1/device/pair/challenge", reply)
-            .expect(move |req| assert_eq!(req.body(), &request))
+        let copy = self.copy.clone();
+        Step::new("POST", "/v1/device/pair/challenge", reply).expect(move |req| {
+            assert_eq!(req.body(), &request);
+            assert_eq!(req.header("CK-Device-Copy"), copy.as_deref());
+        })
     }
 
     fn key(&self) -> SigningKey {
@@ -378,8 +394,10 @@ impl PairReplay {
             request["machine_sig_hex"] =
                 json!(hex(&self.key().sign(transcript.as_bytes()).to_bytes()));
         }
-        Step::new("POST", "/v1/device/pair", self.registered())
-            .expect(move |req| assert_eq!(req.body(), &request))
+        Step::new("POST", "/v1/device/pair", self.registered()).expect(move |req| {
+            assert_eq!(req.body(), &request);
+            assert_eq!(req.header("CK-Device-Copy"), None);
+        })
     }
 
     fn registered(&self) -> Value {
@@ -570,6 +588,12 @@ impl PairReplay {
 
 fn step(name: &str, input: Value, reply: Value) -> Value {
     json!({"step": name, "input": input, "reply": reply, "exit": 0})
+}
+
+/// Connected Devices has nothing to say about a copy of this computer. It is asked right before
+/// each challenge of a new pair.
+fn no_copy() -> Value {
+    step("copy", Value::Null, json!({}))
 }
 
 fn cancel() -> Value {
@@ -853,6 +877,7 @@ fn check_full_pair_success(method: &'static str, expected_account: &str) {
     Fresh::new(&replay, true, steps).run(
         &replay,
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -981,7 +1006,7 @@ fn streams_pair_mismatch_before_requesting_proofs() {
     let replay = PairReplay::new();
     let mut challenge = replay.challenge();
     challenge["pair_approval_fingerprint"] = json!("ab".repeat(32));
-    Fresh::new(&replay, true, vec![replay.challenge_step(challenge)]).run(&replay, vec![cancel()], Some(GITHUB_LOGIN),
+    Fresh::new(&replay, true, vec![replay.challenge_step(challenge)]).run(&replay, vec![no_copy(), cancel()], Some(GITHUB_LOGIN),
         vec![refused("pair_mismatch", "The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")], 1);
 }
 
@@ -1020,7 +1045,7 @@ fn streams_answered_registration_refusals() {
         ];
         Fresh::new(&replay, true, steps).run(
             &replay,
-            vec![replay.proofs(), cancel()],
+            vec![no_copy(), replay.proofs(), cancel()],
             Some(GITHUB_LOGIN),
             vec![match cause {
                 Some((code, group)) => caused(refused(stream_code, message), code, group, None),
@@ -1044,7 +1069,7 @@ fn streams_lost_registration_reply_and_keeps_it_for_retry() {
         replay.pair_step().disconnect(),
         replay.pair_step().disconnect(),
     ];
-    Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
+    Fresh::new(&replay, true, steps).run(&replay, vec![no_copy(), replay.proofs()], Some(GITHUB_LOGIN),
         vec![caused(refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived."), "pair_reply_unconfirmed", "connection", "unknown")], 1);
     assert!(
         enrollment_state::load_registration(&replay.run.registration)
@@ -1298,6 +1323,7 @@ fn a_clock_that_is_an_hour_ahead_signs_in_and_collects() {
     let fresh = Fresh::new(&replay, true, steps);
     let script = vec![
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         replay.adopt(),
         replay.status("pending"),
@@ -1329,7 +1355,7 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
             replay.challenge_step(replay.challenge()),
             replay.pair_step().raw_reply(reply),
         ];
-        Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
+        Fresh::new(&replay, true, steps).run(&replay, vec![no_copy(), replay.proofs()], Some(GITHUB_LOGIN),
             vec![caused(refused("pair_reply_unconfirmed", "This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it."), "pair_reply_unconfirmed", "connection", "unknown")], 1);
         assert!(
             enrollment_state::load_registration(&replay.run.registration)

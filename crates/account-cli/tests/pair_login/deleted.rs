@@ -40,6 +40,7 @@ pub(super) fn key_answer(status: u16, code: &str) -> Step {
 /// What Connected Devices is asked after its material, until it has joined.
 fn until_joined(replay: &PairReplay) -> Vec<Value> {
     vec![
+        no_copy(),
         replay.proofs(),
         replay.adopt(),
         replay.status("pending"),

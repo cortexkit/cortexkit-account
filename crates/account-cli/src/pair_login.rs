@@ -10,9 +10,10 @@
 //!    key, and only to that account.
 //! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start. With
 //!    `--signed-in`, `first_computer.rs` gets the same credentials without a browser.
-//! 3. Rendezvous issues a challenge; this computer checks that its fingerprint and
-//!    metadata hash match what it sent, signs it with the vault key, and Connected
-//!    Devices signs it with its own keys.
+//! 3. Connected Devices says which copy of this computer it runs in, if it knows.
+//!    Rendezvous issues a challenge, unless another copy has taken this one's place. This
+//!    computer checks that its fingerprint and metadata hash match what it sent, signs it
+//!    with the vault key, and Connected Devices signs it with its own keys.
 //! 4. The registration body is saved owner-only before it is sent, because a lost reply
 //!    is recovered only by resending exactly those bytes. When that can no longer
 //!    succeed, the saved body is dropped and the person signs in again.
@@ -345,6 +346,10 @@ pub enum PairError {
     ServiceBusy,
     #[error("This computer couldn't check that the answer really came from CortexKit, so nothing was saved. If you're in a company network, run `ck account login --pair` again from another one.")]
     AnswerNotProven,
+    /// The answer to the request for a pair challenge, so nothing was registered. The keys that
+    /// Connected Devices staged stay, and the next sign-in can use them.
+    #[error("Another computer has taken this one's place. CortexKit still runs here. To stop it, run `ck stack stop`.")]
+    DeviceReplaced,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
@@ -493,17 +498,15 @@ pub async fn register(
         push_seal_pubkey_hex: material.push_seal_pubkey_hex.as_deref(),
         capabilities: material.capabilities.as_deref(),
     };
+    let copy = join.device_copy().map_err(material_refusal)?;
     let challenge: PairChallenge = rendezvous
         .0
-        .machine_json(
-            reqwest::Method::POST,
-            "/v1/device/pair/challenge",
-            Some(&body),
-            None,
-            None,
-        )
+        .pair_challenge(&body, copy.as_ref())
         .await
-        .map_err(refusal)?;
+        .map_err(|error| match conflict_code(&error) {
+            Some("device_replaced") => PairError::DeviceReplaced,
+            _ => refusal(error),
+        })?;
     if challenge.account != account || challenge.flow_id != flow_id {
         return Err(PairError::Mismatch);
     }

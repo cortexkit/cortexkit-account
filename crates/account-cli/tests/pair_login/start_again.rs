@@ -118,6 +118,7 @@ pub(super) fn joins(replay: &PairReplay, earlier: Vec<Step>, saved_at_ms: u64) {
         replay,
         if settled { drops_keys() } else { vec![] },
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -152,7 +153,7 @@ fn a_request_lost_twice_and_then_refused_is_replaced_by_a_new_sign_in() {
     ];
     Fresh::new(&replay, true, steps).run(
         &replay,
-        vec![replay.proofs()],
+        vec![no_copy(), replay.proofs()],
         Some(ACCOUNT),
         vec![caused(
             refused("pair_reply_lost", &PairError::ReplyLost.to_string()),
@@ -273,7 +274,7 @@ fn a_waiting_deletion_keeps_a_request_that_may_have_arrived() {
     ];
     Fresh::new(&replay, true, steps).run(
         &replay,
-        vec![replay.proofs()],
+        vec![no_copy(), replay.proofs()],
         Some(ACCOUNT),
         vec![pending()],
         6,
@@ -337,9 +338,9 @@ fn a_refused_sign_in_keeps_the_keys_of_a_request_that_may_have_arrived() {
             let replay = PairReplay::new();
             let (steps, script) = if at_the_challenge {
                 let challenge = replay.challenge_step(replay.challenge());
-                (vec![challenge.refusal(status, code)], vec![])
+                (vec![challenge.refusal(status, code)], vec![no_copy()])
             } else {
-                (refused_join(&replay, status, code), vec![replay.proofs()])
+                (refused_join(&replay, status, code), vec![no_copy(), replay.proofs()])
             };
             let fresh = new_sign_in(&replay, vec![], steps);
             save_lost_request(&replay, &fresh.server.base, machine::now_ms() - DAY_MS);
@@ -517,7 +518,7 @@ fn a_request_that_counted_after_all_is_reported_with_the_way_out() {
     fresh.run_after(
         &replay,
         vec![],
-        vec![replay.proofs(), cancel()],
+        vec![no_copy(), replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![already_on_account()],
         1,
@@ -546,6 +547,7 @@ fn after_an_active_computer_was_removed_the_next_run_joins_with_the_next_key() {
     Fresh::new(&replay, true, join_steps(&replay)).run(
         &replay,
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -583,6 +585,7 @@ fn a_cancelled_request_ends_the_run_and_the_next_one_joins_with_the_next_key() {
     Fresh::new(&replay, true, join_steps(&replay)).run(
         &replay,
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -606,7 +609,7 @@ fn a_new_sign_in_that_gets_the_first_request_back_finishes_it() {
         replay.active = active;
         let fresh = new_sign_in(&replay, vec![], join_steps(&replay));
         save_lost_request(&replay, &fresh.server.base, machine::now_ms() - DAY_MS);
-        let mut script = vec![replay.proofs(), replay.adopt()];
+        let mut script = vec![no_copy(), replay.proofs(), replay.adopt()];
         let mut events = vec![];
         if !active {
             script.push(replay.status("pending"));
@@ -774,7 +777,7 @@ fn a_full_queue_says_what_to_do_and_keeps_no_request() {
     ];
     Fresh::new(&replay, true, steps).run(
         &replay,
-        vec![replay.proofs(), cancel()],
+        vec![no_copy(), replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![full()],
         1,
@@ -836,7 +839,7 @@ fn a_second_refusal_in_the_same_run_ends_it() {
     fresh.run_after(
         &replay,
         drops_keys(),
-        vec![replay.proofs(), cancel()],
+        vec![no_copy(), replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![refused("service_refused", "The account service refused this computer's new join request as well, so this computer has not joined [auth_failed]. Nothing is left waiting; run `ck account login --pair` again later to start over.")],
         1,
@@ -995,7 +998,7 @@ fn a_pair_login_with_a_key_from_another_account_stops_and_prepares_a_new_key() {
         ];
         Fresh::new(&replay, true, steps).run(
             &replay,
-            vec![replay.proofs(), cancel()],
+            vec![no_copy(), replay.proofs(), cancel()],
             Some(ACCOUNT),
             vec![refused(
                 "service_refused",
@@ -1032,6 +1035,7 @@ fn a_key_refused_at_the_start_of_the_sign_in_is_replaced_too() {
     Fresh::new(&replay, true, join_steps(&replay)).run(
         &replay,
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -1093,6 +1097,7 @@ fn a_retired_key_is_replaced_and_the_same_run_signs_in_once_more() {
         &replay,
         vec![first_material, cancel()],
         vec![
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -1130,7 +1135,7 @@ fn a_second_retired_key_in_the_same_run_ends_it() {
     second_material["input"]["machine_key_id"] = json!(SECOND_KEY_ID);
     fresh.run(
         &replay,
-        vec![replay.proofs(), cancel(), second_material, cancel()],
+        vec![no_copy(), replay.proofs(), cancel(), second_material, cancel()],
         Some(ACCOUNT),
         vec![caused(refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]"), "key_retired", "sign_in", None)],
         1,
@@ -1187,6 +1192,7 @@ fn a_key_retired_at_the_join_shows_a_second_link() {
     let base = &fresh.server.base;
     let script = vec![
         replay.material(base),
+        no_copy(),
         replay.proofs(),
         cancel(),
         second_material,
@@ -1242,7 +1248,7 @@ fn a_computer_that_is_still_in_another_account_stops_and_keeps_its_key() {
     )
     .run(
         &replay,
-        vec![replay.proofs(), cancel()],
+        vec![no_copy(), replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![refused("service_refused", message)],
         1,
@@ -1280,7 +1286,7 @@ fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
     let replay = PairReplay::new();
     Fresh::new(&replay, true, refused_join(&replay, 400, "label_invalid")).run(
         &replay,
-        vec![replay.proofs(), cancel()],
+        vec![no_copy(), replay.proofs(), cancel()],
         Some(ACCOUNT),
         vec![caused(refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]"), "invalid_machine_name", "input", None)],
         1,
@@ -1306,7 +1312,7 @@ fn a_full_account_says_what_to_do_and_keeps_no_request() {
         let replay = PairReplay::new();
         Fresh::new(&replay, true, refused_join(&replay, 409, code)).run(
             &replay,
-            vec![replay.proofs(), cancel()],
+            vec![no_copy(), replay.proofs(), cancel()],
             Some(ACCOUNT),
             vec![full()],
             1,
@@ -1334,7 +1340,7 @@ fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
     line["retry_after_s"] = json!(37);
     Fresh::new(&replay, true, steps).run(
         &replay,
-        vec![replay.proofs()],
+        vec![no_copy(), replay.proofs()],
         Some(ACCOUNT),
         vec![line],
         1,

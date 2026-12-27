@@ -166,6 +166,7 @@ fn callosum(root: &Path, args: &[String]) {
         );
         std::process::exit(step["exit"].as_i64().unwrap() as i32);
     }
+    // This waits for the end of the input, so a caller that leaves it open is noticed.
     let mut payload = Vec::new();
     std::io::stdin().read_to_end(&mut payload).unwrap();
     if step["input"].is_null() {
@@ -182,6 +183,13 @@ fn callosum(root: &Path, args: &[String]) {
         std::thread::park_timeout(std::time::Duration::from_secs(30));
         fs::write(root.join("waited-without-a-limit"), "").unwrap();
         std::process::exit(4);
+    }
+    if step["recorded"].is_object() {
+        // Both streams and the exit code exactly as they were recorded.
+        print!("{}", step["recorded"]["stdout"].as_str().unwrap());
+        eprint!("{}", step["recorded"]["stderr"].as_str().unwrap());
+        std::io::stdout().flush().unwrap();
+        std::process::exit(step["recorded"]["exit"].as_i64().unwrap() as i32);
     }
     match step["raw_reply"].as_str() {
         Some(raw) => println!("{raw}"),

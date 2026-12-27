@@ -312,6 +312,7 @@ fn retry_after_s(error: &AppError) -> Option<u64> {
 /// ended and a new run starts a new one (an approving device cancelled it, or Connected
 /// Devices refused its half) or when Connected Devices is in an account already
 /// and the account key can't be added there, or isn't in the account that the key is in,
+/// or when another computer has taken this one's place,
 /// 4 when Connected Devices was unavailable: before any sign-in started, or at the very end,
 /// when the account key is saved already and only its own half couldn't be confirmed.
 /// Every other failure is 1, and running the command again
@@ -344,6 +345,7 @@ fn exit_code(error: &AppError) -> i32 {
             | pair_login::PairError::WaitsForAnother
             | pair_login::PairError::OtherHalfMissing(_)
             | pair_login::PairError::AccountNotNamed
+            | pair_login::PairError::DeviceReplaced
             | pair_login::PairError::OwnRequestWaits
             | pair_login::PairError::RequestOver
             | pair_login::PairError::SignInNotTaken(_)
@@ -1040,7 +1042,11 @@ async fn login(
                         enrollment_state::load_registration(&registration_path),
                         Ok(None)
                     );
-                    if !committed && !earlier {
+                    // Another computer has taken this one's place. The staged keys stay, so
+                    // that the next sign-in can use them.
+                    let replaced =
+                        matches!(&error, AppError::Pair(pair_login::PairError::DeviceReplaced));
+                    if !committed && !earlier && !replaced {
                         let _ = join.cancel();
                     }
                     return Err(match error {

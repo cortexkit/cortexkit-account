@@ -704,6 +704,7 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
     let fresh = Fresh::build_mode(&replay, vec![], true, later, ACCOUNT, asked);
     let script = json!([
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         replay.adopt(),
         replay.status("active"),
@@ -828,6 +829,7 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
         let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, asked);
         let script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("active"),
@@ -918,6 +920,7 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         let saved = super::connect::save_request(&replay, ACCOUNT, "1800000000000");
         let script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("active"),
@@ -963,6 +966,7 @@ fn a_new_pair_that_loses_its_join_asks_where_connected_devices_is() {
         let none = || join_state(json!({"state": "none"}));
         let mut script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),

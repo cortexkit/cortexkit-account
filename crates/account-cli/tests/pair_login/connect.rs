@@ -10,7 +10,7 @@ use super::*;
 use crate::support::standin;
 use cortexkit_account_cli::{
     connected_devices::{
-        Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
+        Adopted, DeviceCopy, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
     devices::{DevicesError, Terminal},
     join_enroll::{self, Standing},
@@ -914,6 +914,9 @@ impl JoinSteps for Answers {
     fn material(&self, _: &str) -> Result<Material, StepError> {
         unreachable!("a request waits")
     }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        unreachable!("a request waits")
+    }
     fn proofs(&self, _: &ProofRequest) -> Result<Proofs, StepError> {
         unreachable!("a request waits")
     }
@@ -1063,8 +1066,13 @@ async fn the_wait_ends_with_the_request() {
 #[test]
 fn the_recorded_cases_match_their_checksums() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for dir in
-        ["join-enroll-v1", "join-enroll-v2", "join-cancel-v1"].map(|name| fixtures.join(name))
+    for dir in [
+        "join-enroll-v1",
+        "join-enroll-v2",
+        "join-cancel-v1",
+        "join-copy-v1",
+    ]
+    .map(|name| fixtures.join(name))
     {
         let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
         let mut pinned = Vec::new();

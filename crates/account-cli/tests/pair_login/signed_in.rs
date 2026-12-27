@@ -85,7 +85,7 @@ fn run_in_browser(replay: &PairReplay, fresh: Fresh, before_material: Vec<Value>
 
 /// What Connected Devices is asked after its material, until it has joined.
 fn joined_script(replay: &PairReplay) -> Vec<Value> {
-    let mut script = vec![replay.proofs(), replay.adopt()];
+    let mut script = vec![no_copy(), replay.proofs(), replay.adopt()];
     if !replay.active {
         script.push(replay.status("pending"));
     }
@@ -175,6 +175,7 @@ fn losing_the_first_place_at_the_registration_goes_on_in_the_browser_with_the_sa
     let fresh = Fresh::build(&replay, earlier, true, join_steps(&replay), ACCOUNT);
     let before = vec![
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         cancel(),
     ];
@@ -279,6 +280,7 @@ fn a_retired_key_is_replaced_and_the_new_one_joins_with_the_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        no_copy(),
         retired.proofs(),
         cancel(),
         replay.material(&server.base),
@@ -735,6 +737,7 @@ fn vector_join_proofs(pair_case: &Value) -> crate::RecordedJoin {
         status_calls: Cell::new(0),
         before_hand_over: Cell::new(None),
         cancels: Cell::new(0),
+        copies: Cell::new(0),
     }
 }
 
@@ -1213,6 +1216,7 @@ fn binary_replays_old_key_key_retired_then_new_key_with_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        no_copy(),
         retired.proofs(),
         cancel(),
         replay.material(&server.base),
@@ -1602,6 +1606,7 @@ fn recorded_not_first_computer_at_registration_goes_on_in_browser_with_same_key(
     );
     let before = vec![
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         cancel(),
     ];

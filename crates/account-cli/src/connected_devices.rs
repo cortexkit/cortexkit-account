@@ -13,7 +13,10 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{Error as _, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -119,6 +122,62 @@ pub struct Proofs {
 pub struct Adopted {
     pub enrollment_id: String,
     pub already_saved: bool,
+}
+
+/// Which copy of this computer Connected Devices runs in, as the exact text that the account
+/// service reads. It identifies the computer, so it has no `Debug` and no error quotes it.
+pub struct DeviceCopy(Zeroizing<String>);
+
+impl DeviceCopy {
+    /// Accepts only `v1 <32 lowercase hex digits> <milliseconds>`, where the number has at most
+    /// 15 digits and no leading zero.
+    fn checked(value: Zeroizing<String>) -> Option<Self> {
+        let (id, time) = value.strip_prefix("v1 ")?.split_once(' ')?;
+        let id_fits = id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let time_fits = (1..=15).contains(&time.len())
+            && time.bytes().all(|b| b.is_ascii_digit())
+            && (time == "0" || !time.starts_with('0'));
+        (id_fits && time_fits).then_some(Self(value))
+    }
+
+    pub(crate) fn header_value(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The reply of `join copy`: an object that is empty or has only `device_copy`. It is read by
+/// hand because a derived reader would also take an array.
+struct CopyReply(Option<DeviceCopy>);
+
+impl<'de> Deserialize<'de> for CopyReply {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = CopyReply;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with at most the member device_copy")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<CopyReply, A::Error> {
+                let mut copy = None;
+                while let Some(name) = members.next_key::<String>()? {
+                    if name != "device_copy" || copy.is_some() {
+                        return Err(A::Error::custom("an unknown or repeated member"));
+                    }
+                    let value = Zeroizing::new(members.next_value::<String>()?);
+                    copy = Some(
+                        DeviceCopy::checked(value)
+                            .ok_or_else(|| A::Error::custom("device_copy has another form"))?,
+                    );
+                }
+                Ok(CopyReply(copy))
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
 }
 
 /// What `join enroll` made of a sign-in.
@@ -265,6 +324,10 @@ pub trait JoinSteps {
     /// (`signing:ck-account-machine:<n>`), which Connected Devices reads from the vault
     /// itself and records, so its later steps refuse any other key.
     fn material(&self, machine_key_id: &str) -> Result<Material, StepError>;
+    /// Which copy of this computer asks for a new pair, so that the account service can tell
+    /// when another copy has taken its place. `None` means that Connected Devices has nothing
+    /// to say about it, or is too old to know the step.
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError>;
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError>;
     /// Hands Connected Devices its half of the registered request. `handoff` is the
     /// JSON `{status, enrollment, device_enrollment_token, challenge_id}`; Connected
@@ -289,6 +352,9 @@ pub struct NoJoinSteps;
 
 impl JoinSteps for NoJoinSteps {
     fn material(&self, _: &str) -> Result<Material, StepError> {
+        Err(StepError::Invalid)
+    }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
         Err(StepError::Invalid)
     }
     fn proofs(&self, _: &ProofRequest) -> Result<Proofs, StepError> {
@@ -320,6 +386,27 @@ impl JoinSteps for ConnectedDevices {
         let input = serde_json::to_vec(&serde_json::json!({ "machine_key_id": machine_key_id }))
             .map_err(|_| StepError::Invalid)?;
         decode(self.run(CallosumStep::Join("material"), Some(&input))?)
+    }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "copy"]);
+        // Only this exact answer proves a Connected Devices without the step. After any other
+        // failure the sign-in stops, because without the header the account service couldn't
+        // tell that another copy has replaced this one.
+        let reply = run_checking_diagnostic(
+            command,
+            None,
+            STEP_TIME,
+            self.deadline,
+            Some("ck-callosum: unknown join step 'copy'"),
+        )
+        .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match reply.status.code() {
+            Some(0) => decode::<CopyReply>(reply.stdout).map(|reply| reply.0),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &reply.stdout)),
+            Some(1) if reply.stdout.is_empty() && reply.matched => Ok(None),
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
     }
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError> {
         let input = serde_json::to_vec(request).map_err(|_| StepError::Invalid)?;
@@ -624,6 +711,63 @@ mod tests {
                 matches!(read(&bad), Err(StepError::Invalid)),
                 "{member}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn a_device_copy_is_read_only_in_its_exact_form() {
+        const ID: &str = "5fe2c0cc4b013abf7e4901c328829eb1";
+        let read = |reply: &str| {
+            decode::<CopyReply>(Zeroizing::new(reply.as_bytes().to_vec())).map(|reply| reply.0)
+        };
+        assert!(matches!(read("{}"), Ok(None)));
+        for time in ["0", "7", "1800000060000", "999999999999999"] {
+            let value = format!("v1 {ID} {time}");
+            let copy = read(&serde_json::json!({ "device_copy": value }).to_string());
+            assert_eq!(copy.ok().flatten().unwrap().header_value(), value);
+        }
+        for value in [
+            String::new(),
+            format!("v2 {ID} 1"),
+            format!("V1 {ID} 1"),
+            format!("v1  {ID} 1"),
+            format!("v1 {ID}"),
+            format!("v1 {ID} "),
+            format!("v1 {ID} 01"),
+            format!("v1 {ID} 00"),
+            format!("v1 {ID} +1"),
+            format!("v1 {ID} -1"),
+            format!("v1 {ID} 1.0"),
+            format!("v1 {ID} \u{0661}"),
+            format!("v1 {ID} 1000000000000000"),
+            format!("v1 {ID} 1 1"),
+            format!(" v1 {ID} 1"),
+            format!("v1 {ID} 1 "),
+            format!("v1 {ID} 1\n"),
+            format!("v1 {} 1", ID.to_uppercase()),
+            format!("v1 {} 1", &ID[1..]),
+            format!("v1 {ID}0 1"),
+            format!("v1 {}g 1", &ID[1..]),
+        ] {
+            let reply = serde_json::json!({ "device_copy": value }).to_string();
+            assert!(matches!(read(&reply), Err(StepError::Invalid)), "{value:?}");
+        }
+        let good = format!("\"v1 {ID} 1\"");
+        for reply in [
+            String::new(),
+            "null".into(),
+            "[]".into(),
+            format!("[{good}]"),
+            good.clone(),
+            r#"{"device_copy":null}"#.into(),
+            r#"{"device_copy":1}"#.into(),
+            format!(r#"{{"device_copy":[{good}]}}"#),
+            r#"{"other":1}"#.into(),
+            format!(r#"{{"device_copy":{good},"other":1}}"#),
+            format!(r#"{{"device_copy":{good},"device_copy":{good}}}"#),
+            format!(r#"{{"device_copy":{good}}} {{}}"#),
+        ] {
+            assert!(matches!(read(&reply), Err(StepError::Invalid)), "{reply}");
         }
     }
 

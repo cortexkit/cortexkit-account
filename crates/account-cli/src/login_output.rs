@@ -37,6 +37,7 @@
 //! person signs in to another account, or if Connected Devices doesn't name its account.
 //! If only this computer's key is in the account, `connected_devices_refused` says how to
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
+//! The code is the same if another computer has taken this one's place.
 //!
 //! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
 //! with the join, and that the account didn't say that the request is over. The request stays
@@ -378,6 +379,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             | PairError::WaitsForAnother
             | PairError::OtherHalfMissing(_)
             | PairError::AccountNotNamed
+            | PairError::DeviceReplaced
             // An app never gets the ones below, because only a person is asked for the sign-in
             // that they are about.
             | PairError::OwnRequestWaits

@@ -7,7 +7,10 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::deletion::{self, TerminalRefusal};
+use crate::{
+    connected_devices::DeviceCopy,
+    deletion::{self, TerminalRefusal},
+};
 
 pub const ACCOUNT_ORIGIN: &str = "https://account.cortexkit.io";
 pub const RELAY_ORIGIN: &str = "https://hooks.cortexkit.io";
@@ -146,7 +149,24 @@ impl AccountClient {
             request = request.bearer_auth(bearer);
         }
         if let Some(attestation) = step_up {
-            request = request.header("CK-Step-Up", step_up_header(attestation)?);
+            request = request.header("CK-Step-Up", sensitive_header(attestation)?);
+        }
+        self.decode(request.send().await?).await
+    }
+
+    /// Asks for the challenge of a new pair. This is the only request that says which copy of
+    /// this computer asks, so the header is set here and never on the shared client.
+    pub(crate) async fn pair_challenge<T: DeserializeOwned>(
+        &self,
+        body: &impl Serialize,
+        copy: Option<&DeviceCopy>,
+    ) -> Result<T, ClientError> {
+        let mut request = self
+            .http
+            .post(self.url("/v1/device/pair/challenge")?)
+            .json(body);
+        if let Some(copy) = copy {
+            request = request.header("CK-Device-Copy", sensitive_header(copy.header_value())?);
         }
         self.decode(request.send().await?).await
     }
@@ -236,7 +256,7 @@ impl AccountClient {
             request = request.bearer_auth(bearer);
         }
         if let Some(attestation) = step_up {
-            request = request.header("CK-Step-Up", step_up_header(attestation)?);
+            request = request.header("CK-Step-Up", sensitive_header(attestation)?);
         }
         Self::raw_reply(request.send().await?).await
     }
@@ -336,9 +356,8 @@ async fn read_reply(
     })
 }
 
-fn step_up_header(attestation: &str) -> Result<HeaderValue, ClientError> {
-    let mut value =
-        HeaderValue::from_str(attestation).map_err(|_| ClientError::InvalidCredential)?;
+fn sensitive_header(value: &str) -> Result<HeaderValue, ClientError> {
+    let mut value = HeaderValue::from_str(value).map_err(|_| ClientError::InvalidCredential)?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -1143,7 +1162,7 @@ mod tests {
     #[test]
     fn step_up_headers_and_link_jwts_are_redacted_in_debug() {
         let marker = "secret.account.jwt";
-        let value = step_up_header(marker).unwrap();
+        let value = sensitive_header(marker).unwrap();
         assert!(value.is_sensitive());
         assert_eq!(value.to_str().unwrap(), marker);
         assert!(!format!("{value:?}").contains(marker));

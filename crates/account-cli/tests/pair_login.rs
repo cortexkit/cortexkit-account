@@ -27,7 +27,7 @@ use std::{
 use cortexkit_account_cli::{
     client::AccountClient,
     connected_devices::{
-        Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
+        Adopted, DeviceCopy, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
     deletion::TerminalRefusal,
     devices::{pending_text, DevicesError, Terminal},
@@ -93,6 +93,8 @@ struct RecordedJoin {
     /// The states before the hand-over. Without one, nobody may ask then.
     before_hand_over: Cell<Option<&'static str>>,
     cancels: Cell<usize>,
+    /// How often it was asked which copy of the computer it runs in.
+    copies: Cell<usize>,
 }
 
 const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
@@ -100,6 +102,10 @@ const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
 impl JoinSteps for RecordedJoin {
     fn material(&self, _: &str) -> Result<Material, StepError> {
         unreachable!("the test stages material itself")
+    }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        self.copies.set(self.copies.get() + 1);
+        Ok(None)
     }
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError> {
         assert_eq!(request.machine_key_id, MACHINE_KEY_ID);
@@ -455,6 +461,7 @@ impl Replay {
             status_calls: Cell::new(0),
             before_hand_over: Cell::new(None),
             cancels: Cell::new(0),
+            copies: Cell::new(0),
         }
     }
 
@@ -753,6 +760,11 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
     };
     server.finish();
     assert_eq!(join.cancels.get(), 0);
+    assert_eq!(
+        join.copies.get(),
+        1,
+        "asked for the challenge, not for a repeat"
+    );
     assert_eq!(
         pending.device_id,
         replay.registered()["enrollment"]["enrollment_id"]
