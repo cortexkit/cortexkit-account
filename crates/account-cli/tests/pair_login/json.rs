@@ -1657,7 +1657,15 @@ fn only_the_connected_devices_refusal_reports_an_account_signing_key_mismatch() 
     helper["reply"]["error"]["detail"] =
         json!({"reason": "account_key_mismatch", "account_id": ACCOUNT});
     Stream::start(&mut replay.command(&server.base, vec![helper], Some(ACCOUNT))).finish(
-        vec![caused(refused("connected_devices_refused", "Connected Devices refused this step (account_key_mismatch): The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help."), "account_key_mismatch", "sign_in", None)],
+        vec![caused(
+            refused(
+                "connected_devices_refused",
+                "Connected Devices refused this step (account_key_mismatch): This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
+            ),
+            "account_key_mismatch",
+            "sign_in",
+            None,
+        )],
         3,
     );
     replay.finish_script();

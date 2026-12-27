@@ -319,7 +319,7 @@ fn every_refusal_of_the_sign_in_is_said_in_words() {
         ),
         (
             vec![answer("the_account_has_another_key")],
-            "run `ck callosum join accept-new-key`, then `ck account login --pair`".into(),
+            "Don't sign in on this computer, and ask for help at cortexkit.io/support.".into(),
             3,
         ),
         (
@@ -352,6 +352,7 @@ fn every_refusal_of_the_sign_in_is_said_in_words() {
         }));
         let (ended, stdout, stderr) = run(&mut person(&replay, &server, steps), "1\n");
         assert!(stderr.contains(&text), "{text}\n{stdout}\n{stderr}");
+        assert!(!format!("{stdout}{stderr}").contains("accept-new-key"));
         assert_eq!(ended, Some(exit), "{stderr}");
         assert!(!stdout.contains(FINAL_WORDS), "{stdout}");
         replay.finish_script();

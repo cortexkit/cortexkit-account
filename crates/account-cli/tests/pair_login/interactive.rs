@@ -90,10 +90,10 @@ fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     assert!(!replay.run._dir.path().join("browser.log").exists());
 }
 
-/// The account was reset, and Connected Devices still knows its signing key from before. Only
-/// the person can say whether the new key is right, so the way on is named and nothing starts.
+/// An account keeps its signing key. There is no reset that permits accepting a different
+/// one, even if the Connected Devices error message suggests it.
 #[test]
-fn an_account_with_another_signing_key_names_the_way_on() {
+fn a_signing_key_mismatch_stops_sign_in_and_points_to_support() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![]);
     let mut refused = join_error(
@@ -101,7 +101,7 @@ fn an_account_with_another_signing_key_names_the_way_on() {
         json!({"machine_key_id": replay.key_id}),
         3,
         "fed_join_refused",
-        "the signing key of this account is another one",
+        "If you reset the account, run ck callosum join accept-new-key.",
     );
     refused["reply"]["error"]["detail"] = json!({"reason": "account_key_mismatch"});
     let output = run_in_terminal(&replay, &server.base, vec![refused], "2\n3\n");
@@ -110,9 +110,11 @@ fn an_account_with_another_signing_key_names_the_way_on() {
     let shown = String::from_utf8_lossy(&shown);
     assert!(shown.contains("(account_key_mismatch)"), "{shown}");
     assert!(
-        shown.contains("`ck callosum join accept-new-key`, then `ck account login --pair`"),
+        shown.contains("Don't sign in on this computer, and ask for help at cortexkit.io/support."),
         "{shown}"
     );
+    assert!(!shown.contains("accept-new-key"), "{shown}");
+    assert!(!shown.contains("reset the account"), "{shown}");
     replay.finish_script();
     server.finish();
 }

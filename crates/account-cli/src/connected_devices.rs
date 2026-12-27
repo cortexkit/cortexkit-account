@@ -240,7 +240,7 @@ fn helper_refusal(code: &str) -> (&str, &'static str) {
         "ended" => (code, "The request has ended."),
         "account_key_mismatch" => (
             code,
-            "The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help.",
+            "This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
         ),
         _ if is_printable_code(code) => (code, UNKNOWN_REASON),
         _ => ("helper_refused", UNKNOWN_REASON),

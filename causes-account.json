@@ -15,7 +15,7 @@
     {
       "code": "account_key_mismatch",
       "group": "sign_in",
-      "about": "This computer doesn’t recognize the account’s signing key. Accept the new key only if you reset the account. Otherwise, stop and ask for help."
+      "about": "This computer doesn’t recognize the account’s signing key. This never happens by itself. Don’t sign in on this computer, and ask for help at cortexkit.io/support."
     },
     {
       "code": "account_mismatch",
