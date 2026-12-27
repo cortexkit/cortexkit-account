@@ -450,8 +450,12 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
                 resumed(),
                 caused(
                     refused("enrollment_cancelled", &ended),
-                    "enrollment_cancelled",
-                    "sign_in",
+                    if status == 409 {
+                        "enrollment_cancelled_wait"
+                    } else {
+                        "enrollment_missing"
+                    },
+                    if status == 409 { "wait" } else { "not_found" },
                     if status == 409 { "yes" } else { "unknown" },
                 ),
             ],

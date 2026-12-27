@@ -22,10 +22,9 @@ fn prints(replay: &PairReplay, command: &mut Command, sample: &str) {
     let lines = row["lines"].as_array().unwrap();
     let mut expected = String::new();
     let cause = match sample {
-        "cancelled" | "cancelled_account_key" | "cancelled_before_it_waited" => {
-            Some(("enrollment_cancelled", "sign_in", "yes"))
-        }
-        "missing" => Some(("enrollment_cancelled", "sign_in", "unknown")),
+        "cancelled" | "cancelled_account_key" => Some(("enrollment_cancelled_wait", "wait", "yes")),
+        "cancelled_before_it_waited" => Some(("enrollment_cancelled", "sign_in", "yes")),
+        "missing" => Some(("enrollment_missing", "not_found", "unknown")),
         "nothing" => Some(("nothing_to_resume", "not_found", "unknown")),
         _ => None,
     };

@@ -241,29 +241,27 @@ fn output_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+// The dispatcher needs a single headline within two seconds for `ck-account --ck-domain`.
+// Answer standalone probes before parsing, without config, a session or network access.
+fn standalone_reply(arg: &str) -> Option<String> {
+    match arg {
+        "--ck-domain" => Some("CortexKit account: login, link, relay connect\n".into()),
+        "--causes" => Some(include_str!("../../../causes-account.json").into()),
+        "--version" | "-V" => Some(format!(
+            "ck-account {} ({})\n",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("CK_BUILD_REV").unwrap_or("unknown")
+        )),
+        _ => None,
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    // The `ck` dispatcher runs exactly `ck-account --ck-domain` and routes `ck account`
-    // here only if that exits 0 within 2 seconds with one non-empty line, the headline
-    // shown beside the domain in `ck --help`. Answer before parsing anything, so the
-    // probe needs no config, session or network. Only the exact one-argument form is the
-    // probe; `--ck-domain` inside a longer command line is not.
     let mut args = std::env::args_os().skip(1);
     if let (Some(arg), None) = (args.next(), args.next()) {
-        if arg == "--ck-domain" {
-            println!("CortexKit account: login, link, relay connect");
-            return;
-        }
-        if arg == "--causes" {
-            print!("{}", include_str!("../../../causes-account.json"));
-            return;
-        }
-        if arg == "--version" || arg == "-V" {
-            println!(
-                "ck-account {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                option_env!("CK_BUILD_REV").unwrap_or("unknown")
-            );
+        if let Some(reply) = arg.to_str().and_then(standalone_reply) {
+            print!("{reply}");
             return;
         }
     }

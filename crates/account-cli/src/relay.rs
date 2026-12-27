@@ -1040,7 +1040,7 @@ fn machine_error(error: machine::Error) -> Error {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),
-            cause,
+            cause: Some(crate::machine_cause::MachineCause::KeyRetired),
             pause: None,
         };
     }

@@ -20,7 +20,7 @@
     {
       "code": "account_mismatch",
       "group": "sign_in",
-      "about": "You signed in to a different account. Use the account you added this computer to."
+      "about": "The sign-in doesn’t match the expected account. Check the account and sign in again."
     },
     {
       "code": "address_has_account",
@@ -55,7 +55,22 @@
     {
       "code": "enrollment_cancelled",
       "group": "sign_in",
-      "about": "The request to add this computer ended. Check the request before signing in again."
+      "about": "The request to add this computer was cancelled. Sign in again to start a new request."
+    },
+    {
+      "code": "enrollment_cancelled_wait",
+      "group": "wait",
+      "about": "The request to add this computer was cancelled. Sign in again once 24 hours have passed since the cancellation."
+    },
+    {
+      "code": "enrollment_cooldown",
+      "group": "wait",
+      "about": "An earlier request was cancelled or declined. Wait before requesting to join again."
+    },
+    {
+      "code": "enrollment_missing",
+      "group": "not_found",
+      "about": "The account no longer has this computer’s request. Sign in again to start a new request."
     },
     {
       "code": "github_not_linked",

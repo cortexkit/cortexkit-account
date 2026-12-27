@@ -10,7 +10,9 @@ pub enum MachineCause {
     VaultKeyGone,
     AccountMismatch,
     EnrollmentCancelled,
-    UnconfirmedEnrollmentEnd,
+    EnrollmentCancelledWait,
+    EnrollmentCooldown,
+    EnrollmentMissing,
     AccountKeyMismatch,
     KeyRetired,
     RateLimited,
@@ -24,8 +26,8 @@ impl MachineCause {
         Some(match error {
             Error::VaultKeyGone => Self::VaultKeyGone,
             Error::AccountMismatch { .. } => Self::AccountMismatch,
-            Error::EnrollmentCancelled => Self::EnrollmentCancelled,
-            Error::EnrollmentMissing => Self::UnconfirmedEnrollmentEnd,
+            Error::EnrollmentCancelled => Self::EnrollmentCancelledWait,
+            Error::EnrollmentMissing => Self::EnrollmentMissing,
             // These refusals occur when Connected Devices is handed or polled for an accepted pair.
             Error::JoinRefused { code, .. } if code == "account_key_mismatch" => {
                 Self::AccountKeyMismatch
@@ -41,7 +43,7 @@ impl MachineCause {
             return Some(Self::KeyRetired);
         }
         let (status, code) = match error {
-            ClientError::EnrollmentCooldown(_) => return Some(Self::UnconfirmedEnrollmentEnd),
+            ClientError::EnrollmentCooldown(_) => return Some(Self::EnrollmentCooldown),
             ClientError::RateLimited(_) => return Some(Self::RateLimited),
             ClientError::Api { status, code, .. } => (*status, code.as_str()),
             _ => return None,
@@ -64,7 +66,9 @@ impl MachineCause {
             Self::VaultKeyGone => ("vault_key_gone", G::NOT_FOUND, S::UNKNOWN),
             Self::AccountMismatch => ("account_mismatch", G::SIGN_IN, S::UNKNOWN),
             Self::EnrollmentCancelled => ("enrollment_cancelled", G::SIGN_IN, S::YES),
-            Self::UnconfirmedEnrollmentEnd => ("enrollment_cancelled", G::SIGN_IN, S::UNKNOWN),
+            Self::EnrollmentCancelledWait => ("enrollment_cancelled_wait", G::WAIT, S::YES),
+            Self::EnrollmentCooldown => ("enrollment_cooldown", G::WAIT, S::UNKNOWN),
+            Self::EnrollmentMissing => ("enrollment_missing", G::NOT_FOUND, S::UNKNOWN),
             Self::AccountKeyMismatch => ("account_key_mismatch", G::SIGN_IN, S::YES),
             Self::KeyRetired => ("key_retired", G::SIGN_IN, S::UNKNOWN),
             Self::RateLimited => ("rate_limited", G::WAIT, S::UNKNOWN),

@@ -3567,6 +3567,30 @@ mod connect_json_stream {
     }
 
     #[test]
+    fn a_revoked_account_key_is_not_a_missing_vault_key() {
+        for code in ["machine_revoked", "machine_not_found"] {
+            let mut h = Harness::new(vec![]);
+            fs::write(
+                h.dir.path().join("machine-refusal.json"),
+                json!({"error": code}).to_string(),
+            )
+            .unwrap();
+            let state_home = cli_state_home(&h, true);
+            let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+            let old = refused_event(
+                "machine_error",
+                "This machine key is retired. Run `ck account login` to enroll a new key.",
+            );
+            assert_eq!(run.code, Some(1));
+            assert_eq!(
+                run.lines,
+                [with_cause(old, "key_retired", "sign_in", "unknown")]
+            );
+            h.finish();
+        }
+    }
+
+    #[test]
     fn only_connect_reports_the_proven_loss_of_a_machine_key() {
         use cortexkit_account_cli::machine;
 

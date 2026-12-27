@@ -29,6 +29,9 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn check(mut cmd: &Command, text: &str, internal: bool) -> Result<(), String> {
+    if super::standalone_reply(text).is_some() {
+        return Ok(());
+    }
     let mut args = words(text).peekable();
     while let Some(word) = args.next() {
         if word == "--" {
@@ -136,6 +139,8 @@ fn checks_good_and_bad_spans() {
     let mut cli = Cli::command();
     cli.build();
     let good = [
+        "--causes",
+        "--version",
         "devices remove",
         "relay connect <source> --json",
         "relay status{argument}",
@@ -143,6 +148,8 @@ fn checks_good_and_bad_spans() {
         "devices remove 'name | suffix' --method … | jq --raw-output",
     ];
     let bad = [
+        "--causes login",
+        "login --causes",
         "devcies list",
         "devices missing",
         "relay connect <source> --bogus",

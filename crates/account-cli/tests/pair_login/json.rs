@@ -1689,7 +1689,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        caused(refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."), "enrollment_cancelled", "sign_in", "yes"),
+        caused(refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."), "enrollment_cancelled_wait", "wait", "yes"),
     ], 3);
     replay.finish_script();
     server.finish();
@@ -1745,8 +1745,12 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
                     json!({"event": "resumed"}),
                     caused(
                         refused("enrollment_cancelled", &ended.to_string()),
-                        "enrollment_cancelled",
-                        "sign_in",
+                        if found {
+                            "enrollment_cancelled_wait"
+                        } else {
+                            "enrollment_missing"
+                        },
+                        if found { "wait" } else { "not_found" },
                         if found { "yes" } else { "unknown" },
                     ),
                 ],
@@ -1820,6 +1824,21 @@ fn a_vault_that_does_not_answer_ends_the_login() {
         drop(enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap());
         server.finish();
     }
+}
+
+#[test]
+fn email_alone_is_refused_before_any_request() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let mut command = replay.command(&server.base, vec![], None);
+    command.args(["--method", "email"]);
+    Stream::start(&mut command).finish(
+        vec![caused(refused("unsupported_method", "A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add GitHub, Google or Apple to your account: `ck account link --primary email`. It takes effect after up to 48 hours."), "unsupported_method", "sign_in", "no")],
+        1,
+    );
+    replay.finish_script();
+    assert!(server.requests().is_empty());
+    server.finish();
 }
 
 #[test]

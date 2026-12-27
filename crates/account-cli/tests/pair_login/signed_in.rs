@@ -360,6 +360,25 @@ fn a_reply_that_stays_lost_ends_the_run_after_three_repeats() {
 }
 
 #[test]
+fn an_address_conflict_requires_both_the_status_and_the_service_code() {
+    for (status, title, attempts) in [(409, "Conflict", 1), (503, "Service Unavailable", 4)] {
+        let line = refused("service_refused", &format!("account service refused the request ({status} {title}). This address already has a CortexKit account that you opened with another way to sign in. Nothing was changed. Try again with the way you used before, for example --method passkey. [address_has_account]"));
+        let expected = if status == 409 {
+            caused(line, "address_has_account", "sign_in", "unknown")
+        } else {
+            line
+        };
+        refused_first_with(
+            (0..attempts)
+                .map(|_| first_route().refusal(status, "address_has_account"))
+                .collect(),
+            expected,
+            1,
+        );
+    }
+}
+
+#[test]
 fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
     let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 5 * 3600});
     for (step, code, message, exit) in [
@@ -383,7 +402,7 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
         let keys = refused_first_with(vec![step], line, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
-    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cancelled", "sign_in", "unknown");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", "unknown");
     line["retry_after_s"] = json!(5 * 3600);
     let step = first_route().status(429).raw_reply(cooldown.to_string());
     assert_eq!(

@@ -850,7 +850,7 @@ fn a_second_refusal_in_the_same_run_ends_it() {
 fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 5 * 3600});
     let replay = PairReplay::new();
-    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cancelled", "sign_in", "unknown");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", "unknown");
     line["retry_after_s"] = cooldown["retry_after_s"].clone();
     let server = StandIn::new(vec![repeat().status(429).raw_reply(cooldown.to_string())]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
