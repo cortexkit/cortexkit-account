@@ -115,6 +115,7 @@ pub async fn connect_json(
     base_url: &str,
     account_base_url: &str,
 ) -> i32 {
+    let mut started = false;
     let result = async {
         let mut config = Config::from_env()?;
         config.base_url = base_url.into();
@@ -131,6 +132,12 @@ pub async fn connect_json(
         });
         let relay = Relay::new(config)?;
         let progress = |event: Progress| {
+            if matches!(
+                event,
+                Progress::Waiting { .. } | Progress::Resumed | Progress::Saving
+            ) {
+                started = true;
+            }
             let value = match event {
                 Progress::Waiting { reason } => Some(waiting(reason.as_deref())),
                 Progress::Resumed => Some(json!({"event": "resumed"})),
@@ -159,7 +166,7 @@ pub async fn connect_json(
             .await
     }
     .await;
-    finish(result)
+    finish(result, started)
 }
 
 fn waiting(reason: Option<&str>) -> Value {
@@ -170,14 +177,14 @@ fn waiting(reason: Option<&str>) -> Value {
             // A pending poll for this attempt proves that the connection attempt began.
             line_causes::add(
                 &mut value,
-                Some(("binding_pending", Group::WAIT, Started::YES)),
+                Some(("binding_pending", Group::WAIT, Some(Started::YES))),
             );
         }
     }
     value
 }
 
-fn finish(result: Result<ConnectOutcome, Error>) -> i32 {
+fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> i32 {
     match result {
         Ok(outcome) => {
             let installations = serde_json::to_value(&outcome.installations).unwrap_or(Value::Null);
@@ -201,7 +208,7 @@ fn finish(result: Result<ConnectOutcome, Error>) -> i32 {
                 "code": connect_refusal_code(&error),
                 "message": message_text(&error),
             });
-            line_causes::add(&mut value, refusal_cause(&error));
+            line_causes::add(&mut value, refusal_cause(&error, started));
             let code = exit_code(&error);
             if write_event(&value).is_err() {
                 return 1;
@@ -217,11 +224,14 @@ fn write_event(value: &Value) -> io::Result<()> {
     stdout.flush()
 }
 
-fn refusal_cause(error: &Error) -> Option<line_causes::Fact> {
+fn refusal_cause(error: &Error, started: bool) -> Option<line_causes::Fact> {
     let (code, group) = match error {
         Error::AccountDeleted => ("account_deleted", Group::SIGN_IN),
         Error::AccountDeletionPending => ("account_deletion_pending", Group::WAIT),
-        Error::Machine { cause, .. } => return cause.map(|cause| cause.fact()),
+        Error::Machine { cause, .. } => {
+            let (code, group, _) = cause.as_ref()?.fact();
+            (code, group)
+        }
         // The relay decoder has normalized these reasons; only exact known meanings count.
         Error::Refused { reason, .. }
         | Error::Retryable { reason, .. }
@@ -235,12 +245,9 @@ fn refusal_cause(error: &Error) -> Option<line_causes::Fact> {
         },
         _ => return None,
     };
-    let started = if matches!(error, Error::AttemptEnded { .. }) {
-        Started::YES
-    } else {
-        // A refusal can arrive after an earlier step or attempt changed state.
-        Started::UNKNOWN
-    };
+    // Without a progress event, this may be the initial status read or a later
+    // refusal. Neither proves a lost reply, nor that nothing has changed.
+    let started = (started || matches!(error, Error::AttemptEnded { .. })).then_some(Started::YES);
     Some((code, group, started))
 }
 

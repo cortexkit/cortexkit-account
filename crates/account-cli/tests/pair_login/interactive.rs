@@ -278,7 +278,7 @@ fn json_pair_login_never_asks_even_in_a_terminal() {
         vec![caused(refused(
             "connected_devices_unavailable",
             "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
-        ), "connected_devices_unavailable", "wait", "unknown")],
+        ), "connected_devices_unavailable", "wait", None)],
         4,
     );
     replay.finish_script();

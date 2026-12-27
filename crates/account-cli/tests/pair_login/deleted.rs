@@ -132,7 +132,7 @@ fn a_computer_stays_as_it_is_with_resume_or_while_the_deletion_waits() {
             command.arg("--resume");
         }
         Stream::start(&mut command).finish(
-            vec![caused(refused(code, message), code, group, "unknown")],
+            vec![caused(refused(code, message), code, group, None)],
             exit,
         );
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), before);
@@ -264,7 +264,7 @@ fn a_request_stays_if_only_connected_devices_calls_the_account_deleted() {
                 refused("account_deleted", deletion::DELETED_MESSAGE),
                 "account_deleted",
                 "sign_in",
-                "unknown",
+                None,
             ),
         ],
         5,
@@ -327,7 +327,7 @@ fn resume_drops_a_request_of_a_deleted_account_and_never_signs_in() {
                 refused("account_deleted", &asked_to_join_a_deleted_one()),
                 "account_deleted",
                 "sign_in",
-                "unknown",
+                None,
             ),
         ],
         5,

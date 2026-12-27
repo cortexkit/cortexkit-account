@@ -964,7 +964,7 @@ fn explicit_account_must_match_saved_pair_and_active_machine() {
             enrollment_state::clear(&replay.run.paths.enrollment, &pending).unwrap();
         }
         Stream::start(&mut replay.command(&server.base, vec![], Some("01K00000000000000000000F99")))
-            .finish(vec![caused(refused("account_mismatch", &format!("Account mismatch: expected 01K00000000000000000000F99, but the sign-in used {ACCOUNT}; refusing to sign.")), "account_mismatch", "sign_in", "unknown")], 1);
+            .finish(vec![caused(refused("account_mismatch", &format!("Account mismatch: expected 01K00000000000000000000F99, but the sign-in used {ACCOUNT}; refusing to sign.")), "account_mismatch", "sign_in", None)], 1);
         replay.finish_script();
         assert_eq!(
             enrollment_state::load(&replay.run.paths.enrollment)
@@ -1023,7 +1023,7 @@ fn streams_answered_registration_refusals() {
             vec![replay.proofs(), cancel()],
             Some(GITHUB_LOGIN),
             vec![match cause {
-                Some((code, group)) => caused(refused(stream_code, message), code, group, "unknown"),
+                Some((code, group)) => caused(refused(stream_code, message), code, group, None),
                 None => refused(stream_code, message),
             }],
             exit,
@@ -1632,7 +1632,7 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
         )];
         let line = refused(code, message);
         let expected = if exit == 4 {
-            caused(line, "connected_devices_unavailable", "wait", "unknown")
+            caused(line, "connected_devices_unavailable", "wait", None)
         } else {
             line
         };
@@ -1657,7 +1657,7 @@ fn only_the_connected_devices_refusal_reports_an_account_signing_key_mismatch() 
     helper["reply"]["error"]["detail"] =
         json!({"reason": "account_key_mismatch", "account_id": ACCOUNT});
     Stream::start(&mut replay.command(&server.base, vec![helper], Some(ACCOUNT))).finish(
-        vec![caused(refused("connected_devices_refused", "Connected Devices refused this step (account_key_mismatch): The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help."), "account_key_mismatch", "sign_in", "unknown")],
+        vec![caused(refused("connected_devices_refused", "Connected Devices refused this step (account_key_mismatch): The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help."), "account_key_mismatch", "sign_in", None)],
         3,
     );
     replay.finish_script();
@@ -1751,7 +1751,7 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
                             "enrollment_missing"
                         },
                         if found { "wait" } else { "not_found" },
-                        if found { "yes" } else { "unknown" },
+                        if found { Some("yes") } else { None },
                     ),
                 ],
                 3,

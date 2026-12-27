@@ -311,7 +311,7 @@ fn a_removed_key_is_never_reported_as_done() {
                         refused("nothing_to_resume", NOTHING),
                         "nothing_to_resume",
                         "not_found",
-                        "unknown",
+                        None,
                     ),
                 ],
                 1,
@@ -456,7 +456,7 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
                         "enrollment_missing"
                     },
                     if status == 409 { "wait" } else { "not_found" },
-                    if status == 409 { "yes" } else { "unknown" },
+                    if status == 409 { Some("yes") } else { None },
                 ),
             ],
             3,
@@ -467,7 +467,7 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
                 refused("nothing_to_resume", NOTHING),
                 "nothing_to_resume",
                 "not_found",
-                "unknown",
+                None,
             )],
             1,
         );
@@ -601,7 +601,7 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
             refused("nothing_to_resume", NOTHING),
             "nothing_to_resume",
             "not_found",
-            "unknown",
+            None,
         )],
         1,
     );

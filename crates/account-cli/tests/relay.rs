@@ -3560,10 +3560,44 @@ mod connect_json_stream {
             let state_home = cli_state_home(&h, true);
             let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
             assert_eq!(run.code, Some(1));
-            assert_eq!(run.lines, [with_cause(refused_event(code, message), code, group, "unknown")]);
+            assert_eq!(run.lines, [with_cause(refused_event(code, message), code, group, None)]);
             assert!(run.stderr.is_empty());
             h.finish();
         }
+    }
+
+    #[test]
+    fn a_failed_poll_after_the_github_link_is_not_an_initial_status_failure() {
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                503,
+                json!({"error":"github_unavailable"}),
+            ),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert_eq!(
+            run.lines,
+            [
+                link_event(),
+                waiting_event(),
+                with_cause(
+                    refused_event(
+                        "github_unavailable",
+                        "GitHub is temporarily unavailable. Try again in a minute.",
+                    ),
+                    "github_unavailable",
+                    "provider",
+                    "yes",
+                ),
+            ]
+        );
+        h.finish();
     }
 
     #[test]
@@ -3582,10 +3616,7 @@ mod connect_json_stream {
                 "This machine key is retired. Run `ck account login` to enroll a new key.",
             );
             assert_eq!(run.code, Some(1));
-            assert_eq!(
-                run.lines,
-                [with_cause(old, "key_retired", "sign_in", "unknown")]
-            );
+            assert_eq!(run.lines, [with_cause(old, "key_retired", "sign_in", None)]);
             h.finish();
         }
     }
@@ -3620,7 +3651,7 @@ mod connect_json_stream {
                 let expected = if verb == "connect" {
                     let line = refused_event("machine_error", &message);
                     if gone {
-                        with_cause(line, "vault_key_gone", "not_found", "unknown")
+                        with_cause(line, "vault_key_gone", "not_found", None)
                     } else {
                         line
                     }
@@ -4000,7 +4031,7 @@ mod connect_json_stream {
             let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
             assert_eq!(run.code, Some(exit), "{run:?}");
             assert!(run.stderr.is_empty());
-            let expected = with_cause(refused_event(code, message), code, group, "unknown");
+            let expected = with_cause(refused_event(code, message), code, group, None);
             assert_eq!(run.lines, vec![expected.clone()]);
             assert_eq!(assert_single_json_object(&run.stdout), expected);
             assert_no_secrets(&run.stdout);
@@ -4531,7 +4562,7 @@ mod connect_json_stream {
                     events: vec![with_cause(refused_event(
                         "github_not_linked",
                         "Link GitHub to your CortexKit account first, then try again.",
-                    ), "github_not_linked", "sign_in", "unknown")],
+                    ), "github_not_linked", "sign_in", None)],
                 },
             ),
             (

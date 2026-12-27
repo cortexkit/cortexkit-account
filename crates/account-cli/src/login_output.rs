@@ -485,39 +485,45 @@ fn refusal_cause(error: &AppError) -> Option<line_causes::Fact> {
     use Started as S;
 
     if let Some(terminal) = TerminalRefusal::from_error(error) {
-        // A terminal account answer can also arrive while retrying or finishing a request.
+        // A pending deletion is normally an account state. A repeat after a lost
+        // answer is different: the service checks deletion before looking for the join.
+        let held = matches!(error, AppError::Pair(PairError::HeldByDeletion(_)));
         return Some(match terminal {
-            TerminalRefusal::Deleted => (deletion::ACCOUNT_DELETED, G::SIGN_IN, S::UNKNOWN),
-            TerminalRefusal::Pending => (deletion::DELETION_PENDING, G::WAIT, S::UNKNOWN),
+            TerminalRefusal::Deleted => (deletion::ACCOUNT_DELETED, G::SIGN_IN, None),
+            TerminalRefusal::Pending => (
+                deletion::DELETION_PENDING,
+                G::WAIT,
+                held.then_some(S::UNKNOWN),
+            ),
         });
     }
     Some(match error {
         AppError::LoginRefusal(refusal) => match refusal {
-            Refusal::UnsupportedMethod => ("unsupported_method", G::SIGN_IN, S::NO),
-            Refusal::MissingMachineName => ("missing_machine_name", G::INPUT, S::UNKNOWN),
-            Refusal::InvalidMachineName => ("invalid_machine_name", G::INPUT, S::UNKNOWN),
-            Refusal::NothingToResume => ("nothing_to_resume", G::NOT_FOUND, S::UNKNOWN),
-            Refusal::CancelledBeforeItWaited => ("enrollment_cancelled", G::SIGN_IN, S::YES),
+            Refusal::UnsupportedMethod => ("unsupported_method", G::SIGN_IN, Some(S::NO)),
+            Refusal::MissingMachineName => ("missing_machine_name", G::INPUT, Some(S::NO)),
+            Refusal::InvalidMachineName => ("invalid_machine_name", G::INPUT, Some(S::NO)),
+            Refusal::NothingToResume => ("nothing_to_resume", G::NOT_FOUND, None),
+            Refusal::CancelledBeforeItWaited => ("enrollment_cancelled", G::SIGN_IN, Some(S::YES)),
             _ => return None,
         },
         AppError::Pair(pair) => match pair {
             PairError::ReplyUnconfirmed(_)
             | PairError::ReplyLost
             | PairError::UnknownConflict(_) => {
-                ("pair_reply_unconfirmed", G::CONNECTION, S::UNKNOWN)
+                ("pair_reply_unconfirmed", G::CONNECTION, Some(S::UNKNOWN))
             }
-            PairError::NotReady(_) => ("pair_request_held", G::WAIT, S::UNKNOWN),
-            PairError::TooManyRequests(_) => ("rate_limited", G::WAIT, S::UNKNOWN),
-            PairError::TooManyWaiting(_) => ("too_many_waiting", G::LIMIT, S::UNKNOWN),
-            PairError::TooManyComputers => ("key_limit", G::LIMIT, S::UNKNOWN),
-            PairError::TooManyDevices => ("enroll_limit", G::LIMIT, S::UNKNOWN),
-            PairError::WaitsForAnother => ("already_waiting", G::WAIT, S::UNKNOWN),
-            PairError::OtherAccountSignedIn { .. } => ("account_mismatch", G::SIGN_IN, S::UNKNOWN),
+            PairError::NotReady(_) => ("pair_request_held", G::WAIT, Some(S::UNKNOWN)),
+            PairError::TooManyRequests(_) => ("rate_limited", G::WAIT, Some(S::UNKNOWN)),
+            PairError::TooManyWaiting(_) => ("too_many_waiting", G::LIMIT, None),
+            PairError::TooManyComputers => ("key_limit", G::LIMIT, None),
+            PairError::TooManyDevices => ("enroll_limit", G::LIMIT, None),
+            PairError::WaitsForAnother => ("already_waiting", G::WAIT, None),
+            PairError::OtherAccountSignedIn { .. } => ("account_mismatch", G::SIGN_IN, None),
             PairError::ServiceBusy | PairError::Step(StepError::Unavailable { .. }) => {
-                ("connected_devices_unavailable", G::WAIT, S::UNKNOWN)
+                ("connected_devices_unavailable", G::WAIT, None)
             }
             PairError::Step(StepError::Refused { code, .. }) if code == "account_key_mismatch" => {
-                ("account_key_mismatch", G::SIGN_IN, S::UNKNOWN)
+                ("account_key_mismatch", G::SIGN_IN, None)
             }
             PairError::Machine(error) => {
                 return MachineCause::from_machine(error).map(MachineCause::fact)
@@ -529,7 +535,7 @@ fn refusal_cause(error: &AppError) -> Option<line_causes::Fact> {
         }
         AppError::SignInInput(InputError::OtherAccount(machine::Error::AccountMismatch {
             ..
-        })) => ("account_mismatch", G::SIGN_IN, S::NO),
+        })) => ("account_mismatch", G::SIGN_IN, Some(S::NO)),
         AppError::Client(error) | AppError::FirstComputer(error) => {
             return MachineCause::from_client(error).map(MachineCause::fact);
         }

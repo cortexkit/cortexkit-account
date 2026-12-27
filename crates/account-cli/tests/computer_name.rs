@@ -487,7 +487,7 @@ fn a_new_sign_in_without_a_usable_name_refuses_before_it_asks_anything() {
                 json!({"event": "refused", "code": code, "message": message}),
                 code,
                 "input",
-                "unknown"
+                "no"
             )
         );
         assert_eq!(output.status.code(), Some(1));

@@ -220,7 +220,7 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         fresh.hand_back(&stream);
         let line = refused(code, message);
         let expected = if last == "silent" {
-            caused(line, "connected_devices_unavailable", "wait", "unknown")
+            caused(line, "connected_devices_unavailable", "wait", None)
         } else {
             line
         };
@@ -1103,7 +1103,7 @@ fn a_computer_with_only_its_account_key_is_not_done() {
                 refused("nothing_to_resume", nothing),
                 "nothing_to_resume",
                 "not_found",
-                "unknown",
+                None,
             )],
             1,
         ),
@@ -1132,7 +1132,7 @@ fn a_computer_with_only_its_account_key_is_not_done() {
                 refused("connected_devices_unavailable", NOT_AVAILABLE),
                 "connected_devices_unavailable",
                 "wait",
-                "unknown",
+                None,
             )],
             4,
         ),

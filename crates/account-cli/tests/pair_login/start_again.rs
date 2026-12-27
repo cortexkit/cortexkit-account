@@ -214,7 +214,7 @@ fn a_request_that_may_have_arrived_stays_until_a_new_sign_in_has_replaced_it() {
             ),
             "nothing_to_resume",
             "not_found",
-            "unknown",
+            None,
         );
         Stream::start(replay.command(&server.base, vec![], None).arg("--resume"))
             .finish(vec![nothing], 1);
@@ -380,7 +380,7 @@ fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
             ),
             "already_waiting",
             "wait",
-            "unknown",
+            None,
         )],
         3,
     );
@@ -760,7 +760,7 @@ fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
 #[test]
 fn a_full_queue_says_what_to_do_and_keeps_no_request() {
     let full = || {
-        let mut line = caused(refused("service_refused", "Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again."), "too_many_waiting", "limit", "unknown");
+        let mut line = caused(refused("service_refused", "Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again."), "too_many_waiting", "limit", None);
         line["retry_after_s"] = json!(60);
         line
     };
@@ -850,7 +850,7 @@ fn a_second_refusal_in_the_same_run_ends_it() {
 fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 5 * 3600});
     let replay = PairReplay::new();
-    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", "unknown");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", None);
     line["retry_after_s"] = cooldown["retry_after_s"].clone();
     let server = StandIn::new(vec![repeat().status(429).raw_reply(cooldown.to_string())]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
@@ -1132,7 +1132,7 @@ fn a_second_retired_key_in_the_same_run_ends_it() {
         &replay,
         vec![replay.proofs(), cancel(), second_material, cancel()],
         Some(ACCOUNT),
-        vec![caused(refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]"), "key_retired", "sign_in", "unknown")],
+        vec![caused(refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]"), "key_retired", "sign_in", None)],
         1,
     );
     assert!(!replay.run.registration.exists());
@@ -1282,7 +1282,7 @@ fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
         &replay,
         vec![replay.proofs(), cancel()],
         Some(ACCOUNT),
-        vec![caused(refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]"), "invalid_machine_name", "input", "unknown")],
+        vec![caused(refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]"), "invalid_machine_name", "input", None)],
         1,
     );
     assert!(!replay.run.registration.exists());
@@ -1302,7 +1302,7 @@ fn a_full_account_says_what_to_do_and_keeps_no_request() {
         ("key_limit", "This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again."),
         ("enroll_limit", "This account has no place left for another device. On one of its computers, run `ck callosum devices list`, then `ck callosum devices remove <device>` for each computer or phone that you no longer use. Then sign in here again."),
     ] {
-        let full = || caused(refused("account_full", message), code, "limit", "unknown");
+        let full = || caused(refused("account_full", message), code, "limit", None);
         let replay = PairReplay::new();
         Fresh::new(&replay, true, refused_join(&replay, 409, code)).run(
             &replay,

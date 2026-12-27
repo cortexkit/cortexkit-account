@@ -210,7 +210,7 @@ fn the_browser_sign_in_must_be_for_the_apps_account() {
             refused("account_mismatch", &message),
             "account_mismatch",
             "sign_in",
-            "unknown",
+            None,
         )],
         1,
     );
@@ -364,7 +364,7 @@ fn an_address_conflict_requires_both_the_status_and_the_service_code() {
     for (status, title, attempts) in [(409, "Conflict", 1), (503, "Service Unavailable", 4)] {
         let line = refused("service_refused", &format!("account service refused the request ({status} {title}). This address already has a CortexKit account that you opened with another way to sign in. Nothing was changed. Try again with the way you used before, for example --method passkey. [address_has_account]"));
         let expected = if status == 409 {
-            caused(line, "address_has_account", "sign_in", "unknown")
+            caused(line, "address_has_account", "sign_in", None)
         } else {
             line
         };
@@ -402,7 +402,7 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
         let keys = refused_first_with(vec![step], line, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
-    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", "unknown");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", None);
     line["retry_after_s"] = json!(5 * 3600);
     let step = first_route().status(429).raw_reply(cooldown.to_string());
     assert_eq!(
@@ -1707,7 +1707,7 @@ fn expected_first_refusal(code: &str, message: &str) -> Value {
         "rate_limited" => ("rate_limited", "wait"),
         _ => return event,
     };
-    caused(event, cause, group, "unknown")
+    caused(event, cause, group, None)
 }
 
 #[test]

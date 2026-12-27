@@ -58,23 +58,23 @@ impl MachineCause {
         })
     }
 
-    pub fn fact(self) -> (&'static str, &'static str, &'static str) {
+    pub fn fact(self) -> (&'static str, &'static str, Option<&'static str>) {
         use Group as G;
         use Started as S;
 
         match self {
-            Self::VaultKeyGone => ("vault_key_gone", G::NOT_FOUND, S::UNKNOWN),
-            Self::AccountMismatch => ("account_mismatch", G::SIGN_IN, S::UNKNOWN),
-            Self::EnrollmentCancelled => ("enrollment_cancelled", G::SIGN_IN, S::YES),
-            Self::EnrollmentCancelledWait => ("enrollment_cancelled_wait", G::WAIT, S::YES),
-            Self::EnrollmentCooldown => ("enrollment_cooldown", G::WAIT, S::UNKNOWN),
-            Self::EnrollmentMissing => ("enrollment_missing", G::NOT_FOUND, S::UNKNOWN),
-            Self::AccountKeyMismatch => ("account_key_mismatch", G::SIGN_IN, S::YES),
-            Self::KeyRetired => ("key_retired", G::SIGN_IN, S::UNKNOWN),
-            Self::RateLimited => ("rate_limited", G::WAIT, S::UNKNOWN),
-            Self::SignInContextRequired => ("signin_context_required", G::SIGN_IN, S::UNKNOWN),
-            Self::InvalidMachineName => ("invalid_machine_name", G::INPUT, S::UNKNOWN),
-            Self::AddressHasAccount => ("address_has_account", G::SIGN_IN, S::UNKNOWN),
+            Self::VaultKeyGone => ("vault_key_gone", G::NOT_FOUND, None),
+            Self::AccountMismatch => ("account_mismatch", G::SIGN_IN, None),
+            Self::EnrollmentCancelled => ("enrollment_cancelled", G::SIGN_IN, Some(S::YES)),
+            Self::EnrollmentCancelledWait => ("enrollment_cancelled_wait", G::WAIT, Some(S::YES)),
+            Self::EnrollmentCooldown => ("enrollment_cooldown", G::WAIT, None),
+            Self::EnrollmentMissing => ("enrollment_missing", G::NOT_FOUND, None),
+            Self::AccountKeyMismatch => ("account_key_mismatch", G::SIGN_IN, Some(S::YES)),
+            Self::KeyRetired => ("key_retired", G::SIGN_IN, None),
+            Self::RateLimited => ("rate_limited", G::WAIT, None),
+            Self::SignInContextRequired => ("signin_context_required", G::SIGN_IN, None),
+            Self::InvalidMachineName => ("invalid_machine_name", G::INPUT, None),
+            Self::AddressHasAccount => ("address_has_account", G::SIGN_IN, None),
         }
     }
 }

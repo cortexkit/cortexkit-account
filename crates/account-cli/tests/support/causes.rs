@@ -2,8 +2,16 @@ use cortexkit_causes::{CauseList, Causes};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-pub fn with_cause(mut event: Value, code: &str, group: &str, started: &str) -> Value {
-    event["causes"] = json!([{"code": code, "group": group, "started": started}]);
+pub fn with_cause<'a>(
+    mut event: Value,
+    code: &str,
+    group: &str,
+    started: impl Into<Option<&'a str>>,
+) -> Value {
+    event["causes"] = json!([{"code": code, "group": group}]);
+    if let Some(started) = started.into() {
+        event["causes"][0]["started"] = json!(started);
+    }
     event
 }
 
