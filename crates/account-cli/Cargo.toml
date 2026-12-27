@@ -26,6 +26,7 @@ path = "tests/support/vault_main.rs"
 required-features = ["test-seam"]
 
 [dependencies]
+cortexkit-causes = "=0.1.1"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 cortexkit-tls = "0.1.2"

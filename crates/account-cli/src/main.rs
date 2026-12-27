@@ -253,6 +253,10 @@ async fn main() {
             println!("CortexKit account: login, link, relay connect");
             return;
         }
+        if arg == "--causes" {
+            print!("{}", include_str!("../../../causes-account.json"));
+            return;
+        }
         if arg == "--version" || arg == "-V" {
             println!(
                 "ck-account {} ({})",

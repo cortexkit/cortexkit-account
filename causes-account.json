@@ -1,0 +1,136 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "account",
+  "causes": [
+    {
+      "code": "account_deleted",
+      "group": "sign_in",
+      "about": "This CortexKit account no longer exists."
+    },
+    {
+      "code": "account_deletion_pending",
+      "group": "wait",
+      "about": "This account is waiting to be deleted. Check the deletion request before continuing."
+    },
+    {
+      "code": "account_key_mismatch",
+      "group": "sign_in",
+      "about": "This computer doesn’t recognize the account’s signing key. Accept the new key only if you reset the account. Otherwise, stop and ask for help."
+    },
+    {
+      "code": "account_mismatch",
+      "group": "sign_in",
+      "about": "You signed in to a different account. Use the account you added this computer to."
+    },
+    {
+      "code": "address_has_account",
+      "group": "sign_in",
+      "about": "This address already has a CortexKit account. Use the method you used to sign in before."
+    },
+    {
+      "code": "already_waiting",
+      "group": "wait",
+      "about": "Another request from this computer is still open. Check that request before starting another one."
+    },
+    {
+      "code": "binding_pending",
+      "group": "wait",
+      "about": "The GitHub connection is still being confirmed. Check again in a minute."
+    },
+    {
+      "code": "connected_devices_unavailable",
+      "group": "wait",
+      "about": "Connected Devices isn’t ready or didn’t answer. Wait a moment and check the connection again."
+    },
+    {
+      "code": "credential_limit",
+      "group": "limit",
+      "about": "This account has reached its limit for GitHub connections. Check which connections you still use."
+    },
+    {
+      "code": "enroll_limit",
+      "group": "limit",
+      "about": "There’s no room for another device in Connected Devices. Remove a device you no longer use there, then sign in again."
+    },
+    {
+      "code": "enrollment_cancelled",
+      "group": "sign_in",
+      "about": "The request to add this computer ended. Check the request before signing in again."
+    },
+    {
+      "code": "github_not_linked",
+      "group": "sign_in",
+      "about": "Your CortexKit account isn’t linked to GitHub. Link GitHub to your account first."
+    },
+    {
+      "code": "github_unavailable",
+      "group": "provider",
+      "about": "GitHub isn’t available right now. Check again in a minute."
+    },
+    {
+      "code": "installation_not_authorized",
+      "group": "permission",
+      "about": "Your GitHub account can’t manage this organization. Ask an owner of the organization to connect it."
+    },
+    {
+      "code": "invalid_machine_name",
+      "group": "input",
+      "about": "This computer’s name can’t be used for your account. Rename the computer in system settings, then sign in again."
+    },
+    {
+      "code": "key_limit",
+      "group": "limit",
+      "about": "There’s no room for another computer in your CortexKit account. Remove a computer you no longer use from your account, then sign in again."
+    },
+    {
+      "code": "key_retired",
+      "group": "sign_in",
+      "about": "The account no longer accepts this computer’s old key. Sign in again to get a new key."
+    },
+    {
+      "code": "missing_machine_name",
+      "group": "input",
+      "about": "This computer has no name. Give the computer a name in system settings, then sign in again."
+    },
+    {
+      "code": "nothing_to_resume",
+      "group": "not_found",
+      "about": "There’s no saved request to continue. Start a new sign-in."
+    },
+    {
+      "code": "pair_reply_unconfirmed",
+      "group": "connection",
+      "about": "The request to add this computer may have gone through. Continue the saved request to check what happened."
+    },
+    {
+      "code": "pair_request_held",
+      "group": "wait",
+      "about": "Your request to add this computer is saved but can’t be finished yet. Continue the saved request later."
+    },
+    {
+      "code": "rate_limited",
+      "group": "wait",
+      "about": "The account service is getting too many requests. Wait a little before continuing."
+    },
+    {
+      "code": "signin_context_required",
+      "group": "sign_in",
+      "about": "This sign-in is too old or can’t add a computer. Sign in again."
+    },
+    {
+      "code": "too_many_waiting",
+      "group": "limit",
+      "about": "Too many devices are waiting to join your account. Approve or cancel a waiting request from one of your other computers."
+    },
+    {
+      "code": "unsupported_method",
+      "group": "sign_in",
+      "about": "An email code alone can’t add this computer. Use GitHub, Google, Apple or a passkey linked to your account."
+    },
+    {
+      "code": "vault_key_gone",
+      "group": "not_found",
+      "about": "The vault no longer has this computer’s account key. Sign in again."
+    }
+  ]
+}

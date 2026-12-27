@@ -1,6 +1,29 @@
 use std::process::Command;
 
 #[test]
+fn the_cause_list_needs_no_setup() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .arg("--causes")
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+    let list = cortexkit_causes::CauseList::parse(&output.stdout).unwrap();
+    assert_eq!(list.file_name(), "causes-account.json");
+    assert_eq!(list.to_json().as_bytes(), output.stdout);
+    assert_eq!(
+        output.stdout,
+        include_bytes!("../../../causes-account.json")
+    );
+}
+
+#[test]
 fn standalone_version_reports_package_version_and_build_revision() {
     let expected = format!(
         "ck-account {} ({})\n",
