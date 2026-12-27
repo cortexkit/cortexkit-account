@@ -214,17 +214,6 @@ impl Rig {
         }
         (stdout, stderr)
     }
-
-    fn assert_system_name_on_all_ways(&self) {
-        for way in Way::ALL {
-            let (stdout, stderr) =
-                self.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
-            assert!(
-                !stdout.contains(MARKER) && !stderr.contains(MARKER),
-                "{way:?}"
-            );
-        }
-    }
 }
 
 fn app_token(account: &str) -> String {
@@ -314,6 +303,20 @@ fn malformed_or_overlong_saved_names_count_as_none_on_all_three_ways() {
     }
 }
 
+#[test]
+fn a_directory_in_place_of_the_saved_name_counts_as_none() {
+    for way in Way::ALL {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.name_path()).unwrap();
+        fs::write(rig.name_path().join(MARKER), MARKER).unwrap();
+        let (stdout, stderr) = rig.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
+        assert!(
+            !stdout.contains(MARKER) && !stderr.contains(MARKER),
+            "{way:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn files_others_can_read_or_unsafe_entries_count_as_none() {
@@ -340,11 +343,6 @@ fn files_others_can_read_or_unsafe_entries_count_as_none() {
         write_secret_atomic(&target, br#"{"name":"Symlink Name"}"#).unwrap();
         symlink(&target, rig.name_path()).unwrap();
         rig.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
-
-        // A directory where the file would be counts as none.
-        let rig = Rig::new();
-        fs::create_dir_all(rig.name_path()).unwrap();
-        rig.assert_system_name_on_all_ways();
 
         // A FIFO is never waited on and counts as none.
         let rig = Rig::new();
