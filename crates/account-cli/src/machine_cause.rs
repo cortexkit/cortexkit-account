@@ -1,0 +1,76 @@
+//! Account causes that survive conversion of machine errors to a command's legacy error shape.
+
+use cortexkit_causes::{Group, Started};
+use reqwest::StatusCode;
+
+use crate::{client::ClientError, machine::Error, pair_login};
+
+#[derive(Clone, Copy, Debug)]
+pub enum MachineCause {
+    VaultKeyGone,
+    AccountMismatch,
+    EnrollmentCancelled,
+    UnconfirmedEnrollmentEnd,
+    AccountKeyMismatch,
+    KeyRetired,
+    RateLimited,
+    SignInContextRequired,
+    InvalidMachineName,
+    AddressHasAccount,
+}
+
+impl MachineCause {
+    pub fn from_machine(error: &Error) -> Option<Self> {
+        Some(match error {
+            Error::VaultKeyGone => Self::VaultKeyGone,
+            Error::AccountMismatch { .. } => Self::AccountMismatch,
+            Error::EnrollmentCancelled => Self::EnrollmentCancelled,
+            Error::EnrollmentMissing => Self::UnconfirmedEnrollmentEnd,
+            // These refusals occur when Connected Devices is handed or polled for an accepted pair.
+            Error::JoinRefused { code, .. } if code == "account_key_mismatch" => {
+                Self::AccountKeyMismatch
+            }
+            Error::Client(error) => return Self::from_client(error),
+            _ => return None,
+        })
+    }
+
+    pub fn from_client(error: &ClientError) -> Option<Self> {
+        // Match structured refusals, not the diagnostic or a caller's retry hint.
+        if pair_login::key_retired(error) {
+            return Some(Self::KeyRetired);
+        }
+        let (status, code) = match error {
+            ClientError::EnrollmentCooldown(_) => return Some(Self::UnconfirmedEnrollmentEnd),
+            ClientError::RateLimited(_) => return Some(Self::RateLimited),
+            ClientError::Api { status, code, .. } => (*status, code.as_str()),
+            _ => return None,
+        };
+        Some(match (status, code) {
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited") => Self::RateLimited,
+            (StatusCode::FORBIDDEN, "signin_context_required") => Self::SignInContextRequired,
+            (StatusCode::BAD_REQUEST, "label_invalid") => Self::InvalidMachineName,
+            (StatusCode::CONFLICT, "address_has_account") => Self::AddressHasAccount,
+            (StatusCode::CONFLICT, "enrollment_cancelled") => Self::EnrollmentCancelled,
+            _ => return None,
+        })
+    }
+
+    pub fn fact(self) -> (&'static str, &'static str, &'static str) {
+        use Group as G;
+        use Started as S;
+
+        match self {
+            Self::VaultKeyGone => ("vault_key_gone", G::NOT_FOUND, S::UNKNOWN),
+            Self::AccountMismatch => ("account_mismatch", G::SIGN_IN, S::UNKNOWN),
+            Self::EnrollmentCancelled => ("enrollment_cancelled", G::SIGN_IN, S::YES),
+            Self::UnconfirmedEnrollmentEnd => ("enrollment_cancelled", G::SIGN_IN, S::UNKNOWN),
+            Self::AccountKeyMismatch => ("account_key_mismatch", G::SIGN_IN, S::YES),
+            Self::KeyRetired => ("key_retired", G::SIGN_IN, S::UNKNOWN),
+            Self::RateLimited => ("rate_limited", G::WAIT, S::UNKNOWN),
+            Self::SignInContextRequired => ("signin_context_required", G::SIGN_IN, S::UNKNOWN),
+            Self::InvalidMachineName => ("invalid_machine_name", G::INPUT, S::UNKNOWN),
+            Self::AddressHasAccount => ("address_has_account", G::SIGN_IN, S::UNKNOWN),
+        }
+    }
+}

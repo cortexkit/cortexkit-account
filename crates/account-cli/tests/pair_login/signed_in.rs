@@ -206,7 +206,12 @@ fn the_browser_sign_in_must_be_for_the_apps_account() {
         before,
         vec![cancel()],
         None,
-        vec![refused("account_mismatch", &message)],
+        vec![caused(
+            refused("account_mismatch", &message),
+            "account_mismatch",
+            "sign_in",
+            "unknown",
+        )],
         1,
     );
 }
@@ -374,10 +379,11 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
             "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.", 5),
         (first_route().refusal(409, "account_deletion_pending"), "account_deletion_pending", deletion::PENDING_MESSAGE, 6),
     ] {
-        let keys = refused_first(vec![step], code, message, exit);
+        let line = expected_first_refusal(code, message);
+        let keys = refused_first_with(vec![step], line, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
-    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cancelled", "sign_in", "unknown");
     line["retry_after_s"] = json!(5 * 3600);
     let step = first_route().status(429).raw_reply(cooldown.to_string());
     assert_eq!(
@@ -478,11 +484,10 @@ fn an_app_that_writes_nothing_is_refused_after_ten_seconds() {
 
 #[test]
 fn a_token_of_another_account_is_refused_before_anything_happens() {
-    refuses_input(
-        &app_line(ACCOUNT, OTHER_ACCOUNT),
-        false,
-        recorded("other-account.jsonl", ""),
-    );
+    let mut lines = recorded("other-account.jsonl", "");
+    assert_eq!(lines.len(), 1);
+    let line = caused(lines.pop().unwrap(), "account_mismatch", "sign_in", "no");
+    refuses_input(&app_line(ACCOUNT, OTHER_ACCOUNT), false, vec![line]);
 }
 
 #[test]
@@ -1471,7 +1476,7 @@ fn stream_reports_refusals_from_refusals_json_under_their_codes() {
         let script = vec![replay.material(&server.base), cancel()];
         replay
             .stream(replay.command(&server.base, script, None))
-            .finish(vec![refused(&code, &message)], 1);
+            .finish(vec![expected_first_refusal(&code, &message)], 1);
         replay.finish_script();
         assert_eq!(server.requests().len(), 1, "{code}: not repeated");
         server.finish();
@@ -1660,7 +1665,7 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
         };
 
         let mut step = first_route().status(http_status).raw_reply(recorded_body);
-        let mut line = refused(code, &message);
+        let mut line = expected_first_refusal(code, &message);
         // For a 503, longer than the sign-in's remaining five minutes allow: ends at once.
         for (applies, seconds) in [(http_status == 503, 300), (code == "rate_limited", 37)] {
             if applies {
@@ -1673,6 +1678,19 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
     }
 }
 
+fn expected_first_refusal(code: &str, message: &str) -> Value {
+    let event = refused(code, message);
+    let (cause, group) = match code {
+        "label_invalid" => ("invalid_machine_name", "input"),
+        "signin_context_required" => ("signin_context_required", "sign_in"),
+        "account_deleted" => ("account_deleted", "sign_in"),
+        "account_deletion_pending" => ("account_deletion_pending", "wait"),
+        "rate_limited" => ("rate_limited", "wait"),
+        _ => return event,
+    };
+    caused(event, cause, group, "unknown")
+}
+
 #[test]
 fn a_429_is_not_repeated_and_says_when_to_try_again() {
     assert_eq!(
@@ -1681,7 +1699,7 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
     );
     // With `Retry-After`, the refusal's sentence names the server's delay, and an app gets the
     // seconds as a member.
-    let mut line = refused(
+    let mut line = expected_first_refusal(
         "rate_limited",
         "The service is receiving too many requests. Try again in 37 seconds.",
     );
@@ -1695,10 +1713,9 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));
     // Without `Retry-After`, it still points at the delay the server reports.
-    let keys = refused_first(
+    let keys = refused_first_with(
         vec![first_route().refusal(429, "rate_limited")],
-        "rate_limited",
-        table_sentence("rate_limited"),
+        expected_first_refusal("rate_limited", table_sentence("rate_limited")),
         1,
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));

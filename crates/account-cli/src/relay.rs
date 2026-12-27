@@ -125,6 +125,8 @@ pub enum Error {
     #[error("{message}")]
     Machine {
         message: String,
+        #[serde(skip)]
+        cause: Option<crate::machine_cause::MachineCause>,
         /// Only for a person; the JSON replies don't have it.
         #[serde(skip)]
         #[source]
@@ -1033,10 +1035,12 @@ fn machine_error(error: machine::Error) -> Error {
     if let Some(terminal) = crate::deletion::TerminalRefusal::from_error(&error) {
         return terminal.into();
     }
+    let cause = crate::machine_cause::MachineCause::from_machine(&error);
     if machine::key_was_removed(&error) {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),
+            cause,
             pause: None,
         };
     }
@@ -1045,6 +1049,7 @@ fn machine_error(error: machine::Error) -> Error {
     } else {
         Error::Machine {
             message: error.to_string(),
+            cause,
             pause: Pause::from_error(&error),
         }
     }
@@ -2204,6 +2209,7 @@ mod connect_refusal_code_tests {
             Error::Unauthorized,
             Error::Machine {
                 message: "machine".into(),
+                cause: None,
                 pause: None,
             },
             Error::Transport,

@@ -208,13 +208,14 @@ line as `ck account login --pair --json` does. Its last line is `done` or `refus
 # connect --json: one flushed JSON object per line
 ConnectEvent =
   { event: "link", url: string, sensitive: true } |
-  { event: "waiting", for: "github", reason?: string } |
+  { event: "waiting", for: "github", reason?: string, causes?: Cause[] } |
   { event: "resumed" } |
   { event: "saving" } |
   { event: "done", state: "connected" | "already_connected",
     installations: Installation[], repositories: integer,
     old_connection?: "in_another_account" } |
-  { event: "refused", code: ConnectRefusalCode, message: string }
+  { event: "refused", code: ConnectRefusalCode, message: string, causes?: Cause[] }
+Cause = { code: string, group: string, started?: "no" | "unknown" | "yes" }
 
 # status / disconnect --json (single object):
 Success = { ok: true, outcome: Status | Disconnect, progress: Progress[] }
@@ -264,6 +265,10 @@ Disconnect = {
   was not the previous poll's reason, `waiting` carries `reason` too. A person who
   cancels on GitHub stays `pending` with `reason: "missing_code"`: they came back
   without finishing and can open the same `link` again.
+- **`causes`:** `waiting` with `reason: "binding_pending"` carries a cause. A
+  `refused` event carries a cause when `ck account --causes` lists a matching fact.
+  The existing `reason`, `code` and `message` remain unchanged. Other events and
+  the status/disconnect objects do not gain this member.
 - **`resumed`:** an earlier saved attempt is picked up; no new `link` is emitted
   because its URL is not kept (offer `--restart`). If the saved attempt gets
   `attempt_not_found` from the service, a new attempt starts in the same run and

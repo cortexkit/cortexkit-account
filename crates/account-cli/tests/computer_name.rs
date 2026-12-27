@@ -4,6 +4,8 @@
 
 #![cfg(feature = "test-seam")]
 
+#[path = "support/causes.rs"]
+mod causes;
 mod support;
 
 use std::{
@@ -473,7 +475,21 @@ fn a_new_sign_in_without_a_usable_name_refuses_before_it_asks_anything() {
             .output()
             .unwrap();
         let line: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(line["code"], code);
+        let message = match code {
+            "invalid_machine_name" => "This computer's name can't be used for your account: it must be 1 to 64 bytes, without control characters or '|'. Rename the computer in the system settings, then run ck account login again.",
+            "missing_machine_name" => "This computer reports no name. Set its name in the system settings, then run ck account login again.",
+            _ => unreachable!(),
+        };
+        causes::assert_declared(&line);
+        assert_eq!(
+            line,
+            causes::with_cause(
+                json!({"event": "refused", "code": code, "message": message}),
+                code,
+                "input",
+                "unknown"
+            )
+        );
         assert_eq!(output.status.code(), Some(1));
         assert!(!rig.dir.path().join("callosum-called").exists());
         assert!(server.requests().is_empty());

@@ -275,10 +275,10 @@ fn json_pair_login_never_asks_even_in_a_terminal() {
             .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1"),
     )
     .finish(
-        vec![refused(
+        vec![caused(refused(
             "connected_devices_unavailable",
             "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
-        )],
+        ), "connected_devices_unavailable", "wait", "unknown")],
         4,
     );
     replay.finish_script();

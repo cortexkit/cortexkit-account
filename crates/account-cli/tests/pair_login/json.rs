@@ -22,6 +22,7 @@ mod signed_in;
 mod start_again;
 
 use super::{body, flow, run_dir, seed, Replay, Run, MACHINE_KEY_ID};
+use crate::causes::{assert_declared, with_cause as caused};
 use crate::support::{
     platform, read_http,
     standin::{StandIn, Step},
@@ -142,7 +143,9 @@ impl Stream {
             });
         assert!(line.ends_with('\n'));
         assert_no_app_secret(&line);
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+        let actual: Value = serde_json::from_str(&line).unwrap();
+        assert_declared(&actual);
+        assert_eq!(actual, expected);
     }
 
     fn finish(&mut self, tail: Vec<Value>, status: i32) {
@@ -961,7 +964,7 @@ fn explicit_account_must_match_saved_pair_and_active_machine() {
             enrollment_state::clear(&replay.run.paths.enrollment, &pending).unwrap();
         }
         Stream::start(&mut replay.command(&server.base, vec![], Some("01K00000000000000000000F99")))
-            .finish(vec![refused("account_mismatch", &format!("Account mismatch: expected 01K00000000000000000000F99, but the sign-in used {ACCOUNT}; refusing to sign."))], 1);
+            .finish(vec![caused(refused("account_mismatch", &format!("Account mismatch: expected 01K00000000000000000000F99, but the sign-in used {ACCOUNT}; refusing to sign.")), "account_mismatch", "sign_in", "unknown")], 1);
         replay.finish_script();
         assert_eq!(
             enrollment_state::load(&replay.run.paths.enrollment)
@@ -984,13 +987,14 @@ fn streams_pair_mismatch_before_requesting_proofs() {
 
 #[test]
 fn streams_answered_registration_refusals() {
-    for (http, wire_code, stream_code, message, exit) in [
+    for (http, wire_code, stream_code, message, exit, cause) in [
         (
             401,
             "auth_failed",
             "service_refused",
             "account service refused the request (401 Unauthorized). Authentication failed. [auth_failed]",
             1,
+            None,
         ),
         (
             403,
@@ -998,6 +1002,7 @@ fn streams_answered_registration_refusals() {
             "account_deleted",
             "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.",
             5,
+            Some(("account_deleted", "sign_in")),
         ),
         (
             409,
@@ -1005,6 +1010,7 @@ fn streams_answered_registration_refusals() {
             "account_deletion_pending",
             deletion::PENDING_MESSAGE,
             6,
+            Some(("account_deletion_pending", "wait")),
         ),
     ] {
         let replay = PairReplay::new();
@@ -1016,7 +1022,10 @@ fn streams_answered_registration_refusals() {
             &replay,
             vec![replay.proofs(), cancel()],
             Some(GITHUB_LOGIN),
-            vec![refused(stream_code, message)],
+            vec![match cause {
+                Some((code, group)) => caused(refused(stream_code, message), code, group, "unknown"),
+                None => refused(stream_code, message),
+            }],
             exit,
         );
         assert!(
@@ -1036,7 +1045,7 @@ fn streams_lost_registration_reply_and_keeps_it_for_retry() {
         replay.pair_step().disconnect(),
     ];
     Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
-        vec![refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived.")], 1);
+        vec![caused(refused("pair_reply_lost", "This computer's join request went out, but its reply was lost twice. Run `ck account login --pair` again within 24 hours: it finishes the request, or starts a new sign-in if the request never arrived."), "pair_reply_unconfirmed", "connection", "unknown")], 1);
     assert!(
         enrollment_state::load_registration(&replay.run.registration)
             .unwrap()
@@ -1321,7 +1330,7 @@ fn unconfirmed_registration_keeps_the_journal_and_never_adopts() {
             replay.pair_step().raw_reply(reply),
         ];
         Fresh::new(&replay, true, steps).run(&replay, vec![replay.proofs()], Some(GITHUB_LOGIN),
-            vec![refused("pair_reply_unconfirmed", "This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it.")], 1);
+            vec![caused(refused("pair_reply_unconfirmed", "This computer's join request may have been accepted, but its reply could not be confirmed. Run `ck account login --pair` again to finish it."), "pair_reply_unconfirmed", "connection", "unknown")], 1);
         assert!(
             enrollment_state::load_registration(&replay.run.registration)
                 .unwrap()
@@ -1621,11 +1630,53 @@ fn streams_connected_devices_refusals_with_setup_exit_codes() {
             "blocked",
             "fixture refusal",
         )];
+        let line = refused(code, message);
+        let expected = if exit == 4 {
+            caused(line, "connected_devices_unavailable", "wait", "unknown")
+        } else {
+            line
+        };
         Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
-            .finish(vec![refused(code, message)], exit);
+            .finish(vec![expected], exit);
         replay.finish_script();
         server.finish();
     }
+}
+
+#[test]
+fn only_the_connected_devices_refusal_reports_an_account_signing_key_mismatch() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let mut helper = join_error(
+        "material",
+        json!({"machine_key_id": MACHINE_KEY_ID}),
+        3,
+        "fed_join_refused",
+        "untrusted diagnostic",
+    );
+    helper["reply"]["error"]["detail"] =
+        json!({"reason": "account_key_mismatch", "account_id": ACCOUNT});
+    Stream::start(&mut replay.command(&server.base, vec![helper], Some(ACCOUNT))).finish(
+        vec![caused(refused("connected_devices_refused", "Connected Devices refused this step (account_key_mismatch): The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help."), "account_key_mismatch", "sign_in", "unknown")],
+        3,
+    );
+    replay.finish_script();
+    server.finish();
+
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .refusal(409, "account_key_mismatch")]);
+    let script = vec![replay.material(&server.base), cancel()];
+    Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT))).finish(
+        vec![refused("service_refused", "account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [account_key_mismatch]")],
+        1,
+    );
+    replay.finish_script();
+    server.finish();
 }
 
 #[test]
@@ -1638,7 +1689,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."),
+        caused(refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."), "enrollment_cancelled", "sign_in", "yes"),
     ], 3);
     replay.finish_script();
     server.finish();
@@ -1692,7 +1743,12 @@ fn a_join_that_connected_devices_ended_is_dropped_only_on_the_accounts_word() {
             Stream::start(&mut replay.command(&server.base, script, None)).finish(
                 vec![
                     json!({"event": "resumed"}),
-                    refused("enrollment_cancelled", &ended.to_string()),
+                    caused(
+                        refused("enrollment_cancelled", &ended.to_string()),
+                        "enrollment_cancelled",
+                        "sign_in",
+                        if found { "yes" } else { "unknown" },
+                    ),
                 ],
                 3,
             );

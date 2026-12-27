@@ -6,6 +6,8 @@
 
 #![cfg(feature = "test-seam")]
 
+#[path = "support/causes.rs"]
+mod causes;
 #[path = "pair_login/json.rs"]
 mod json_cli;
 mod support;
