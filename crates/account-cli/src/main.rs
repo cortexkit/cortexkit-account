@@ -3,6 +3,7 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 
 mod deletion_cli;
 mod devices_cli;
+mod line_causes;
 mod login_output;
 mod publisher_cli;
 mod relay_cli;

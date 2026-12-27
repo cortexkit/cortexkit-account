@@ -218,7 +218,13 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
         let mut stream = replay.stream(without_a_usable_temp_folder(command));
         fresh.hand_back(&stream);
-        stream.finish(vec![refused(code, message)], exit);
+        let line = refused(code, message);
+        let expected = if last == "silent" {
+            caused(line, "connected_devices_unavailable", "wait", "unknown")
+        } else {
+            line
+        };
+        stream.finish(vec![expected], exit);
         replay.finish_script();
         fresh.server.finish();
         // The account key was added all the same, and stays.
@@ -1093,7 +1099,12 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         (
             true,
             not_joined(&replay, none()),
-            vec![refused("nothing_to_resume", nothing)],
+            vec![caused(
+                refused("nothing_to_resume", nothing),
+                "nothing_to_resume",
+                "not_found",
+                "unknown",
+            )],
             1,
         ),
         (
@@ -1117,7 +1128,12 @@ fn a_computer_with_only_its_account_key_is_not_done() {
                 "not_running",
                 "not running",
             )],
-            vec![refused("connected_devices_unavailable", NOT_AVAILABLE)],
+            vec![caused(
+                refused("connected_devices_unavailable", NOT_AVAILABLE),
+                "connected_devices_unavailable",
+                "wait",
+                "unknown",
+            )],
             4,
         ),
     ] {

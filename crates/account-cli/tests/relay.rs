@@ -1,5 +1,7 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(feature = "test-seam")]
+#[path = "support/causes.rs"]
+mod causes;
 #[path = "relay/other_account.rs"]
 mod other_account;
 #[path = "relay/shared_connection.rs"]
@@ -3086,6 +3088,7 @@ async fn relay_parent_status_legacy_guidance_depends_on_journal() {
 
 mod connect_json_stream {
     use super::*;
+    use crate::causes::{assert_declared, with_cause};
     use cortexkit_account_cli::{deletion, relay::CONNECT_REFUSAL_CODES};
     use sha2::{Digest, Sha256};
     use std::{
@@ -3239,6 +3242,9 @@ mod connect_json_stream {
                 })
             })
             .collect();
+        for value in &lines {
+            assert_declared(value);
+        }
         assert_eq!(
             lines.len(),
             stdout.bytes().filter(|b| *b == b'\n').count(),
@@ -3500,6 +3506,18 @@ mod connect_json_stream {
                 200,
                 pending_reason(json!("another_reason")),
             ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("binding_pending")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("binding_pending")),
+            ),
             step("GET", "/connect/attempt_1", 200, attempt("connected")),
             mint(),
         ]);
@@ -3514,6 +3532,12 @@ mod connect_json_stream {
                 waiting_event(),
                 reason_waiting("missing_code"),
                 reason_waiting("another_reason"),
+                with_cause(
+                    reason_waiting("binding_pending"),
+                    "binding_pending",
+                    "wait",
+                    "yes"
+                ),
                 saving_event(),
                 done_event("connected", one_installation(), 3),
             ]
@@ -3521,6 +3545,68 @@ mod connect_json_stream {
         assert_no_secrets(&run.stdout);
         assert!(!h.dir.path().join("browser-opened.log").exists());
         h.finish();
+    }
+
+    #[test]
+    fn connect_reports_known_relay_refusals_without_claiming_that_nothing_started() {
+        for (status, code, message, group) in [
+            (503, "binding_pending", "The connection is still being confirmed. Try again in a minute.", "wait"),
+            (503, "github_unavailable", "GitHub is temporarily unavailable. Try again in a minute.", "provider"),
+            (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create.", "limit"),
+        ] {
+            let mut h = Harness::new(vec![step("GET", "/status", status, json!({
+                "error": code, "message": "worker.account.jwt",
+            }))]);
+            let state_home = cli_state_home(&h, true);
+            let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+            assert_eq!(run.code, Some(1));
+            assert_eq!(run.lines, [with_cause(refused_event(code, message), code, group, "unknown")]);
+            assert!(run.stderr.is_empty());
+            h.finish();
+        }
+    }
+
+    #[test]
+    fn only_connect_reports_the_proven_loss_of_a_machine_key() {
+        use cortexkit_account_cli::machine;
+
+        for gone in [true, false] {
+            let mut h = Harness::new(vec![]);
+            let state_home = cli_state_home(&h, true);
+            let vault_dir = h.dir.path().join("machine-signing");
+            fs::create_dir(&vault_dir).unwrap();
+            // A valid signature from a different key proves the saved key is gone; silence proves nothing.
+            let config = if gone {
+                json!({"mode": "relay", "seed": "01".repeat(32)})
+            } else {
+                json!({"mode": "relay", "refuse": true})
+            };
+            let vault = platform::native_vault(&vault_dir, config);
+            let message = if gone {
+                machine::Error::VaultKeyGone
+            } else {
+                machine::Error::Vault
+            }
+            .to_string();
+            for verb in ["connect", "status", "disconnect"] {
+                let mut command = relay_command(&h, &state_home, verb, "github", &["--json"]);
+                command.env("CK_AUTH_BIN", &vault);
+                let run = run_command(command);
+                assert_eq!(run.code, Some(1), "{verb}: {run:?}");
+                let expected = if verb == "connect" {
+                    let line = refused_event("machine_error", &message);
+                    if gone {
+                        with_cause(line, "vault_key_gone", "not_found", "unknown")
+                    } else {
+                        line
+                    }
+                } else {
+                    json!({"ok": false, "error": "machine_error", "message": message, "progress": []})
+                };
+                assert_eq!(run.stdout, format!("{expected}\n"), "{verb}");
+            }
+            h.finish();
+        }
     }
 
     pub(super) fn run_text(mut command: Command) -> RunResult {
@@ -3862,13 +3948,14 @@ mod connect_json_stream {
     #[test]
     fn json_refused_last_lines_cover_codes_exit_codes_and_never_echo_secrets() {
         // Account deletion terminal refusals keep their exit codes 5 and 6.
-        for (http, wire_code, code, message, exit) in [
+        for (http, wire_code, code, message, exit, group) in [
             (
                 403,
                 "account_deleted",
                 "account_deleted",
                 deletion::DELETED_MESSAGE,
                 5,
+                "sign_in",
             ),
             (
                 409,
@@ -3876,6 +3963,7 @@ mod connect_json_stream {
                 "account_deletion_pending",
                 deletion::PENDING_MESSAGE,
                 6,
+                "wait",
             ),
         ] {
             let mut h = Harness::new(vec![step(
@@ -3888,11 +3976,9 @@ mod connect_json_stream {
             let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
             assert_eq!(run.code, Some(exit), "{run:?}");
             assert!(run.stderr.is_empty());
-            assert_eq!(run.lines, vec![refused_event(code, message)]);
-            assert_eq!(
-                assert_single_json_object(&run.stdout),
-                refused_event(code, message)
-            );
+            let expected = with_cause(refused_event(code, message), code, group, "unknown");
+            assert_eq!(run.lines, vec![expected.clone()]);
+            assert_eq!(assert_single_json_object(&run.stdout), expected);
             assert_no_secrets(&run.stdout);
             h.finish();
         }
@@ -3945,8 +4031,13 @@ mod connect_json_stream {
             json!({"event": "link", "url": link_url(), "sensitive": true})
         );
         assert_eq!(run.lines.len(), 3);
-        assert_eq!(run.lines[2]["event"], "refused");
-        assert_eq!(run.lines[2]["code"], "relay_refused");
+        assert_eq!(
+            run.lines[2],
+            refused_event(
+                "relay_refused",
+                "The webhook relay could not complete this operation.\nRun connect again to retry."
+            )
+        );
         assert!(!run.lines[2].to_string().contains("url"));
         assert!(!run.lines[1..]
             .iter()
@@ -4394,10 +4485,10 @@ mod connect_json_stream {
                     events: vec![
                         link_event(),
                         waiting_event(),
-                        refused_event(
+                        with_cause(refused_event(
                             "installation_not_authorized",
                             "Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it.\nRun connect again to retry.",
-                        ),
+                        ), "installation_not_authorized", "permission", "yes"),
                     ],
                 },
             ),
@@ -4413,10 +4504,10 @@ mod connect_json_stream {
                     journal: None,
                     vault: None,
                     exit: 1,
-                    events: vec![refused_event(
+                    events: vec![with_cause(refused_event(
                         "github_not_linked",
                         "Link GitHub to your CortexKit account first, then try again.",
-                    )],
+                    ), "github_not_linked", "sign_in", "unknown")],
                 },
             ),
             (
@@ -4472,7 +4563,7 @@ mod connect_json_stream {
         run.stdout
     }
 
-    /// Produces and pins every file of `fixtures/relay-connect-json-v1.1/`.
+    /// Checks today's stream against the earlier recordings plus the expected causes.
     #[test]
     fn recorded_samples_match_real_cli_runs() {
         let dir =
@@ -4500,7 +4591,20 @@ mod connect_json_stream {
                     "{file}: terminal event appeared before the last line"
                 );
             }
-            write_or_compare(&dir, file, &stdout);
+            let recording = fs::read_to_string(dir.join(file)).unwrap();
+            assert_eq!(recording.lines().count(), plan.events.len(), "{file}");
+            let mut expected = String::new();
+            for (recorded, event) in recording.split_inclusive('\n').zip(&plan.events) {
+                if let Some(causes) = event.get("causes") {
+                    let mut line: Value = serde_json::from_str(recorded).unwrap();
+                    assert!(line.get("causes").is_none());
+                    line["causes"] = causes.clone();
+                    expected.push_str(&format!("{line}\n"));
+                } else {
+                    expected.push_str(recorded);
+                }
+            }
+            assert_eq!(stdout, expected, "sample {file}");
         }
 
         let json_plans = single_object_samples();

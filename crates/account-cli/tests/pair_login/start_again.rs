@@ -154,9 +154,11 @@ fn a_request_lost_twice_and_then_refused_is_replaced_by_a_new_sign_in() {
         &replay,
         vec![replay.proofs()],
         Some(ACCOUNT),
-        vec![refused(
-            "pair_reply_lost",
-            &PairError::ReplyLost.to_string(),
+        vec![caused(
+            refused("pair_reply_lost", &PairError::ReplyLost.to_string()),
+            "pair_reply_unconfirmed",
+            "connection",
+            "unknown",
         )],
         1,
     );
@@ -205,9 +207,14 @@ fn a_request_that_may_have_arrived_stays_until_a_new_sign_in_has_replaced_it() {
         let server = StandIn::new(steps);
         save_lost_request(&replay, &server.base, saved_at_ms);
         let saved = fs::read(&replay.run.registration).unwrap();
-        let nothing = refused(
+        let nothing = caused(
+            refused(
+                "nothing_to_resume",
+                "This computer has no request to go on with. Run `ck account login` to sign in.",
+            ),
             "nothing_to_resume",
-            "This computer has no request to go on with. Run `ck account login` to sign in.",
+            "not_found",
+            "unknown",
         );
         Stream::start(replay.command(&server.base, vec![], None).arg("--resume"))
             .finish(vec![nothing], 1);
@@ -249,7 +256,14 @@ fn a_sign_in_without_pair_replaces_a_request_that_may_have_arrived() {
 /// same request goes on.
 #[test]
 fn a_waiting_deletion_keeps_a_request_that_may_have_arrived() {
-    let pending = || refused("account_deletion_pending", deletion::PENDING_MESSAGE);
+    let pending = || {
+        caused(
+            refused("account_deletion_pending", deletion::PENDING_MESSAGE),
+            "account_deletion_pending",
+            "wait",
+            "unknown",
+        )
+    };
     // The answer to the first try was lost, and the same run repeats it.
     let replay = PairReplay::new();
     let steps = vec![
@@ -305,7 +319,7 @@ fn a_refused_sign_in_keeps_the_keys_of_a_request_that_may_have_arrived() {
         (
             409,
             "account_deletion_pending",
-            refused("account_deletion_pending", deletion::PENDING_MESSAGE),
+            caused(refused("account_deletion_pending", deletion::PENDING_MESSAGE), "account_deletion_pending", "wait", "unknown"),
             6,
         ),
         (
@@ -359,9 +373,14 @@ fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
     );
     waiting["reply"]["error"]["detail"] = json!({"reason": "already_waiting"});
     Stream::start(&mut replay.command(&server.base, vec![waiting], Some(ACCOUNT))).finish(
-        vec![refused(
-            "connected_devices_refused",
-            &PairError::WaitsForAnother.to_string(),
+        vec![caused(
+            refused(
+                "connected_devices_refused",
+                &PairError::WaitsForAnother.to_string(),
+            ),
+            "already_waiting",
+            "wait",
+            "unknown",
         )],
         3,
     );
@@ -547,8 +566,15 @@ fn a_cancelled_request_ends_the_run_and_the_next_one_joins_with_the_next_key() {
     let server = StandIn::new(vec![repeat().refusal(409, "enrollment_cancelled")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
     let cancelled = "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.";
-    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT)))
-        .finish(vec![refused("enrollment_cancelled", cancelled)], 3);
+    Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT))).finish(
+        vec![caused(
+            refused("enrollment_cancelled", cancelled),
+            "enrollment_cancelled",
+            "sign_in",
+            "yes",
+        )],
+        3,
+    );
     replay.finish_script();
     server.finish();
     assert!(!replay.run.registration.exists());
@@ -629,27 +655,57 @@ fn a_repeat_that_gets_the_first_request_back_finishes_it_in_the_same_run() {
 #[test]
 fn a_temporary_fault_keeps_the_saved_request() {
     let unconfirmed = || PairError::ReplyUnconfirmed(None).to_string();
-    for (status, code, message, wait) in [
-        (403, "account_not_active", unconfirmed(), None),
-        (500, "internal", unconfirmed(), None),
+    for (status, code, message, wait, cause, group) in [
+        (
+            403,
+            "account_not_active",
+            unconfirmed(),
+            None,
+            "pair_reply_unconfirmed",
+            "connection",
+        ),
+        (
+            500,
+            "internal",
+            unconfirmed(),
+            None,
+            "pair_reply_unconfirmed",
+            "connection",
+        ),
         // A code that this program doesn't know at this place can still name a wait.
-        (503, "account_check_unavailable", unconfirmed(), Some(37)),
+        (
+            503,
+            "account_check_unavailable",
+            unconfirmed(),
+            Some(37),
+            "pair_reply_unconfirmed",
+            "connection",
+        ),
         (
             503,
             "approval_unavailable",
             PairError::NotReady(None).to_string(),
             Some(60),
+            "pair_request_held",
+            "wait",
         ),
         (
             429,
             "rate_limited",
             PairError::TooManyRequests(None).to_string(),
             Some(37),
+            "rate_limited",
+            "wait",
         ),
     ] {
         let replay = PairReplay::new();
         let mut refusal = repeat().refusal(status, code);
-        let mut line = refused("pair_reply_unconfirmed", &message);
+        let mut line = caused(
+            refused("pair_reply_unconfirmed", &message),
+            cause,
+            group,
+            "unknown",
+        );
         if let Some(seconds) = wait {
             refusal = refusal.header("Retry-After", seconds.to_string());
             line["retry_after_s"] = json!(seconds);
@@ -704,7 +760,7 @@ fn a_person_reads_how_long_a_repeated_request_has_to_wait() {
 #[test]
 fn a_full_queue_says_what_to_do_and_keeps_no_request() {
     let full = || {
-        let mut line = refused("service_refused", "Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again.");
+        let mut line = caused(refused("service_refused", "Too many devices are waiting to join this account, so this computer wasn't added. On one of your computers, run `ck account devices list`, then approve or cancel a waiting request. Then sign in here again."), "too_many_waiting", "limit", "unknown");
         line["retry_after_s"] = json!(60);
         line
     };
@@ -794,7 +850,7 @@ fn a_second_refusal_in_the_same_run_ends_it() {
 fn a_final_answer_drops_the_saved_request_without_a_new_sign_in() {
     let cooldown = json!({"error": "enrollment_cooldown", "retry_after_s": 5 * 3600});
     let replay = PairReplay::new();
-    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cancelled", "sign_in", "unknown");
     line["retry_after_s"] = cooldown["retry_after_s"].clone();
     let server = StandIn::new(vec![repeat().status(429).raw_reply(cooldown.to_string())]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
@@ -1076,7 +1132,7 @@ fn a_second_retired_key_in_the_same_run_ends_it() {
         &replay,
         vec![replay.proofs(), cancel(), second_material, cancel()],
         Some(ACCOUNT),
-        vec![refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]")],
+        vec![caused(refused("service_refused", "account service refused the request (409 Conflict). This computer's key was removed from an account and can't be used again. [key_retired]"), "key_retired", "sign_in", "unknown")],
         1,
     );
     assert!(!replay.run.registration.exists());
@@ -1226,7 +1282,7 @@ fn a_refused_name_is_shown_and_a_saved_request_with_it_is_replaced() {
         &replay,
         vec![replay.proofs(), cancel()],
         Some(ACCOUNT),
-        vec![refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]")],
+        vec![caused(refused("service_refused", "account service refused the request (400 Bad Request). The computer name was refused. [label_invalid]"), "invalid_machine_name", "input", "unknown")],
         1,
     );
     assert!(!replay.run.registration.exists());
@@ -1246,7 +1302,7 @@ fn a_full_account_says_what_to_do_and_keeps_no_request() {
         ("key_limit", "This account has no place left for another computer. On one of its computers, run `ck account devices list`, then `ck account devices remove <name>` for each computer that you no longer use. `ck callosum devices remove` alone doesn't free a place. Then sign in here again."),
         ("enroll_limit", "This account has no place left for another device. On one of its computers, run `ck callosum devices list`, then `ck callosum devices remove <device>` for each computer or phone that you no longer use. Then sign in here again."),
     ] {
-        let full = || refused("account_full", message);
+        let full = || caused(refused("account_full", message), code, "limit", "unknown");
         let replay = PairReplay::new();
         Fresh::new(&replay, true, refused_join(&replay, 409, code)).run(
             &replay,
@@ -1274,7 +1330,7 @@ fn an_unknown_conflict_shows_its_code_and_keeps_the_request() {
     let mut steps = refused_join(&replay, 409, "later_reason");
     let answer = steps.pop().unwrap().header("Retry-After", "37");
     steps.push(answer);
-    let mut line = refused("pair_reply_unconfirmed", "This computer's join request is kept, because the answer to it could not be understood. account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason] Run `ck account login --pair` again to retry it.");
+    let mut line = caused(refused("pair_reply_unconfirmed", "This computer's join request is kept, because the answer to it could not be understood. account service refused the request (409 Conflict). This version of ck account doesn't know the reason. [later_reason] Run `ck account login --pair` again to retry it."), "pair_reply_unconfirmed", "connection", "unknown");
     line["retry_after_s"] = json!(37);
     Fresh::new(&replay, true, steps).run(
         &replay,

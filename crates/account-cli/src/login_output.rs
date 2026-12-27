@@ -27,6 +27,7 @@
 //!   again.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
+//!   `causes` is present when the refusal has a known cause from `--causes`.
 //!
 //! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
 //! `needs_account` before any `link`. An earlier request goes on without them.
@@ -74,14 +75,16 @@ use cortexkit_account_cli::{
     devices::{DevicesError, LiveTerminal, Terminal},
     first_computer::{known_refusal, InputError},
     machine::{self, EnrollmentProgress, Handoff, Start},
+    machine_cause::MachineCause,
     machine_identity::{Confirmer, LiveConfirmer},
     machine_signer::VAULT_MAY_ASK,
     pair_login::PairError,
 };
+use cortexkit_causes::{Group, Started};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::{error_text, exit_code, retry_after_s, AppError};
+use crate::{error_text, exit_code, line_causes, retry_after_s, AppError};
 
 pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
 
@@ -128,7 +131,7 @@ that account was deleted. A deleted account is cleared from this computer and th
 --resume, and a sign-in to a deleted account, still end with account_deleted.
   done: account (account identifier)
   refused: code, message (human error message), and retry_after_s if the service said how many
-    seconds to wait before the next try
+    seconds to wait before the next try. Known causes from --causes appear beside these fields.
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
 
 Refusal codes: account_deleted, account_deletion_pending, paste_requires_input, unsupported_method,
@@ -259,6 +262,7 @@ impl Output {
                 if let Some(seconds) = retry_after_s(&error) {
                     refused["retry_after_s"] = json!(seconds);
                 }
+                line_causes::add(&mut refused, refusal_cause(&error));
                 event(refused)?;
                 Ok(exit_code(&error))
             }
@@ -474,6 +478,64 @@ fn terminal_code(terminal: TerminalRefusal) -> &'static str {
         TerminalRefusal::Deleted => deletion::ACCOUNT_DELETED,
         TerminalRefusal::Pending => deletion::DELETION_PENDING,
     }
+}
+
+fn refusal_cause(error: &AppError) -> Option<line_causes::Fact> {
+    use Group as G;
+    use Started as S;
+
+    if let Some(terminal) = TerminalRefusal::from_error(error) {
+        // A terminal account answer can also arrive while retrying or finishing a request.
+        return Some(match terminal {
+            TerminalRefusal::Deleted => (deletion::ACCOUNT_DELETED, G::SIGN_IN, S::UNKNOWN),
+            TerminalRefusal::Pending => (deletion::DELETION_PENDING, G::WAIT, S::UNKNOWN),
+        });
+    }
+    Some(match error {
+        AppError::LoginRefusal(refusal) => match refusal {
+            Refusal::UnsupportedMethod => ("unsupported_method", G::SIGN_IN, S::NO),
+            Refusal::MissingMachineName => ("missing_machine_name", G::INPUT, S::UNKNOWN),
+            Refusal::InvalidMachineName => ("invalid_machine_name", G::INPUT, S::UNKNOWN),
+            Refusal::NothingToResume => ("nothing_to_resume", G::NOT_FOUND, S::UNKNOWN),
+            Refusal::CancelledBeforeItWaited => ("enrollment_cancelled", G::SIGN_IN, S::YES),
+            _ => return None,
+        },
+        AppError::Pair(pair) => match pair {
+            PairError::ReplyUnconfirmed(_)
+            | PairError::ReplyLost
+            | PairError::UnknownConflict(_) => {
+                ("pair_reply_unconfirmed", G::CONNECTION, S::UNKNOWN)
+            }
+            PairError::NotReady(_) => ("pair_request_held", G::WAIT, S::UNKNOWN),
+            PairError::TooManyRequests(_) => ("rate_limited", G::WAIT, S::UNKNOWN),
+            PairError::TooManyWaiting(_) => ("too_many_waiting", G::LIMIT, S::UNKNOWN),
+            PairError::TooManyComputers => ("key_limit", G::LIMIT, S::UNKNOWN),
+            PairError::TooManyDevices => ("enroll_limit", G::LIMIT, S::UNKNOWN),
+            PairError::WaitsForAnother => ("already_waiting", G::WAIT, S::UNKNOWN),
+            PairError::OtherAccountSignedIn { .. } => ("account_mismatch", G::SIGN_IN, S::UNKNOWN),
+            PairError::ServiceBusy | PairError::Step(StepError::Unavailable { .. }) => {
+                ("connected_devices_unavailable", G::WAIT, S::UNKNOWN)
+            }
+            PairError::Step(StepError::Refused { code, .. }) if code == "account_key_mismatch" => {
+                ("account_key_mismatch", G::SIGN_IN, S::UNKNOWN)
+            }
+            PairError::Machine(error) => {
+                return MachineCause::from_machine(error).map(MachineCause::fact)
+            }
+            _ => return None,
+        },
+        AppError::Machine(error) => {
+            return MachineCause::from_machine(error).map(MachineCause::fact)
+        }
+        AppError::SignInInput(InputError::OtherAccount(machine::Error::AccountMismatch {
+            ..
+        })) => ("account_mismatch", G::SIGN_IN, S::NO),
+        AppError::Client(error) | AppError::FirstComputer(error) => {
+            return MachineCause::from_client(error).map(MachineCause::fact);
+        }
+        AppError::KeyRetired(_) => MachineCause::KeyRetired.fact(),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

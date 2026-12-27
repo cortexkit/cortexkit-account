@@ -17,6 +17,7 @@ pub mod join_enroll;
 pub mod login_choice;
 pub mod login_finish;
 pub mod machine;
+pub mod machine_cause;
 pub mod machine_identity;
 pub mod machine_listener;
 pub mod machine_signer;

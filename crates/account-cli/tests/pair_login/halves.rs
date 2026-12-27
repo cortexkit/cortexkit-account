@@ -304,8 +304,18 @@ fn a_removed_key_is_never_reported_as_done() {
             };
             let mut command = replay.command(&server.base, vec![status], None);
             command.arg("--resume");
-            Stream::start(&mut command)
-                .finish(vec![resumed(), refused("nothing_to_resume", NOTHING)], 1);
+            Stream::start(&mut command).finish(
+                vec![
+                    resumed(),
+                    caused(
+                        refused("nothing_to_resume", NOTHING),
+                        "nothing_to_resume",
+                        "not_found",
+                        "unknown",
+                    ),
+                ],
+                1,
+            );
             replay.finish_script();
             server.finish();
             assert!(!replay.run.paths.enrollment.exists());
@@ -435,11 +445,28 @@ fn a_cancelled_request_with_an_old_token_is_dropped_without_connected_devices() 
         // Only after a cancellation the account makes the next request wait.
         assert_eq!(ended.contains("24 hours"), status == 409);
         let script = vec![not_running(&replay)];
-        Stream::start(replay.command(&server.base, script, None).arg("--resume"))
-            .finish(vec![resumed(), refused("enrollment_cancelled", &ended)], 3);
+        Stream::start(replay.command(&server.base, script, None).arg("--resume")).finish(
+            vec![
+                resumed(),
+                caused(
+                    refused("enrollment_cancelled", &ended),
+                    "enrollment_cancelled",
+                    "sign_in",
+                    if status == 409 { "yes" } else { "unknown" },
+                ),
+            ],
+            3,
+        );
         assert!(!replay.run.paths.enrollment.exists(), "{code}");
-        Stream::start(replay.command(&server.base, vec![], None).arg("--resume"))
-            .finish(vec![refused("nothing_to_resume", NOTHING)], 1);
+        Stream::start(replay.command(&server.base, vec![], None).arg("--resume")).finish(
+            vec![caused(
+                refused("nothing_to_resume", NOTHING),
+                "nothing_to_resume",
+                "not_found",
+                "unknown",
+            )],
+            1,
+        );
         server.finish();
     }
 
@@ -565,8 +592,15 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
     let shown = String::from_utf8_lossy(&output.stdout);
     assert!(shown.contains("The request is withdrawn."), "{shown}");
     assert!(!replay.run.paths.enrollment.exists());
-    Stream::start(replay.command(&server.base, vec![], None).arg("--resume"))
-        .finish(vec![refused("nothing_to_resume", NOTHING)], 1);
+    Stream::start(replay.command(&server.base, vec![], None).arg("--resume")).finish(
+        vec![caused(
+            refused("nothing_to_resume", NOTHING),
+            "nothing_to_resume",
+            "not_found",
+            "unknown",
+        )],
+        1,
+    );
     server.finish();
 }
 

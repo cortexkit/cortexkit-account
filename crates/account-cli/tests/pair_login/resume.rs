@@ -19,13 +19,31 @@ fn prints(replay: &PairReplay, command: &mut Command, sample: &str) {
     replay.finish_script();
     let rows: Vec<Value> = serde_json::from_str(CASES).unwrap();
     let row = rows.iter().find(|row| row["name"] == sample).unwrap();
-    let expected: String = row["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|line| line.as_str().unwrap())
-        .collect();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    let lines = row["lines"].as_array().unwrap();
+    let mut expected = String::new();
+    let cause = match sample {
+        "cancelled" | "cancelled_account_key" | "cancelled_before_it_waited" => {
+            Some(("enrollment_cancelled", "sign_in", "yes"))
+        }
+        "missing" => Some(("enrollment_cancelled", "sign_in", "unknown")),
+        "nothing" => Some(("nothing_to_resume", "not_found", "unknown")),
+        _ => None,
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let line = line.as_str().unwrap();
+        if let Some((code, group, started)) = cause.filter(|_| index + 1 == lines.len()) {
+            let event: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(event["event"], "refused");
+            expected.push_str(&format!("{}\n", caused(event, code, group, started)));
+        } else {
+            expected.push_str(line);
+        }
+    }
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for line in stdout.lines() {
+        assert_declared(&serde_json::from_str(line).unwrap());
+    }
+    assert_eq!(stdout, expected);
     assert_eq!(
         output.status.code().map(i64::from),
         row["exit_code"].as_i64()
