@@ -95,6 +95,7 @@ In a terminal, a new sign-in asks two questions:
      Show link to copy: open the link on another device, then paste its completion code here.
   2. Which method: GitHub, Google, Apple or passkey.
 --paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
+On Linux without a graphical display, the terminal skips question 1, prints the link and waits for the completion code.
 With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
 Leave either menu answer blank to stop before sign-in starts.

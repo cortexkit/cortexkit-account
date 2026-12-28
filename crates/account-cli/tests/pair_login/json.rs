@@ -188,10 +188,19 @@ fn finished(mut child: Child) -> Output {
     drop(child.stdin.take());
     let stdout = read(child.stdout.take().unwrap());
     let stderr = read(child.stderr.take().unwrap());
+    let status = wait_for_exit(&mut child);
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(100);
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait().unwrap() {
-            break status;
+            return status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -199,11 +208,6 @@ fn finished(mut child: Child) -> Output {
             panic!("the program never ended");
         }
         thread::sleep(Duration::from_millis(5));
-    };
-    Output {
-        status,
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
     }
 }
 
@@ -803,6 +807,10 @@ impl Fresh {
         stream.expect(json!({"event": "link", "url": approval_url(&self.server.base, &self.flow_id, &self.open_token),
             "comparison_phrase": PHRASE, "sensitive": true}));
         stream.expect(json!({"event": "waiting", "for": "sign_in"}));
+        self.return_code();
+    }
+
+    fn return_code(&self) {
         let (port, secret) = self.redirect.lock().unwrap().take().unwrap();
         let callback = format!(
             "/machine-enroll/complete?flow={}&secret={secret}&code={}",

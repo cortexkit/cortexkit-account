@@ -84,9 +84,8 @@ impl Home {
                 self.path().join("browser.log"),
             )
             .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
-            // Without a desktop session Linux returns the completion code by pasting,
-            // which the recorded ceremonies replay. Other platforms ignore these.
-            .env_remove("DISPLAY")
+            // These menus offer both a local browser and a copied link.
+            .env("DISPLAY", ":0")
             .env_remove("WAYLAND_DISPLAY");
         if terminal {
             command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
@@ -422,20 +421,19 @@ fn the_help_names_the_commands_whose_link_needs_paste_on_another_device() {
     }
 }
 
-// The next two need the local redirect replaced by pasting, which only a Linux
-// computer without a desktop session does on its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn explicit_no_browser_alone_skips_the_open_question() {
     let ceremony = ceremony("github");
     let server = Server::new(ceremony.steps.clone());
     let home = Home::new();
-    let run = home.login(
+    let mut command = home.command(
         &server.base,
         &["--no-browser", "login", "--account", ceremony.account],
         true,
-        &format!("1\n{}\n", ceremony.code),
     );
+    command.env_remove("DISPLAY");
+    let run = run(command, &format!("1\n{}\n", ceremony.code));
     server.finish();
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(PRESS_ENTER));
@@ -446,24 +444,34 @@ fn explicit_no_browser_alone_skips_the_open_question() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
-    let ceremony = ceremony("github");
-    let server = Server::new(ceremony.steps.clone());
-    let url = ceremony.url_on(&server.base);
-    let home = Home::new();
-    let run = home.login(
-        &server.base,
-        &["login", "--account", ceremony.account],
-        true,
-        &format!("1\n1\n{}\n", ceremony.code),
-    );
-    server.finish();
-    run.succeeded();
-    assert!(run.at(WHERE) < run.at(WHICH));
-    assert!(run.at(WHICH) < run.at("  Your code: "));
-    assert!(!run.has(LINK_STEPS) && !run.has(PRESS_ENTER) && !run.has(PRINTED_URL));
-    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
-    ceremony.check_enrolled(&home);
+fn screenless_login_prints_the_link_without_consuming_the_completion_code_as_enter() {
+    for paste in [false, true] {
+        let ceremony = ceremony("google");
+        let server = Server::new(ceremony.steps.clone());
+        let url = ceremony.url_on(&server.base);
+        let home = Home::new();
+        let mut command = home.command(
+            &server.base,
+            &["login", "--method", "google", "--account", ceremony.account],
+            true,
+        );
+        if paste {
+            command
+                .arg("--paste")
+                .env("DISPLAY", "")
+                .env("WAYLAND_DISPLAY", "");
+        } else {
+            command.env_remove("DISPLAY");
+        }
+        let run = run(command, &format!("{}\n", ceremony.code));
+        server.finish();
+        run.succeeded();
+        assert!(!run.has(WHERE) && !run.has(WHICH) && !run.has(PRESS_ENTER));
+        let link = run.at(&format!("{PRINTED_URL}{url}"));
+        assert!(run.at("  Your code: ") < link && link < run.at("Paste the completion code"));
+        assert_eq!(home.browser_log(), None);
+        ceremony.check_enrolled(&home);
+    }
 }
 
 #[test]

@@ -675,6 +675,11 @@ pub(super) fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<V
         )
         .env("CK_BIN", &replay.ck)
         .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("DISPLAY", ":0")
+        .env(
+            "CK_ACCOUNT_TEST_BROWSER_LOG",
+            replay.run._dir.path().join("browser.log"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

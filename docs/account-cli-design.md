@@ -35,8 +35,10 @@ ck account human-token [--method github|google|email|apple|passkey]
   and waits for device approval when necessary. It does not write a human JWT or accept
   `--email`, `--register-passkey`, or `--output`. By default, the browser returns its
   single-use completion code to the CLI's numeric loopback listener; `--paste` instead
-  asks the person to paste that code for a headless ceremony. Cancelled enrollment recovery is retired before
-  a fresh explicit login, using the same key and respecting the service's cooldown.
+  asks the person to paste that code. On Linux without a graphical display, terminal login
+  acts as if both `--no-browser` and `--paste` were set. It prints the link without waiting
+  for Enter. If the service confirms that an earlier request was cancelled, the command
+  stops. Run it again to sign in after any waiting period set by the service.
 - In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
   this computer's saved state and before any new vault key, Connected Devices step,
   enrollment request or browser launch: first "Open browser here" or
@@ -45,8 +47,9 @@ ck account human-token [--method github|google|email|apple|passkey]
   checking the comparison phrase, typing the terminal user code into the page, and pasting
   the completion code back into the original terminal. Choosing "Open browser here" opens
   the browser without a second "Press Enter" prompt. `--paste` or `--no-browser` skips the
-  first question with its usual meaning, and `--method` skips the second. An empty answer,
-  end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
+  first question with its usual meaning, and `--method` skips the second. At either menu, an empty
+  answer, end of input or an unlisted number cancels without starting a new enrollment. At the
+  completion code prompt a blank line stops the current sign-in without sending a code. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default. A new sign-in then needs
   `--account` or `--signed-in`, and without them it is refused before any link is made.

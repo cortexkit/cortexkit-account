@@ -395,7 +395,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             let options = LoginOptions {
                 method,
                 paste: paste || (json && cli.paste),
-                no_browser: cli.no_browser,
+                // A screenless terminal already gets a pasted code. Don't offer a
+                // browser here or wait for Enter before showing the link.
+                no_browser: cli.no_browser || (!json && machine::headless()),
                 expected_account: account.as_deref(),
                 pair,
                 signed_in,

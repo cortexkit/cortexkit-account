@@ -25,6 +25,7 @@ pub(super) fn run_in_terminal(
         )
         .env("CK_BIN", &replay.ck)
         .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("DISPLAY", ":0")
         .env(
             "CK_ACCOUNT_TEST_BROWSER_LOG",
             replay.run._dir.path().join("browser.log"),
@@ -56,6 +57,59 @@ pub(super) fn paste_start(replay: &PairReplay) -> Step {
             "paste_user_code": "ABCD-EFGH"
         })
     })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::new(&replay, true, start_again::join_steps(&replay));
+    let browser = replay.run._dir.path().join("browser.log");
+    let script = json!([
+        replay.material(&fresh.server.base),
+        no_copy(),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("pending"),
+        replay.status("active"),
+    ]);
+    fs::write(replay.script_path(), script.to_string()).unwrap();
+    let mut stream = Stream::start(
+        replay
+            .cli(&fresh.server.base)
+            .args(["login", "--pair", "--account", ACCOUNT])
+            .env(
+                "CK_ACCOUNT_TEST_SYSTEM_NAME",
+                s(replay.replay.computer(), "name"),
+            )
+            .env("CK_BIN", &replay.ck)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser)
+            .env_remove("DISPLAY")
+            .env("WAYLAND_DISPLAY", "wayland-0"),
+    );
+    stream.write("1\n1\n");
+    drop(stream.child.stdin.take());
+    let mut shown = String::new();
+    while !shown.contains("Waiting for you to approve") {
+        shown.push_str(&stream.lines.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    fresh.return_code();
+    let status = wait_for_exit(&mut stream.child);
+    shown.extend(stream.lines.iter());
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert!(shown.find(WHERE).unwrap() < shown.find(WHICH).unwrap());
+    assert!(shown.find(WHICH).unwrap() < shown.find("  Your code: ").unwrap());
+    assert!(!shown.contains(LINK_STEPS) && !shown.contains("Press Enter"));
+    assert!(!shown.contains("Open this page in a browser:"));
+    let url = approval_url(&fresh.server.base, &fresh.flow_id, &fresh.open_token);
+    assert_eq!(fs::read_to_string(browser).unwrap(), format!("{url}\n"));
+    assert_eq!(
+        Machine::load(&replay.run.paths.machine).unwrap().account,
+        ACCOUNT
+    );
+    replay.finish_script();
+    fresh.server.finish();
 }
 
 #[test]
