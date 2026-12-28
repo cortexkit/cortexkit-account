@@ -2208,13 +2208,23 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
     ) -> Result<Zeroizing<String>, Error> {
-        self.receive_after(client, start, no_browser, true).await
+        self.receive_with(
+            client,
+            start,
+            no_browser,
+            true,
+            Instant::now,
+            crate::flow::prompt_secret,
+        )
+        .await
     }
 
-    /// Like `receive`. `ask_before_opening` is false when the person has just chosen
+    /// Only login treats a blank completion code as stopping this sign-in. Device
+    /// removal and relay unbinding use `receive` for their own confirmation steps.
+    /// `ask_before_opening` is false when the person has just chosen
     /// to open the browser on this computer, so they are not asked to press Enter for
     /// the same decision a second time; the codes are still printed first.
-    pub async fn receive_after(
+    pub async fn receive_login(
         self,
         client: &AccountClient,
         start: &Start,
@@ -2227,12 +2237,18 @@ impl Handoff {
             no_browser,
             ask_before_opening,
             Instant::now,
-            crate::flow::prompt_secret,
+            |label| {
+                let code = crate::flow::prompt_secret(label)?;
+                if code.is_empty() {
+                    return Err(crate::flow::FlowError::NoCompletionCode);
+                }
+                Ok(code)
+            },
         )
         .await
     }
 
-    /// `receive_after` with its clock and the reading of the pasted code supplied by the caller,
+    /// `receive` with its clock and the reading of the pasted code supplied by the caller,
     /// so a test can let the time pass without waiting for it.
     async fn receive_with(
         self,

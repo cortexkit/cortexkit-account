@@ -905,6 +905,27 @@ fn a_second_login_at_the_same_time_leaves_the_saved_request_alone() {
 }
 
 #[test]
+fn a_blank_completion_code_preserves_an_earlier_request_and_its_keys() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![interactive::paste_start(&replay)]);
+    save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
+    let saved = fs::read(&replay.run.registration).unwrap();
+    let output = interactive::run_in_terminal(
+        &replay,
+        &server.base,
+        vec![replay.material(&server.base)],
+        "2\n1\n\n",
+    );
+    server.finish();
+    replay.finish_script();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Sign-in stopped. No completion code was sent."));
+    assert_eq!(fs::read(&replay.run.registration).unwrap(), saved);
+    joins(&replay, vec![], machine::now_ms() - DAY_MS);
+}
+
+#[test]
 fn a_terminal_run_says_that_the_first_try_did_not_get_through() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![

@@ -735,6 +735,8 @@ pub enum FlowError {
     UnknownMethod(String),
     #[error("No sign-in option was chosen, so no new sign-in was started.")]
     SignInNotChosen,
+    #[error("Sign-in stopped. No completion code was sent.")]
+    NoCompletionCode,
     #[error("Your account has no sign-in method that can confirm this change. It needs GitHub, Google, Apple or a passkey; an email code isn't enough. Add GitHub, Google or Apple with `ck account link`, then try again.")]
     NoConfirmationMethod,
     #[error("An email code can't confirm this change. Use GitHub, Google, Apple or a passkey, or leave out --method to choose from your account's methods.")]

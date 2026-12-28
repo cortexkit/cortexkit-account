@@ -97,7 +97,8 @@ In a terminal, a new sign-in asks two questions:
 --paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
 With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
-An empty answer cancels before any new enrollment starts.
+Leave either menu answer blank to stop before sign-in starts.
+At the completion code prompt, press Enter with no code to stop this sign-in.
 Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
 
@@ -230,7 +231,7 @@ impl Output {
     ) -> Result<zeroize::Zeroizing<String>, machine::Error> {
         if !self.json {
             return handoff
-                .receive_after(client, start, no_browser, ask_before_opening)
+                .receive_login(client, start, no_browser, ask_before_opening)
                 .await;
         }
         handoff

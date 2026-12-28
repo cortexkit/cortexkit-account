@@ -44,6 +44,40 @@ pub(super) fn run_in_terminal(
     finished(child)
 }
 
+pub(super) fn paste_start(replay: &PairReplay) -> Step {
+    let flow_id = replay.replay.flow_id();
+    let token = URL_SAFE_NO_PAD.encode([29; 32]);
+    Step::new("POST", "/v1/machine/enroll/start", Value::Null).reply_with(move |req| {
+        let base = format!("http://{}", req.header("host").unwrap());
+        json!({
+            "flow_id": flow_id, "open_token": token,
+            "approval_url": approval_url(&base, &flow_id, &token),
+            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 120_000,
+            "paste_user_code": "ABCD-EFGH"
+        })
+    })
+}
+
+#[test]
+fn a_blank_completion_code_stops_pair_login_and_releases_the_staged_keys() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![paste_start(&replay)]);
+    let output = run_in_terminal(
+        &replay,
+        &server.base,
+        vec![replay.material(&server.base), cancel()],
+        "2\n2\n\n",
+    );
+    server.finish();
+    replay.finish_script();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Paste the completion code"));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "ck account: Sign-in stopped. No completion code was sent."
+    );
+}
+
 #[test]
 fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     let replay = PairReplay::new();

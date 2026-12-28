@@ -325,6 +325,33 @@ fn explicit_paste_skips_the_open_question_and_keeps_its_browser_prompt() {
 }
 
 #[test]
+fn a_blank_completion_code_stops_login_before_submitting_any_code() {
+    let stopped = "Sign-in stopped. No completion code was sent.";
+    let invalid = "Invalid machine proof or server response.";
+    for (input, expected) in [
+        ("\n", stopped),
+        ("  \t\r\n", stopped),
+        ("", stopped),
+        ("bad\n", invalid),
+    ] {
+        let ceremony = ceremony("google");
+        let server = Server::new(vec![ceremony.steps[0].clone()]);
+        let home = Home::new();
+        let run = home.login(
+            &server.base,
+            &["login", "--method", "google", "--paste", "--no-browser"],
+            true,
+            input,
+        );
+        server.finish();
+        assert!(run.has("Paste the completion code"), "{}", run.stdout);
+        assert_eq!(run.status, Some(1));
+        assert_eq!(run.stderr.trim(), format!("ck account: {expected}"));
+        assert!(!home.account_file("machine.json").exists());
+    }
+}
+
+#[test]
 fn explicit_no_browser_with_paste_skips_the_open_question_and_never_launches() {
     let ceremony = ceremony("google");
     let server = Server::new(ceremony.steps.clone());
