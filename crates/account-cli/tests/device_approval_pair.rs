@@ -31,6 +31,55 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 #[test]
+fn email_pair_shows_the_service_date_but_keeps_device_and_machine_approval_distinct() {
+    use cortexkit_account_cli::notice::{signin_label, EnrollmentView};
+
+    let bytes = include_bytes!("fixtures/email-device-approval-v1/email-device-approval.json");
+    assert_eq!(
+        cortexkit_account_cli::machine::hex(&Sha256::digest(bytes)),
+        "2e12d14190c309ac72859db8fb83e5f85133cbdfd4ba40dddefc9861d7b49ab2"
+    );
+    let sample: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(sample["notice"]["enrollment"], sample["card"]);
+    let mut card: EnrollmentView = serde_json::from_value(sample["card"].clone()).unwrap();
+    card.validate().unwrap();
+    assert_eq!(card.roster, "pair");
+    assert_eq!(signin_label(&card.signin_method), "email code");
+    let created = card.created_at_ms.parse::<u64>().unwrap();
+    let date = card.activate_after_ms.parse::<u64>().unwrap();
+    assert_eq!(date - created, 48 * 60 * 60 * 1000);
+    let before = cortexkit_account_cli::devices::pending_text(&card, created);
+    assert!(before.contains(&card.target().unwrap().code.to_string()));
+    assert!(!before.contains("any moment now"));
+    assert!(cortexkit_account_cli::devices::pending_text(&card, date).contains("any moment now"));
+    card.activate_after_ms = (created + 7 * 24 * 60 * 60 * 1000).to_string();
+    let moved = cortexkit_account_cli::devices::pending_text(&card, date);
+    assert_ne!(before, moved);
+    assert!(!moved.contains("any moment now"));
+
+    // The sample's approver is a Connected Devices entry, not an account machine key.
+    let challenge: ActionChallenge = serde_json::from_value(sample["challenge"].clone()).unwrap();
+    assert_eq!(challenge.approver_roster, "rendezvous");
+    assert_eq!(challenge.enrollment_id, card.enrollment_id);
+    assert_eq!(challenge.target_approval_fingerprint, card.fingerprint);
+    let signed = &sample["signed_statement"];
+    assert_eq!(signed["challenge_id"], challenge.challenge_id);
+    UnparsedPublicKey::new(
+        &ED25519,
+        unhex(text(&sample, "approver_ed25519_pubkey_hex")),
+    )
+    .verify(
+        text(&sample["challenge"], "transcript").as_bytes(),
+        &unhex(text(signed, "signature")),
+    )
+    .unwrap();
+    assert_eq!(
+        action_transcript(&challenge, "01ARZ3NDEKTSV4RRFFQ69G5FAY"),
+        Err(TranscriptError::ContextMismatch("machine actor"))
+    );
+}
+
+#[test]
 fn the_copied_vectors_match_their_published_checksums() {
     let sums = std::fs::read_to_string(fixture_dir().join("SHA256SUMS")).unwrap();
     let mut checked = 0;
