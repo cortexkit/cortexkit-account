@@ -21,6 +21,28 @@ pub struct Loopback {
 
 const HEADERS: &str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\n";
 const DONE: &str = "<!doctype html><html><title>CortexKit</title><p>Return to your terminal to check the result.</p></html>";
+const CANCELLED: &str = "<!doctype html><html><title>CortexKit</title><p>Sign-in cancelled. Nothing was removed. Return to your terminal.</p></html>";
+
+enum Callback {
+    Code(String),
+    Declined,
+}
+
+impl Callback {
+    fn code(self) -> Option<String> {
+        match self {
+            Self::Code(code) => Some(code),
+            Self::Declined => None,
+        }
+    }
+
+    fn page(&self) -> &'static str {
+        match self {
+            Self::Code(_) => DONE,
+            Self::Declined => CANCELLED,
+        }
+    }
+}
 
 impl Loopback {
     pub fn bind() -> Result<Self, Error> {
@@ -45,10 +67,30 @@ impl Loopback {
     }
 
     pub async fn wait(self, flow: &str, timeout: Duration) -> Result<String, Error> {
+        self.wait_with(flow, timeout, false)
+            .await?
+            .code()
+            .ok_or(Error::Invalid)
+    }
+
+    pub(crate) async fn wait_removal(
+        self,
+        flow: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, Error> {
+        Ok(self.wait_with(flow, timeout, true).await?.code())
+    }
+
+    async fn wait_with(
+        self,
+        flow: &str,
+        timeout: Duration,
+        accept_decline: bool,
+    ) -> Result<Callback, Error> {
         ulid(flow)?;
         let timeout = timeout.min(Duration::from_secs(900));
         let deadline = Instant::now().checked_add(timeout).ok_or(Error::Timeout)?;
-        let mut completion = None;
+        let mut completion: Option<Callback> = None;
         let mut clean_deadline = deadline;
         while Instant::now() < clean_deadline {
             match self.listener.accept() {
@@ -66,15 +108,22 @@ impl Loopback {
                     if remaining.is_zero() {
                         break;
                     }
-                    let had_code = completion.is_some();
-                    if self.answer(flow, target, &mut completion, |status, extra, body| {
-                        stream
-                            .set_write_timeout(Some(remaining.min(Duration::from_millis(250))))?;
-                        respond(&mut stream, status, extra, body)
-                    }) {
+                    let had_handback = completion.is_some();
+                    if self.answer(
+                        flow,
+                        target,
+                        &mut completion,
+                        accept_decline,
+                        |status, extra, body| {
+                            stream.set_write_timeout(Some(
+                                remaining.min(Duration::from_millis(250)),
+                            ))?;
+                            respond(&mut stream, status, extra, body)
+                        },
+                    ) {
                         break;
                     }
-                    if !had_code && completion.is_some() {
+                    if !had_handback && completion.is_some() {
                         clean_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
                     }
                 }
@@ -106,25 +155,28 @@ impl Loopback {
         &self,
         flow: &str,
         target: Result<String, Error>,
-        completion: &mut Option<String>,
+        completion: &mut Option<Callback>,
+        accept_decline: bool,
         write: impl FnOnce(&str, &str, &str) -> io::Result<()>,
     ) -> bool {
-        if completion.is_some() {
+        if let Some(result) = completion {
             match target {
                 Ok(target) if target == "/machine-enroll/done" => {
-                    return write("200 OK", "", DONE).is_ok();
+                    return write("200 OK", "", result.page()).is_ok();
                 }
                 Err(Error::Timeout | Error::Io(_)) => {
-                    // This might be a spare browser connection. Give it the neutral
-                    // closing message without taking the real redirect's place.
-                    let _ = write("200 OK", "", DONE);
+                    // This might be a spare browser connection. Do not let it
+                    // take the real redirect's place.
+                    let _ = write("200 OK", "", result.page());
                     return false;
                 }
                 _ => {}
             }
         } else if let Ok(target) = target {
-            if let Ok(code) = callback(&target, self.port, flow, &self.secret) {
-                *completion = Some(code);
+            if let Ok(result) =
+                parse_callback(&target, self.port, flow, &self.secret, accept_decline)
+            {
+                *completion = Some(result);
                 let _ = write("303 See Other", "Location: /machine-enroll/done\r\n", "");
                 return false;
             }
@@ -190,6 +242,18 @@ fn read_target_with(
 }
 
 pub fn callback(target: &str, port: u16, flow: &str, secret: &str) -> Result<String, Error> {
+    parse_callback(target, port, flow, secret, false)?
+        .code()
+        .ok_or(Error::Invalid)
+}
+
+fn parse_callback(
+    target: &str,
+    port: u16,
+    flow: &str,
+    secret: &str,
+    accept_decline: bool,
+) -> Result<Callback, Error> {
     if !target.starts_with("/machine-enroll/complete?") || target.contains('#') {
         return Err(Error::Invalid);
     }
@@ -216,9 +280,16 @@ pub fn callback(target: &str, port: u16, flow: &str, secret: &str) -> Result<Str
     if !bool::from(matches) {
         return Err(Error::Invalid);
     }
-    let code = field("code")?;
-    raw_secret(code)?;
-    Ok(code.to_owned())
+    // Exactly three pairs plus the two required bindings leave room for only
+    // one code or decline, never both or any duplicate.
+    if let Ok(code) = field("code") {
+        raw_secret(code)?;
+        Ok(Callback::Code(code.to_owned()))
+    } else if accept_decline && field("error")? == "declined" {
+        Ok(Callback::Declined)
+    } else {
+        Err(Error::Invalid)
+    }
 }
 
 fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) -> io::Result<()> {
@@ -236,10 +307,12 @@ mod tests {
         let flow = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
         let mut completion = None;
         let reset = Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
-        assert!(!listener.answer(flow, reset, &mut completion, |_, _, _| {
-            // On macOS, setting the write timeout of a reset socket can fail with EINVAL.
-            Err(io::Error::from(io::ErrorKind::InvalidInput))
-        }));
+        assert!(
+            !listener.answer(flow, reset, &mut completion, false, |_, _, _| {
+                // On macOS, setting the write timeout of a reset socket can fail with EINVAL.
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            })
+        );
         assert!(completion.is_none());
 
         let code = random_secret();
@@ -247,24 +320,28 @@ mod tests {
             "/machine-enroll/complete?flow={flow}&secret={}&code={code}",
             listener.secret,
         );
-        assert!(
-            !listener.answer(flow, Ok(callback), &mut completion, |status, extra, _| {
+        assert!(!listener.answer(
+            flow,
+            Ok(callback),
+            &mut completion,
+            false,
+            |status, extra, _| {
                 assert_eq!(status, "303 See Other");
                 assert_eq!(extra, "Location: /machine-enroll/done\r\n");
                 Ok(())
-            })
-        );
-        assert!(completion.as_ref() == Some(&code));
+            }
+        ));
+        assert!(completion.and_then(Callback::code).as_ref() == Some(&code));
     }
 
     #[test]
     fn a_slow_or_lost_final_page_points_to_the_terminal_but_a_refusal_stays_refused() {
         let listener = Loopback::bind().unwrap();
         let flow = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        let mut completion = Some(random_secret());
+        let mut completion = Some(Callback::Code(random_secret()));
         for refused in [Ok("/not-done".to_owned()), Err(Error::Invalid)] {
             assert!(
-                !listener.answer(flow, refused, &mut completion, |status, _, body| {
+                !listener.answer(flow, refused, &mut completion, false, |status, _, body| {
                     assert_eq!(status, "410 Gone");
                     assert_eq!(body, "Hand-back refused.");
                     Ok(())
@@ -280,7 +357,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                listener.answer(flow, read, &mut completion, |status, _, body| {
+                listener.answer(flow, read, &mut completion, false, |status, _, body| {
                     assert_eq!(status, "200 OK");
                     assert!(body.contains("Return to your terminal to check the result."));
                     Ok(())
