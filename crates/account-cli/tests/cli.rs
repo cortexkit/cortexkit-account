@@ -93,23 +93,27 @@ fn help_names_ck_account_and_lists_status() {
         );
     }
     let login_help = run(&["login", "--help"]);
-    assert!(help.contains("GitHub, passkey, Apple or Google"), "{help}");
     assert!(
-        login_help.contains("GitHub, passkey, Apple or Google"),
+        help.contains("GitHub, Google, Apple, Passkey or Email"),
+        "{help}"
+    );
+    assert!(
+        login_help.contains("GitHub, Google, Apple, Passkey or Email"),
         "{login_help}"
     );
     assert!(
-        login_help.contains("github (default), passkey, apple or google"),
+        login_help.contains("github (default), google, apple, passkey or email"),
         "{login_help}"
     );
     assert!(
-        login_help.contains("Apple or Google sign-in email"),
+        login_help.contains("verified email from Email, Apple or Google"),
         "{login_help}"
     );
     assert!(
         login_help.contains("Usage: ck account login"),
         "{login_help}"
     );
+    assert!(login_help.contains("--methods"));
 }
 
 #[test]
@@ -213,25 +217,69 @@ fn respond_status(stream: &mut std::net::TcpStream, status: &str, body: &str) {
 }
 
 #[test]
-fn login_rejects_email_machine_enrollment_without_network_or_jwt_output() {
-    let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
-        .args([
-            "--base-url",
-            "http://127.0.0.1:9",
-            "login",
-            "--method",
-            "email",
-        ])
+fn login_methods_prints_the_offline_recording_without_touching_state() {
+    let home = platform::tempdir();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+    #[cfg(feature = "test-seam")]
+    command.arg("--base-url").arg("not-an-account-origin");
+    let output = command
+        .args(["login", "--methods"])
+        .env("HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .env(platform::STATE_ENV, home.path())
+        .env("CK_AUTH_BIN", home.path().join("missing-vault"))
         .output()
         .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&result.stderr)
-        .contains("can join with GitHub, Google, Apple or a passkey only"));
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        output.stdout,
+        include_bytes!("fixtures/login-email-json-v1/methods.jsonl")
+    );
+    assert!(output.stderr.is_empty());
+    assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn login_methods_conflicts_with_all_login_options() {
+    for flags in [
+        &["--method", "email"][..],
+        &["--account", "example@example.test"],
+        &["--paste"],
+        &["--no-browser"],
+        &["--pair"],
+        &["--finish"],
+        &["--pair", "--json"],
+        &["--pair", "--json", "--signed-in"],
+        &["--pair", "--resume"],
+    ] {
+        for leading in [false, true] {
+            if leading && !matches!(flags[0], "--paste" | "--no-browser") {
+                continue;
+            }
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+            if leading {
+                command.args(flags).args(["login", "--methods"]);
+            } else {
+                command.args(["login", "--methods"]).args(flags);
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "option: {}", flags[0]);
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+        }
+    }
+}
+
+#[test]
+fn login_help_explains_when_email_can_add_a_computer() {
     let help = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args(["login", "--help"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains(
+        "Email can add a computer only when the account asks one of its devices for approval."
+    ));
     assert!(text.contains("--paste"));
     // `ck setup` runs `login --pair` on a new computer, so the flag is part of
     // the documented command now that the account service serves pairing.

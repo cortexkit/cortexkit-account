@@ -36,6 +36,12 @@ installation, after checking their ownership and permissions, and never searches
 
 Run `ck-account --help` for all commands and options.
 
+To add this computer, choose GitHub, Google, Apple, Passkey or Email, or set
+`--method` (`github` is the default without a terminal). An emailed code can add
+a computer only if the account asks one of its devices for approval. The computer
+then waits for approval. If nobody answers, it gets in after 48 hours, or up to
+7 days. If the account can't add a computer by email, the browser explains why.
+
 For apps that drive GitHub connection, `ck account relay connect github --json`
 streams one flushed JSON object per line (`link` with `sensitive: true` for the app
 to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without opening a

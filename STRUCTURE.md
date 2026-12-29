@@ -45,7 +45,8 @@ docs/                          CLI design notes
   `main.rs`, and a test against the service's recorded vector, vendored with its `SOURCE`
   and SHA-256 pin.
 - **A sign-in method:** `LoginMethod` and its flow in `flow.rs`; machine enrollment also needs
-  the method in `login_choice.rs` `METHODS` (which `login` accepts and offers in a terminal) and its identity case in `machine_identity.rs`.
+  the method in `login_choice.rs` `ENROLLMENT_METHODS` and its identity case in `machine_identity.rs`.
+  `CONFIRMATION_METHODS` lists only methods that can also confirm an account change.
 - **Anything that writes a secret file:** `secret_file.rs`, never a plain `fs::write`.
 - **Tests:** integration tests in `crates/account-cli/tests/` drive the real binary against
   stand-in servers that replay the recorded exchanges (`tests/support/standin.rs`, and the

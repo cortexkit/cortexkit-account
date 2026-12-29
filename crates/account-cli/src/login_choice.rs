@@ -7,19 +7,48 @@ use crate::{
     status,
 };
 
-/// The sign-in methods that can enroll a computer, in the order they are offered. The same
-/// ones can confirm a change, because the account service checks both in the same way.
-/// It accepts an email code for neither, so email is never offered here. The question for a
-/// computer says what somebody can do who signs in with email only.
-pub const METHODS: [(LoginMethod, &str); 4] = [
+/// Methods that can confirm a change. An emailed code is not enough for confirmation.
+const CONFIRMATION_METHODS: [(LoginMethod, &str); 4] = [
     (LoginMethod::Github, "GitHub"),
     (LoginMethod::Google, "Google"),
     (LoginMethod::Apple, "Apple"),
     (LoginMethod::Passkey, "Passkey"),
 ];
 
+/// Methods offered for a new computer. The browser checks whether the account can use email.
+const ENROLLMENT_METHODS: [(LoginMethod, &str); 5] = [
+    (LoginMethod::Github, "GitHub"),
+    (LoginMethod::Google, "Google"),
+    (LoginMethod::Apple, "Apple"),
+    (LoginMethod::Passkey, "Passkey"),
+    (LoginMethod::Email, "Email"),
+];
+
 pub fn enrolls_computers(method: LoginMethod) -> bool {
-    METHODS.iter().any(|(offered, _)| *offered == method)
+    ENROLLMENT_METHODS
+        .iter()
+        .any(|(offered, _)| *offered == method)
+}
+
+/// A versioned description of this CLI's menus, independent of any account.
+pub fn methods_json_line() -> String {
+    #[derive(serde::Serialize)]
+    struct Methods {
+        v: u8,
+        computer: Vec<&'static str>,
+        confirm: Vec<&'static str>,
+    }
+
+    let names =
+        |list: &[(LoginMethod, &str)]| list.iter().map(|(method, _)| method.as_str()).collect();
+    let mut line = serde_json::to_string(&Methods {
+        v: 1,
+        computer: names(&ENROLLMENT_METHODS),
+        confirm: names(&CONFIRMATION_METHODS),
+    })
+    .expect("a version and method names can be serialized");
+    line.push('\n');
+    line
 }
 
 /// What the command line already decided before any question is asked.
@@ -98,9 +127,7 @@ const LINK_STEPS: [&str; 5] = [
     "  4. The page then shows a completion code. Paste it back into this terminal.",
 ];
 
-/// Somebody who made the account with an emailed code finds no way of theirs in the list. Without
-/// a word they pick another one, which belongs to another account or to none.
-const EMAIL_ONLY: &str = "An emailed code can't add a computer. If you sign in with email, first add GitHub, Google or Apple to your account: `ck account link --primary email`. It takes effect after up to 48 hours.";
+pub const EMAIL_APPROVAL: &str = "One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 pub fn choose(
     requested: Requested,
@@ -130,8 +157,7 @@ pub fn choose(
         }
     }
     if requested.method.is_none() {
-        terminal.show(EMAIL_ONLY);
-        sign_in.method = pick_method(terminal, &METHODS)?;
+        sign_in.method = pick_method(terminal, &ENROLLMENT_METHODS)?;
     }
     Ok(sign_in)
 }
@@ -147,7 +173,7 @@ pub fn once_more(
     if let Some(method) = requested {
         return Ok(method);
     }
-    let mut offered = METHODS.to_vec();
+    let mut offered = CONFIRMATION_METHODS.to_vec();
     if let Some(first) = joined_with.and_then(|method| method.parse::<LoginMethod>().ok()) {
         match offered.iter().position(|(method, _)| *method == first) {
             Some(index) => offered[..=index].rotate_right(1),
@@ -166,7 +192,13 @@ pub(crate) async fn for_confirmation(
     jwt: Option<&str>,
 ) -> Result<LoginMethod, FlowError> {
     match requested {
-        Some(method) if enrolls_computers(method) => return Ok(method),
+        Some(method)
+            if CONFIRMATION_METHODS
+                .iter()
+                .any(|(offered, _)| *offered == method) =>
+        {
+            return Ok(method);
+        }
         Some(_) => return Err(FlowError::MethodCannotConfirm),
         None => {}
     }
@@ -178,7 +210,7 @@ pub(crate) async fn for_confirmation(
     } else {
         None
     };
-    let mut offered = METHODS.to_vec();
+    let mut offered = CONFIRMATION_METHODS.to_vec();
     if let Some(account) = account {
         offered.retain(|(method, _)| {
             account
@@ -321,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_bare_login_asks_where_then_which_method() {
-        for (index, (method, name)) in METHODS.iter().enumerate() {
+        for (index, (method, name)) in ENROLLMENT_METHODS.iter().enumerate() {
             let number = (index + 1).to_string();
             let mut terminal = Scripted::new(&["1", &number]);
             let chosen = choose(requested(None, false, false), true, &mut terminal).unwrap();
@@ -352,29 +384,29 @@ mod tests {
     }
 
     #[test]
-    fn email_is_never_offered_or_accepted() {
-        let mut terminal = Scripted::new(&["1"]);
-        choose(
-            requested(Some(LoginMethod::Github), false, false),
-            true,
-            &mut terminal,
-        )
-        .unwrap();
-        let mut terminal = Scripted::new(&["1", "1"]);
-        choose(requested(None, false, false), true, &mut terminal).unwrap();
-        assert!(!terminal
-            .shown
-            .iter()
-            .any(|line| line.starts_with("  ") && line.to_lowercase().contains("email")));
-        // Somebody whose account has only an email learns what to do before they choose.
-        let hint = terminal.shown.iter().position(|line| line == EMAIL_ONLY);
-        let methods = terminal
-            .shown
-            .iter()
-            .position(|line| line == "Sign in with:");
-        assert!(hint.is_some() && hint < methods);
-        assert!(!enrolls_computers(LoginMethod::Email));
-        for answer in ["5", "email", "0", "-1", "1.0"] {
+    fn only_the_enrollment_question_offers_email_as_the_fifth_method() {
+        let four = ["  1. GitHub", "  2. Google", "  3. Apple", "  4. Passkey"];
+        let mut confirmation = Scripted::new(&["1"]);
+        pick_method(&mut confirmation, &CONFIRMATION_METHODS).unwrap();
+        assert_eq!(confirmation.shown[1..5], four);
+        assert_eq!(
+            confirmation.shown[5..],
+            ["Select 1-4, or press Enter to cancel: "]
+        );
+
+        let mut enrollment = Scripted::new(&["5"]);
+        let chosen = choose(requested(None, true, false), true, &mut enrollment).unwrap();
+        assert_eq!(chosen.method, LoginMethod::Email);
+        assert_eq!(enrollment.shown[1..5], four);
+        assert_eq!(
+            enrollment.shown[5..],
+            ["  5. Email", "Select 1-5, or press Enter to cancel: "]
+        );
+    }
+
+    #[test]
+    fn sign_in_questions_only_accept_listed_numbers() {
+        for answer in ["6", "email", "0", "-1", "1.0"] {
             let mut terminal = Scripted::new(&["1", answer]);
             assert!(matches!(
                 choose(requested(None, false, false), true, &mut terminal),

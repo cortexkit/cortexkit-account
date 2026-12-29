@@ -51,8 +51,10 @@ pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
+    #[error("This computer's request has ended without a yes. It can ask again within 24 hours of that.")]
     EnrollmentCancelled,
+    #[error("This computer was declined, on another device or through the warning email. It can ask again in 24 hours.")]
+    EnrollmentDeclined,
     /// The account doesn't find the request. That can have other reasons than a cancellation, and
     /// only after a cancellation the next request has to wait.
     #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
@@ -459,7 +461,8 @@ impl Machine {
                         key_is_fresh,
                         error,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| request_end_during_wait(error, shown.is_some()))?;
                     join_lost = true;
                     (true, false)
                 }
@@ -550,6 +553,7 @@ impl Machine {
                     }
                     Err(error) => {
                         if let Some(ended) = end_of_request(&error, pair) {
+                            let ended = request_end_during_wait(ended, shown.is_some());
                             return self
                                 .cancelled_enrollment(
                                     client,
@@ -662,14 +666,10 @@ impl Machine {
                     return self.finish_join(key_id, enrollment_path, &enrollment, terminal);
                 }
                 "cancelled" => {
+                    let ended =
+                        request_end_during_wait(Error::EnrollmentCancelled, shown.is_some());
                     return self
-                        .cancelled_enrollment(
-                            client,
-                            signer,
-                            enrollment_path,
-                            &enrollment,
-                            Error::EnrollmentCancelled,
-                        )
+                        .cancelled_enrollment(client, signer, enrollment_path, &enrollment, ended)
                         .await;
                 }
                 _ => {
@@ -1348,6 +1348,15 @@ pub(crate) fn refusal_ends_request(refusal: &ClientError, pair: bool) -> bool {
 
 pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
     end_of_request(error, pair).is_some()
+}
+
+/// A pending answer from this run means it ended while we held the enrollment lock.
+/// A pre-existing end tells us nothing about who stopped the request.
+fn request_end_during_wait(error: Error, saw_pending: bool) -> Error {
+    match error {
+        Error::EnrollmentCancelled if saw_pending => Error::EnrollmentDeclined,
+        other => other,
+    }
 }
 
 /// What the person is told if the refusal says that the request has ended.

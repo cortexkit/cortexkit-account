@@ -55,12 +55,12 @@
     {
       "code": "enrollment_cancelled",
       "group": "sign_in",
-      "about": "The request to add this computer was cancelled. Sign in again to start a new request."
+      "about": "This computer’s request has ended without a yes. It can ask again within 24 hours of that."
     },
     {
       "code": "enrollment_cancelled_wait",
       "group": "wait",
-      "about": "The request to add this computer was cancelled. Sign in again once 24 hours have passed since the cancellation."
+      "about": "This computer’s request has ended without a yes. It can ask again within 24 hours of that."
     },
     {
       "code": "enrollment_cooldown",
@@ -140,7 +140,7 @@
     {
       "code": "unsupported_method",
       "group": "sign_in",
-      "about": "An email code alone can’t add this computer. Use GitHub, Google, Apple or a passkey linked to your account."
+      "about": "This sign-in method can’t add this computer. Try another sign-in method linked to your account."
     },
     {
       "code": "vault_key_gone",
