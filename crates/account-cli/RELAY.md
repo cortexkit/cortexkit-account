@@ -92,7 +92,11 @@ credential and exact Plexus read grant. Read access that Service Connections dec
 made beside it. A `ck-auth` that doesn't know the option counts as "not declared". `--add-repositories` authorizes again
 without minting. A rerun after an interrupted connect resumes the saved attempt
 and says so. Finish in the original browser tab or use `--restart` to start a new
-attempt, also when the connection already works. Authorization URLs are never saved in `relay.json`, and never appear in
+attempt, also when the connection already works. If an earlier request to add
+repositories has ended, plain connect keeps the working connection and the
+terminal tells you to use `--add-repositories` for a new request. The terminal
+clears the ended attempt after showing that advice; a JSON caller leaves it saved.
+Authorization URLs are never saved in `relay.json`, and never appear in
 `Progress` events either, so serializing `Progress` values cannot leak the link.
 In addition to human `Progress::Message` lines, the library emits typed `Progress`
 milestones (`Waiting`, `Resumed`, `Saving`) for stream callers; the text CLI ignores
@@ -272,7 +276,8 @@ Disconnect = {
 - **`resumed`:** an earlier saved attempt is picked up; no new `link` is emitted
   because its URL is not kept (offer `--restart`). If the saved attempt gets
   `attempt_not_found` from the service, a new attempt starts in the same run and
-  emits `link` and `waiting` later.
+  emits `link` and `waiting` when there is no working connection. Otherwise plain
+  connect ends with `done` (`already_connected`) and no new `link`.
 - **`saving`:** emitted right before minting/storing the relay credential in the
   vault. Omitted when the existing vault credential is reused (for example
   `already_connected` or `--add-repositories` with a live vault credential). A credential

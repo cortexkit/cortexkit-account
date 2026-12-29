@@ -226,15 +226,14 @@ impl AccountClient {
         method: reqwest::Method,
         path: &str,
         bearer: &str,
-    ) -> Result<(StatusCode, zeroize::Zeroizing<Vec<u8>>), ClientError> {
+    ) -> Result<RawReply, ClientError> {
         let response = self
             .http
             .request(method, self.url(path)?)
             .bearer_auth(bearer)
             .send()
             .await?;
-        let reply = read_reply(response, MAX_RESPONSE_BYTES).await?;
-        Ok((reply.status, reply.body))
+        read_reply(response, MAX_RESPONSE_BYTES).await
     }
 
     /// A raw machine call whose success body the caller decodes itself, for a route
@@ -406,7 +405,7 @@ fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> Clie
     }
 }
 
-fn wait_in_body(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn wait_in_body(bytes: &[u8]) -> Option<u64> {
     #[derive(Deserialize)]
     struct Wait {
         retry_after_s: u64,
@@ -461,7 +460,7 @@ fn refusal_code(bytes: &[u8]) -> String {
 pub fn refusal_text(code: &str) -> Option<&'static str> {
     Some(match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again in a minute."
+            "The account could not be checked right now. Try again later."
         }
         "account_in_use" => {
             "The way to sign in that you want to add opens a CortexKit account that holds something, such as a backup. Nothing was changed. If you want to keep that account, start there and add the other way to sign in to it."
@@ -473,7 +472,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         }
         "apple_receipt_expired" => "Apple sign-in confirmation expired.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again in a minute."
+            "Approval is temporarily unavailable. Try again later."
         }
         "attestation_expired" => "Sign-in confirmation expired.",
         "attestation_spent" => "Sign-in confirmation was already used.",
@@ -525,7 +524,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "provider_denied" => "The sign-in provider denied the request.",
         "provider_error" => "The sign-in provider could not complete the request.",
         "rate_limited" => {
-            "The service is receiving too many requests. Try again in a few minutes."
+            "The service is receiving too many requests. Try again later."
         }
         "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
         "replacement_conflict" => "The computer replacement conflicts with another request.",
@@ -560,7 +559,7 @@ pub(crate) fn is_printable_code(code: &str) -> bool {
 pub(crate) fn refusal_sentence(code: &str, pause: Option<Pause>) -> Option<&'static str> {
     let text = refusal_text(code)?;
     Some(match pause {
-        Some(_) => text.strip_suffix(" Try again in a minute.").unwrap_or(text),
+        Some(_) => text.strip_suffix(" Try again later.").unwrap_or(text),
         None => text,
     })
 }
@@ -1131,11 +1130,39 @@ mod tests {
         let bare = br#"{"error":"approval_unavailable"}"#;
         let error = api_error(StatusCode::SERVICE_UNAVAILABLE, bare, None);
         assert_eq!(Pause::from_error(&error), None);
-        assert!(error.to_string().contains("Try again in a minute."));
+        assert!(error.to_string().contains("Try again later."));
         // No other refusal is documented to have the wait in its body.
         let other = br#"{"error":"rate_limited","retry_after_s":300}"#;
         let error = api_error(StatusCode::TOO_MANY_REQUESTS, other, None);
         assert_eq!(Pause::from_error(&error), None);
+    }
+
+    #[test]
+    fn shared_refusal_uses_only_the_named_wait_and_has_no_numeric_fallback() {
+        for (status, code, sentence) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "The service is receiving too many requests.",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "account_check_unavailable",
+                "The account could not be checked right now.",
+            ),
+        ] {
+            let body = serde_json::json!({"error": code}).to_string();
+            let prefix = format!("account service refused the request ({status}).");
+            let error = api_error(status, body.as_bytes(), Some(37));
+            assert_eq!(error.to_string(), format!("{prefix} {sentence} [{code}]"));
+            assert_eq!(Pause::from_error(&error), Some(Pause(37)));
+            let error = api_error(status, body.as_bytes(), None);
+            assert_eq!(
+                error.to_string(),
+                format!("{prefix} {sentence} Try again later. [{code}]")
+            );
+            assert_eq!(Pause::from_error(&error), None);
+        }
     }
 
     #[test]
