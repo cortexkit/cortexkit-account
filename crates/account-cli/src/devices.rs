@@ -1176,15 +1176,16 @@ impl Devices<'_> {
         let keys = keys.as_slice();
         if target == THIS_COMPUTER {
             let own = session.machine.key_id.as_deref();
-            // Somebody can have given another computer this very name and mean that one.
-            let named = live_keys(keys, worker_jwt)
+            // The shortcut counts as a match for this computer, even if its listed name differs.
+            let named: Vec<_> = live_keys(keys, worker_jwt)
                 .filter(|key| own != Some(&key.key_id))
-                .find(|key| machine::nfc_name(&key.label) == THIS_COMPUTER);
-            if let Some(other) = named {
+                .filter(|key| listed_name_matches(key, THIS_COMPUTER, worker_jwt))
+                .map(|key| key.key_id.as_str())
+                .collect();
+            if !named.is_empty() {
+                let ids = own.into_iter().chain(named).collect::<Vec<_>>().join(", ");
                 return Err(DevicesError::Usage(format!(
-                    "Another computer in your account has the name {THIS_COMPUTER}. Nothing was removed. Use a key ID: {} for that one, {} for the computer that you are using now.",
-                    other.key_id,
-                    own.unwrap_or("the one marked in `ck account devices list`"),
+                    "More than one computer matches {THIS_COMPUTER}. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
                 )));
             }
             let last = is_last_computer(keys, worker_jwt);
@@ -1649,7 +1650,7 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
     }
     live.into_iter()
         .map(|key| {
-            let name = display::label(&key.label, 64, &[jwt]);
+            let name = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
             let own = if is_own(key) { " (this computer)" } else { "" };
             let added = local_time(key.created_at_ms);
             let used = key.last_used_at_ms.map_or_else(
@@ -1661,9 +1662,16 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
         .collect()
 }
 
+const COMPUTER_NAME_CHARS: usize = 64;
+
 fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
-    let name = display::label(label, 64, secrets);
+    let name = display::label(label, COMPUTER_NAME_CHARS, secrets);
     (name != "[unavailable]").then_some(name)
+}
+
+fn listed_name_matches(key: &MachineKey, target: &str, jwt: &str) -> bool {
+    let shown = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
+    machine::nfc_name(&shown) == target
 }
 
 fn resolve_computer<'a>(
@@ -1677,12 +1685,12 @@ fn resolve_computer<'a>(
         // The list is only used to add a name. An exact key ID works without it.
         return Ok(keys.find(|key| key.key_id == *target));
     }
-    if safe_computer_name(target, &[jwt]).as_ref() != Some(target) {
-        // A redacted, escaped or shortened label is not an exact name.
+    if display::text(target, COMPUTER_NAME_CHARS) != *target {
         return Err(unknown_computer());
     }
-    // A computer that joined with an older version can have a name in another form.
-    let mut matching = keys.filter(|key| machine::nfc_name(&key.label) == *target);
+    // Hidden characters can make two listed names look identical. Count all such rows
+    // before checking whether the name is complete enough to select any one of them.
+    let mut matching = keys.filter(|key| listed_name_matches(key, target, jwt));
     let key = matching.next().ok_or_else(unknown_computer)?;
     let mut ids = matching.map(|key| key.key_id.as_str()).peekable();
     if ids.peek().is_some() {
@@ -1691,8 +1699,18 @@ fn resolve_computer<'a>(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(DevicesError::Usage(format!(
-            "More than one computer has the name {target}. Use one of these key IDs: {ids}."
+            "More than one computer has that name. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
         )));
+    }
+    if target == "[unavailable]"
+        || display::text(&key.label, COMPUTER_NAME_CHARS + 1)
+            .chars()
+            .count()
+            > COMPUTER_NAME_CHARS
+    {
+        return Err(DevicesError::Usage(
+            "The list doesn't show the full name. Nothing was removed. Use the key ID from `ck account devices list`.".into(),
+        ));
     }
     Ok(Some(key))
 }

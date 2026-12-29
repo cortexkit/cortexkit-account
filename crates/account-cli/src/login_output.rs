@@ -94,7 +94,9 @@ In a terminal, a new sign-in asks two questions:
      Open browser here: sign in on this computer. If prompted, paste the completion code here.
      Show link to copy: open the link on another device, then paste its completion code here.
   2. Which method: GitHub, Google, Apple or passkey.
---paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
+--paste prints the link without opening a browser and uses a pasted completion code, not a local redirect.
+--no-browser prints the link without changing how the code returns. Both flags skip question 1.
+--method skips question 2.
 On Linux without a graphical display, the terminal skips question 1, prints the link and waits for the completion code.
 With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
@@ -104,9 +106,10 @@ Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
 
 If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
-terminal for one more sign-in to the same account and then signs in Connected Devices. The computer's
-account key stays as it is. If another device has to approve that, its code is shown here. After
-Ctrl-C, the same command goes on with the request.
+terminal for one more sign-in to the same account and then signs in Connected Devices. It offers
+the same browser choice; --paste and --no-browser print the link instead. The computer's account
+key stays as it is. If another device has to approve that, its code is shown here. After Ctrl-C,
+the same command goes on with the request.
 
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
@@ -447,9 +450,11 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::AccountGone(terminal) | Error::RequestAccountGone(terminal) => {
             terminal_code(*terminal)
         }
-        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
-            "vault_error"
-        }
+        Error::Vault
+        | Error::VaultLocked
+        | Error::VaultKeyGone
+        | Error::Helper(_)
+        | Error::VaultProcess(_) => "vault_error",
         Error::Timeout => "sign_in_timeout",
         Error::JoinRefused { .. } => "join_refused",
         Error::JoinUnreadable => "join_unreadable",

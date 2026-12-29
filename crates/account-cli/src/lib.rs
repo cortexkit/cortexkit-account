@@ -1,5 +1,6 @@
 pub mod approval;
 mod browser;
+mod callosum_account;
 pub mod client;
 pub mod connected_devices;
 pub mod deletion;

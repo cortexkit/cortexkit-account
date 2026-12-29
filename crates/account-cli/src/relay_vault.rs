@@ -106,7 +106,7 @@ fn unrecognizable() -> Error {
     }
 }
 
-fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
+pub(crate) fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
     let inventory: serde_json::Value = serde_json::from_str(text).map_err(|_| unrecognizable())?;
     if inventory["v"].as_u64() != Some(1) {
         return Err(unrecognizable());

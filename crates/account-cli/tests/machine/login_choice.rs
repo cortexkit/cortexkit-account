@@ -16,7 +16,7 @@ const PRESS_ENTER: &str = "Press Enter to open your browser...";
 const PRINTED_URL: &str = "Open this page in a browser: ";
 const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
 const PAIR_HINT: &str =
-    "If this computer doesn’t appear on your other devices, run `ck account login --pair`.";
+    "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {
@@ -205,8 +205,9 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
         );
         server.finish();
         run.succeeded();
-        // Where first, then the copied-link steps, then which method, then the
-        // handoff's own codes; nothing launched a browser or asked to.
+        // The pair guidance comes before the browser and method questions. The copied-link
+        // steps come before the method, and the codes come after it.
+        assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
         assert!(run.at(WHERE) < run.at(SHOW_LINK));
         assert!(run.at(SHOW_LINK) < run.at(LINK_STEPS));
         assert!(run.at(LINK_STEPS) < run.at(WHICH));
@@ -228,7 +229,7 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
         assert!(run.has(&format!("{PRINTED_URL}{url}")));
         assert!(run.has("Machine enrolled for account"));
         assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
-        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 1);
+        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
         assert!(!run.has(&ceremony.code));
         assert_eq!(home.browser_log(), None);
         ceremony.check_enrolled(&home);
@@ -277,7 +278,7 @@ fn an_enrolled_computer_is_not_asked_again() {
 }
 
 #[test]
-fn an_explicit_method_skips_only_the_method_question() {
+fn an_explicit_method_still_gives_pair_guidance_before_and_after_sign_in() {
     let ceremony = ceremony("passkey");
     let server = Server::new(ceremony.steps.clone());
     let home = Home::new();
@@ -297,29 +298,31 @@ fn an_explicit_method_skips_only_the_method_question() {
     run.succeeded();
     assert!(run.has(WHERE) && run.has(LINK_STEPS));
     assert!(!run.has(WHICH));
+    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
+    assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
     ceremony.check_enrolled(&home);
 }
 
 #[test]
-fn explicit_paste_skips_the_open_question_and_keeps_its_browser_prompt() {
+fn explicit_paste_prints_the_link_without_opening_a_browser() {
     let ceremony = ceremony("apple");
     let server = Server::new(ceremony.steps.clone());
     let url = ceremony.url_on(&server.base);
     let home = Home::new();
-    // The answers: Apple, Enter to open the browser, then the completion code.
+    // The only answers are Apple and the completion code.
     let run = home.login(
         &server.base,
         &["login", "--paste", "--account", ceremony.account],
         true,
-        &format!("3\n\n{}\n", ceremony.code),
+        &format!("3\n{}\n", ceremony.code),
     );
+    assert_eq!(run.status, Some(0), "pasted sign-in did not finish");
     server.finish();
-    run.succeeded();
-    assert!(!run.has(WHERE) && !run.has(LINK_STEPS));
-    assert!(run.at(WHICH) < run.at(PRESS_ENTER));
-    // The recorded launch stands in for the browser, so the link is not printed.
-    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
-    assert!(!run.has(PRINTED_URL));
+    assert!(!run.has(WHERE) && !run.has(LINK_STEPS) && !run.has(PRESS_ENTER));
+    assert!(run.has(WHICH));
+    assert!(run.has(&format!("{PRINTED_URL}{url}")));
+    assert!(home.browser_log().is_none());
     ceremony.check_enrolled(&home);
 }
 
@@ -438,6 +441,9 @@ fn explicit_no_browser_alone_skips_the_open_question() {
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(PRESS_ENTER));
     assert!(run.has(WHICH));
+    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHICH).unwrap());
+    assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
     assert_eq!(home.browser_log(), None);
     ceremony.check_enrolled(&home);
 }
@@ -533,7 +539,13 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         let home = Home::new();
         let run = home.login(&server.base, args, true, input);
         assert_eq!(run.status, Some(1), "{args:?} {input:?}: {}", run.stderr);
-        assert!(!run.has(PAIR_HINT));
+        // Only a supported plain sign-in offers the alternative. A cancelled run never
+        // gets the reminder at the end, because no sign-in happened.
+        let offered_alternative = refusal == NOT_CHOSEN && !args.contains(&"--pair");
+        assert_eq!(
+            run.stdout.matches(PAIR_HINT).count(),
+            usize::from(offered_alternative)
+        );
         assert!(
             run.stderr.contains(refusal),
             "{args:?} {input:?}: {}",

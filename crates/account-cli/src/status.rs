@@ -4,13 +4,14 @@
 //! exists, service failures still produce a report so callers can distinguish a removed
 //! computer from a temporary failure without ever displaying credentials.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use cortexkit_cli_output::{errln, write_all, Report as OutputReport};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    callosum_account::{self, Account as ConnectedAccount},
     client::{is_printable_code, AccountClient, ClientError, Pause},
     devices::{self, DevicesError, Joining, Session},
     enrollment_state,
@@ -211,7 +212,11 @@ impl Report {
         }
         let code = match error {
             DevicesError::Machine(
-                Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_),
+                Error::Vault
+                | Error::VaultLocked
+                | Error::VaultKeyGone
+                | Error::Helper(_)
+                | Error::VaultProcess(_),
             ) => "vault_error",
             _ => "state_error",
         };
@@ -486,7 +491,12 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         text.push('\n');
         write_all(text.as_bytes())
     } else {
-        write_human(&report, bare)
+        let connected = if io::stdout().is_terminal() || crate::flow::terminal_assumed() {
+            callosum_account::read().await
+        } else {
+            None
+        };
+        write_human(&report, bare, connected)
     };
     if let Err(error) = delivery {
         let error = DevicesError::Output(error);
@@ -498,9 +508,20 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
     Ok(exit_code)
 }
 
-fn write_human(report: &Report, bare: bool) -> io::Result<()> {
+fn write_human(report: &Report, bare: bool, connected: Option<ConnectedAccount>) -> io::Result<()> {
     let mut output = OutputReport::new(io::stdout().lock());
     print_human(&mut output, report)?;
+    if report.key_removed
+        || (!report.signed_in && report.joining.is_none() && report.error.is_none())
+    {
+        // The Connected Devices signed-out line already gives the same next step.
+        if !matches!(connected, Some(ConnectedAccount::SignedOut)) {
+            writeln!(output, "{}", crate::login_choice::PAIR_TIP)?;
+        }
+    }
+    if let Some(line) = connected_line(connected, report.account_id.as_deref()) {
+        writeln!(output, "{line}")?;
+    }
     if let Some(pause) = report.pause {
         writeln!(output, "{pause}")?;
     }
@@ -508,6 +529,21 @@ fn write_human(report: &Report, bare: bool) -> io::Result<()> {
         writeln!(output, "Run `ck account --help` for other commands.")?;
     }
     output.flush()
+}
+
+fn connected_line(
+    connected: Option<ConnectedAccount>,
+    own_account: Option<&str>,
+) -> Option<&'static str> {
+    match connected? {
+        ConnectedAccount::Joined(account) if own_account.is_some_and(|own| own != account) => {
+            Some("Connected Devices uses a different account on this computer.")
+        }
+        ConnectedAccount::Joined(_) => None,
+        ConnectedAccount::SignedOut => Some("Connected Devices is signed out on this computer. Run `ck account login --pair` to connect it to your other devices."),
+        ConnectedAccount::Deleted => Some("Connected Devices still belongs to a deleted account on this computer."),
+        ConnectedAccount::InvalidCredential => Some("Connected Devices can't read its sign-in on this computer."),
+    }
 }
 
 fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {

@@ -39,8 +39,7 @@ fn require_terminal(verb: &str) -> Result<(), AppError> {
     }
 }
 
-/// The account that this computer is in, by its own files alone. It can have been removed from
-/// that account since. A computer that still waits to join an account is in none.
+/// The account ID saved with this computer's key. It may still be saved after removal.
 struct ThisComputer(Result<Option<String>, machine::Error>);
 
 impl ThisComputer {
@@ -54,17 +53,16 @@ impl ThisComputer {
         )
     }
 
-    fn is_in(&self, account: &str) -> bool {
+    fn matches_saved_account(&self, account: &str) -> bool {
         matches!(&self.0, Ok(Some(own)) if own == account)
     }
 
-    /// Whether the account that is about to be deleted is this computer's own. Files that
-    /// can't be read say nothing about that, and they don't stop the deletion.
+    /// Compare with the saved account ID, without treating it as proof of membership.
     fn compared_to(&self, account: &str) -> Option<String> {
         match &self.0 {
-            Ok(Some(own)) if own == account => Some("This computer's record says that it is in this account.".into()),
+            Ok(Some(own)) if own == account => Some("This matches the account ID saved on this computer.".into()),
             Ok(Some(own)) => Some(format!(
-                "This computer's record says that it is in ANOTHER account: {own}. That account is not deleted. If you want to delete that one, press Enter to stop, then start again and sign in to it."
+                "This computer has a different account ID saved: {own}. That account will not be deleted. If you want to delete that one, press Enter to stop, then start again and sign in to it."
             )),
             Ok(None) => Some("By its own record, this computer isn't signed in to any account.".into()),
             Err(_) => None,
@@ -73,7 +71,7 @@ impl ThisComputer {
 
     fn print_view(&self, view: &DeletionView) {
         println!("Account {}:", view.account);
-        let cancel = if self.is_in(&view.account) {
+        let cancel = if self.matches_saved_account(&view.account) {
             "To cancel, run `ck account delete --cancel` on this computer. If that fails, run it on another computer that is in this account, or use the link in the email about this deletion."
         } else {
             "To cancel, use the link in the email about this deletion, or run `ck account delete --cancel` on a computer that is in this account."
@@ -347,7 +345,7 @@ pub async fn cancel(client: &AccountClient) -> Result<(), AppError> {
     // Said before the answer, because "nothing to cancel" can mean that the deletion is in
     // another account than this computer.
     println!(
-        "This computer's record says that it is in account {}. Cancelling the deletion of that account.",
+        "This computer has account ID {} saved. Trying to cancel deletion of that account.",
         session.machine.account
     );
     let cancelled = cancel_from(client, &session).await;

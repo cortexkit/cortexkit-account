@@ -70,6 +70,23 @@ pub fn interactive(json: bool) -> bool {
 const OPEN_HERE: &str = "Open browser here";
 const SHOW_LINK: &str = "Show link to copy (sign in on another device)";
 
+pub const PAIR_TIP: &str = "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
+
+fn browser_here(terminal: &mut impl Terminal) -> Result<bool, FlowError> {
+    terminal.show("Where should the sign-in page open?");
+    Ok(pick(terminal, &[OPEN_HERE, SHOW_LINK])? == 0)
+}
+
+/// A returning computer's Connected Devices sign-in uses the ordinary sign-in flow,
+/// which already accepts a link opened elsewhere without a local redirect.
+pub fn returning_no_browser(
+    paste: bool,
+    no_browser: bool,
+    terminal: &mut impl Terminal,
+) -> Result<bool, FlowError> {
+    Ok(paste || no_browser || !browser_here(terminal)?)
+}
+
 /// Explains the copied-link handoff before it starts. The words match what the
 /// handoff prints: "Your code" is the one to compare, and "Terminal user code" is
 /// the short code the sign-in page asks for before it shows the completion code.
@@ -93,17 +110,14 @@ pub fn choose(
     let mut sign_in = SignIn {
         method: requested.method.unwrap_or(LoginMethod::Github),
         paste: requested.paste,
-        no_browser: requested.no_browser,
+        no_browser: requested.no_browser || requested.paste,
         ask_before_opening: true,
     };
     if !interactive {
         return Ok(sign_in);
     }
-    // --paste and --no-browser each already say how the page is reached, with their
-    // existing meanings, so only a bare login asks.
-    if !requested.paste && !requested.no_browser {
-        terminal.show("Where should the sign-in page open?");
-        if pick(terminal, &[OPEN_HERE, SHOW_LINK])? == 0 {
+    if !sign_in.no_browser {
+        if browser_here(terminal)? {
             sign_in.ask_before_opening = false;
         } else {
             // The other device can't reach this computer's local redirect, so the
@@ -296,7 +310,7 @@ mod tests {
                 sign_in(
                     method.unwrap_or(LoginMethod::Github),
                     paste,
-                    no_browser,
+                    no_browser || paste,
                     true
                 )
             );
@@ -389,11 +403,11 @@ mod tests {
         assert_eq!(terminal.asked, 1);
         assert!(!terminal.shown.contains(&"Sign in with:".to_owned()));
 
-        // --paste, --no-browser or both skip the handoff question and are unchanged.
+        // Either flag already says to print the link instead of opening a browser.
         for (paste, no_browser) in [(true, false), (false, true), (true, true)] {
             let mut terminal = Scripted::new(&["3"]);
             let chosen = choose(requested(None, paste, no_browser), true, &mut terminal).unwrap();
-            assert_eq!(chosen, sign_in(LoginMethod::Apple, paste, no_browser, true));
+            assert_eq!(chosen, sign_in(LoginMethod::Apple, paste, true, true));
             assert_eq!(terminal.asked, 1);
             assert!(!terminal
                 .shown
@@ -408,7 +422,7 @@ mod tests {
             &mut terminal,
         )
         .unwrap();
-        assert_eq!(chosen, sign_in(LoginMethod::Google, true, false, true));
+        assert_eq!(chosen, sign_in(LoginMethod::Google, true, true, true));
         assert_eq!(terminal.asked, 0);
     }
 

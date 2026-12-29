@@ -29,7 +29,7 @@ pub enum RunError {
 enum Done {
     Input,
     Stdout(Zeroizing<Vec<u8>>),
-    Stderr(bool),
+    Stderr { matched: bool, only_line: bool },
 }
 
 /// Without `input` the helper reads nothing. It never gets this program's own input: its output
@@ -48,6 +48,7 @@ pub(crate) struct CheckedReply {
     pub status: ExitStatus,
     pub stdout: Zeroizing<Vec<u8>>,
     pub matched: bool,
+    pub only_line: bool,
 }
 
 /// Compare an older helper's first error line without passing its diagnostics to the caller.
@@ -111,12 +112,14 @@ pub(crate) fn run_checking_diagnostic(
             io::copy(&mut reader, &mut io::sink())
         };
         let result = match drained {
-            Ok(n) if n <= STDERR_LIMIT => Ok(Done::Stderr(first_line.is_some_and(|expected| {
-                std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|s| s.lines().next())
-                    == Some(expected)
-            }))),
+            Ok(n) if n <= STDERR_LIMIT => {
+                let mut lines = std::str::from_utf8(&bytes).unwrap_or_default().lines();
+                let matched = first_line.is_some_and(|expected| lines.next() == Some(expected));
+                Ok(Done::Stderr {
+                    matched,
+                    only_line: matched && lines.next().is_none(),
+                })
+            }
             Ok(_) => Err(RunError::OutputLimit("stderr")),
             Err(_) => Err(RunError::Output),
         };
@@ -127,6 +130,7 @@ pub(crate) fn run_checking_diagnostic(
         let mut pending = 2 + usize::from(input.is_some());
         let mut stdout = Zeroizing::new(Vec::new());
         let mut matched = false;
+        let mut only_line = false;
         while pending > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match receive.recv_timeout(remaining) {
@@ -134,7 +138,13 @@ pub(crate) fn run_checking_diagnostic(
                     match event? {
                         Done::Input => {}
                         Done::Stdout(bytes) => stdout = bytes,
-                        Done::Stderr(found) => matched = found,
+                        Done::Stderr {
+                            matched: found,
+                            only_line: single,
+                        } => {
+                            matched = found;
+                            only_line = single;
+                        }
                     }
                     pending -= 1;
                 }
@@ -152,6 +162,7 @@ pub(crate) fn run_checking_diagnostic(
                     status,
                     stdout,
                     matched,
+                    only_line,
                 });
             }
             thread::sleep(remaining.min(EXIT_CHECK_INTERVAL));
