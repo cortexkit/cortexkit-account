@@ -7,6 +7,132 @@ fn save_add_repositories_attempt(h: &Harness, state_home: &Path, expiry: &str) {
     write_journal(&state_home.join("cortexkit/account"), &state);
 }
 
+fn journal_repository_attempt(h: &Harness, expires_at: &str) -> Value {
+    let mut state = if h.dir.path().join("relay.json").exists() {
+        h.state()
+    } else {
+        json!({"sources":{"github":{}}})
+    };
+    let attempt = json!({"attempt_id": "attempt_1", "expires_at": expires_at});
+    state["sources"]["github"]["attempt"] = attempt.clone();
+    h.write_journal(&state);
+    attempt
+}
+
+fn assert_no_new_authorization(h: &Harness, saved: &Value, prior_reads: usize) {
+    let log = h.log();
+    assert_eq!(
+        log.matches("GET /v1/relay/github/connect/").count(),
+        prior_reads,
+        "credential work must not read the saved GitHub attempt"
+    );
+    assert!(!log.contains("POST /v1/relay/github/connect"));
+    assert_eq!(h.browser.load(Ordering::SeqCst), 0);
+    assert!(h.state()["sources"]["github"]["attempt"] == *saved);
+}
+
+#[tokio::test]
+async fn rotate_does_not_read_or_abandon_an_open_repository_request() {
+    let mut h = Harness::new(vec![
+        step("GET", "/status", 200, status(&[OLD], true, true)),
+        mint(),
+        revoke(OLD).requires_current(ID),
+    ]);
+    h.record_parent(OLD, support::MACHINE_ID);
+    h.vault(true, true, false);
+    let saved = journal_repository_attempt(&h, EXPIRY);
+    let result = h
+        .relay()
+        .connect(
+            "github",
+            ConnectOptions {
+                rotate: true,
+                ..ConnectOptions::default()
+            },
+            |_| {},
+        )
+        .await;
+    assert_no_new_authorization(&h, &saved, 0);
+    assert!(result.is_ok());
+    assert!(h.state()["sources"]["github"]["current"] == ID);
+    assert!(h.log().contains("auth put") && h.log().contains("--replace"));
+    h.finish();
+}
+
+#[tokio::test]
+async fn missing_credential_is_repaired_without_reading_an_open_repository_request() {
+    let mut h = Harness::new(vec![
+        step("GET", "/status", 200, status(&[], true, false)),
+        mint(),
+    ]);
+    h.vault(false, false, false);
+    let saved = journal_repository_attempt(&h, EXPIRY);
+    let result = h
+        .relay()
+        .connect("github", ConnectOptions::default(), |_| {})
+        .await;
+    assert_no_new_authorization(&h, &saved, 0);
+    assert!(result.is_ok());
+    assert!(h.state()["sources"]["github"]["current"] == ID);
+    assert!(h.log().contains("auth put"));
+    h.finish();
+}
+
+#[tokio::test]
+async fn unreadable_credential_is_repaired_without_starting_after_local_expiry() {
+    let mut h = Harness::new(vec![step("GET", "/status", 200, status(&[ID], true, true))]);
+    h.record(ID);
+    h.vault(true, false, false);
+    let saved = journal_repository_attempt(&h, "2000-01-01T00:00:00.000Z");
+    let result = h
+        .relay()
+        .connect("github", ConnectOptions::default(), |_| {})
+        .await;
+    assert_no_new_authorization(&h, &saved, 0);
+    assert!(result.is_ok());
+    assert!(h.log().contains("auth grant "));
+    h.finish();
+}
+
+#[tokio::test]
+async fn refused_credential_is_replaced_without_reading_a_service_ended_request_again() {
+    use cortexkit_account_cli::relay::SavedConnection;
+
+    let mut h = Harness::new(vec![
+        step("GET", "/status", 200, status(&[OLD], true, true)),
+        step("GET", "/connect/attempt_1", 200, attempt("expired")),
+        step("GET", "/status", 200, status(&[OLD], true, true)),
+        mint(),
+        revoke(OLD).requires_current(ID),
+    ]);
+    h.record_parent(OLD, support::MACHINE_ID);
+    h.vault(true, true, false);
+    let saved = journal_repository_attempt(&h, EXPIRY);
+    // A caller without terminal output learns the GitHub request ended but leaves it saved.
+    let relay = h.relay();
+    let first = relay
+        .connect("github", ConnectOptions::default(), |_| {})
+        .await;
+    assert!(first.is_ok());
+    assert_no_new_authorization(&h, &saved, 1);
+
+    let result = relay
+        .connect(
+            "github",
+            ConnectOptions {
+                saved: SavedConnection::Refused,
+                ..ConnectOptions::default()
+            },
+            |_| {},
+        )
+        .await;
+    assert_no_new_authorization(&h, &saved, 1);
+    assert!(result.is_ok());
+    assert!(h.state()["sources"]["github"]["current"] == ID);
+    assert!(h.log().contains("auth put") && h.log().contains("--replace"));
+    h.finish();
+}
+
 #[test]
 fn plain_connect_resumes_adding_repositories_on_a_working_connection() {
     let mut connected = attempt("connected");

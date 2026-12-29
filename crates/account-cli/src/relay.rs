@@ -1192,15 +1192,19 @@ impl Relay {
             .sources
             .get(source_name)
             .is_some_and(|s| s.attempt.is_some());
-        let authorize = source == Source::Github
-            && (installations.is_empty() || options.add_repositories || saved_attempt);
         let working = usable && present && readable;
+        let has_installations = !installations.is_empty();
+        // Replacing or repairing a local credential must not wait for an old browser tab.
+        let authorize = source == Source::Github
+            && (!has_installations
+                || options.add_repositories
+                || (saved_attempt && (options.restart || (working && !rotate))));
         let authorized = if authorize {
             self.authorize(
                 &jwt,
                 &mut state,
                 options,
-                working && !installations.is_empty(),
+                has_installations,
                 &mut progress,
                 notice,
             )
@@ -1270,7 +1274,7 @@ impl Relay {
         jwt: &Secret,
         state: &mut State,
         options: ConnectOptions,
-        working_installation: bool,
+        has_installations: bool,
         progress: &mut impl FnMut(Progress),
         notice: impl FnOnce(&str) -> bool,
     ) -> Result<Option<AttemptResult>, Error> {
@@ -1296,16 +1300,14 @@ impl Relay {
                         AttemptPoll::Ended(error) => Some(error),
                     }
                 };
-                if working_installation && !options.add_repositories {
+                if has_installations && !options.add_repositories {
                     if notice("The earlier request to add repositories has ended; run `ck account relay connect github --add-repositories` to start a new one.") {
                         self.forget_attempt(state, &saved)?;
                     }
                     return Ok(None);
                 }
                 self.forget_attempt(state, &saved)?;
-                if let Some(error) =
-                    error.filter(|_| !working_installation || !options.add_repositories)
-                {
+                if let Some(error) = error.filter(|_| !has_installations) {
                     return Err(error);
                 }
             }
