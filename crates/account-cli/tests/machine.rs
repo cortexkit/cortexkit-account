@@ -1528,9 +1528,20 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
         request(&target).starts_with("HTTP/1.1 410"),
         "a second tab must be refused without spending twice"
     );
+    // A spare browser socket gets the closing message when its header read times
+    // out. Wait for that reply before making the real GET so the spare comes first.
+    let mut spare = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    spare
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut fallback = String::new();
+    spare.read_to_string(&mut fallback).unwrap();
+    assert!(fallback.starts_with("HTTP/1.1 200"));
+    assert!(fallback.contains("Return to your terminal to check the result."));
     let clean = request("/machine-enroll/done");
     assert!(clean.starts_with("HTTP/1.1 200"));
-    for page in [&first, &clean] {
+    assert!(clean.contains("Return to your terminal to check the result."));
+    for page in [&first, &fallback, &clean] {
         for header in [
             "Cache-Control: no-store",
             "Referrer-Policy: no-referrer",
@@ -1542,7 +1553,7 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
             assert!(!page.contains(absent));
         }
     }
-    assert_eq!(task.await.unwrap().unwrap(), code);
+    assert!(task.await.unwrap().is_ok_and(|received| received == code));
     #[cfg(feature = "test-seam")]
     assert!(
         released.upgrade().is_none(),

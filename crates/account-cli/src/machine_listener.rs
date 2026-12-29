@@ -110,15 +110,17 @@ impl Loopback {
         write: impl FnOnce(&str, &str, &str) -> io::Result<()>,
     ) -> bool {
         if completion.is_some() {
-            // After a valid callback, a dropped or slow read can only affect the
-            // browser's closing message, not the code that the terminal received.
-            let done = match &target {
-                Ok(target) => target == "/machine-enroll/done",
-                Err(Error::Timeout | Error::Io(_)) => true,
-                Err(_) => false,
-            };
-            if done {
-                return write("200 OK", "", DONE).is_ok();
+            match target {
+                Ok(target) if target == "/machine-enroll/done" => {
+                    return write("200 OK", "", DONE).is_ok();
+                }
+                Err(Error::Timeout | Error::Io(_)) => {
+                    // This might be a spare browser connection. Give it the neutral
+                    // closing message without taking the real redirect's place.
+                    let _ = write("200 OK", "", DONE);
+                    return false;
+                }
+                _ => {}
             }
         } else if let Ok(target) = target {
             if let Ok(code) = callback(&target, self.port, flow, &self.secret) {
@@ -269,17 +271,21 @@ mod tests {
                 })
             );
         }
-        for read in [
-            Ok("/machine-enroll/done".to_owned()),
-            Err(Error::Timeout),
-            Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+        for (read, finished) in [
+            (Ok("/machine-enroll/done".to_owned()), true),
+            (Err(Error::Timeout), false),
+            (
+                Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                false,
+            ),
         ] {
-            assert!(
+            assert_eq!(
                 listener.answer(flow, read, &mut completion, |status, _, body| {
                     assert_eq!(status, "200 OK");
                     assert!(body.contains("Return to your terminal to check the result."));
                     Ok(())
-                })
+                }),
+                finished,
             );
         }
         assert!(completion.is_some());

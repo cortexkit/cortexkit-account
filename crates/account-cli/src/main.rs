@@ -619,21 +619,15 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 client_nonce: &commit_proof.client_nonce,
                 client_signature: &commit_proof.client_signature,
             };
-            let result = match client
-                .post::<LinkResult, _>("/v1/account/link", &body)
-                .await
-            {
-                Ok(result) => result,
-                // A failed or unreadable reply doesn't show whether a link was made.
-                Err(
-                    ClientError::Transport(_)
-                    | ClientError::MalformedResponse(_)
-                    | ClientError::ResponseTooLarge,
-                ) => return Err(AppError::LinkReplyLost),
-                Err(ClientError::Api { status, .. }) if status.is_server_error() => {
-                    return Err(AppError::LinkReplyLost)
-                }
-                Err(error) => return Err(error.into()),
+            let send = || client.post::<LinkResult, _>("/v1/account/link", &body);
+            let first = send().await;
+            let result = if link_reply_unclear(&first) {
+                errln!("The answer got lost on the way. Asking for it again.");
+                // The service recognizes the original operation by the same token
+                // and proof; generating another proof would change the request.
+                repeated_link_reply(send().await)?
+            } else {
+                first?
             };
             if let ("pending", Some(waiting)) = (result.status.as_str(), &result.merge) {
                 let lines = cortexkit_account_cli::notice::waiting_link_lines(
@@ -1668,6 +1662,47 @@ async fn wait_for_approval(
     Ok(state.account)
 }
 
+fn link_reply_unclear(reply: &Result<LinkResult, ClientError>) -> bool {
+    match reply {
+        Ok(result) => match result.status.as_str() {
+            "committed" => result.operation_id.is_empty(),
+            "pending" => result.merge.is_none(),
+            "cancelled" => false,
+            _ => true,
+        },
+        Err(
+            ClientError::Transport(_)
+            | ClientError::MalformedResponse(_)
+            | ClientError::ResponseTooLarge,
+        ) => true,
+        Err(ClientError::Api { status, code, .. }) => {
+            status.is_server_error() || code == "http_error"
+        }
+        Err(_) => false,
+    }
+}
+
+fn repeated_link_reply(reply: Result<LinkResult, ClientError>) -> Result<LinkResult, AppError> {
+    use reqwest::StatusCode;
+
+    // Only list refusals that prove that the earlier send did not commit. An expired
+    // or used credential on the second send alone cannot tell us what happened first.
+    const CLEAR_REFUSALS: &[(StatusCode, &str)] = &[
+        (StatusCode::UNAUTHORIZED, "auth_failed"),
+        (StatusCode::CONFLICT, "account_in_use"),
+    ];
+    if link_reply_unclear(&reply) {
+        return Err(AppError::LinkReplyLost);
+    }
+    match reply {
+        Ok(result) if result.status != "cancelled" => Ok(result),
+        Err(error) if matches!(&error, ClientError::Api { status, code, .. } if CLEAR_REFUSALS.contains(&(*status, code.as_str()))) => {
+            Err(error.into())
+        }
+        _ => Err(AppError::LinkReplyLost),
+    }
+}
+
 /// The committed link result, once it is known to carry a live session. The merge is
 /// recorded either way, so a reply without a usable session is refused before anything
 /// says the merge succeeded, and the person is told what happened and what to do next.
@@ -1874,7 +1909,7 @@ enum AppError {
     LinkRequiresTty,
     #[error("account linking was not confirmed")]
     LinkNotConfirmed,
-    #[error("The link may have succeeded, but no reply confirmed it. Check your sign-in methods before making any more changes.")]
+    #[error("The link may have succeeded, but no reply confirmed it. Sign in once and check your account's sign-in methods.")]
     LinkReplyLost,
     #[error("The link succeeded, but the session file could not be saved: {0}. Run `ck account human-token --output <path>` to save a fresh session.")]
     LinkOutput(#[source] SecretFileError),

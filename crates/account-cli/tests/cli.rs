@@ -727,13 +727,14 @@ fn run_link_with_status(
     status: &'static str,
     commit_reply: String,
 ) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
-    run_link_until_commit(move |mut stream, _| {
+    run_link_until_commit(None::<fn(&mut TcpStream)>, move |mut stream, _| {
         respond_status(&mut stream, status, &commit_reply);
     })
 }
 
 #[cfg(feature = "test-seam")]
 fn run_link_until_commit(
+    mut recovery: Option<impl FnOnce(&mut TcpStream) + Send + 'static>,
     finish: impl FnOnce(TcpStream, &Path) + Send + 'static,
 ) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
     const HANDLE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -826,17 +827,33 @@ fn run_link_until_commit(
         );
 
         let (mut commit_stream, _) = listener.accept().unwrap();
-        let commit = request_body(&read_request(&mut commit_stream));
+        let request = read_request(&mut commit_stream);
+        assert!(request.starts_with("POST /v1/account/link "));
+        let commit = request_body(&request);
+        let body_bytes = request.split_once("\r\n\r\n").unwrap().1;
         assert!(commit["link_token"] == link_token);
         verify_client_proof(&public_key, &commit, 3, LINK_JTI, HANDLE, "google");
         finish(commit_stream, &server_output_path);
 
-        // Keep accepting until the child exits, so a second commit can't hide
+        // Keep accepting until the child exits, so an extra send can't hide
         // behind a connection refusal from this stand-in.
         listener.set_nonblocking(true).unwrap();
         loop {
             match listener.accept() {
-                Ok(_) => panic!("a request followed the link commit"),
+                Ok((mut stream, _)) => {
+                    let reply = recovery
+                        .take()
+                        .expect("unexpected request after link commit");
+                    stream.set_nonblocking(false).unwrap();
+                    let request = read_request(&mut stream);
+                    assert!(request.starts_with("POST /v1/account/link "));
+                    let repeated_body = request.split_once("\r\n\r\n").unwrap().1;
+                    assert!(
+                        body_bytes == repeated_body,
+                        "the retry changed the commit body"
+                    );
+                    reply(&mut stream);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("could not check for another link request: {error}"),
             }
@@ -845,6 +862,7 @@ fn run_link_until_commit(
                 _ => break,
             }
         }
+        assert!(recovery.is_none(), "the link commit was not retried");
     });
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
@@ -883,12 +901,149 @@ fn run_link_until_commit(
 }
 
 #[cfg(feature = "test-seam")]
+const COMMITTED_LINK: &str = r#"{"status":"committed","operation_id":"link-operation-jti","account_id":"01PRIMARY","absorbed_account_id":"01SECONDARY","primary_method":"email","secondary_method":"google","account_jwt":"final.account.jwt"}"#;
+
+#[cfg(feature = "test-seam")]
 #[test]
-fn a_lost_link_reply_warns_without_sending_the_commit_again() {
-    let (output, path, _temp) = run_link_until_commit(|_, _| {});
+fn link_recovers_a_lost_reply_with_the_same_commit_body() {
+    let first_replies: [fn(TcpStream, &Path); 5] = [
+        |_, _| {},
+        |mut stream, _| respond(&mut stream, "not JSON"),
+        |mut stream, _| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{"
+            )
+            .unwrap();
+        },
+        |mut stream, _| {
+            let len = 1024 * 1024 + 1;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let _ = stream.write_all(&vec![b' '; len]);
+        },
+        |mut stream, _| {
+            respond_status(
+                &mut stream,
+                "503 Service Unavailable",
+                r#"{"error":"authentication_unavailable"}"#,
+            )
+        },
+    ];
+    for (case, first) in first_replies.into_iter().enumerate() {
+        let (output, path, _temp) = run_link_until_commit(
+            Some(|stream: &mut TcpStream| respond(stream, COMMITTED_LINK)),
+            first,
+        );
+        assert!(output.status.success(), "recovery case {case} failed");
+        assert!(fs::read_to_string(path).unwrap().trim() == "final.account.jwt");
+        assert_link_recovery_reported(&output);
+    }
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_warns_if_both_commit_replies_are_lost() {
+    let (output, path, _temp) = run_link_until_commit(Some(|_: &mut TcpStream| {}), |_, _| {});
+    assert_link_reply_lost(&output, &path);
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn an_expired_result_after_a_lost_commit_reply_leaves_the_link_uncertain() {
+    let (output, path, _temp) = link_with_recovery_refusal("410 Gone", "result_expired");
+    assert_link_reply_lost(&output, &path);
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_recovery_only_uses_refusals_that_rule_out_an_earlier_commit() {
+    for (status, error) in [
+        ("401 Unauthorized", "auth_failed"),
+        ("409 Conflict", "account_in_use"),
+    ] {
+        let (output, path, _temp) = link_with_recovery_refusal(status, error);
+        assert_eq!(output.status.code(), Some(1));
+        assert_link_recovery_reported(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("[{error}]")));
+        assert!(!stderr.contains("The link may have succeeded"));
+        assert!(!path.exists());
+    }
+    for (status, error) in [
+        ("429 Too Many Requests", "rate_limited"),
+        ("503 Service Unavailable", "approval_unavailable"),
+        ("409 Conflict", "account_deletion_pending"),
+        ("403 Forbidden", "account_deleted"),
+        ("409 Conflict", "primary_not_active"),
+        ("409 Conflict", "secondary_not_active"),
+        ("403 Forbidden", "account_not_active"),
+        ("409 Conflict", "unknown_refusal"),
+    ] {
+        let (output, path, _temp) = link_with_recovery_refusal(status, error);
+        assert_link_reply_lost(&output, &path);
+    }
+}
+
+#[cfg(feature = "test-seam")]
+fn link_with_recovery_refusal(
+    status: &'static str,
+    error: &'static str,
+) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
+    run_link_until_commit(
+        Some(move |stream: &mut TcpStream| {
+            respond_status(stream, status, &json!({"error":error}).to_string())
+        }),
+        |_, _| {},
+    )
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_committed_replay_without_a_session_is_still_a_known_link() {
+    for (error, message) in [
+        ("fresh_login_required", "the merge is already recorded"),
+        (
+            "primary_not_active",
+            "The link was recorded, but the primary account is not active",
+        ),
+    ] {
+        let (output, path, _temp) = run_link_until_commit(
+            Some(move |stream: &mut TcpStream| {
+                respond(stream, &json!({"status":"committed", "operation_id":"link-operation-jti", "error_code":error}).to_string());
+            }),
+            |_, _| {},
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert_link_recovery_reported(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message));
+        assert!(!stderr.contains("The link may have succeeded"));
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(feature = "test-seam")]
+fn assert_link_recovery_reported(output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("The answer got lost on the way. Asking for it again.")
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "test-seam")]
+fn assert_link_reply_lost(output: &std::process::Output, path: &Path) {
     assert_eq!(output.status.code(), Some(1));
+    assert_link_recovery_reported(output);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("The link may have succeeded"));
+    assert!(stderr.contains("Sign in once and check your account's sign-in methods."));
     assert!(!stderr.contains("try again"));
     assert!(!path.exists());
 }
@@ -896,15 +1051,13 @@ fn a_lost_link_reply_warns_without_sending_the_commit_again() {
 #[cfg(feature = "test-seam")]
 #[test]
 fn link_reports_success_if_the_rechecked_session_output_became_unsafe() {
-    let (output, path, _temp) = run_link_until_commit(|mut stream, path| {
-        // This destination was absent during preflight. It must not be overwritten now.
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::create_dir(path).unwrap();
-        respond(
-            &mut stream,
-            r#"{"status":"committed","operation_id":"link-operation-jti","account_id":"01PRIMARY","absorbed_account_id":"01SECONDARY","primary_method":"email","secondary_method":"google","account_jwt":"final.account.jwt"}"#,
-        );
-    });
+    let (output, path, _temp) =
+        run_link_until_commit(None::<fn(&mut TcpStream)>, |mut stream, path| {
+            // This destination was absent during preflight. It must not be overwritten now.
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::create_dir(path).unwrap();
+            respond(&mut stream, COMMITTED_LINK);
+        });
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("Account JWT written securely"));

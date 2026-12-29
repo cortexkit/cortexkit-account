@@ -388,7 +388,8 @@ The signed link-token JTI is the operation ID. Before any commit batch, the endp
 - An uncommitted expired token refuses.
 - Recovery reconstructs display methods from the signed link-token claims. An unexpired duplicate may receive a fresh `account_jwt` only when the primary remains active and class=human. Once the link token expires, recovery returns committed metadata without a JWT and `fresh_login_required`; it never extends a five-minute merge authority into a 24-hour login capability. An inactive primary returns `primary_not_active`.
 - Result rows retain 24 hours and sweep opportunistically.
-- The CLI never resends a link commit. If the reply is lost, it tells the person the link may have succeeded and asks them to check their sign-in methods.
+- If a link commit reply is lost or unreadable, or the service returns a 5xx, the CLI sends the same body once more. If that reply does not establish what happened, the CLI tells the person the link may have succeeded and asks them to check their sign-in methods.
+- Only a recovery refusal of `401 auth_failed` or `409 account_in_use` rules out a link. An expired result or a change in account state does not.
 
 ## 13. Normative stateful-secondary manifest
 
@@ -474,7 +475,7 @@ Rust tests:
 - all normal login flows and closed poll statuses;
 - ephemeral key never persisted and token-only retry cannot sign;
 - exact proof transcript vectors shared with Worker;
-- link follows prepare -> fresh primary -> bound secondary -> confirmation -> one commit attempt;
+- link prepares the operation, signs in to both accounts using that operation, asks for confirmation, and retries the same commit body at most once if the first reply is unclear;
 - TTY/LINK gate cannot be bypassed by redirected stdin;
 - output symlink/non-regular refusal, old-file preservation, Unix 0600, and durability-unknown classification;
 - captured output never contains artifacts.
