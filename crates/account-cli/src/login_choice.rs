@@ -73,6 +73,11 @@ pub struct SignIn {
 pub trait Terminal {
     fn show(&mut self, line: &str);
     fn ask(&mut self, label: &str) -> Result<String, FlowError>;
+
+    fn show_line(&mut self, line: &str) -> Result<(), FlowError> {
+        self.show(line);
+        Ok(())
+    }
 }
 
 pub struct LiveTerminal;
@@ -183,6 +188,45 @@ pub fn once_more(
     pick_method(terminal, &offered)
 }
 
+/// Discovery has already read the account. Email can confirm removal when it
+/// uses this computer's account key, but not in the older flow.
+pub(crate) fn for_removal(
+    requested: Option<LoginMethod>,
+    account: Option<&status::AccountSelf>,
+    one_step: bool,
+) -> Result<LoginMethod, FlowError> {
+    let methods: &[_] = if one_step {
+        &ENROLLMENT_METHODS
+    } else {
+        &CONFIRMATION_METHODS
+    };
+    if let Some(method) = requested {
+        return if methods.iter().any(|(offered, _)| *offered == method) {
+            Ok(method)
+        } else {
+            Err(FlowError::MethodCannotConfirm)
+        };
+    }
+
+    struct RemovalTerminal;
+    impl Terminal for RemovalTerminal {
+        fn show(&mut self, line: &str) {
+            LiveTerminal.show(line);
+        }
+
+        fn show_line(&mut self, line: &str) -> Result<(), FlowError> {
+            Ok(cortexkit_cli_output::write_all(
+                format!("{line}\n").as_bytes(),
+            )?)
+        }
+
+        fn ask(&mut self, label: &str) -> Result<String, FlowError> {
+            prompt(label)
+        }
+    }
+    confirmation_method(methods, account, interactive(false), &mut RemovalTerminal)
+}
+
 /// Chooses one method for both the fresh sign-in and the confirmation that follows it. A method
 /// that works only for the sign-in is refused now, before the person types a code in vain.
 pub(crate) async fn for_confirmation(
@@ -210,7 +254,21 @@ pub(crate) async fn for_confirmation(
     } else {
         None
     };
-    let mut offered = CONFIRMATION_METHODS.to_vec();
+    confirmation_method(
+        &CONFIRMATION_METHODS,
+        account.as_ref(),
+        interactive(false),
+        &mut LiveTerminal,
+    )
+}
+
+fn confirmation_method(
+    methods: &[(LoginMethod, &str)],
+    account: Option<&status::AccountSelf>,
+    interactive: bool,
+    terminal: &mut impl Terminal,
+) -> Result<LoginMethod, FlowError> {
+    let mut offered = methods.to_vec();
     if let Some(account) = account {
         offered.retain(|(method, _)| {
             account
@@ -223,16 +281,16 @@ pub(crate) async fn for_confirmation(
                 LoginMethod::Passkey => "your passkey",
                 _ => name,
             };
-            println!("Sign in with {name} to confirm.");
+            terminal.show_line(&format!("Sign in with {name} to confirm."))?;
         }
         if offered.is_empty() {
             return Err(FlowError::NoConfirmationMethod);
         }
     }
-    if offered.len() == 1 || !interactive(false) {
+    if offered.len() == 1 || !interactive {
         Ok(offered[0].0)
     } else {
-        pick_method(&mut LiveTerminal, &offered)
+        pick_method(terminal, &offered)
     }
 }
 
@@ -240,7 +298,7 @@ fn pick_method(
     terminal: &mut impl Terminal,
     offered: &[(LoginMethod, &str)],
 ) -> Result<LoginMethod, FlowError> {
-    terminal.show("Sign in with:");
+    terminal.show_line("Sign in with:")?;
     let names: Vec<_> = offered.iter().map(|(_, name)| *name).collect();
     Ok(offered[pick(terminal, &names)?].0)
 }
@@ -250,7 +308,7 @@ fn pick_method(
 /// for the person.
 fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, FlowError> {
     for (index, option) in options.iter().enumerate() {
-        terminal.show(&format!("  {}. {option}", index + 1));
+        terminal.show_line(&format!("  {}. {option}", index + 1))?;
     }
     loop {
         let answer = terminal.ask(&format!(
@@ -262,10 +320,10 @@ fn pick(terminal: &mut impl Terminal, options: &[&str]) -> Result<usize, FlowErr
         }
         match answer.trim().parse::<usize>() {
             Ok(number) if (1..=options.len()).contains(&number) => return Ok(number - 1),
-            _ => terminal.show(&format!(
+            _ => terminal.show_line(&format!(
                 "Please type a number from 1 to {}.",
                 options.len()
-            )),
+            ))?,
         }
     }
 }

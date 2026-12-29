@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     callosum_account::{self, Account as ConnectedAccount},
     client::{is_printable_code, AccountClient, ClientError, Pause, ReplyWithMetadata},
+    device_scalar::{validate_hex32, validate_ulid},
     devices::{self, DevicesError, Joining, Session},
     enrollment_state,
     flow::LoginMethod,
@@ -339,6 +340,59 @@ pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyLi
     client
         .machine_request(Method::GET, "/v1/machine/keys", None, Some(jwt), None)
         .await
+}
+
+pub(crate) struct RemovalKeyList {
+    pub keys: Vec<MachineKey>,
+    explicit_live_rows: Vec<bool>,
+}
+
+impl RemovalKeyList {
+    pub fn validates_target(&self, key_id: &str) -> bool {
+        self.keys
+            .iter()
+            .zip(&self.explicit_live_rows)
+            .any(|(key, explicit_live)| {
+                *explicit_live
+                    && key.key_id == key_id
+                    && validate_ulid("key_id", &key.key_id).is_ok()
+                    && validate_hex32("public_key", &key.public_key).is_ok()
+                    && machine::unhex(&key.public_key, 32)
+                        .is_ok_and(|bytes| machine::hash(&bytes) == key.fingerprint)
+            })
+    }
+}
+
+/// Keeps the row-shape evidence from the original list. The legacy decoder is
+/// more permissive, but a signed removal needs an independently identified live key.
+pub(crate) async fn read_keys_for_removal(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<RemovalKeyList, ClientError> {
+    let reply = client
+        .machine_raw(Method::GET, "/v1/machine/keys", None, Some(jwt), None)
+        .await?;
+    if !reply.status.is_success() {
+        return Err(reply.api_error());
+    }
+    let list: KeyList =
+        serde_json::from_slice(&reply.body).map_err(ClientError::MalformedResponse)?;
+    let body = serde_json::from_slice::<serde_json::Value>(&reply.body).ok();
+    let explicit_live_rows = body
+        .as_ref()
+        .and_then(|body| body.get("keys").or_else(|| body.get(0)))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            row.get("revoked_at_ms")
+                .is_some_and(serde_json::Value::is_null)
+        })
+        .collect();
+    Ok(RemovalKeyList {
+        keys: list.keys,
+        explicit_live_rows,
+    })
 }
 
 /// Reads local state and, when possible, refreshes it from the account service.

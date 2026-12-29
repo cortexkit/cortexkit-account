@@ -1778,25 +1778,16 @@ impl<'de> Deserialize<'de> for RemovalCompletion {
 
 /// A removal attestation whose claims agree with the requested removal. The
 /// service still verifies its signature, request hash and single use.
-pub struct RemovalAttestation {
-    value: Zeroizing<String>,
-    expires_at_s: u64,
-}
+pub struct RemovalAttestation(Zeroizing<String>);
 
 impl RemovalAttestation {
     pub fn header_value(&self) -> &str {
-        &self.value
-    }
-
-    pub fn expires_at_s(&self) -> u64 {
-        self.expires_at_s
+        &self.0
     }
 }
 
 #[derive(Debug, Error)]
 pub enum RemovalCompletionError {
-    #[error("By this computer's clock, the confirmation is already too old. Check the date and time on this computer, then run the command again. Nothing was removed.")]
-    Expired,
     #[error("{0} Nothing was removed.")]
     Failed(#[from] Error),
 }
@@ -1883,15 +1874,8 @@ pub async fn complete_removal(
     {
         return Err(Error::Invalid.into());
     }
-    let expires_at_s = claims["exp"].as_u64().ok_or(Error::Invalid)?;
-    // This early stop uses the local clock; the service decides by its own clock.
-    if now_ms() / 1000 >= expires_at_s {
-        return Err(RemovalCompletionError::Expired);
-    }
-    Ok(RemovalAttestation {
-        value: reply.0,
-        expires_at_s,
-    })
+    claims["exp"].as_u64().ok_or(Error::Invalid)?;
+    Ok(RemovalAttestation(reply.0))
 }
 
 async fn complete_for_account<T: serde::de::DeserializeOwned>(

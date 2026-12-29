@@ -314,7 +314,24 @@ async fn run(
     usize,
     usize,
 ) {
-    let ceremony = Ceremony::new(machine::now_ms() / 1000 + 300);
+    run_ceremony(
+        Ceremony::new(machine::now_ms() / 1000 + 300),
+        steps,
+        confirmation,
+    )
+    .await
+}
+
+async fn run_ceremony(
+    ceremony: Ceremony,
+    steps: impl FnOnce(&Ceremony) -> Vec<Step>,
+    confirmation: OtherRemovalConfirmation,
+) -> (
+    Result<VerifiedOtherRemoval, OtherRemovalError>,
+    Vec<Request>,
+    usize,
+    usize,
+) {
     let server = StandIn::new(steps(&ceremony));
     let signer = CountSigner::new(SEED);
     let principal = principal();
@@ -425,6 +442,57 @@ async fn changed_impact_requires_confirmation_to_sign_the_same_challenge() {
             assert_eq!((requests.len(), possession, removal), (6, 1, 0));
         }
     }
+}
+
+#[tokio::test]
+async fn a_change_only_to_the_last_approver_warning_requires_a_new_yes() {
+    for initially_last in [false, true] {
+        let challenge = signed_challenge(machine::now_ms() + 60_000);
+        let (result, requests, possession, removal) = run(
+            |ceremony| {
+                let mut start = impact(ceremony.start(), "account", &[LINKED]);
+                let mut asked = impact(ceremony.challenge(json!(challenge)), "account", &[LINKED]);
+                if initially_last {
+                    start = start.header("CK-Last-Approver", "true");
+                } else {
+                    asked = asked.header("CK-Last-Approver", "true");
+                }
+                let mut steps = vec![start];
+                steps.extend(ceremony.completion());
+                steps.extend(reexchange());
+                steps.push(asked);
+                steps
+            },
+            OtherRemovalConfirmation::NotGiven,
+        )
+        .await;
+        assert!(matches!(result, Err(OtherRemovalError::NotConfirmed)));
+        assert_eq!((requests.len(), possession, removal), (6, 1, 0));
+    }
+}
+
+#[tokio::test]
+async fn other_removal_never_requests_a_start_for_its_own_key() {
+    let server = StandIn::new(vec![]);
+    let client = server.client();
+    let principal = principal();
+    let ephemeral = CountSigner::new([9; 32]);
+    let result = principal
+        .start_other_removal(
+            &client,
+            KEY_ID,
+            &principal.machine.public_key_hex,
+            &ephemeral,
+            Handoff::new(true).unwrap(),
+            LoginMethod::Email,
+        )
+        .await;
+    assert!(
+        server.requests().is_empty(),
+        "a self target sent a start request"
+    );
+    assert!(matches!(result, Err(OtherRemovalError::Invalid)));
+    server.finish();
 }
 
 #[tokio::test]
@@ -550,6 +618,26 @@ async fn failed_bearer_renewal_never_sends_challenge_with_earlier_bearer() {
 }
 
 #[tokio::test]
+async fn only_service_time_decides_whether_a_removal_is_too_late() {
+    let challenge = signed_challenge(1_000);
+    let (result, requests, possession, removal) = run_ceremony(
+        Ceremony::new(1),
+        |ceremony| {
+            let mut steps = vec![impact(ceremony.start(), "entry", &[])];
+            steps.extend(ceremony.completion());
+            steps.extend(reexchange());
+            steps.push(impact(ceremony.challenge(json!(challenge)), "entry", &[]));
+            steps.push(decision_step(reply("entry", &[]), &challenge));
+            steps
+        },
+        OtherRemovalConfirmation::NotGiven,
+    )
+    .await;
+    assert_eq!(result.unwrap().removal.state, "retiring");
+    assert_eq!((requests.len(), possession, removal), (7, 1, 1));
+}
+
+#[tokio::test]
 async fn wrong_challenge_binding_or_headers_never_signs() {
     for mode in [
         "transcript",
@@ -559,15 +647,9 @@ async fn wrong_challenge_binding_or_headers_never_signs() {
         "target",
         "version",
         "fingerprint",
-        "expired",
         "header",
     ] {
-        let expiry = if mode == "expired" {
-            machine::now_ms() - 1
-        } else {
-            machine::now_ms() + 60_000
-        };
-        let mut challenge = signed_challenge(expiry);
+        let mut challenge = signed_challenge(machine::now_ms() + 60_000);
         let mut transcript_signer = KEY_ID;
         match mode {
             "key" => {
@@ -608,11 +690,7 @@ async fn wrong_challenge_binding_or_headers_never_signs() {
             OtherRemovalConfirmation::NotGiven,
         )
         .await;
-        if mode == "expired" {
-            assert!(matches!(result, Err(OtherRemovalError::Expired)));
-        } else {
-            assert!(matches!(result, Err(OtherRemovalError::Invalid)), "{mode}");
-        }
+        assert!(matches!(result, Err(OtherRemovalError::Invalid)), "{mode}");
         assert_eq!((requests.len(), possession, removal), (6, 1, 0), "{mode}");
     }
 }
@@ -775,6 +853,22 @@ async fn only_an_exact_verified_success_is_a_decision() {
             );
         }
         assert_eq!(posts.len(), 1, "{failure}");
+    }
+}
+
+#[tokio::test]
+async fn decision_rejects_more_or_fewer_entries_after_a_matching_prefix() {
+    let challenge = signed_challenge(machine::now_ms() + 60_000);
+    let extra = "3333333333333333333333333333333333333333333333333333333333333333";
+    for linked in [&[LINKED][..], &[LINKED, SECOND_LINKED, extra]] {
+        let decision = decision_step(reply("account", linked), &challenge);
+        let (result, posts) = run_decision(&challenge, vec![decision]).await;
+        assert!(
+            matches!(result, Err(OtherRemovalError::Uncertain)),
+            "entry count {} was accepted",
+            linked.len() + 1
+        );
+        assert_eq!(posts.len(), 1);
     }
 }
 

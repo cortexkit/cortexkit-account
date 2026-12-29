@@ -1658,6 +1658,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.push(keys_step(json!([])).refusal(404, "not_found"));
+    steps.push(account_methods_step(json!([])).refusal(404, "not_found"));
     steps.extend(protected_removal_steps(
         json!({"status": "pending", "removal": machine_removal("pending")}),
         200,
@@ -1684,7 +1685,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     assert!(text.contains("`ck callosum devices remove`"), "{text}");
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
-    assert_eq!(server.requests().len(), 9);
+    assert_eq!(server.requests().len(), 10);
     server.finish();
 }
 
@@ -1692,7 +1693,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
 fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.push(keys_step(json!([])));
+    steps.extend([keys_step(json!([])), account_methods_step(json!([]))]);
     steps.extend(protected_removal_steps(
         message_refusal("device_approval_required"),
         403,
@@ -1709,7 +1710,7 @@ fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("device_approval_required"));
     assert_eq!(
         server.requests().len(),
-        9,
+        10,
         "a refusal must not retry with any other credential"
     );
     server.finish();
@@ -1719,7 +1720,7 @@ fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
 fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
     remove_by_name_with_passkey(
         json!({"status": "retiring", "removal": machine_removal("retiring")}),
-        "Work laptop is retired once the record shows it is removed.",
+        "Work laptop is removed from your account.\nThis decision is final. Your other devices are still being told.",
     );
 }
 
@@ -1777,6 +1778,7 @@ fn relay_look_steps(source: &str, parents: Option<&[&str]>) -> Vec<Step> {
 /// The vault gives one connection to all computers, and it ends with the computer that made it.
 #[test]
 fn removing_the_computer_that_made_the_connection_names_the_way_back() {
+    const BACKUP: &str = "This doesn't change your cloud backup: the removed computer may still be able to read it.\n";
     const GITHUB: &str = "GitHub events came through that computer's connection. To get them again, run `ck account relay connect github` on this computer.\n";
     // The relay has heard of the removal already, and doesn't say whose credential the last was.
     const ENDED: &str = "GitHub events don't reach this computer any more. To get them again, run `ck account relay connect github` on this computer.\n";
@@ -1816,6 +1818,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
             "Work laptop",
             None
         )])));
+        steps.push(account_methods_step(json!([])));
         steps.extend(protected_removal_steps(
             json!({"revoked": true, "relay_propagation": "pending"}),
             200,
@@ -1835,9 +1838,9 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
         let (_, after) = text
-            .split_once("Until then it still gets shared logins and keys.\n")
+            .split_once("If no other computer backs up, use your recovery key on another computer to regain access.\n")
             .unwrap();
-        assert_eq!(after, expected, "{text}");
+        assert_eq!(after, format!("{expected}{BACKUP}"), "{text}");
     }
 }
 
@@ -1869,6 +1872,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
             "Work laptop",
             None
         )])));
+        steps.push(account_methods_step(json!([])));
         steps.extend(protected_removal_steps(
             message_refusal("machine_revoked"),
             401,
@@ -1891,7 +1895,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
         assert!(output.status.success(), "{error}");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
-            text.contains(" was already removed from your account."),
+            text.contains(" was already removed from your account.\nAnother entry of that computer may still be there. Check with `ck callosum devices list`."),
             "{text}"
         );
     }
@@ -2010,30 +2014,30 @@ fn removing_another_computer_picks_an_account_method_without_a_terminal() {
 /// it, so no code is sent and email is not offered.
 #[cfg(feature = "test-seam")]
 #[test]
-fn an_email_code_is_never_used_to_confirm_a_removal() {
+fn an_email_code_cannot_confirm_a_legacy_removal() {
     let _home = StateHome::with_machine();
     let only_email = account_methods_step(json!([{"kind": "email", "label": "me@example.com"}]));
     let unknown = account_methods_step(json!([])).refusal(404, "not_found");
     for (args, methods, fragment) in [
         (
             &[OTHER_KEY_ID, "--method", "email"][..],
-            None,
+            account_methods_step(json!([{"kind": "email", "label": "Email"}])),
             "An email code can't confirm this change.",
         ),
         (
             &[OTHER_KEY_ID][..],
-            Some(only_email),
+            only_email,
             "Add GitHub, Google or Apple with `ck account link`",
         ),
         (
             &[OTHER_KEY_ID][..],
-            Some(unknown),
+            unknown,
             "  4. Passkey\nSelect 1-4, or press Enter to cancel: ",
         ),
     ] {
         let mut steps = token_steps();
         steps.push(keys_step(json!([])));
-        steps.extend(methods);
+        steps.push(methods);
         let expected = steps.len();
         let server = StandIn::new(steps);
         let output = run_protected_removal(&server, args, "\n", true);
@@ -2168,8 +2172,7 @@ fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
     }
 }
 
-/// If the account's sign-in methods can't be read, the person is offered all of them. But a
-/// reply that the account is deleted ends the command.
+/// Discovery must honor terminal refusals before asking how the person will sign in.
 #[test]
 fn a_deleted_account_ends_a_removal_before_the_method_question() {
     let _home = StateHome::with_machine();
@@ -2182,6 +2185,19 @@ fn a_deleted_account_ends_a_removal_before_the_method_question() {
     let output = run_protected_removal(&server, &[OTHER_KEY_ID], "", false);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
     server.finish();
+}
+
+#[test]
+fn remove_help_explains_email_and_the_last_approver_question() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["devices", "remove", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("If none of your other devices can approve a new one, `this-computer` and its key ID ask first, too, and without a terminal they are refused."), "{text}");
+    assert!(text.contains("Use this sign-in method to confirm: github, google, apple or passkey. Email also works if the account service can remove a computer with one sign-in. Otherwise, choose from your account's methods."), "{text}");
 }
 
 #[test]

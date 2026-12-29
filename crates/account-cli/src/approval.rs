@@ -617,8 +617,6 @@ pub enum OtherRemovalRefusal {
 pub enum OtherRemovalError {
     #[error("The account service returned a malformed or mismatched removal reply. Nothing was removed.")]
     Invalid,
-    #[error("The confirmation is too old. Nothing was removed. Run the command again.")]
-    Expired,
     #[error("Nothing was removed.")]
     NotConfirmed,
     #[error(transparent)]
@@ -667,8 +665,6 @@ pub struct ChallengedOtherRemoval<'a> {
     impact: RemovalImpact,
     challenge: RemovalChallenge,
     transcript: Vec<u8>,
-    expires_at_ms: u64,
-    attestation_expires_at_s: u64,
     bearer: Zeroizing<String>,
 }
 
@@ -1236,10 +1232,6 @@ impl<'a, S: MachineSigner> StartedOtherRemoval<'a, S> {
             .exchange(client, signer, machine::ACCOUNT_AUD)
             .await
             .map_err(OtherRemovalError::Machine)?;
-        let attestation_expires_at_s = attestation.expires_at_s();
-        if machine::now_ms() / 1000 >= attestation_expires_at_s {
-            return Err(OtherRemovalError::Expired);
-        }
         let response = client
             .other_removal_step(
                 "/v1/machine/removals/other/challenge",
@@ -1270,21 +1262,12 @@ impl<'a, S: MachineSigner> StartedOtherRemoval<'a, S> {
         if transcript != challenge.transcript.as_bytes() {
             return Err(OtherRemovalError::Invalid);
         }
-        let expires_at_ms = challenge
-            .expires_at_ms
-            .parse()
-            .map_err(|_| OtherRemovalError::Invalid)?;
-        if machine::now_ms() >= expires_at_ms {
-            return Err(OtherRemovalError::Expired);
-        }
         Ok(ChallengedOtherRemoval {
             target,
             start_impact,
             impact,
             challenge,
             transcript,
-            expires_at_ms,
-            attestation_expires_at_s,
             bearer,
         })
     }
@@ -1310,12 +1293,8 @@ impl ChallengedOtherRemoval<'_> {
         {
             return Err(OtherRemovalError::NotConfirmed);
         }
-        // The local check stops signing an already expired challenge or proof. The
-        // service decides by its own clock.
-        let now = machine::now_ms();
-        if now >= self.expires_at_ms || now / 1000 >= self.attestation_expires_at_s {
-            return Err(OtherRemovalError::Expired);
-        }
+        // Only the service decides whether the challenge or attestation came too late.
+        // A fast clock here would otherwise stop every removal.
         let signature = Zeroizing::new(
             self.target
                 .principal
@@ -1679,85 +1658,6 @@ mod other_removal_recording {
             }
         }
         assert_eq!(counts, (8, 6, 7));
-    }
-
-    #[tokio::test]
-    async fn a_confirmed_challenge_rechecks_both_deadlines_before_signing() {
-        struct NoSignature;
-        impl MachineSigner for NoSignature {
-            fn public_key(&self) -> std::result::Result<String, Error> {
-                panic!("a stale challenge must not use the signer");
-            }
-            fn sign(
-                &self,
-                _: &[u8],
-            ) -> std::result::Result<crate::machine_signer::Signature, Error> {
-                panic!("a stale challenge must not be signed");
-            }
-        }
-
-        let recording = recording();
-        let reply = recording.iter().find(|row| row["step"] == 13).unwrap();
-        let challenge: RemovalChallenge =
-            read_object(reply["reply_bytes"].as_str().unwrap().as_bytes()).unwrap();
-        let principal = Principal {
-            machine: Machine {
-                account: challenge.account.clone(),
-                key_id: Some(challenge.actor_device_id.clone()),
-                public_key_hex: challenge.ed25519_pubkey_hex.clone(),
-                label: String::new(),
-                vault_key_id: None,
-                enrollment_jti: None,
-                signin_method: None,
-            },
-            jwt: "local.earlier.machine".to_owned().into(),
-        };
-        let client = AccountClient::new(crate::client::ACCOUNT_ORIGIN).unwrap();
-        let own = &challenge.actor_device_id;
-        let key = &challenge.target_device_id;
-        let public = &challenge.ed25519_pubkey_hex;
-        let entries = vec![RemovalEntry::Machine(key.clone())];
-        let now = machine::now_ms();
-        for (expires_at_ms, attestation_expires_at_s) in
-            [(now - 1, now / 1000 + 300), (now + 60_000, now / 1000 - 1)]
-        {
-            let mut challenge = challenge.clone();
-            challenge.expires_at_ms = expires_at_ms.to_string();
-            let transcript = removal_transcript(&challenge, own).unwrap();
-            challenge.transcript = String::from_utf8(transcript.clone()).unwrap();
-            let challenged = ChallengedOtherRemoval {
-                target: OtherRemoval {
-                    client: &client,
-                    principal: &principal,
-                    actor_key_id: own,
-                    key_id: key,
-                    public_key: public,
-                },
-                start_impact: RemovalImpact {
-                    scope: RemovalScope::Entry,
-                    entries: entries.clone(),
-                    last_approver: false,
-                },
-                impact: RemovalImpact {
-                    scope: RemovalScope::Account,
-                    entries: entries.clone(),
-                    last_approver: false,
-                },
-                challenge,
-                transcript,
-                expires_at_ms,
-                attestation_expires_at_s,
-                bearer: "local.renewed.machine".to_owned().into(),
-            };
-            assert!(challenged.changed_impact().is_some());
-            let result = challenged
-                .decide(
-                    &NoSignature,
-                    OtherRemovalConfirmation::ConfirmedChangedImpact,
-                )
-                .await;
-            assert!(matches!(result, Err(OtherRemovalError::Expired)));
-        }
     }
 }
 
