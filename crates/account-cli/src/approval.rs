@@ -78,7 +78,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
         "notice_not_found" => "This notice is no longer in this computer's inbox.",
         "notice_changed" => "The notice changed on the server. Run `ck account devices list` again.",
         "challenge_expired" | "challenge_spent" => {
-            "The time for this approval ran out, so nothing was approved. Run the command again."
+            "This confirmation can't be used any more. Run the command again for a new one."
         }
         "approver_removed" | "approver_changed" => {
             "This computer's approval authority changed, so the signature was not accepted. Sign in again on a current device."
