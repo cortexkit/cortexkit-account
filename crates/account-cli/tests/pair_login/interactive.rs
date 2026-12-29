@@ -133,6 +133,27 @@ fn a_blank_completion_code_stops_pair_login_and_releases_the_staged_keys() {
 }
 
 #[test]
+fn malformed_pasted_completion_codes_are_reprompted_on_the_same_sign_in() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![paste_start(&replay)]);
+    let output = run_in_terminal(
+        &replay,
+        &server.base,
+        vec![replay.material(&server.base), cancel()],
+        "2\n2\nAA\nnot a code!\n\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("Paste the full completion code").count(), 2);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "ck account: Sign-in stopped. No completion code was sent."
+    );
+    server.finish();
+    replay.finish_script();
+}
+
+#[test]
 fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     let replay = PairReplay::new();
     let computer = replay.replay.computer();

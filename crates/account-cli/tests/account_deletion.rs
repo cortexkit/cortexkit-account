@@ -311,7 +311,7 @@ fn signed_in(account_jwt: &str) -> Value {
 }
 
 const OTHER_ACCOUNT_LINE: &str =
-    "This computer's record says that it is in ANOTHER account: 01K00000000000000000000080. That account is not deleted.";
+    "This computer has a different account ID saved: 01K00000000000000000000080. That account will not be deleted.";
 
 /// The sign-in decides which account is deleted, so the person sees that account, and where
 /// this computer is, before anything is sent.
@@ -333,7 +333,7 @@ fn the_account_is_named_before_the_question_and_nothing_is_sent_without_the_word
             let at = |fragment: &str| {
                 shown
                     .find(fragment)
-                    .unwrap_or_else(|| panic!("missing {fragment:?}: {shown}"))
+                    .expect("expected confirmation text was missing")
             };
             let account = at(&format!(
                 "You signed in with the email address {EMAIL}. This deletes account {EMAIL_ACCOUNT}."
@@ -369,7 +369,7 @@ fn the_result_names_the_account_and_a_way_to_cancel_that_works_for_it() {
         (
             ACCOUNT_JWT,
             support::ACCOUNT,
-            "This computer's record says that it is in this account.",
+            "This matches the account ID saved on this computer.",
             "To cancel, run `ck account delete --cancel` on this computer. If that fails, run it on another computer that is in this account, or use the link in the email about this deletion.",
         ),
         (
@@ -394,7 +394,7 @@ fn the_result_names_the_account_and_a_way_to_cancel_that_works_for_it() {
         );
         assert_exit(&out, 0);
         assert_line(&out, "You signed in with a passkey.");
-        assert_line(&out, record);
+        assert!(text(&out).contains(record), "wrong saved-account comparison");
         assert_line(
             &out,
             &format!("Account {account}:\nAccount deletion is pending"),
@@ -973,12 +973,12 @@ fn computer_cancel_is_unsigned_and_reports_cancellation_or_refusal() {
         let out = home.run(&server, &["delete", "--cancel"], false, "");
         assert_exit(&out, code);
         assert_line(&out, fragment);
-        assert_line(
-            &out,
-            &format!(
-                "This computer's record says that it is in account {}.",
+        assert!(
+            text(&out).contains(&format!(
+                "This computer has account ID {} saved. Trying to cancel deletion of that account.",
                 support::ACCOUNT
-            ),
+            )),
+            "the cancellation must name the saved account without claiming membership"
         );
         // After a failure, and unless the account is gone, the person reads the other ways.
         assert_eq!(

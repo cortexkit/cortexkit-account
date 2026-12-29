@@ -17,7 +17,7 @@ mod command_examples;
 use std::{
     cell::Cell,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::{Parser, Subcommand};
@@ -43,7 +43,10 @@ use cortexkit_account_cli::{
     machine_signer::{machine_key_number, MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
-    secret_file::{check_names_file, default_jwt_path, write_secret_atomic, SecretFileError},
+    secret_file::{
+        check_names_file, check_secret_output, default_jwt_path, write_secret_atomic, OutputPair,
+        SecretFileError,
+    },
     status,
 };
 
@@ -52,6 +55,7 @@ use cortexkit_account_cli::{
 // that command, never the `ck-account` file.
 const STATUS_SUMMARY: &str = "Show the signed-in account and this computer";
 const STATUS_LONG: &str = "Show the signed-in account and this computer.\n\n\
+In a terminal, also check whether Connected Devices is signed in to the same account.\n\n\
 With --json, prints one object with this shape (null fields remain present):\n\
 {\"signed_in\": bool, \"account_id\": string|null, \"methods\": [{\"kind\",\"label\"}]|null, \"computer\": {\"label\",\"key_id\",\"created_at_ms\",\"last_used_at_ms\",\"revoked\": bool}|null, \"deletion\": object|null, \"reachable\": bool, \"error\": {\"code\",\"message\"}|null}.\n\
 Times are Unix milliseconds or null when no live key record was read. A removed\n\
@@ -138,8 +142,8 @@ enum Command {
         /// github (default), passkey, apple or google.
         #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
-        /// Paste the browser's completion code instead of receiving its local redirect.
-        /// Like --no-browser, it skips the question about where the sign-in page opens.
+        /// Print the sign-in link without opening a browser, and paste the completion
+        /// code instead of using a local redirect.
         #[arg(long)]
         paste: bool,
         /// Expected sign-in: GitHub login (optional @), verified Apple or Google sign-in email,
@@ -446,10 +450,8 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 login(&client, options).await
             }
             .await;
-            if result.is_ok() && !pair && login_choice::interactive(json) {
-                output.human_line(format_args!(
-                    "If this computer doesn’t appear on your other devices, run `ck account login --pair`."
-                ));
+            if result.is_ok() && !pair && !resume && login_choice::interactive(json) {
+                output.human_line(format_args!("{}", login_choice::PAIR_TIP));
             }
             return output.finish(result);
         }
@@ -479,17 +481,14 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             output,
             signin_context_output,
         } => {
-            let context = match signin_context_output {
-                Some(path) => {
-                    let pair =
-                        cortexkit_account_cli::secret_file::OutputPair::prepare(&output, &path)?;
-                    Some((path, pair))
-                }
-                None => None,
-            };
+            if let Some(path) = &signin_context_output {
+                OutputPair::prepare(&output, path)?;
+            } else {
+                check_secret_output(&output)?;
+            }
             let signed_in =
                 ordinary_sign_in(&client, method, email.as_deref(), cli.no_browser).await?;
-            human_token(signed_in, output, context)?;
+            human_token(signed_in, &output, signin_context_output.as_deref())?;
         }
         Command::Login { .. } => unreachable!("login reports its own account client errors"),
         Command::Devices { command } => {
@@ -524,6 +523,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             secondary_email,
             output,
         } => {
+            let explicit_output = output.is_some();
+            let output = output.map_or_else(default_jwt_path, Ok)?;
+            check_secret_output(&output)?;
             let primary = choose_method(primary, "How do you sign in to your account now?")?;
             let secondary = choose_method(secondary, "Which way to sign in do you want to add?")?;
             if primary == secondary {
@@ -616,18 +618,15 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 client_nonce: &commit_proof.client_nonce,
                 client_signature: &commit_proof.client_signature,
             };
-            let first = client
-                .post::<LinkResult, _>("/v1/account/link", &body)
-                .await;
-            // A committed merge without a live session is reported as its own sentence,
-            // whether it arrived on the first reply or on the reconciliation retry.
-            let result = match first {
-                Ok(result) => result,
-                Err(ClientError::Transport(_)) => {
-                    eprintln!("The answer got lost on the way. Asking for it again.");
-                    client.post("/v1/account/link", &body).await?
-                }
-                Err(error) => return Err(error.into()),
+            let send = || client.post::<LinkResult, _>("/v1/account/link", &body);
+            let first = send().await;
+            let result = if link_reply_unclear(&first) {
+                errln!("The answer got lost on the way. Asking for it again.");
+                // The service recognizes the original operation by the same token
+                // and proof; generating another proof would change the request.
+                repeated_link_reply(send().await)?
+            } else {
+                first?
             };
             if let ("pending", Some(waiting)) = (result.status.as_str(), &result.merge) {
                 let lines = cortexkit_account_cli::notice::waiting_link_lines(
@@ -637,20 +636,17 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 )
                 .map_err(cortexkit_account_cli::devices::DevicesError::from)?;
                 println!("\n{}", lines.join("\n"));
-                if output.is_some() {
+                if explicit_output {
                     println!("No session was written, because the accounts aren't linked yet.");
                 }
                 return Ok(0);
             }
             let result = link_committed(result)?;
-            let secrets = [
-                link_token.as_str(),
-                authorization.as_str(),
-                result
-                    .account_jwt
-                    .as_ref()
-                    .map_or("", |value| value.as_str()),
-            ];
+            let token = result.account_jwt.as_ref().ok_or_else(|| {
+                AppError::Usage("the link reply carried no account session".into())
+            })?;
+            write_secret_atomic(&output, token.as_bytes()).map_err(AppError::LinkOutput)?;
+            let secrets = [link_token.as_str(), authorization.as_str(), token.as_str()];
             let label = |value| cortexkit_account_cli::display::label(value, 64, &secrets);
             println!(
                 "You can now sign in to your account with {}, too. Account {} (operation {}).",
@@ -665,10 +661,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                     label(&result.absorbed_account_id)
                 );
             }
-            let token = result.account_jwt.ok_or_else(|| {
-                AppError::Usage("the link reply carried no account session".into())
-            })?;
-            persist(token, output)?;
+            println!("Account JWT written securely to {}", output.display());
         }
     }
     Ok(0)
@@ -812,6 +805,7 @@ async fn login(
         path: &path,
         output,
         method,
+        paste,
         no_browser,
         pair,
         resume,
@@ -960,6 +954,9 @@ async fn login(
     let interactive = login_choice::interactive(output.is_json());
     if expected_account.is_none() && !interactive {
         return Err(machine::Error::NeedsAccount.into());
+    }
+    if interactive && !pair {
+        output.human_line(format_args!("{}", login_choice::PAIR_TIP));
     }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
@@ -1207,6 +1204,7 @@ struct BothHalves<'a> {
     path: &'a std::path::Path,
     output: &'a login_output::Output,
     method: Option<LoginMethod>,
+    paste: bool,
     no_browser: bool,
     pair: bool,
     resume: bool,
@@ -1263,13 +1261,14 @@ impl BothHalves<'_> {
         joined_with: Option<&str>,
         saved: &std::path::Path,
     ) -> Result<Option<join_enroll::Request>, AppError> {
-        let method =
-            login_choice::once_more(self.method, joined_with, &mut login_choice::LiveTerminal)?;
+        let terminal = &mut login_choice::LiveTerminal;
+        let no_browser = login_choice::returning_no_browser(self.paste, self.no_browser, terminal)?;
+        let method = login_choice::once_more(self.method, joined_with, terminal)?;
         let Authenticated {
             token,
             signin_context,
             ..
-        } = ordinary_sign_in(self.client, method, None, self.no_browser).await?;
+        } = ordinary_sign_in(self.client, method, None, no_browser).await?;
         let context = signin_context.ok_or(AppError::MissingSigninContext)?;
         Ok(join_enroll::enroll(
             self.join, account, &token, &context, saved,
@@ -1668,6 +1667,47 @@ async fn wait_for_approval(
     Ok(state.account)
 }
 
+fn link_reply_unclear(reply: &Result<LinkResult, ClientError>) -> bool {
+    match reply {
+        Ok(result) => match result.status.as_str() {
+            "committed" => result.operation_id.is_empty(),
+            "pending" => result.merge.is_none(),
+            "cancelled" => false,
+            _ => true,
+        },
+        Err(
+            ClientError::Transport(_)
+            | ClientError::MalformedResponse(_)
+            | ClientError::ResponseTooLarge,
+        ) => true,
+        Err(ClientError::Api { status, code, .. }) => {
+            status.is_server_error() || code == "http_error"
+        }
+        Err(_) => false,
+    }
+}
+
+fn repeated_link_reply(reply: Result<LinkResult, ClientError>) -> Result<LinkResult, AppError> {
+    use reqwest::StatusCode;
+
+    // Only list refusals that prove that the earlier send did not commit. An expired
+    // or used credential on the second send alone cannot tell us what happened first.
+    const CLEAR_REFUSALS: &[(StatusCode, &str)] = &[
+        (StatusCode::UNAUTHORIZED, "auth_failed"),
+        (StatusCode::CONFLICT, "account_in_use"),
+    ];
+    if link_reply_unclear(&reply) {
+        return Err(AppError::LinkReplyLost);
+    }
+    match reply {
+        Ok(result) if result.status != "cancelled" => Ok(result),
+        Err(error) if matches!(&error, ClientError::Api { status, code, .. } if CLEAR_REFUSALS.contains(&(*status, code.as_str()))) => {
+            Err(error.into())
+        }
+        _ => Err(AppError::LinkReplyLost),
+    }
+}
+
 /// The committed link result, once it is known to carry a live session. The merge is
 /// recorded either way, so a reply without a usable session is refused before anything
 /// says the merge succeeded, and the person is told what happened and what to do next.
@@ -1708,21 +1748,21 @@ fn link_committed(mut result: LinkResult) -> Result<LinkResult, AppError> {
 /// pair around: they expire in five minutes.
 fn human_token(
     signed_in: Authenticated,
-    output: PathBuf,
-    signin_context_output: Option<(PathBuf, cortexkit_account_cli::secret_file::OutputPair)>,
+    output: &Path,
+    signin_context_output: Option<&Path>,
 ) -> Result<(), AppError> {
     let Authenticated {
         token,
         signin_context,
         ..
     } = signed_in;
-    let Some((context_output, pair)) = signin_context_output else {
-        return persist(token, Some(output));
+    let Some(context_output) = signin_context_output else {
+        return Ok(persist(token, output)?);
     };
     let Some(context) = signin_context else {
         return Err(AppError::MissingSigninContext);
     };
-    pair.publish(token.as_bytes(), context.as_bytes())?;
+    OutputPair::prepare(output, context_output)?.publish(token.as_bytes(), context.as_bytes())?;
     println!("Account JWT written securely to {}", output.display());
     println!(
         "Sign-in context written securely to {}",
@@ -1734,9 +1774,8 @@ fn human_token(
     Ok(())
 }
 
-fn persist(token: Zeroizing<String>, output: Option<PathBuf>) -> Result<(), AppError> {
-    let path = output.map(Ok).unwrap_or_else(default_jwt_path)?;
-    write_secret_atomic(&path, token.as_bytes())?;
+fn persist(token: Zeroizing<String>, path: &Path) -> Result<(), SecretFileError> {
+    write_secret_atomic(path, token.as_bytes())?;
     println!("Account JWT written securely to {}", path.display());
     Ok(())
 }
@@ -1875,6 +1914,10 @@ enum AppError {
     LinkRequiresTty,
     #[error("account linking was not confirmed")]
     LinkNotConfirmed,
+    #[error("The link may have succeeded, but no reply confirmed it. Sign in once and check your account's sign-in methods.")]
+    LinkReplyLost,
+    #[error("The link succeeded, but the session file could not be saved: {0}. Run `ck account human-token --output <path>` to save a fresh session.")]
+    LinkOutput(#[source] SecretFileError),
     #[error("{0}")]
     Usage(String),
 }

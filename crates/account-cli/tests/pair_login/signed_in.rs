@@ -356,7 +356,7 @@ fn a_reply_that_stays_lost_ends_the_run_after_three_repeats() {
     refused_first(
         (0..4).map(|_| unavailable()).collect(),
         "approval_unavailable",
-        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again in a minute. [approval_unavailable]",
+        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again later. [approval_unavailable]",
         1,
     );
 }
@@ -1438,11 +1438,11 @@ async fn in_process_refusals_from_service_keep_codes_and_request_shape() {
 fn table_sentence(code: &str) -> &'static str {
     match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again in a minute."
+            "The account could not be checked right now. Try again later."
         }
         "account_not_active" => "The account is inactive.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again in a minute."
+            "Approval is temporarily unavailable. Try again later."
         }
         "auth_failed" => "Authentication failed.",
         "exchange_disabled" => {
@@ -1455,7 +1455,7 @@ fn table_sentence(code: &str) -> &'static str {
             "The account has or had a computer already, so this one needs a sign-in in the browser."
         }
         "rate_limited" => {
-            "The service is receiving too many requests. Try again in a few minutes."
+            "The service is receiving too many requests. Try again later."
         }
         "sequence_exhausted" => {
             "An internal counter of the account is used up, and only we can repair it. Write to help@cortexkit.io."
@@ -1677,7 +1677,7 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
                 // Each 503 below names its wait, so the sentence names no other time.
                 let sentence = table_sentence(code);
                 let sentence = sentence
-                    .strip_suffix(" Try again in a minute.")
+                    .strip_suffix(" Try again later.")
                     .unwrap_or(sentence);
                 (
                     format!(

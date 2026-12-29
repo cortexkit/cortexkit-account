@@ -40,7 +40,8 @@ Rules the `.jsonl` files show:
   There is no `link` for a resumed attempt because the program does not keep its URL:
   offer to start again with `ck account relay connect github --restart`. (If the
   service no longer knows the saved attempt, a fresh attempt starts in the same run and
-  then emits `link` and `waiting`.)
+  emits `link` and `waiting` when there is no working connection. With a working
+  connection, plain connect emits `done` with `already_connected` and no new `link`.)
 - `saving` means GitHub is done and the relay credential is being stored in the vault.
   It is absent when no mint/store runs (`already-connected.jsonl`, and
   `added-repositories.jsonl` where `--add-repositories` reuses the vault credential). It is

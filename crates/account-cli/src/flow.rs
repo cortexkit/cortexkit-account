@@ -24,6 +24,7 @@ use crate::{
 
 const MAX_CEREMONY: Duration = Duration::from_secs(30 * 60);
 const MAX_POLL_INTERVAL: u64 = 30;
+const POLL_RESULT_REPLAY: Duration = Duration::from_secs(60);
 const MAX_TERMINAL_LINE: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -206,9 +207,16 @@ async fn device_flow(
     open_browser(&verification_uri, no_browser)?;
 
     let mut wait = started.interval;
+    let mut retry_wait = None;
     loop {
-        sleep(poll_delay(Instant::now(), deadline, wait)?).await;
-        let remaining = poll_remaining(Instant::now(), deadline)?;
+        sleep(poll_delay(
+            Instant::now(),
+            deadline,
+            retry_wait.take().unwrap_or(wait),
+        )?)
+        .await;
+        let sent_at = Instant::now();
+        let remaining = poll_remaining(sent_at, deadline)?;
         #[derive(serde::Serialize)]
         struct Poll<'a> {
             login_handle: &'a str,
@@ -216,22 +224,43 @@ async fn device_flow(
         let body = Poll {
             login_handle: &started.login_handle,
         };
-        let result: FlowResult = if matches!(binding, Binding::AccountDelete) {
+        let reply = if matches!(binding, Binding::AccountDelete) {
             match tokio::time::timeout(remaining, client.post("/v1/login/poll", &body))
                 .await
                 .map_err(|_| FlowError::Expired)?
-                .map_err(deletion_sign_in_error)?
             {
-                DeletionPoll::Complete(result) => return Ok(deletion_authenticated(result)),
-                DeletionPoll::Waiting(result) if result.status == "complete" => {
+                Ok(DeletionPoll::Complete(result)) => return Ok(deletion_authenticated(result)),
+                Ok(DeletionPoll::Waiting(result)) if result.status == "complete" => {
                     return Err(FlowError::InvalidDeletionCompletion);
                 }
-                DeletionPoll::Waiting(result) => *result,
+                Ok(DeletionPoll::Waiting(result)) => Ok(*result),
+                Err(error) => Err(deletion_sign_in_error(error)),
             }
         } else {
             tokio::time::timeout(remaining, client.post("/v1/login/poll", &body))
                 .await
-                .map_err(|_| FlowError::Expired)??
+                .map_err(|_| FlowError::Expired)?
+                .map_err(FlowError::from)
+        };
+        let result = match reply {
+            Ok(result) => result,
+            Err(error) => {
+                if let FlowError::Client(cause) = &error {
+                    if let Some(seconds) = cause.retry_read_after(wait) {
+                        // The service could have completed the poll as soon as we sent
+                        // it. Leave time to send the next one before that reply expires.
+                        let seconds = if matches!(cause, crate::client::ClientError::Transport(_)) {
+                            let left = POLL_RESULT_REPLAY.saturating_sub(sent_at.elapsed());
+                            seconds.min(left.as_secs().saturating_sub(1))
+                        } else {
+                            seconds
+                        };
+                        retry_wait = Some(seconds);
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
         };
         match result.status.as_str() {
             "pending" | "slow_down" | "provider_error" => {

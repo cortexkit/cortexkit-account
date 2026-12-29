@@ -173,6 +173,57 @@ impl Terminal for Reasons {
     }
 }
 
+#[tokio::test]
+async fn a_collected_key_gets_fresh_challenges_after_busy_and_lost_replies() {
+    let (replay, server, _) = waiting(|replay| {
+        let attempt = |nonce| {
+            let [mut challenge, exchange] = key_works(replay);
+            let claims = challenge.reply["challenge"]
+                .as_str()
+                .unwrap()
+                .split_once('.')
+                .unwrap()
+                .0;
+            let fresh = format!("{claims}.{}", URL_SAFE_NO_PAD.encode([nonce; 32]));
+            challenge.reply["challenge"] = json!(fresh);
+            [
+                challenge,
+                exchange.expect(move |req| assert!(req.body()["challenge"] == fresh)),
+            ]
+        };
+        let [first, busy] = attempt(3);
+        let [second, lost] = attempt(4);
+        let [third, success] = attempt(5);
+        vec![
+            first,
+            busy.refusal(429, "rate_limited"),
+            second,
+            lost.disconnect(),
+            third,
+            success,
+        ]
+    });
+    let join = replay.replay.join(false, vec!["active"]);
+    join.adopted.lock().unwrap().push(replay.handoff());
+    let reasons = Reasons::default();
+    let result = Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &server.client(),
+            &crate::VectorSigner(replay.key()),
+            &replay.run.paths.enrollment,
+            &reasons,
+            &join,
+        )
+        .await;
+    assert!(
+        result.is_ok(),
+        "a transient key check must not stop the wait"
+    );
+    assert!(!replay.run.paths.enrollment.exists());
+    server.finish();
+}
+
 /// The request can be read while its key can't be collected. The person hears once why nothing
 /// goes on, and again only when the reason is another one.
 #[tokio::test]
