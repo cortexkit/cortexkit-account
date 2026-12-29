@@ -33,8 +33,6 @@ pub enum ApprovalError {
     Invalid,
     #[error("Approval is recorded but activation is still in progress; try again in {0} seconds.")]
     ActivationPending(u64),
-    #[error("The time for this approval ran out, so nothing was approved. Run the command again.")]
-    SigningWindowClosed,
     #[error(transparent)]
     Transcript(#[from] TranscriptError),
     #[error(transparent)]
@@ -722,13 +720,8 @@ impl Principal {
             if signature.public_key_hex != self.machine.public_key_hex {
                 return Err(Error::Vault.into());
             }
-            let expires: u64 = challenge
-                .expires_at_ms
-                .parse()
-                .map_err(|_| ApprovalError::Invalid)?;
-            if crate::machine::now_ms() >= expires {
-                return Err(ApprovalError::SigningWindowClosed);
-            }
+            // Only the service decides whether the answer came too late. This computer's
+            // clock may be wrong, and would then refuse every approval.
             signature.signature_hex
         } else {
             self.sign(signer, &bytes)?

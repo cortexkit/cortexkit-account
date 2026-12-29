@@ -1305,7 +1305,6 @@ fn approval_error(error: ApprovalError) -> Error {
         ApprovalError::Client(error) => Error::Client(error),
         ApprovalError::Transcript(_)
         | ApprovalError::Invalid
-        | ApprovalError::SigningWindowClosed
         | ApprovalError::ActivationPending(_) => Error::Invalid,
     }
 }

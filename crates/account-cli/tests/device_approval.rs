@@ -531,11 +531,12 @@ async fn approve_verification_refusals_do_not_send_or_expose_vault_diagnostics()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn approve_expired_after_signing_sends_no_approval() {
+async fn only_the_service_decides_that_an_approval_came_too_late() {
     let home = StateHome::with_machine();
     let target = public_key([9; 32]);
     let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
     let mut challenge = action_challenge(&view, "approve");
+    // In the past by this computer's clock, as on a computer whose clock runs ahead.
     challenge["expires_at_ms"] = json!("1");
     let mut steps = token_steps();
     steps.push(Step::new(
@@ -548,6 +549,14 @@ async fn approve_expired_after_signing_sends_no_approval() {
         format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"),
         challenge,
     ));
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{ENROLLMENT_ID}/approve"),
+            json!({}),
+        )
+        .refusal(409, "challenge_expired"),
+    );
     let server = StandIn::new(steps);
     let client = server.client();
     let terminal = Scripted::new(&[&code(&target)]);
@@ -555,9 +564,11 @@ async fn approve_expired_after_signing_sends_no_approval() {
         .approve(ENROLLMENT_ID, &terminal)
         .await
         .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "The time for this approval ran out, so nothing was approved. Run the command again."
+    assert!(
+        error.to_string().contains(
+            "This confirmation can't be used any more. Run the command again for a new one."
+        ),
+        "{error}"
     );
     let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
     assert!(signed.contains("cortexkit-machine-approve|v1|"));
