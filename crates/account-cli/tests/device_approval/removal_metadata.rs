@@ -455,6 +455,43 @@ fn last_approver_self_removal_requires_its_own_yes_even_after_a_name_confirmatio
 }
 
 #[test]
+fn removing_the_last_computer_needs_one_yes_in_a_terminal() {
+    const LAST: &str = "It is the last computer in your account.\n";
+    for target in [KEY_ID, "this-computer"] {
+        for (input, confirmed) in [("y\n", true), ("n\n", false), ("\n", false), ("", false)] {
+            let home = StateHome::with_machine();
+            let challenge = self_challenge();
+            let mut steps = token_steps();
+            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+            steps.push(Step::new(
+                "POST",
+                "/v1/machine/removals/self/challenge",
+                challenge.clone(),
+            ));
+            if confirmed {
+                steps.push(Step::new(
+                    "POST",
+                    "/v1/machine/removals/self",
+                    json!({"removal": reply_removal(&challenge, "removed")}),
+                ));
+            }
+            let server = StandIn::new(steps);
+            let output = run_protected_removal(&server, &[target], input, true);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.success(), confirmed, "{output:?}");
+            assert_eq!(stdout.matches(SELF_QUESTION).count(), 1, "{stdout}");
+            assert!(stdout.find(LAST) < stdout.find(SELF_QUESTION), "{stdout}");
+            assert!(!stdout.contains(SELF_WARNING));
+            if !confirmed {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("Nothing was removed."));
+                reply_nothing_signed(&home, REMOVE_SIGNATURE_DOMAIN, &server);
+            }
+            server.finish();
+        }
+    }
+}
+
+#[test]
 fn self_removal_stops_without_a_signature_on_bad_header_or_closed_stdout() {
     for (header, closed) in [(Some("false"), false), (None, true)] {
         let home = StateHome::with_machine();

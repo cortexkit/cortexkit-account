@@ -1505,10 +1505,10 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
     }
 }
 
-/// An exact ID asks nothing, so the person reads it before anything is signed. A list that can't
+/// An exact ID asks nothing in a script, so the person reads it before anything is signed. A list that can't
 /// be read doesn't stop the removal.
 #[test]
-fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
+fn an_exact_id_in_a_script_says_that_this_is_the_last_computer_and_asks_nothing() {
     const LAST: &str = "It is the last computer in your account.\n";
     let _home = StateHome::with_machine();
     let challenge = self_challenge();

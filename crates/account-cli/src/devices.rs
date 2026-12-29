@@ -1668,6 +1668,10 @@ impl Devices<'_> {
             .map_err(DevicesError::Output)?;
         if last_approver {
             confirm_last_approver_self_removal(terminal)?;
+        } else if say_last && terminal.interactive() {
+            // The heading names the consequence. A script that names this computer goes on
+            // without a question, as before.
+            confirm_self_removal(terminal)?;
         }
         // Only the service decides whether the answer came too late: this clock can be wrong.
         let removal = principal
@@ -2232,7 +2236,6 @@ fn confirm_this_computer(
 
 fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
     const WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
-    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
     if !terminal.interactive() {
         terminal
             .show_required_error(&format!(
@@ -2244,6 +2247,11 @@ fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), De
     terminal
         .show_list(WARNING, true)
         .map_err(DevicesError::Output)?;
+    confirm_self_removal(terminal)
+}
+
+fn confirm_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
+    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
     terminal
         .show_list(QUESTION, true)
         .map_err(DevicesError::Output)?;
