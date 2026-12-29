@@ -465,6 +465,8 @@ fn machine_code(error: &machine::Error) -> &'static str {
         }
         Error::Vault
         | Error::VaultLocked
+        | Error::ApprovalVerificationDeclined
+        | Error::ApprovalVerificationUnavailable
         | Error::VaultKeyGone
         | Error::Helper(_)
         | Error::VaultProcess(_) => "vault_error",

@@ -93,6 +93,10 @@ pub enum Error {
     Vault,
     #[error("{}", crate::helper_io::VAULT_LOCKED_MESSAGE)]
     VaultLocked,
+    #[error("You didn't confirm that it's you, so nothing was approved.")]
+    ApprovalVerificationDeclined,
+    #[error("This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices.")]
+    ApprovalVerificationUnavailable,
     /// The vault answers and doesn't have the key. This command's own files stay when the vault is
     /// moved away, for example at a fresh start of CortexKit, and then still name the old key.
     #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. To sign in with a new key, run `ck account login --pair`.")]
@@ -1299,6 +1303,7 @@ fn approval_error(error: ApprovalError) -> Error {
         ApprovalError::Client(error) => Error::Client(error),
         ApprovalError::Transcript(_)
         | ApprovalError::Invalid
+        | ApprovalError::SigningWindowClosed
         | ApprovalError::ActivationPending(_) => Error::Invalid,
     }
 }

@@ -42,6 +42,9 @@ pub trait MachineSigner {
     }
     fn public_key(&self) -> Result<String, Error>;
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error>;
+    fn sign_device_approval(&self, payload: &[u8]) -> Result<Signature, Error> {
+        self.sign(payload)
+    }
 }
 
 /// One ceremony's channel key, wiped by SigningKey's zeroize-on-drop support.
@@ -265,6 +268,69 @@ impl VaultSigner {
         }
         self.public_key()
     }
+
+    fn sign_with_limit(
+        &self,
+        payload: &[u8],
+        limit: Duration,
+        approval: bool,
+    ) -> Result<Signature, Error> {
+        let mut command = self.command()?;
+        command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
+        let reply =
+            run_sign_command(command, payload, limit, self.deadline).map_err(
+                |error| match error {
+                    RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
+                    _ => Error::Vault,
+                },
+            )?;
+        if reply.vault_password_locked() {
+            return Err(Error::VaultLocked);
+        }
+        if !reply.status.success() {
+            if approval {
+                match reply.status.code() {
+                    Some(7) => return Err(Error::ApprovalVerificationDeclined),
+                    Some(8) => return Err(Error::ApprovalVerificationUnavailable),
+                    _ => {}
+                }
+            }
+            // Only a vault that lists its keys without this one proves that it is gone.
+            let gone = machine_key_number(&self.id).is_ok() && matches!(self.present(), Ok(false));
+            return Err(if gone {
+                Error::VaultKeyGone
+            } else {
+                Error::Vault
+            });
+        }
+        if reply.stdout.len() > 8192 {
+            return Err(Error::Vault);
+        }
+        parse_signature(&reply.stdout, payload)
+    }
+}
+
+#[cfg(test)]
+type TestSignRunner =
+    Box<dyn FnOnce(Command, &[u8], Duration) -> Result<crate::helper_io::CheckedReply, RunError>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SIGN_RUNNER: std::cell::RefCell<Option<TestSignRunner>> = std::cell::RefCell::new(None);
+}
+
+fn run_sign_command(
+    command: Command,
+    payload: &[u8],
+    limit: Duration,
+    deadline: Option<std::time::Instant>,
+) -> Result<crate::helper_io::CheckedReply, RunError> {
+    #[cfg(test)]
+    let command = match TEST_SIGN_RUNNER.with(|runner| runner.borrow_mut().take()) {
+        Some(runner) => return runner(command, payload, limit),
+        None => command,
+    };
+    run_vault_command(command, Some(payload), limit, deadline)
 }
 
 /// Tests of a vault that never answers don't wait for minutes.
@@ -294,34 +360,11 @@ impl MachineSigner for VaultSigner {
     }
 
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
-        let mut command = self.command()?;
-        command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
-        let reply = run_vault_command(
-            command,
-            Some(payload),
-            Duration::from_secs(30),
-            self.deadline,
-        )
-        .map_err(|error| match error {
-            RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
-            _ => Error::Vault,
-        })?;
-        if reply.vault_password_locked() {
-            return Err(Error::VaultLocked);
-        }
-        if !reply.status.success() {
-            // Only a vault that lists its keys without this one proves that it is gone.
-            let gone = machine_key_number(&self.id).is_ok() && matches!(self.present(), Ok(false));
-            return Err(if gone {
-                Error::VaultKeyGone
-            } else {
-                Error::Vault
-            });
-        }
-        if reply.stdout.len() > 8192 {
-            return Err(Error::Vault);
-        }
-        parse_signature(&reply.stdout, payload)
+        self.sign_with_limit(payload, Duration::from_secs(30), false)
+    }
+
+    fn sign_device_approval(&self, payload: &[u8]) -> Result<Signature, Error> {
+        self.sign_with_limit(payload, PERSON_ANSWERS, true)
     }
 }
 
@@ -356,4 +399,63 @@ pub fn parse_signature(bytes: &[u8], payload: &[u8]) -> Result<Signature, Error>
         return Err(Error::Vault);
     }
     Ok(reply)
+}
+
+#[cfg(all(test, feature = "test-seam", unix))]
+mod approval_signing_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn answer_after(seconds: u64) {
+        TEST_SIGN_RUNNER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |command, payload, limit| {
+                assert_eq!(command.get_program(), std::ffi::OsStr::new("fake-vault"));
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["sign", "--id", KEY_ID, "--payload-file", "-"]
+                );
+                if Duration::from_secs(seconds) >= limit {
+                    return Err(RunError::Timeout);
+                }
+                let key = SigningKey::from_bytes(&[9; 32]);
+                let signature = key.sign(payload);
+                let stdout = serde_json::to_vec(&serde_json::json!({
+                    "key_id": "0123456789abcdef",
+                    "public_key_hex": hex(key.verifying_key().as_bytes()),
+                    "signature_hex": hex(&signature.to_bytes()),
+                }))
+                .unwrap();
+                Ok(crate::helper_io::CheckedReply {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Zeroizing::new(stdout),
+                    matched: false,
+                    only_line: false,
+                })
+            }));
+        });
+    }
+
+    #[test]
+    fn approval_waits_for_an_answer_after_thirty_seconds() {
+        let signer = VaultSigner::new("fake-vault".into());
+        answer_after(31);
+        assert!(signer.sign_device_approval(b"approval").is_ok());
+    }
+
+    #[test]
+    fn ordinary_signature_still_times_out_at_thirty_seconds() {
+        let signer = VaultSigner::new("fake-vault".into());
+        answer_after(31);
+        assert!(matches!(
+            signer.sign(b"ordinary"),
+            Err(Error::VaultProcess(RunError::Timeout))
+        ));
+    }
+
+    #[test]
+    fn older_vault_signs_approval_immediately() {
+        let signer = VaultSigner::new("fake-vault".into());
+        answer_after(0);
+        assert!(signer.sign_device_approval(b"approval").is_ok());
+    }
 }
