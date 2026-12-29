@@ -564,11 +564,9 @@ async fn only_the_service_decides_that_an_approval_came_too_late() {
         .approve(ENROLLMENT_ID, &terminal)
         .await
         .unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "This confirmation can't be used any more. Run the command again for a new one."
-        ),
-        "{error}"
+    assert_eq!(
+        cortexkit_account_cli::devices::describe(&error).as_deref(),
+        Some("This confirmation can't be used any more. Run the command again for a new one. (challenge_expired, HTTP 409)")
     );
     let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
     assert!(signed.contains("cortexkit-machine-approve|v1|"));
