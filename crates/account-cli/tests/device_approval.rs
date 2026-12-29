@@ -3031,7 +3031,10 @@ fn reply_only_list(route: &str, view: Value) -> Vec<Step> {
 
 fn reply_nothing_signed(home: &StateHome, domain: &str, server: &StandIn) {
     let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
-    assert!(!signed.contains(domain), "unexpected signing: {signed}");
+    assert!(
+        !signed.contains(domain),
+        "unexpected signature for {domain}"
+    );
     assert!(!server.requests().iter().any(|r| {
         r.method == "POST"
             && (r.path.ends_with("/approve")
