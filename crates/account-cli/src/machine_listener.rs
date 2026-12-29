@@ -237,8 +237,8 @@ mod tests {
         let mut completion = None;
         let reset = Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
         assert!(!listener.answer(flow, reset, &mut completion, |_, _, _| {
-            // A reset socket on macOS can fail when setting its write timeout.
-            Err(io::Error::from_raw_os_error(libc::EINVAL))
+            // On macOS, setting the write timeout of a reset socket can fail with EINVAL.
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
         }));
         assert!(completion.is_none());
 
