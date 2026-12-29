@@ -448,10 +448,9 @@ fn machine_code(error: &machine::Error) -> &'static str {
     match error {
         Error::NotEnrolled => "not_enrolled",
         // An app has to do the same for both. Only the message differs.
-        Error::EnrollmentCancelled
-        | Error::EnrollmentDeclined
-        | Error::EnrollmentEndedWithWait { .. }
-        | Error::EnrollmentMissing => "enrollment_cancelled",
+        Error::EnrollmentCancelled | Error::EnrollmentDeclined | Error::EnrollmentMissing => {
+            "enrollment_cancelled"
+        }
         Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",

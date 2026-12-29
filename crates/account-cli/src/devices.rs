@@ -1031,12 +1031,8 @@ impl Devices<'_> {
             Ok(()) => enrollment.cancel(self.client, &session.signer).await,
             Err(error) => Err(ApprovalError::Machine(error)),
         };
-        let mut retry_after = None;
         let ended = match withdrawn {
-            Ok(reply) => {
-                retry_after = reply.retry_after_s;
-                None
-            }
+            Ok(_) => None,
             Err(error) => {
                 let refusal = refusal_behind(&error);
                 if let Some(refusal) =
@@ -1072,19 +1068,12 @@ impl Devices<'_> {
         }
         machine.drop_request(&path, &enrollment)?;
         match ended {
-            Some(
-                ended @ (MachineError::EnrollmentCancelled
-                | MachineError::EnrollmentEndedWithWait { .. }),
-            ) => println!("{ended}"),
+            Some(ended @ MachineError::EnrollmentCancelled) => println!("{ended}"),
             Some(_) => {
                 println!("This computer's request was over already. Nothing waits any more.")
             }
             None => {
-                let end = retry_after.map_or_else(
-                    || "in 24 hours".into(),
-                    |seconds| crate::client::cooldown_end(Some(seconds), false),
-                );
-                println!("This computer's request was cancelled. It can ask again {end}.")
+                println!("This computer's request was cancelled. It can ask again in 24 hours.")
             }
         }
         if let Some(line) = join_left {
@@ -1168,7 +1157,7 @@ impl Devices<'_> {
             cancelled.enrollment_id, cancelled.device_name
         );
         if cancelled.vault_key_hex() == Some(session.machine.public_key_hex.as_str()) {
-            crate::cooldown::cancelled(&session.enrollment_path, &cancelled.account, None);
+            crate::cooldown::cancelled(&session.enrollment_path, &cancelled.account);
         }
         // A cancelled request for this same computer also clears its stored token.
         if cancelled.roster == "machine" && cancelled.device_id == session.machine.public_key_hex {

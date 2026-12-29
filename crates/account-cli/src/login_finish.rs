@@ -58,10 +58,7 @@ pub async fn run(base_url: &str) -> i32 {
         Err(_) => incomplete(),
         Ok(Err(Error::EnrollmentBusy)) => Reply::Busy,
         Ok(Err(
-            Error::EnrollmentCancelled
-            | Error::EnrollmentDeclined
-            | Error::EnrollmentEndedWithWait { .. }
-            | Error::EnrollmentMissing,
+            Error::EnrollmentCancelled | Error::EnrollmentDeclined | Error::EnrollmentMissing,
         )) => Reply::Cancelled,
         Ok(Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::CONFLICT,

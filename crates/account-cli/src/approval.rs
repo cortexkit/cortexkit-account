@@ -1738,8 +1738,7 @@ impl Enrollment {
             return Err(ApprovalError::Invalid);
         }
         if status.enrollment.state == "cancelled" {
-            // The status delay is for polling, not for starting another enrollment.
-            crate::cooldown::cancelled(&self.state_path, &self.account, None);
+            crate::cooldown::cancelled(&self.state_path, &self.account);
         }
         Ok(status)
     }
@@ -1921,7 +1920,7 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
-    ) -> Result<EnrollmentReply> {
+    ) -> Result<EnrollmentView> {
         let signed = self.possession(client, signer, "withdraw").await?;
         let reply: EnrollmentReply = client
             .machine_request(
@@ -1942,8 +1941,8 @@ impl Enrollment {
         {
             return Err(ApprovalError::Invalid);
         }
-        crate::cooldown::cancelled(&self.state_path, &self.account, reply.retry_after_s);
-        Ok(reply)
+        crate::cooldown::cancelled(&self.state_path, &self.account);
+        Ok(reply.enrollment)
     }
 }
 

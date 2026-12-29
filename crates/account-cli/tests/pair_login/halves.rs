@@ -637,7 +637,8 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
         Step::new(
             "POST",
             format!("{route}/cancel"),
-            json!({"enrollment": view, "retry_after_s": 3 * 3600}),
+            // The seconds say when to read the status again, not when to ask again.
+            json!({"enrollment": view, "retry_after_s": 60}),
         ),
     ]);
     replay.store_pending(&server.base);
@@ -646,12 +647,12 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
     let output = withdraw(&replay, &server, script);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout);
-    assert!(shown.contains("This computer's request was cancelled. It can ask again in 3 hours."));
+    assert!(shown.contains("This computer's request was cancelled. It can ask again in 24 hours."));
     let note: Value =
         serde_json::from_slice(&fs::read(super::cooldown::note_path(&replay)).unwrap()).unwrap();
     assert_eq!(note["account"], ACCOUNT);
     let until = note["until_ms"].as_u64().unwrap();
-    let delay = 3 * 3600 * 1000;
+    let delay = 24 * 3600 * 1000;
     assert!((before + delay..=machine::now_ms() + delay).contains(&until));
     assert!(!replay.run.paths.enrollment.exists());
     Stream::start(replay.command(&server.base, vec![], None).arg("--resume")).finish(

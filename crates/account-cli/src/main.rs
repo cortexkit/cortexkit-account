@@ -380,7 +380,6 @@ fn exit_code(error: &AppError) -> i32 {
         AppError::Machine(
             machine::Error::EnrollmentCancelled
             | machine::Error::EnrollmentDeclined
-            | machine::Error::EnrollmentEndedWithWait { .. }
             | machine::Error::EnrollmentMissing
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }

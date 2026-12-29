@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{client::ClientError, machine, secret_file};
 
 const MAX_SECONDS: u64 = 48 * 60 * 60;
+/// The account service's pause after any request that ended without a yes.
 const CANCELLED_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Deserialize, Serialize)]
@@ -68,20 +69,15 @@ fn remember(beside: &Path, account: Option<&str>, seconds: u64, now_ms: u64) {
     }
 }
 
-pub(crate) fn cancelled(beside: &Path, account: &str, seconds: Option<u64>) {
+/// The replies that say so don't name the pause: a `retry_after_s` in them is a hint for the
+/// next status read.
+pub(crate) fn cancelled(beside: &Path, account: &str) {
     let now_ms = machine::now_ms();
-    // Older replies report only the outcome. Re-reading one must not extend a known wait.
-    if seconds.is_none()
-        && load(&path(beside), now_ms).is_some_and(|note| note.account.as_deref() == Some(account))
-    {
+    // Reading the same end once more must not make the pause longer.
+    if load(&path(beside), now_ms).is_some_and(|note| note.account.as_deref() == Some(account)) {
         return;
     }
-    remember(
-        beside,
-        Some(account),
-        seconds.unwrap_or(CANCELLED_SECONDS),
-        now_ms,
-    );
+    remember(beside, Some(account), CANCELLED_SECONDS, now_ms);
 }
 
 pub fn remember_refusal(beside: &Path, account: Option<&str>, error: &ClientError) {
@@ -93,11 +89,11 @@ pub fn remember_refusal(beside: &Path, account: Option<&str>, error: &ClientErro
             ClientError::Api {
                 status: reqwest::StatusCode::CONFLICT,
                 code,
-                pause,
+                ..
             },
             Some(account),
         ) if code == "enrollment_cancelled" => {
-            cancelled(beside, account, pause.map(|pause| pause.0));
+            cancelled(beside, account);
         }
         _ => {}
     }

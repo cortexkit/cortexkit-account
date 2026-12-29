@@ -715,17 +715,13 @@ pub(crate) fn wait_in_body(bytes: &[u8]) -> Option<u64> {
         .map(|wait| wait.retry_after_s)
 }
 
-/// The wait that a refusal asks for, normally in the `Retry-After` header. Some
-/// refusals also report it in the body.
+/// The wait that a refusal asks for, normally in the `Retry-After` header. The answer
+/// `approval_unavailable` also has it in its body, so a missing header doesn't lose it.
 fn named_wait(status: StatusCode, code: &str, bytes: &[u8], header: Option<u64>) -> Option<u64> {
     header.or_else(|| {
-        matches!(
-            (status, code),
-            (StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable")
-                | (StatusCode::CONFLICT, "enrollment_cancelled")
-        )
-        .then(|| wait_in_body(bytes))
-        .flatten()
+        (status == StatusCode::SERVICE_UNAVAILABLE && code == "approval_unavailable")
+            .then(|| wait_in_body(bytes))
+            .flatten()
     })
 }
 

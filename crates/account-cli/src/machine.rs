@@ -59,8 +59,6 @@ pub enum Error {
     EnrollmentCancelled,
     #[error("This computer was declined, on another device or through the warning email. It can ask again in 24 hours.")]
     EnrollmentDeclined,
-    #[error("{}", ended_with_wait(*.declined, *.seconds))]
-    EnrollmentEndedWithWait { declined: bool, seconds: u64 },
     /// The account doesn't find the request. That can have other reasons than a cancellation, and
     /// only after a cancellation the next request has to wait.
     #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
@@ -1368,12 +1366,6 @@ pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
 fn request_end_during_wait(error: Error, saw_pending: bool) -> Error {
     match error {
         Error::EnrollmentCancelled if saw_pending => Error::EnrollmentDeclined,
-        Error::EnrollmentEndedWithWait { seconds, .. } if saw_pending => {
-            Error::EnrollmentEndedWithWait {
-                declined: true,
-                seconds,
-            }
-        }
         other => other,
     }
 }
@@ -1393,26 +1385,8 @@ pub(crate) fn what_ended_request(refusal: &ClientError) -> Error {
     match refusal {
         ClientError::Terminal(gone) => Error::RequestAccountGone(*gone),
         ClientError::Api { code, .. } if code == "enrollment_not_found" => Error::EnrollmentMissing,
-        ClientError::Api {
-            pause: Some(pause), ..
-        } => Error::EnrollmentEndedWithWait {
-            declined: false,
-            seconds: pause.0,
-        },
         _ => Error::EnrollmentCancelled,
     }
-}
-
-fn ended_with_wait(declined: bool, seconds: u64) -> String {
-    let outcome = if declined {
-        "This computer was declined, on another device or through the warning email."
-    } else {
-        "This computer's request has ended without a yes."
-    };
-    format!(
-        "{outcome} It can ask again {}.",
-        crate::client::cooldown_end(Some(seconds), false)
-    )
 }
 
 fn is_deletion(refusal: &ClientError) -> bool {
@@ -2231,7 +2205,7 @@ fn finish_or_store(
             if !matches_machine_view(&state, &cancelled.enrollment, "cancelled", loaded_pending) {
                 return Err(Error::EnrollmentIdentityMismatch);
             }
-            crate::cooldown::cancelled(path, &state.account, None);
+            crate::cooldown::cancelled(path, &state.account);
             if let Some(pending) =
                 loaded_pending.filter(|p| crate::enrollment_state::belongs_to(p, &state))
             {

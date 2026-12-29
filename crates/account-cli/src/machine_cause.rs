@@ -26,9 +26,7 @@ impl MachineCause {
         Some(match error {
             Error::VaultKeyGone => Self::VaultKeyGone,
             Error::AccountMismatch { .. } => Self::AccountMismatch,
-            Error::EnrollmentCancelled
-            | Error::EnrollmentDeclined
-            | Error::EnrollmentEndedWithWait { .. } => Self::EnrollmentCancelledWait,
+            Error::EnrollmentCancelled | Error::EnrollmentDeclined => Self::EnrollmentCancelledWait,
             Error::EnrollmentMissing => Self::EnrollmentMissing,
             // These refusals occur when Connected Devices is handed or polled for an accepted pair.
             Error::JoinRefused { code, .. } if code == "account_key_mismatch" => {
