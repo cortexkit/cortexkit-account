@@ -1,0 +1,511 @@
+[
+  {
+    "step": 9,
+    "case": "ck account (off): start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40GXFS8PZKJ2D6G0YZ, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT401HMRMZ22TEFXS0FK\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT401HMRMZ22TEFXS0FK&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"71ef-8dd1-cf03\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 10,
+    "case": "ck account (off): confirm page",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT401HMRMZ22TEFXS0FK&secret=${HANDOFF_SECRET}&code=${COMPLETION_CODE}"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 11,
+    "case": "ck account (off): complete challenge",
+    "route": "POST /v1/machine/complete/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge\":\"${SEALED_CHALLENGE}\",\"expires_at_ms\":1924779900000}"
+  },
+  {
+    "step": 12,
+    "case": "ck account (off): complete",
+    "route": "POST /v1/machine/complete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"attestation\":\"${ATTESTATION}\"}"
+  },
+  {
+    "step": 13,
+    "case": "ck account (off): challenge",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40GXFS8PZKJ2D6G0YZ, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT40XT5RAYJ0GZ8J7QPA\",\"nonce\":\"dX7ex5cg1huzPDu1tLaA7vCiS42dBBmpxhf73_GIP28\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40J8TCJS0RMKYJBVQX\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT4006Z9MHX4T07HQ1QV\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT40J8TCJS0RMKYJBVQX|1|revoke|machine|01R0JWVT40GXFS8PZKJ2D6G0YZ|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT4006Z9MHX4T07HQ1QV|1|-|01R0JWVT40XT5RAYJ0GZ8J7QPA|dX7ex5cg1huzPDu1tLaA7vCiS42dBBmpxhf73_GIP28|1924779900000\"}"
+  },
+  {
+    "step": 14,
+    "case": "ck account (off): final reply lost",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT40J8TCJS0RMKYJBVQX\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 15,
+    "case": "ck account (off): signed repeat before five minutes",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT40J8TCJS0RMKYJBVQX\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 16,
+    "case": "ck account (off): same signed repeat succeeds after five minutes",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT40J8TCJS0RMKYJBVQX\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 17,
+    "case": "ck account (off): another signature refused",
+    "route": "POST /v1/machine/removals/other",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"challenge_spent\"}"
+  },
+  {
+    "step": 26,
+    "case": "ck account (enforced): start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40GXFS8PZKJ2D6G0YZ, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT408RVNQMJGH3B4FY30\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT408RVNQMJGH3B4FY30&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"14a2-d471-2a81\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 27,
+    "case": "ck account (enforced): confirm page",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT408RVNQMJGH3B4FY30&secret=${HANDOFF_SECRET}&code=${COMPLETION_CODE}"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 28,
+    "case": "ck account (enforced): complete challenge",
+    "route": "POST /v1/machine/complete/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge\":\"${SEALED_CHALLENGE}\",\"expires_at_ms\":1924779900000}"
+  },
+  {
+    "step": 29,
+    "case": "ck account (enforced): complete",
+    "route": "POST /v1/machine/complete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"attestation\":\"${ATTESTATION}\"}"
+  },
+  {
+    "step": 30,
+    "case": "ck account (enforced): challenge",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40GXFS8PZKJ2D6G0YZ, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT4078CBE4VD0V1WCCRK\",\"nonce\":\"vMg03m2n_kVNOqiP6sAzYZTKWSf9iETkpUfDdauypnE\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT404GHSW109SGPH513V\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT4006Z9MHX4T07HQ1QV\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT404GHSW109SGPH513V|1|revoke|machine|01R0JWVT40GXFS8PZKJ2D6G0YZ|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT4006Z9MHX4T07HQ1QV|1|-|01R0JWVT4078CBE4VD0V1WCCRK|vMg03m2n_kVNOqiP6sAzYZTKWSf9iETkpUfDdauypnE|1924779900000\"}"
+  },
+  {
+    "step": 31,
+    "case": "ck account (enforced): final reply lost",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT404GHSW109SGPH513V\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 32,
+    "case": "ck account (enforced): signed repeat before five minutes",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT404GHSW109SGPH513V\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 33,
+    "case": "ck account (enforced): same signed repeat succeeds after five minutes",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT404GHSW109SGPH513V\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Travel laptop\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\"},{\"roster\":\"rendezvous\",\"device_id\":\"7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14\"}]}"
+  },
+  {
+    "step": 34,
+    "case": "ck account (enforced): another signature refused",
+    "route": "POST /v1/machine/removals/other",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"challenge_spent\"}"
+  },
+  {
+    "step": 41,
+    "case": "ck account: old account key only: start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40A6P63KZK1Z70H5WS",
+      "ck-removal-scope": "entry",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT40WN4CMSC3NN2V24MA\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT40WN4CMSC3NN2V24MA&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"b78a-42f8-f0d8\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 42,
+    "case": "ck account: old account key only: confirm page",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT40WN4CMSC3NN2V24MA&secret=${HANDOFF_SECRET}&code=${COMPLETION_CODE}"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 43,
+    "case": "ck account: old account key only: complete challenge",
+    "route": "POST /v1/machine/complete/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge\":\"${SEALED_CHALLENGE}\",\"expires_at_ms\":1924779900000}"
+  },
+  {
+    "step": 44,
+    "case": "ck account: old account key only: complete",
+    "route": "POST /v1/machine/complete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"attestation\":\"${ATTESTATION}\"}"
+  },
+  {
+    "step": 45,
+    "case": "ck account: old account key only challenge",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT40A6P63KZK1Z70H5WS",
+      "ck-removal-scope": "entry",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT402KVCS7CCKAQ26FW1\",\"nonce\":\"TEe9GWk6zE_IZQQBmguvDIw81bI7M6mf4pMId8NGplQ\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT403BBSHFR3C46TBRD2\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40A6P63KZK1Z70H5WS\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT40BMMGAJ13FC64QP9B\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT403BBSHFR3C46TBRD2|1|revoke|machine|01R0JWVT40A6P63KZK1Z70H5WS|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT40BMMGAJ13FC64QP9B|1|-|01R0JWVT402KVCS7CCKAQ26FW1|TEe9GWk6zE_IZQQBmguvDIw81bI7M6mf4pMId8NGplQ|1924779900000\"}"
+  },
+  {
+    "step": 46,
+    "case": "ck account: old account key only removal",
+    "route": "POST /v1/machine/removals/other",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"removal\":{\"removal_id\":\"01R0JWVT403BBSHFR3C46TBRD2\",\"account\":\"01K00000000000000000000D01\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40A6P63KZK1Z70H5WS\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"kind\":\"revoke\",\"device_name\":\"Old terminal computer\",\"platform\":\"linux\",\"signin_method\":\"legacy_unknown\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"entry\",\"entries\":[{\"roster\":\"machine\",\"device_id\":\"01R0JWVT40A6P63KZK1Z70H5WS\"}]}"
+  },
+  {
+    "step": 47,
+    "case": "ck account: declined: start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT401XNGPJSPX3JYSXQ1, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT40W9WJCT5G3QJHFP1Z\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT40W9WJCT5G3QJHFP1Z&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"a00c-3da1-0618\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 48,
+    "case": "ck account: declined: page declined",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT40W9WJCT5G3QJHFP1Z&secret=${HANDOFF_SECRET}&error=declined"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 49,
+    "case": "ck account: exact target: start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT401XNGPJSPX3JYSXQ1, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT403S2F671D7GCK5QW0\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT403S2F671D7GCK5QW0&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"71fd-866b-ebfd\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 50,
+    "case": "ck account: exact target: confirm page",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT403S2F671D7GCK5QW0&secret=${HANDOFF_SECRET}&code=${COMPLETION_CODE}"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 51,
+    "case": "ck account: exact target: complete challenge",
+    "route": "POST /v1/machine/complete/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge\":\"${SEALED_CHALLENGE}\",\"expires_at_ms\":1924779900000}"
+  },
+  {
+    "step": 52,
+    "case": "ck account: exact target: complete",
+    "route": "POST /v1/machine/complete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"attestation\":\"${ATTESTATION}\"}"
+  },
+  {
+    "step": 53,
+    "case": "ck account: wrong target proof",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 403,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"step_up_required\"}"
+  },
+  {
+    "step": 54,
+    "case": "ck account: own key refused",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"removal_self\"}"
+  },
+  {
+    "step": 55,
+    "case": "ck account: original unsigned challenge",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT401XNGPJSPX3JYSXQ1, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT40G57250FMHVNPH9ZK\",\"nonce\":\"GWYCnj7rfjG9Yg88lGKO0qHJlj0n_FGjanoFpDpZ2pY\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40CXN1S4RFGYQWYG3V\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT401XNGPJSPX3JYSXQ1\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT40BMMGAJ13FC64QP9B\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT40CXN1S4RFGYQWYG3V|1|revoke|machine|01R0JWVT401XNGPJSPX3JYSXQ1|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT40BMMGAJ13FC64QP9B|1|-|01R0JWVT40G57250FMHVNPH9ZK|GWYCnj7rfjG9Yg88lGKO0qHJlj0n_FGjanoFpDpZ2pY|1924779900000\"}"
+  },
+  {
+    "step": 56,
+    "case": "ck account: new challenge for the same proof",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT401XNGPJSPX3JYSXQ1, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT4002RQH6XE0ZA8S76B\",\"nonce\":\"r7K7W81VwrWc8FMNOSly15volJ86lL839Ey0HGjg8Ac\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT4017Y7SN1GSJKAK4XR\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT401XNGPJSPX3JYSXQ1\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT40BMMGAJ13FC64QP9B\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT4017Y7SN1GSJKAK4XR|1|revoke|machine|01R0JWVT401XNGPJSPX3JYSXQ1|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT40BMMGAJ13FC64QP9B|1|-|01R0JWVT4002RQH6XE0ZA8S76B|r7K7W81VwrWc8FMNOSly15volJ86lL839Ey0HGjg8Ac|1924779900000\"}"
+  },
+  {
+    "step": 57,
+    "case": "ck account: replaced challenge",
+    "route": "POST /v1/machine/removals/other",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"challenge_expired\"}"
+  },
+  {
+    "step": 58,
+    "case": "ck account: spent proof",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"attestation_spent\"}"
+  },
+  {
+    "step": 59,
+    "case": "ck account: changed set: start",
+    "route": "POST /v1/machine/step-up/start",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT4006Z9MHX4T07HQ1QV, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"flow_id\":\"01R0JWVT407JX8P0J6MQGQ767R\",\"open_token\":\"${OPEN_TOKEN}\",\"approval_url\":\"https://account.cortexkit.io/v1/machine/enroll?flow_id=01R0JWVT407JX8P0J6MQGQ767R&open_token=${OPEN_TOKEN}\",\"comparison_phrase\":\"5ea8-5aaf-d679\",\"expires_at_ms\":1924780500000}"
+  },
+  {
+    "step": 60,
+    "case": "ck account: changed set: confirm page",
+    "route": "POST /v1/machine/enroll/confirm",
+    "status": 303,
+    "headers": {
+      "cache-control": "no-store",
+      "location": "http://127.0.0.1:37135/machine-enroll/complete?flow=01R0JWVT407JX8P0J6MQGQ767R&secret=${HANDOFF_SECRET}&code=${COMPLETION_CODE}"
+    },
+    "reply_bytes": ""
+  },
+  {
+    "step": 61,
+    "case": "ck account: changed set: complete challenge",
+    "route": "POST /v1/machine/complete/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge\":\"${SEALED_CHALLENGE}\",\"expires_at_ms\":1924779900000}"
+  },
+  {
+    "step": 62,
+    "case": "ck account: changed set: complete",
+    "route": "POST /v1/machine/complete",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"attestation\":\"${ATTESTATION}\"}"
+  },
+  {
+    "step": 63,
+    "case": "ck account: challenge before a half leaves",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-removal-entries": "machine:01R0JWVT4006Z9MHX4T07HQ1QV, rendezvous:7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "ck-removal-scope": "account",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT40N20HVWBDAKVNQ35A\",\"nonce\":\"MVsNpbKFbgxK7ThPSpXGwzxk10oL3NDqW8V1foTCyCA\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40CESGVHMR8AGKBT6M\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT4006Z9MHX4T07HQ1QV\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT40GXFS8PZKJ2D6G0YZ\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT40CESGVHMR8AGKBT6M|1|revoke|machine|01R0JWVT4006Z9MHX4T07HQ1QV|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT40GXFS8PZKJ2D6G0YZ|1|-|01R0JWVT40N20HVWBDAKVNQ35A|MVsNpbKFbgxK7ThPSpXGwzxk10oL3NDqW8V1foTCyCA|1924779900000\"}"
+  },
+  {
+    "step": 66,
+    "case": "ck account: removal_changed",
+    "route": "POST /v1/machine/removals/other",
+    "status": 409,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"removal_changed\"}"
+  },
+  {
+    "step": 70,
+    "case": "machine feature off",
+    "route": "POST /v1/machine/removals/other/challenge",
+    "status": 404,
+    "headers": {
+      "cache-control": "no-store",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"error\":\"removal_not_found\"}"
+  },
+  {
+    "step": 74,
+    "case": "last approver: ck account self challenge",
+    "route": "POST /v1/machine/removals/self/challenge",
+    "status": 200,
+    "headers": {
+      "cache-control": "no-store",
+      "ck-last-approver": "true",
+      "content-type": "application/json"
+    },
+    "reply_bytes": "{\"challenge_id\":\"01R0JWVT4078D6VPK4P8MMKMWG\",\"nonce\":\"NhFJI4qT4y1LsyTHGAclvRsDrB1BuGrCrUntMMRW0qg\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D01\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40Z3YVCA8B9M5JXN7Y\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"machine\",\"target_device_id\":\"01R0JWVT40BMMGAJ13FC64QP9B\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb\",\"ed25519_pubkey_hex\":\"48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd\",\"actor_roster\":\"machine\",\"actor_device_id\":\"01R0JWVT40BMMGAJ13FC64QP9B\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"-\",\"transcript\":\"cortexkit-machine-removal-authorize|v1|account.cortexkit.io|01K00000000000000000000D01|1|01R0JWVT40Z3YVCA8B9M5JXN7Y|1|revoke|machine|01R0JWVT40BMMGAJ13FC64QP9B|1|f3f1ef149a12f11c41a0d620f585650ae3323f50487d062c538e821d3156accb|machine|01R0JWVT40BMMGAJ13FC64QP9B|1|-|01R0JWVT4078D6VPK4P8MMKMWG|NhFJI4qT4y1LsyTHGAclvRsDrB1BuGrCrUntMMRW0qg|1924779900000\"}"
+  }
+]

@@ -7,6 +7,8 @@
 
 #[path = "device_approval/list.rs"]
 mod list;
+#[path = "device_approval/removal_metadata.rs"]
+mod removal_metadata;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -1328,6 +1330,16 @@ fn run_protected_removal(
     input: &str,
     terminal: bool,
 ) -> std::process::Output {
+    run_removal_with_stdout(server, args, input, terminal, std::process::Stdio::piped())
+}
+
+fn run_removal_with_stdout(
+    server: &StandIn,
+    args: &[&str],
+    input: &str,
+    terminal: bool,
+    stdout: std::process::Stdio,
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -1352,7 +1364,7 @@ fn run_protected_removal(
         ])
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1371,9 +1383,7 @@ const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Co
 #[test]
 fn removing_this_computer_says_twice_that_connected_devices_stays() {
     let _home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     for refused in [false, true] {
         let mut steps = token_steps();
         steps.push(keys_step(json!([])));
@@ -1402,7 +1412,7 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
             format!("Removing this computer from account {ACCOUNT}.\n{ONLY_THE_ACCOUNT_KEY}\n");
         assert!(text.starts_with(&before), "{text}");
         let after = format!(
-            "This computer's key is retired once the removal shows it is removed.\n{ONLY_THE_ACCOUNT_KEY}\n"
+            "This computer's account key is removed.\nThis decision is final. Your other devices are still being told.\n{ONLY_THE_ACCOUNT_KEY}\n"
         );
         assert_eq!(text.ends_with(&after), !refused, "{text}");
         assert_eq!(
@@ -1419,9 +1429,7 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
 fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
     const LAST: &str = "It is the last computer in your account.\n";
     let _home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     let own = || live_key(KEY_ID, "Local computer", None);
     let other = |gone: bool| {
         let mut key = live_key(OTHER_KEY_ID, "Work laptop", None);
@@ -1469,9 +1477,7 @@ fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
 #[test]
 fn removing_the_computer_that_made_the_connection_itself_says_what_the_others_can_do() {
     let home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     for (current, expected) in [
         (
             json!("credential_1"),
@@ -2918,6 +2924,22 @@ fn reply_vector(family: &str, action: Option<&str>) -> Value {
     challenge
 }
 
+fn self_challenge() -> Value {
+    let mut challenge = reply_vector("D", Some("authorize"));
+    challenge["target_device_id"] = json!(KEY_ID);
+    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    challenge["expires_at_ms"] = json!(EXPIRES.max(machine::now_ms() + 60_000).to_string());
+    with_self_transcript(challenge)
+}
+
+fn with_self_transcript(mut challenge: Value) -> Value {
+    use cortexkit_account_cli::device_transcript::{removal_transcript, RemovalChallenge};
+    let typed: RemovalChallenge = serde_json::from_value(challenge.clone()).unwrap();
+    let transcript = removal_transcript(&typed, KEY_ID).unwrap();
+    challenge["transcript"] = json!(String::from_utf8(transcript).unwrap());
+    challenge
+}
+
 fn reply_enrollment(c: &Value, state: &str) -> Value {
     let mut view = machine_enrollment(
         c["enrollment_id"].as_str().unwrap(),
@@ -3132,15 +3154,14 @@ async fn reply_self_removal_is_bound_before_signing() {
         "account",
         "public-key",
         "generation",
+        "transcript",
         "matching",
         "matching-name",
         "matching-word",
         "matching-public",
     ] {
         let home = StateHome::with_machine();
-        let mut challenge = reply_vector("D", Some("authorize"));
-        challenge["target_device_id"] = json!(KEY_ID);
-        challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+        let mut challenge = self_challenge();
         match mismatch {
             "target" => challenge["target_device_id"] = json!(OTHER_KEY_ID),
             "account" => challenge["account"] = json!("01K00000000000000000000080"),
@@ -3150,6 +3171,11 @@ async fn reply_self_removal_is_bound_before_signing() {
                 challenge["target_approval_fingerprint"] = json!(fingerprint(&public_key([9; 32])));
             }
             _ => {}
+        }
+        challenge = with_self_transcript(challenge);
+        if mismatch == "transcript" {
+            challenge["transcript"] =
+                json!(format!("{}\n", challenge["transcript"].as_str().unwrap()));
         }
         let mut steps = token_steps();
         steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));

@@ -594,8 +594,7 @@ pub fn decode_link_claims(token: &str) -> Result<LinkClaims, FlowError> {
 }
 
 pub fn prompt(label: &str) -> Result<String, FlowError> {
-    print!("{label}");
-    io::stdout().flush()?;
+    write_prompt(label)?;
     read_prompt_line(io::stdin().lock()).map(|line| line.to_string())
 }
 
@@ -606,14 +605,19 @@ pub(crate) fn prompt_secret(label: &str) -> Result<Zeroizing<String>, FlowError>
     } else {
         None
     };
-    print!("{label}");
-    io::stdout().flush()?;
+    write_prompt(label)?;
     let result = read_prompt_line(stdin.lock());
     if let Some(echo) = echo {
         drop(echo);
-        println!();
+        writeln!(io::stdout().lock())?;
     }
     result
+}
+
+fn write_prompt(label: &str) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(label.as_bytes())?;
+    output.flush()
 }
 
 fn read_prompt_line(input: impl BufRead) -> Result<Zeroizing<String>, FlowError> {

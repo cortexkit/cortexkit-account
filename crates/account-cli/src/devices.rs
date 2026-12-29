@@ -58,6 +58,12 @@ pub trait Terminal {
         report.write_all(text.as_bytes())?;
         report.flush()
     }
+    /// Delivers instructions when this terminal cannot ask a required question.
+    fn show_required_error(&self, text: &str) -> io::Result<()> {
+        let mut output = io::stderr().lock();
+        output.write_all(text.as_bytes())?;
+        output.flush()
+    }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
     /// Whether a person can read a question here and answer it. A question that goes to a file
@@ -1133,7 +1139,7 @@ impl Devices<'_> {
         let is_self = target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
-            return self.self_revoke(&session, None, None).await;
+            return self.self_revoke(&session, None, None, terminal).await;
         }
         if target == THIS_COMPUTER && session.is_pending() {
             return Err(session.waiting(self.client).await);
@@ -1188,7 +1194,7 @@ impl Devices<'_> {
                 )));
             }
             let last = is_last_computer(keys, worker_jwt);
-            return self.self_revoke(&session, jwt, Some(last)).await;
+            return self.self_revoke(&session, jwt, Some(last), terminal).await;
         }
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
@@ -1197,7 +1203,7 @@ impl Devices<'_> {
             let last = is_last_computer(keys, worker_jwt);
             confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
             // The question named it already.
-            return self.self_revoke(&session, jwt, Some(false)).await;
+            return self.self_revoke(&session, jwt, Some(false), terminal).await;
         }
         let subject = name.as_deref().unwrap_or("The other computer").to_owned();
         if keys
@@ -1207,10 +1213,15 @@ impl Devices<'_> {
             println!("{subject} was already removed from your account.");
             return Ok(());
         }
-        match &name {
-            Some(name) => println!("Removing {name} ({key_id})."),
-            None => println!("Removing the other computer ({key_id})."),
-        }
+        terminal
+            .show_list(
+                &format!(
+                    "Removing {} ({key_id}).\n",
+                    name.as_deref().unwrap_or("the other computer")
+                ),
+                true,
+            )
+            .map_err(DevicesError::Output)?;
         let method = login_choice::for_confirmation(
             self.client,
             requested_method,
@@ -1384,6 +1395,7 @@ impl Devices<'_> {
         session: &Session,
         jwt: Option<zeroize::Zeroizing<String>>,
         say_last: Option<bool>,
+        terminal: &impl Terminal,
     ) -> Result<(), DevicesError> {
         let principal = if let Some(jwt) = jwt {
             Principal {
@@ -1406,21 +1418,47 @@ impl Devices<'_> {
                 .await
                 .is_ok_and(|list| is_last_computer(&list.keys, &principal.jwt)),
         };
-        let challenge = principal
+        let (challenge, last_approver) = principal
             .self_removal_challenge(self.client)
             .await
-            .map_err(DevicesError::Approval)?;
-        if challenge.action != "authorize" || challenge.kind != "revoke" {
-            return Err(DevicesError::Approval(ApprovalError::Invalid));
-        }
-        println!(
-            "Removing this computer from account {}.",
+            .map_err(|error| match error {
+                ApprovalError::Invalid
+                | ApprovalError::Transcript(_)
+                | ApprovalError::Client(ClientError::MalformedResponse(_)) => DevicesError::Usage(
+                    "The account service returned an invalid removal challenge. Nothing was removed.".into(),
+                ),
+                other => DevicesError::Approval(other),
+            })?;
+        let still_fresh = || {
+            if challenge
+                .expires_at_ms
+                .parse::<u64>()
+                .is_ok_and(|deadline| deadline > terminal.now_ms())
+            {
+                Ok(())
+            } else {
+                Err(DevicesError::Usage(
+                    "The removal challenge has expired. Nothing was removed.".into(),
+                ))
+            }
+        };
+        still_fresh()?;
+        let mut heading = format!(
+            "Removing this computer from account {}.\n",
             session.machine.account
         );
         if say_last {
-            println!("It is the last computer in your account.");
+            heading.push_str("It is the last computer in your account.\n");
         }
-        println!("{ONLY_THE_ACCOUNT_KEY}");
+        heading.push_str(ONLY_THE_ACCOUNT_KEY);
+        heading.push('\n');
+        terminal
+            .show_list(&heading, true)
+            .map_err(DevicesError::Output)?;
+        if last_approver {
+            confirm_last_approver_self_removal(terminal)?;
+        }
+        still_fresh()?;
         let removal = principal
             .sign_removal(
                 self.client,
@@ -1432,7 +1470,15 @@ impl Devices<'_> {
             .await
             .map_err(operation_reply_error)?;
         show_removal(&removal, &session.machine);
-        println!("This computer's key is retired once the removal shows it is removed.");
+        match removal.state.as_str() {
+            "retiring" | "removed" => {
+                println!("This computer's account key is removed.");
+                if removal.state == "retiring" {
+                    println!("This decision is final. Your other devices are still being told.");
+                }
+            }
+            _ => println!("This computer's key is retired once the removal shows it is removed."),
+        }
         println!("{ONLY_THE_ACCOUNT_KEY}");
         // This computer can't ask any more what the others use, so it says what to do if they
         // relied on its connection.
@@ -1712,7 +1758,7 @@ fn confirm_this_computer(
     } else {
         ""
     };
-    let answer = terminal.prompt(&format!(
+    let answer = removal_prompt(terminal, &format!(
         "{computer} is this very computer, the one that you are using now.{last}\nRemove this computer from your account? [y/N]: "
     ))?;
     if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
@@ -1722,6 +1768,38 @@ fn confirm_this_computer(
             "Nothing was removed. To see your computers and their key IDs, run `ck account devices list`.".into(),
         ))
     }
+}
+
+fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
+    const WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
+    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
+    if !terminal.interactive() {
+        terminal
+            .show_required_error(&format!(
+                "{WARNING}Run this command in a terminal to confirm.\n"
+            ))
+            .map_err(DevicesError::Output)?;
+        return Err(DevicesError::Usage("Nothing was removed.".into()));
+    }
+    terminal
+        .show_list(WARNING, true)
+        .map_err(DevicesError::Output)?;
+    terminal
+        .show_list(QUESTION, true)
+        .map_err(DevicesError::Output)?;
+    let answer = removal_prompt(terminal, "")?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage("Nothing was removed.".into()))
+    }
+}
+
+fn removal_prompt(terminal: &impl Terminal, label: &str) -> Result<String, DevicesError> {
+    terminal.prompt(label).map_err(|error| match error {
+        DevicesError::Flow(flow::FlowError::Io(error)) => DevicesError::Output(error),
+        other => other,
+    })
 }
 
 fn is_key_id(target: &str) -> bool {
