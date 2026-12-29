@@ -1,0 +1,6 @@
+Account service: cortexkit-cloud, tag waiting-join-v1, waiting-join.json
+SHA-256: 5bb5cb2c114e4da8561ff6863c550c3109743ab6d53f55179f9d70cdcbdd2baa
+
+In each case, keep its name and the exact reply body strings for GET requests
+whose path starts with /v1/machine/, in order. All identities are synthetic.
+No request headers, sign-in exchanges or Connected Devices replies are included.

@@ -80,6 +80,66 @@ fn email_pair_shows_the_service_date_but_keeps_device_and_machine_approval_disti
 }
 
 #[test]
+fn a_waiting_computer_can_get_a_new_date_without_a_new_request_version() {
+    use cortexkit_account_cli::approval::EnrollmentStatus;
+    use cortexkit_account_cli::devices::pending_text;
+    use cortexkit_account_cli::notice::local_moment;
+
+    let bytes = include_bytes!("fixtures/waiting-join-v1/status.json");
+    assert_eq!(
+        cortexkit_account_cli::machine::hex(&Sha256::digest(bytes)),
+        "7a77bd9ae1b3a63537e23c38729d03ed56e164da647745ef652e727206cb0123"
+    );
+    let cases: Vec<Value> = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(cases.len(), 11);
+    let mut changes = vec![];
+    let mut states = [0; 3];
+    for case in cases {
+        let mut previous: Option<EnrollmentStatus> = None;
+        for reply in case["replies"].as_array().unwrap() {
+            let status: EnrollmentStatus = serde_json::from_str(reply.as_str().unwrap()).unwrap();
+            let card = &status.enrollment;
+            card.validate().unwrap();
+            match card.state.as_str() {
+                "pending" => {
+                    states[0] += 1;
+                    let now = card.created_at_ms.parse().unwrap();
+                    let time = card.activate_after_ms.parse().unwrap();
+                    let shown = pending_text(card, now);
+                    assert!(shown.contains(&local_moment(time)));
+                    if let Some(old) = &previous {
+                        let prior = &old.enrollment;
+                        assert_eq!(card.enrollment_id, prior.enrollment_id);
+                        assert_eq!(card.state_version, prior.state_version);
+                        let old_time = prior.activate_after_ms.parse().unwrap();
+                        assert!(!shown.contains(&local_moment(old_time)));
+                        changes.push((card.roster.clone(), time > old_time));
+                    }
+                }
+                "cancelled" => states[1] += 1,
+                "active" => {
+                    // Approval and collection are separate steps on both routes.
+                    assert!(!card.access_ready);
+                    states[2] += 1;
+                }
+                _ => panic!("unexpected enrollment state"),
+            }
+            previous = Some(status);
+        }
+    }
+    assert_eq!(states, [15, 3, 2]);
+    assert_eq!(
+        changes,
+        [
+            ("machine".into(), true),
+            ("machine".into(), true),
+            ("machine".into(), false),
+            ("pair".into(), true)
+        ]
+    );
+}
+
+#[test]
 fn the_copied_vectors_match_their_published_checksums() {
     let sums = std::fs::read_to_string(fixture_dir().join("SHA256SUMS")).unwrap();
     let mut checked = 0;
