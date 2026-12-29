@@ -52,6 +52,10 @@ impl StateHome {
     }
 
     fn run(&self, base: Option<&str>, args: &[&str]) -> Output {
+        self.command(base, args).output().unwrap()
+    }
+
+    fn command(&self, base: Option<&str>, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
         if let Some(base) = base {
             command.args(["--base-url", base]);
@@ -62,9 +66,8 @@ impl StateHome {
             .env("CK_AUTH_BIN", &self.vault)
             .env("CK_BIN", self.dir.path().join("absent-ck"))
             // Exact calendar assertions must not depend on the build host's time zone.
-            .env("TZ", "UTC")
-            .output()
-            .unwrap()
+            .env("TZ", "UTC");
+        command
     }
 }
 
@@ -491,6 +494,49 @@ fn status_not_signed_in_human_and_json_exit_zero() {
             "error": null,
         })
     );
+}
+
+#[test]
+fn closed_status_stdout_is_quiet_for_text_but_fails_for_json() {
+    let home = StateHome::new(false);
+    for args in [&[][..], &["status"], &["status", "--json"]] {
+        let output = home
+            .command(None, args)
+            .stdout(platform::closed_stdout())
+            .output()
+            .unwrap();
+        if args.ends_with(&["--json"]) {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .starts_with("ck account: The output could not be written: "),
+                "{output:?}"
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    }
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn closing_stdout_preserves_the_account_deleted_exit_code() {
+    let home = StateHome::new(true);
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/token/challenge",
+        Value::Null,
+    )
+    .refusal(403, "account_deleted")]);
+    let output = home
+        .command(Some(&server.base), &["status"])
+        .stdout(platform::closed_stdout())
+        .output()
+        .unwrap();
+    server.finish();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 #[test]

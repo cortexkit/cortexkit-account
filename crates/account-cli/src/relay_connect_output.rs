@@ -64,7 +64,7 @@
 //! transport_error, unauthorized, unknown_source, unsafe_url, unsupported_source,
 //! vault_error.
 
-use std::io::{self, Write};
+use std::io;
 
 use cortexkit_account_cli::{
     display, plexus_relay,
@@ -114,7 +114,7 @@ pub async fn connect_json(
     restart: bool,
     base_url: &str,
     account_base_url: &str,
-) -> i32 {
+) -> io::Result<i32> {
     let mut started = false;
     let result = async {
         let mut config = Config::from_env()?;
@@ -184,7 +184,7 @@ fn waiting(reason: Option<&str>) -> Value {
     value
 }
 
-fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> i32 {
+fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> io::Result<i32> {
     match result {
         Ok(outcome) => {
             let installations = serde_json::to_value(&outcome.installations).unwrap_or(Value::Null);
@@ -197,10 +197,8 @@ fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> i32 {
             if let Some(old) = outcome.old_connection {
                 value["old_connection"] = json!(old);
             }
-            if write_event(&value).is_err() {
-                return 1;
-            }
-            0
+            write_event(&value)?;
+            Ok(0)
         }
         Err(error) => {
             let mut value = json!({
@@ -210,18 +208,14 @@ fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> i32 {
             });
             line_causes::add(&mut value, refusal_cause(&error, started));
             let code = exit_code(&error);
-            if write_event(&value).is_err() {
-                return 1;
-            }
-            code
+            write_event(&value)?;
+            Ok(code)
         }
     }
 }
 
 fn write_event(value: &Value) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{value}")?;
-    stdout.flush()
+    cortexkit_cli_output::write_all(format!("{value}\n").as_bytes())
 }
 
 fn refusal_cause(error: &Error, started: bool) -> Option<line_causes::Fact> {

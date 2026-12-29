@@ -8,10 +8,11 @@
 //! exact-target step-up, and never falls back to the machine credential.
 
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
+use cortexkit_cli_output::{write_all, Report as OutputReport};
 use serde_json::json;
 
 use crate::{
@@ -47,6 +48,15 @@ pub trait Terminal {
     /// Shows finished text that ends with a line break.
     fn show(&self, text: &str) {
         print!("{text}");
+    }
+    /// Delivers list text. Receipts and pages that acknowledge notices must arrive in full.
+    fn show_list(&self, text: &str, required: bool) -> io::Result<()> {
+        if required {
+            return write_all(text.as_bytes());
+        }
+        let mut report = OutputReport::new(io::stdout().lock());
+        report.write_all(text.as_bytes())?;
+        report.flush()
     }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
@@ -137,6 +147,8 @@ pub(crate) fn record_test_wait(seconds: u64) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DevicesError {
+    #[error("The output could not be written: {0}")]
+    Output(#[source] io::Error),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error(transparent)]
@@ -356,7 +368,7 @@ impl Session {
             self.machine
                 .drop_request(&self.enrollment_path, &enrollment)?;
             self.pending = None;
-            println!("{ended}");
+            write_all(format!("{ended}\n").as_bytes()).map_err(DevicesError::Output)?;
             return Ok(Collected::Nothing);
         }
         let status = read.map_err(DevicesError::Approval)?;
@@ -750,10 +762,21 @@ impl Devices<'_> {
     pub async fn list(&self, terminal: &impl Terminal, all: bool) -> Result<(), DevicesError> {
         let mut session = Session::load()?;
         match session.reconcile(self.client, terminal).await? {
-            Collected::Now => println!("This computer was approved and is now enrolled."),
+            Collected::Now => {
+                terminal
+                    .show_list("This computer was approved and is now enrolled.\n", true)
+                    .map_err(DevicesError::Output)?;
+            }
             Collected::StillPending { enrollment, .. } => {
-                print_pending(&enrollment, terminal.now_ms());
-                println!("Run this command again once it is approved to see your devices.");
+                terminal
+                    .show_list(
+                        &format!(
+                            "\n{}\n\nRun this command again once it is approved to see your devices.\n",
+                            pending_text(&enrollment, terminal.now_ms())
+                        ),
+                        false,
+                    )
+                    .map_err(DevicesError::Output)?;
                 return Ok(());
             }
             Collected::Nothing => {}
@@ -787,7 +810,9 @@ impl Devices<'_> {
             },
             &computers,
         );
-        terminal.show(&page.text);
+        terminal
+            .show_list(&page.text, !page.shown.is_empty())
+            .map_err(DevicesError::Output)?;
         // A notice that the page left out stays unacknowledged, because the person has not
         // seen it. The service can hold back a waiting operation while its notices haven't
         // reached every device, but whatever isn't over is always on the page.

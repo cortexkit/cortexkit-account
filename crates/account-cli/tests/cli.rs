@@ -107,6 +107,61 @@ fn help_names_ck_account_and_lists_status() {
     );
 }
 
+#[test]
+fn closing_stdout_only_succeeds_for_help_and_version_probes() {
+    for args in [
+        &["-h"][..],
+        &["--help"],
+        &["relay", "status", "--help"],
+        &["-V"],
+        &["--version"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(args)
+            .stdout(platform::closed_stdout())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    for arg in ["--causes", "--ck-domain"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .arg(arg)
+            .stdout(platform::closed_stdout())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arg}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .starts_with("ck account: The output could not be written: "),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_stdout_error_is_not_treated_as_a_closed_reader() {
+    for arg in ["--help", "--version", "--causes", "--ck-domain"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .arg(arg)
+            .stdout(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{arg}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .starts_with("ck account: The output could not be written: "),
+            "{output:?}"
+        );
+    }
+}
+
 #[cfg(feature = "test-seam")]
 fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut bytes = Vec::new();

@@ -100,6 +100,11 @@ impl Terminal for Scripted {
         self.shown.lock().unwrap().push_str(text);
     }
 
+    fn show_list(&self, text: &str, _: bool) -> std::io::Result<()> {
+        self.show(text);
+        Ok(())
+    }
+
     async fn wait(&self, seconds: u64) {
         self.waited.lock().unwrap().push(seconds);
         self.now.set(self.now.get() + seconds * 1000);

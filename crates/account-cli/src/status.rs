@@ -4,6 +4,9 @@
 //! exists, service failures still produce a report so callers can distinguish a removed
 //! computer from a temporary failure without ever displaying credentials.
 
+use std::io::{self, Write};
+
+use cortexkit_cli_output::{errln, write_all, Report as OutputReport};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
@@ -477,38 +480,50 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         report => report?,
     };
     let exit_code = report.exit_code();
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).expect("status report serialization cannot fail")
-        );
+    let delivery = if json {
+        let mut text =
+            serde_json::to_string(&report).expect("status report serialization cannot fail");
+        text.push('\n');
+        write_all(text.as_bytes())
     } else {
-        print_human(&report);
-        if let Some(pause) = report.pause {
-            println!("{pause}");
+        write_human(&report, bare)
+    };
+    if let Err(error) = delivery {
+        let error = DevicesError::Output(error);
+        if exit_code == 0 {
+            return Err(error);
         }
-    }
-    if bare {
-        println!("Run `ck account --help` for other commands.");
+        errln!("ck account: {error}");
     }
     Ok(exit_code)
 }
 
-fn print_human(report: &Report) {
+fn write_human(report: &Report, bare: bool) -> io::Result<()> {
+    let mut output = OutputReport::new(io::stdout().lock());
+    print_human(&mut output, report)?;
+    if let Some(pause) = report.pause {
+        writeln!(output, "{pause}")?;
+    }
+    if bare {
+        writeln!(output, "Run `ck account --help` for other commands.")?;
+    }
+    output.flush()
+}
+
+fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
     if !report.signed_in {
         if let Some(joining) = &report.joining {
-            println!("{}", joining.message);
+            writeln!(output, "{}", joining.message)?;
         } else if let Some(error) = &report.error {
-            println!("{}", error.message);
+            writeln!(output, "{}", error.message)?;
         } else {
-            println!("Not signed in. Run `ck account login`.");
+            writeln!(output, "Not signed in. Run `ck account login`.")?;
         }
-        return;
+        return Ok(());
     }
     if let Some(error) = &report.error {
         if report.key_removed {
-            println!("{}", error.message);
-            return;
+            return writeln!(output, "{}", error.message);
         }
     }
 
@@ -519,7 +534,8 @@ fn print_human(report: &Report) {
         .as_ref()
         .filter(|_| !report.deletion_status_unavailable())
     {
-        println!(
+        return writeln!(
+            output,
             "Signed in to CortexKit account {account} as \"{}\" ({}: {})",
             computer.map_or("unknown", |computer| computer.label.as_str()),
             if report.reachable {
@@ -529,17 +545,16 @@ fn print_human(report: &Report) {
             },
             error.message
         );
-        return;
     }
 
-    println!("Signed in to CortexKit account {account}");
+    writeln!(output, "Signed in to CortexKit account {account}")?;
     let methods = report.methods.as_deref().unwrap_or_default();
     if methods.is_empty() {
-        println!("  Sign-in methods: none");
+        writeln!(output, "  Sign-in methods: none")?;
     } else {
         // One method per line: an account can carry several addresses, and a single
         // comma-separated line wraps unreadably in a terminal.
-        println!("  Sign-in methods:");
+        writeln!(output, "  Sign-in methods:")?;
         let width = methods
             .iter()
             .filter(|method| !is_generic_label(&method.label))
@@ -547,7 +562,7 @@ fn print_human(report: &Report) {
             .max()
             .unwrap_or(0);
         for method in methods {
-            println!("    {}", format_method(method, width));
+            writeln!(output, "    {}", format_method(method, width))?;
         }
     }
     if let Some(computer) = computer {
@@ -562,15 +577,16 @@ fn print_human(report: &Report) {
                 format_date(last_used_at_ms, now_ms)
             ));
         }
-        println!("{line}");
+        writeln!(output, "{line}")?;
     }
     if let Some(deletion) = &report.deletion {
         for line in deletion.lines() {
-            println!("  {line}");
+            writeln!(output, "  {line}")?;
         }
     } else if report.deletion_status_unavailable() {
-        println!("{DELETION_STATUS_MESSAGE}");
+        writeln!(output, "{DELETION_STATUS_MESSAGE}")?;
     }
+    Ok(())
 }
 
 fn format_method(method: &SignInMethod, width: usize) -> String {

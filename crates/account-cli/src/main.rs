@@ -16,11 +16,12 @@ mod command_examples;
 
 use std::{
     cell::Cell,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
 };
 
 use clap::{Parser, Subcommand};
+use cortexkit_cli_output::{errln, write_all, Report};
 use serde_json::json;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -241,37 +242,73 @@ fn output_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+enum StandaloneReply {
+    Required(&'static str),
+    Version(String),
+}
+
 // The dispatcher needs a single headline within two seconds for `ck-account --ck-domain`.
 // Answer standalone probes before parsing, without config, a session or network access.
-fn standalone_reply(arg: &str) -> Option<String> {
+fn standalone_reply(arg: &str) -> Option<StandaloneReply> {
     match arg {
-        "--ck-domain" => Some("CortexKit account: login, link, relay connect\n".into()),
-        "--causes" => Some(include_str!("../../../causes-account.json").into()),
-        "--version" | "-V" => Some(format!(
+        "--ck-domain" => Some(StandaloneReply::Required(
+            "CortexKit account: login, link, relay connect\n",
+        )),
+        "--causes" => Some(StandaloneReply::Required(include_str!(
+            "../../../causes-account.json"
+        ))),
+        "--version" | "-V" => Some(StandaloneReply::Version(format!(
             "ck-account {} ({})\n",
             env!("CARGO_PKG_VERSION"),
             option_env!("CK_BUILD_REV").unwrap_or("unknown")
-        )),
+        ))),
         _ => None,
+    }
+}
+
+async fn run_command() -> Result<i32, AppError> {
+    let mut args = std::env::args_os().skip(1);
+    if let (Some(arg), None) = (args.next(), args.next()) {
+        if let Some(reply) = arg.to_str().and_then(standalone_reply) {
+            match reply {
+                StandaloneReply::Required(text) => write_all(text.as_bytes())?,
+                StandaloneReply::Version(text) => {
+                    let mut report = Report::new(io::stdout().lock());
+                    report.write_all(text.as_bytes())?;
+                    report.flush()?;
+                }
+            }
+            return Ok(0);
+        }
+    }
+    match Cli::try_parse() {
+        Ok(cli) => run(cli).await,
+        Err(error) if error.use_stderr() => {
+            // Keep Clap's usage text, coloring and exit code.
+            let _ = error.print();
+            Ok(error.exit_code())
+        }
+        Err(help) => {
+            // Clap renders help with terminal-aware coloring, but its exit method
+            // ignores every write error, not just a closed pipe.
+            match help.print().and_then(|()| io::stdout().lock().flush()) {
+                Ok(()) => Ok(help.exit_code()),
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(help.exit_code()),
+                Err(error) => Err(error.into()),
+            }
+        }
     }
 }
 
 #[tokio::main]
 async fn main() {
-    let mut args = std::env::args_os().skip(1);
-    if let (Some(arg), None) = (args.next(), args.next()) {
-        if let Some(reply) = arg.to_str().and_then(standalone_reply) {
-            print!("{reply}");
-            return;
-        }
-    }
-    match run(Cli::parse()).await {
+    match run_command().await {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("ck account: {}", error_text(&error));
+            errln!("ck account: {}", error_text(&error));
             if let Some(pause) = Pause::from_error(&error) {
-                eprintln!("ck account: {pause}");
+                errln!("ck account: {pause}");
             }
             std::process::exit(exit_code(&error));
         }
@@ -434,9 +471,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
         }
         Command::Forget => deletion_cli::forget(&client).await?,
         Command::Relay { command } => {
-            return relay_cli::run(command, relay_base_url, base_url, cli.no_browser)
-                .await
-                .map_err(AppError::from);
+            return relay_cli::run(command, relay_base_url, base_url, cli.no_browser).await;
         }
         Command::HumanToken {
             method,
@@ -1797,6 +1832,8 @@ fn display_email(email: Option<&str>, secrets: &[&str]) -> String {
 
 #[derive(Debug, Error)]
 enum AppError {
+    #[error("The output could not be written: {0}")]
+    Output(#[from] io::Error),
     #[error(transparent)]
     LoginRefusal(#[from] login_output::Refusal),
     #[error(transparent)]

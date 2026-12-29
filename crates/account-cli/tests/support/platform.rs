@@ -10,6 +10,22 @@ pub const STATE_ENV: &str = "XDG_STATE_HOME";
 #[cfg(windows)]
 pub const STATE_ENV: &str = "LOCALAPPDATA";
 
+pub fn closed_stdout() -> std::process::Stdio {
+    use std::process::{Command, Stdio};
+
+    // Listing tests runs none of them. Waiting for the harness to exit ensures
+    // the reader is already gone before the command inherits the write end.
+    let mut reader = Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let writer = reader.stdin.take().unwrap();
+    assert!(reader.wait().unwrap().success());
+    Stdio::from(writer)
+}
+
 /// A temp folder the secret-file checks accept even beneath a sticky shared
 /// folder such as `/tmp`: owned and exactly `0700` on Unix. On Windows the
 /// default temp folder is kept and the private-folder rule is applied after

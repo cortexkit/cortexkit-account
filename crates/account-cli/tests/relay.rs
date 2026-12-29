@@ -4274,6 +4274,49 @@ mod connect_json_stream {
     }
 
     #[test]
+    fn relay_closed_stdout_is_quiet_for_status_text_but_not_for_required_json() {
+        for (verb, args, code) in [
+            ("status", &[][..], 0),
+            ("status", &["--json"][..], 1),
+            ("disconnect", &["--json"][..], 1),
+        ] {
+            let mut steps = vec![step("GET", "/status", 200, status(&[ID], true, false))];
+            if verb == "disconnect" {
+                steps.push(revoke(ID));
+            }
+            let mut h = Harness::new(steps);
+            h.vault(true, true, false);
+            let state_home = cli_state_home(&h, true);
+            write_journal(
+                &state_home.join("cortexkit/account"),
+                &json!({"sources":{"github":{"current":ID,"ids":[ID]}}}),
+            );
+            let output = relay_command(&h, &state_home, verb, "github", args)
+                .stdout(platform::closed_stdout())
+                .output()
+                .unwrap();
+            if verb == "disconnect" {
+                assert!(cli_relay_journal(&state_home)["sources"]["github"]["current"].is_null());
+            }
+            h.finish();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{verb} {args:?}: {output:?}"
+            );
+            if code == 0 {
+                assert!(output.stderr.is_empty(), "{output:?}");
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .starts_with("ck account: The output could not be written: "),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn connect_help_lists_every_refusal_code_and_documents_events_and_disconnect() {
         let run_help = |args: &[&str]| {
             let out = Command::new(env!("CARGO_BIN_EXE_ck-account"))
