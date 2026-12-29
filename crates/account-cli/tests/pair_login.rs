@@ -613,12 +613,23 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
     let registered = replay.registered();
     let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
     let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
-    let waiting = registered["enrollment"].clone();
-    let mut held = waiting.clone();
+    // The service can move the date in either direction without changing state_version.
+    let mut waiting = registered["enrollment"].clone();
+    let first_date = machine::now_ms() + 48 * 3_600_000;
+    let later_date = first_date + 5 * 24 * 3_600_000;
+    let revised_date = first_date + 90 * 60_000;
+    waiting["activate_after_ms"] = json!(first_date.to_string());
+    let mut later = waiting.clone();
+    later["activate_after_ms"] = json!(later_date.to_string());
+    let mut revised = waiting.clone();
+    revised["activate_after_ms"] = json!(revised_date.to_string());
+    let mut held = revised.clone();
     held["automatic_hold"] = json!("security_email_unavailable");
     let mut cancelled = waiting.clone();
     cancelled["state"] = json!("cancelled");
-    let polls = [&waiting, &waiting, &waiting, &held, &held, &cancelled];
+    let polls = [
+        &waiting, &waiting, &waiting, &later, &later, &revised, &revised, &held, &held, &cancelled,
+    ];
     let mut steps = vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
@@ -644,11 +655,18 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
     server.finish();
 
     let shown = reader.0.lock().unwrap();
-    let [first, second] = shown.as_slice() else {
+    let [first, delayed, earlier, second] = shown.as_slice() else {
         panic!("shown {} times: {shown:?}", shown.len());
     };
     assert!(first.starts_with("Approve this computer on another device of yours.\n  Code: "));
     assert!(first.contains("\n  No other device? It turns on by itself at "));
+    for (line, date) in [
+        (first, first_date),
+        (delayed, later_date),
+        (earlier, revised_date),
+    ] {
+        assert!(line.contains(&cortexkit_account_cli::notice::local_moment(date)));
+    }
     assert!(second.contains("\n  No other device? Waiting alone isn't enough, because"));
     assert!(!second.contains("by itself at"), "{second}");
 }
