@@ -3355,8 +3355,10 @@ async fn reply_self_removal_is_bound_before_signing() {
             "matching-public" => COMPUTER_PUBLIC,
             _ => KEY_ID,
         };
-        // Only a name asks first. Any other prompt would find no answer here and fail.
-        let answers: &[&str] = if matches!(mismatch, "matching-name" | "matching-scrubbed-name") {
+        // The last computer asks once, also if a name was given. Any other prompt would find no
+        // answer here and fail.
+        let last = mismatch != "matching-shadowed-id";
+        let answers: &[&str] = if mismatch.starts_with("matching") && last {
             &["y"]
         } else {
             &[]
