@@ -11,7 +11,12 @@ use std::{
     process::{Command, Stdio},
 };
 #[cfg(feature = "test-seam")]
-use std::{io::Read, net::TcpListener, thread};
+use std::{
+    io::Read,
+    net::{TcpListener, TcpStream},
+    path::Path,
+    thread,
+};
 
 #[cfg(feature = "test-seam")]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -392,14 +397,8 @@ fn assert_neither_secret_reached_output(result: &std::process::Output) {
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     for secret in [HUMAN_JWT, SIGNIN_CONTEXT] {
-        assert!(
-            !stdout.contains(secret),
-            "stdout carried a secret: {stdout}"
-        );
-        assert!(
-            !stderr.contains(secret),
-            "stderr carried a secret: {stderr}"
-        );
+        assert!(!stdout.contains(secret), "stdout carried a secret");
+        assert!(!stderr.contains(secret), "stderr carried a secret");
     }
 }
 
@@ -536,7 +535,88 @@ fn human_token_refuses_a_malformed_signin_context() {
 }
 
 #[test]
+fn token_and_link_outputs_are_checked_before_the_first_request() {
+    let temp = human_token_temp();
+    let destination = temp.path().join("not-a-file");
+    fs::create_dir(&destination).unwrap();
+    for args in [
+        &[
+            "human-token",
+            "--method",
+            "email",
+            "--email",
+            "person@example.com",
+        ][..],
+        &["link", "--primary", "email", "--secondary", "google"][..],
+    ] {
+        let server = StandIn::new(vec![]);
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &server.base, "--no-browser"])
+            .args(args)
+            .arg("--output")
+            .arg(&destination)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("non-file"));
+        assert!(
+            server.requests().is_empty(),
+            "a refused output sent a request"
+        );
+        server.finish();
+    }
+}
+
+#[test]
+fn browser_sign_in_retries_only_the_poll_after_disconnect_busy_and_unavailable() {
+    let poll = |reply| {
+        Step::new("POST", "/v1/login/poll", reply).expect(|request| {
+            assert!(request.body()["login_handle"] == "browser-flow");
+        })
+    };
+    let server = StandIn::new(vec![
+        Step::new(
+            "POST",
+            "/v1/login/start",
+            json!({"login_handle":"browser-flow", "user_code":"GOOG-CODE", "verification_uri":"https://www.google.com/device", "interval":1, "expires_in":30}),
+        ),
+        poll(Value::Null).disconnect(),
+        poll(Value::Null)
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "1"),
+        poll(Value::Null).refusal(503, "authentication_unavailable"),
+        poll(json!({"status":"complete", "account_jwt":HUMAN_JWT})),
+    ]);
+    let temp = human_token_temp();
+    let path = temp.path().join("token");
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &server.base,
+            "--no-browser",
+            "human-token",
+            "--method",
+            "google",
+            "--output",
+        ])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "a short outage ended browser sign-in"
+    );
+    assert!(fs::read_to_string(path).unwrap().trim() == HUMAN_JWT);
+    assert_neither_secret_reached_output(&output);
+    server.finish();
+}
+
+#[test]
 fn link_refuses_redirected_stdin_before_network_access() {
+    let temp = human_token_temp();
     let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
             "--base-url",
@@ -547,6 +627,9 @@ fn link_refuses_redirected_stdin_before_network_access() {
             "--secondary",
             "google",
         ])
+        .env("HOME", temp.path())
+        .env("LOCALAPPDATA", temp.path())
+        .env_remove("XDG_STATE_HOME")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -644,12 +727,26 @@ fn run_link_with_status(
     status: &'static str,
     commit_reply: String,
 ) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
+    run_link_until_commit(None::<fn(&mut TcpStream)>, move |mut stream, _| {
+        respond_status(&mut stream, status, &commit_reply);
+    })
+}
+
+#[cfg(feature = "test-seam")]
+fn run_link_until_commit(
+    mut recovery: Option<impl FnOnce(&mut TcpStream) + Send + 'static>,
+    finish: impl FnOnce(TcpStream, &Path) + Send + 'static,
+) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
     const HANDLE: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
     const AUTH_JTI: &str = "auth-operation-jti";
     const LINK_JTI: &str = "link-operation-jti";
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let temp = human_token_temp();
+    let output_path = temp.path().join("state/account.jwt");
+    let server_output_path = output_path.clone();
+    let (exited, done) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut prepare_stream, _) = listener.accept().unwrap();
         let prepare_request = read_request(&mut prepare_stream);
@@ -666,7 +763,7 @@ fn run_link_with_status(
         let primary_start = read_request(&mut primary_start_stream);
         let primary_start_body = request_body(&primary_start);
         assert_eq!(primary_start_body["intent"], "link_primary");
-        assert_eq!(primary_start_body["link_handle"], HANDLE);
+        assert!(primary_start_body["link_handle"] == HANDLE);
         respond(
             &mut primary_start_stream,
             r#"{"login_handle":"primary-flow","status":"sent","expires_in":600}"#,
@@ -674,7 +771,7 @@ fn run_link_with_status(
 
         let (mut primary_verify_stream, _) = listener.accept().unwrap();
         let primary_verify = request_body(&read_request(&mut primary_verify_stream));
-        assert_eq!(primary_verify["code"], "11111111");
+        assert!(primary_verify["code"] == "11111111");
         let authorization = unsigned_jwt(json!({
             "jti": AUTH_JTI,
             "link_handle": HANDLE,
@@ -697,8 +794,9 @@ fn run_link_with_status(
         );
 
         let (mut poll_stream, _) = listener.accept().unwrap();
-        let poll = request_body(&read_request(&mut poll_stream));
-        assert_eq!(poll["login_handle"], HANDLE);
+        let request = read_request(&mut poll_stream);
+        assert!(request.starts_with("POST /v1/login/poll "));
+        assert!(request_body(&request)["login_handle"] == HANDLE);
         respond(
             &mut poll_stream,
             r#"{"status":"confirmation_required","confirmation":"email","email_hint":"s***@example.com"}"#,
@@ -706,7 +804,7 @@ fn run_link_with_status(
 
         let (mut secondary_verify_stream, _) = listener.accept().unwrap();
         let secondary_verify = request_body(&read_request(&mut secondary_verify_stream));
-        assert_eq!(secondary_verify["code"], "22222222");
+        assert!(secondary_verify["code"] == "22222222");
         verify_client_proof(
             &public_key,
             &secondary_verify,
@@ -729,18 +827,44 @@ fn run_link_with_status(
         );
 
         let (mut commit_stream, _) = listener.accept().unwrap();
-        let commit = request_body(&read_request(&mut commit_stream));
-        assert_eq!(commit["link_token"], link_token);
+        let request = read_request(&mut commit_stream);
+        assert!(request.starts_with("POST /v1/account/link "));
+        let commit = request_body(&request);
+        let body_bytes = request.split_once("\r\n\r\n").unwrap().1;
+        assert!(commit["link_token"] == link_token);
         verify_client_proof(&public_key, &commit, 3, LINK_JTI, HANDLE, "google");
-        respond_status(&mut commit_stream, status, &commit_reply);
+        finish(commit_stream, &server_output_path);
+
+        // Keep accepting until the child exits, so an extra send can't hide
+        // behind a connection refusal from this stand-in.
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let reply = recovery
+                        .take()
+                        .expect("unexpected request after link commit");
+                    stream.set_nonblocking(false).unwrap();
+                    let request = read_request(&mut stream);
+                    assert!(request.starts_with("POST /v1/account/link "));
+                    let repeated_body = request.split_once("\r\n\r\n").unwrap().1;
+                    assert!(
+                        body_bytes == repeated_body,
+                        "the retry changed the commit body"
+                    );
+                    reply(&mut stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("could not check for another link request: {error}"),
+            }
+            match done.recv_timeout(std::time::Duration::from_millis(5)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break,
+            }
+        }
+        assert!(recovery.is_none(), "the link commit was not retried");
     });
 
-    let temp = platform::tempdir();
-    let output_path = temp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join("state/account.jwt");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args([
             "--base-url",
@@ -771,8 +895,178 @@ fn run_link_with_status(
         .write_all(b"LINK\n11111111\n22222222\nLINK\n")
         .unwrap();
     let result = child.wait_with_output().unwrap();
+    let _ = exited.send(());
     server.join().unwrap();
     (result, output_path, temp)
+}
+
+#[cfg(feature = "test-seam")]
+const COMMITTED_LINK: &str = r#"{"status":"committed","operation_id":"link-operation-jti","account_id":"01PRIMARY","absorbed_account_id":"01SECONDARY","primary_method":"email","secondary_method":"google","account_jwt":"final.account.jwt"}"#;
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_recovers_a_lost_reply_with_the_same_commit_body() {
+    let first_replies: [fn(TcpStream, &Path); 5] = [
+        |_, _| {},
+        |mut stream, _| respond(&mut stream, "not JSON"),
+        |mut stream, _| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{"
+            )
+            .unwrap();
+        },
+        |mut stream, _| {
+            let len = 1024 * 1024 + 1;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let _ = stream.write_all(&vec![b' '; len]);
+        },
+        |mut stream, _| {
+            respond_status(
+                &mut stream,
+                "503 Service Unavailable",
+                r#"{"error":"authentication_unavailable"}"#,
+            )
+        },
+    ];
+    for (case, first) in first_replies.into_iter().enumerate() {
+        let (output, path, _temp) = run_link_until_commit(
+            Some(|stream: &mut TcpStream| respond(stream, COMMITTED_LINK)),
+            first,
+        );
+        assert!(output.status.success(), "recovery case {case} failed");
+        assert!(fs::read_to_string(path).unwrap().trim() == "final.account.jwt");
+        assert_link_recovery_reported(&output);
+    }
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_warns_if_both_commit_replies_are_lost() {
+    let (output, path, _temp) = run_link_until_commit(Some(|_: &mut TcpStream| {}), |_, _| {});
+    assert_link_reply_lost(&output, &path);
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn an_expired_result_after_a_lost_commit_reply_leaves_the_link_uncertain() {
+    let (output, path, _temp) = link_with_recovery_refusal("410 Gone", "result_expired");
+    assert_link_reply_lost(&output, &path);
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_recovery_only_uses_refusals_that_rule_out_an_earlier_commit() {
+    for (status, error) in [
+        ("401 Unauthorized", "auth_failed"),
+        ("409 Conflict", "account_in_use"),
+    ] {
+        let (output, path, _temp) = link_with_recovery_refusal(status, error);
+        assert_eq!(output.status.code(), Some(1));
+        assert_link_recovery_reported(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("[{error}]")));
+        assert!(!stderr.contains("The link may have succeeded"));
+        assert!(!path.exists());
+    }
+    for (status, error) in [
+        ("429 Too Many Requests", "rate_limited"),
+        ("503 Service Unavailable", "approval_unavailable"),
+        ("409 Conflict", "account_deletion_pending"),
+        ("403 Forbidden", "account_deleted"),
+        ("409 Conflict", "primary_not_active"),
+        ("409 Conflict", "secondary_not_active"),
+        ("403 Forbidden", "account_not_active"),
+        ("409 Conflict", "unknown_refusal"),
+    ] {
+        let (output, path, _temp) = link_with_recovery_refusal(status, error);
+        assert_link_reply_lost(&output, &path);
+    }
+}
+
+#[cfg(feature = "test-seam")]
+fn link_with_recovery_refusal(
+    status: &'static str,
+    error: &'static str,
+) -> (std::process::Output, std::path::PathBuf, tempfile::TempDir) {
+    run_link_until_commit(
+        Some(move |stream: &mut TcpStream| {
+            respond_status(stream, status, &json!({"error":error}).to_string())
+        }),
+        |_, _| {},
+    )
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn a_committed_replay_without_a_session_is_still_a_known_link() {
+    for (error, message) in [
+        ("fresh_login_required", "the merge is already recorded"),
+        (
+            "primary_not_active",
+            "The link was recorded, but the primary account is not active",
+        ),
+    ] {
+        let (output, path, _temp) = run_link_until_commit(
+            Some(move |stream: &mut TcpStream| {
+                respond(stream, &json!({"status":"committed", "operation_id":"link-operation-jti", "error_code":error}).to_string());
+            }),
+            |_, _| {},
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert_link_recovery_reported(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message));
+        assert!(!stderr.contains("The link may have succeeded"));
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(feature = "test-seam")]
+fn assert_link_recovery_reported(output: &std::process::Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("The answer got lost on the way. Asking for it again.")
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "test-seam")]
+fn assert_link_reply_lost(output: &std::process::Output, path: &Path) {
+    assert_eq!(output.status.code(), Some(1));
+    assert_link_recovery_reported(output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("The link may have succeeded"));
+    assert!(stderr.contains("Sign in once and check your account's sign-in methods."));
+    assert!(!stderr.contains("try again"));
+    assert!(!path.exists());
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn link_reports_success_if_the_rechecked_session_output_became_unsafe() {
+    let (output, path, _temp) =
+        run_link_until_commit(None::<fn(&mut TcpStream)>, |mut stream, path| {
+            // This destination was absent during preflight. It must not be overwritten now.
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::create_dir(path).unwrap();
+            respond(&mut stream, COMMITTED_LINK);
+        });
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Account JWT written securely"));
+    assert!(!stdout.contains("01PRIMARY") && !stdout.contains("01SECONDARY"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("The link succeeded, but the session file could not be saved"));
+    assert!(stderr.contains("ck account human-token --output"));
+    assert!(!stderr.contains("final.account.jwt"));
+    assert!(path.is_dir());
 }
 
 #[cfg(feature = "test-seam")]

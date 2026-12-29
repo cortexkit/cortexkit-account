@@ -2668,6 +2668,48 @@ async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
     server.finish();
 }
 
+#[tokio::test]
+async fn saved_approval_retries_busy_and_unavailable_reads_until_cancelled() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = machine_state();
+    state.key_id = None;
+    state.save(&home.machine_path()).unwrap();
+    let read = |state, delay| {
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, state), "retry_after_s": delay}),
+        )
+        .expect(|request| assert!(request.bearer() == Some("t")))
+    };
+    let server = StandIn::new(vec![
+        read("pending", 60)
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "1200"),
+        read("pending", 60)
+            .refusal(503, "approval_unavailable")
+            .header("Retry-After", "12"),
+        read("pending", 60).status(502),
+        read("pending", 800),
+        read("cancelled", 60),
+    ]);
+    let client = server.client();
+    bind_pending(&home, &client);
+    let terminal = Scripted::new(&[]);
+    let error = state
+        .wait_for_approval(&client, &TestSigner, &home.enrollment_path(), &terminal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert_eq!(terminal.waited(), [900, 12, ERROR_POLL_SECONDS, 800]);
+    server.finish();
+}
+
 /// Counts how often the person is told that the service gives no answer.
 struct Told(Scripted, Cell<usize>);
 
@@ -2775,7 +2817,7 @@ async fn a_request_for_the_account_key_alone_stays_when_it_is_not_found() {
 /// The service knows best how long it needs to install the key.
 #[tokio::test]
 async fn collection_waits_as_long_as_the_service_asks_within_its_bounds() {
-    for (hint, expected) in [("60", 60), ("600", 600), ("1", 5), ("7200", 600)] {
+    for (hint, expected) in [("60", 60), ("900", 900), ("1", 5), ("7200", 900)] {
         let home = StateHome::without_machine();
         cortexkit_account_cli::enrollment_state::save(
             &home.enrollment_path(),
