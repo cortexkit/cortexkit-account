@@ -876,6 +876,7 @@ impl Devices<'_> {
             Action::Approve,
             &target.approval_fingerprint,
         )?;
+        terminal.show("The Credential Vault may now ask you to verify it's you.\n");
         let approved = principal
             .sign_action(self.client, &session.signer, Action::Approve, &challenge)
             .await
@@ -988,17 +989,18 @@ impl Devices<'_> {
             Ok(()) => enrollment.cancel(self.client, &session.signer).await,
             Err(error) => Err(ApprovalError::Machine(error)),
         };
-        let was_over = match withdrawn {
-            Ok(_) => false,
+        let ended = match withdrawn {
+            Ok(_) => None,
             Err(error) => {
                 let refusal = refusal_behind(&error);
                 if let Some(refusal) =
                     refusal.filter(|refusal| machine::refusal_ends_request(refusal, pair))
                 {
+                    let ended = machine::what_ended_request(refusal);
                     if matches!(refusal, ClientError::Terminal(_)) {
-                        println!("{}", machine::what_ended_request(refusal));
+                        println!("{ended}");
                     }
-                    true
+                    Some(ended)
                 } else if matches!(refusal, Some(ClientError::Api { code, .. })
                     if code == "enrollment_already_active")
                 {
@@ -1013,7 +1015,7 @@ impl Devices<'_> {
         // again by the next login, and refused as cancelled.
         let _ = pair_login::retire_registration(self.client, &enrollment);
         let mut machine = session.machine.clone();
-        if was_over {
+        if ended.is_some() {
             let key = machine
                 .key_of_lost_collect(self.client, &session.signer, &enrollment)
                 .await?;
@@ -1023,15 +1025,19 @@ impl Devices<'_> {
             }
         }
         machine.drop_request(&path, &enrollment)?;
-        if was_over {
-            println!("This computer's request was over already. Nothing waits any more.");
-        } else {
-            println!("The request is withdrawn. This computer won't join the account.");
+        match ended {
+            Some(ended @ MachineError::EnrollmentCancelled) => println!("{ended}"),
+            Some(_) => {
+                println!("This computer's request was over already. Nothing waits any more.")
+            }
+            None => {
+                println!("This computer's request was cancelled. It can ask again in 24 hours.")
+            }
         }
         if let Some(line) = join_left {
             println!("{line}");
         }
-        println!("{}", ask_again(finish));
+        println!("To ask again, run `{finish}`.");
         Ok(())
     }
 

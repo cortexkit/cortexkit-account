@@ -120,6 +120,7 @@ impl JoinSteps for RecordedJoin {
             return Err(StepError::Unavailable {
                 code: "not_running".into(),
                 message: "Connected Devices is not running".into(),
+                helper_replied: true,
             });
         }
         let handoff: Value = serde_json::from_slice(handoff).unwrap();
@@ -651,7 +652,7 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
         .unwrap()
         .wait_for_join(&client, &signer, &run.paths.enrollment, &reader, &join)
         .await;
-    assert!(matches!(ended, Err(machine::Error::EnrollmentCancelled)));
+    assert!(matches!(ended, Err(machine::Error::EnrollmentDeclined)));
     server.finish();
 
     let shown = reader.0.lock().unwrap();

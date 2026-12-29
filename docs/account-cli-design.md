@@ -22,15 +22,21 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ## 3. Machine login and explicit human tokens
 
 ```text
-ck account login [--method github|google|apple|passkey] [--paste]
+ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
                  [--pair [--resume] [--json [--signed-in]]]
+ck account login --methods
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
                        [--no-browser] [--base-url URL]
 ```
 
+- `login --methods` prints one JSON line and exits 0. It uses no network, vault, or state files,
+  and cannot be combined with any other login option. The lists are in menu order:
+  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"]}`.
+  They describe the CLI version, not the methods available on any particular account.
+  An older CLI reports a usage error, which is how an app can detect that it lacks this probe.
 - `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
   and waits for device approval when necessary. It does not write a human JWT or accept
   `--email`, `--register-passkey`, or `--output`. By default, the browser returns its
@@ -42,8 +48,11 @@ ck account human-token [--method github|google|email|apple|passkey]
 - In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
   this computer's saved state and before any new vault key, Connected Devices step,
   enrollment request or browser launch: first "Open browser here" or
-  "Show link to copy", then GitHub, Google, Apple or Passkey. Email is never offered. The
-  copied link uses `--no-browser --paste` behaviour, and before it starts the CLI explains
+  "Show link to copy", then GitHub, Google, Apple, Passkey or Email. Email can add a computer
+  only if the account asks one of its devices for approval. The CLI does not know this before
+  sign-in; the browser explains any refusal. A computer added by email waits for approval. If
+  nobody answers, it gets in after 48 hours, or up to 7 days, as determined by the service.
+  The copied link uses `--no-browser --paste` behaviour, and before it starts the CLI explains
   checking the comparison phrase, typing the terminal user code into the page, and pasting
   the completion code back into the original terminal. Choosing "Open browser here" opens
   the browser without a second "Press Enter" prompt. `--paste` or `--no-browser` skips the

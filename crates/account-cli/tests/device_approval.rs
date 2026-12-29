@@ -144,6 +144,10 @@ assert args[2] == "signing:ck-account-machine:1", args
 payload = sys.stdin.buffer.read()
 with open({log:?}, "ab") as log:
     log.write(payload + b"\n")
+refusal = pathlib.Path(__file__).with_name("approval-refusal")
+if payload.startswith(b"cortexkit-machine-approve|v1|") and refusal.exists():
+    print("private vault diagnostic", file=sys.stderr)
+    sys.exit(int(refusal.read_text()))
 r = subprocess.run([{exe}, "--ignored", "--exact", "device_vault_signing_subprocess", "--nocapture"], input=payload, capture_output=True, check=True)
 lines = (r.stdout + r.stderr).decode().splitlines()
 print(next(l for l in lines if l.startswith("{{")))
@@ -494,9 +498,82 @@ async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
         .approve(ENROLLMENT_ID, &terminal)
         .await;
     assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(terminal
+        .shown
+        .lock()
+        .unwrap()
+        .contains("The Credential Vault may now ask you to verify it's you.\n"));
     assert!(terminal.waited().is_empty());
     server.finish();
     let _ = home;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approve_verification_refusals_do_not_send_or_expose_vault_diagnostics() {
+    for (exit_code, expected) in [
+        (7, "You didn't confirm that it's you, so nothing was approved."),
+        (8, "This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices."),
+    ] {
+        let home = StateHome::with_machine();
+        fs::write(home._dir.path().join("approval-refusal"), exit_code.to_string()).unwrap();
+        let target = public_key([9; 32]);
+        let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+        let mut steps = token_steps();
+        steps.push(Step::new("GET", "/v1/machine/approvals", json!({"enrollments": [view.clone()], "cursor": null})));
+        steps.push(Step::new("POST", format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"), action_challenge(&view, "approve")));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let terminal = Scripted::new(&[&code(&target)]);
+        let error = devices(&server, &client).approve(ENROLLMENT_ID, &terminal).await.unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!error.to_string().contains("private vault diagnostic"));
+        server.finish();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_service_decides_that_an_approval_came_too_late() {
+    let home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut challenge = action_challenge(&view, "approve");
+    // In the past by this computer's clock, as on a computer whose clock runs ahead.
+    challenge["expires_at_ms"] = json!("1");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [view], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "POST",
+        format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"),
+        challenge,
+    ));
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{ENROLLMENT_ID}/approve"),
+            json!({}),
+        )
+        .refusal(409, "challenge_expired"),
+    );
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let terminal = Scripted::new(&[&code(&target)]);
+    let error = devices(&server, &client)
+        .approve(ENROLLMENT_ID, &terminal)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cortexkit_account_cli::devices::describe(&error).as_deref(),
+        Some("This confirmation can't be used any more. Run the command again for a new one. (challenge_expired, HTTP 409)")
+    );
+    let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
+    assert!(signed.contains("cortexkit-machine-approve|v1|"));
+    server.finish();
 }
 
 /// The retyped code is the one thing standing between a person and approving a request
@@ -2408,7 +2485,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
 }
 
 #[tokio::test]
-async fn pending_login_reports_a_cancelled_request_as_final() {
+async fn pending_login_reports_an_already_ended_request_without_naming_an_actor() {
     let home = StateHome::without_machine();
     cortexkit_account_cli::enrollment_state::save(
         &home.enrollment_path(),
@@ -2444,7 +2521,10 @@ async fn pending_login_reports_a_cancelled_request_as_final() {
         matches!(error, machine::Error::EnrollmentCancelled),
         "{error}"
     );
-    assert!(error.to_string().contains("final"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "This computer's request has ended without a yes. It can ask again 24 hours after that."
+    );
     assert!(!home.enrollment_path().exists());
     assert!(Machine::load(&home.machine_path())
         .unwrap()
@@ -2714,7 +2794,7 @@ async fn saved_approval_retries_busy_and_unavailable_reads_until_cancelled() {
         .wait_for_approval(&client, &TestSigner, &home.enrollment_path(), &terminal)
         .await
         .unwrap_err();
-    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
     assert_eq!(terminal.waited(), [900, 12, ERROR_POLL_SECONDS, 800]);
     server.finish();
 }
@@ -2781,7 +2861,7 @@ async fn a_request_without_an_answer_goes_on_and_says_so_once() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
     // The account that can't be used is another reason than the lost connection before it.
     assert_eq!(terminal.1.get(), 3);
     assert_eq!(terminal.0.waited()[..2], [ERROR_POLL_SECONDS; 2]);

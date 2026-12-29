@@ -42,7 +42,12 @@ pub enum StepError {
         detail: Option<Value>,
     },
     #[error("Connected Devices is not available right now ({code}): {message}")]
-    Unavailable { code: String, message: String },
+    Unavailable {
+        code: String,
+        message: String,
+        /// True only when the helper returned a structured reply and exited with status 4.
+        helper_replied: bool,
+    },
     #[error("Connected Devices couldn't run this step ({code}): {message}")]
     Failed { code: String, message: String },
     #[error("Connected Devices returned a reply this command cannot read")]
@@ -50,6 +55,17 @@ pub enum StepError {
 }
 
 impl StepError {
+    /// Unknown reasons on exit 4 get startup advice. Deletion is not a startup problem,
+    /// even if the helper names it in `detail.reason` rather than as its error code.
+    /// `vault_unavailable` counts, too: this command has just used the vault, so it's
+    /// Connected Devices that hasn't reached it yet, as after a restart of the vault.
+    pub(crate) fn still_starting(&self) -> bool {
+        matches!(self, Self::Unavailable { helper_replied: true, code, .. }
+            if matches!(code.as_str(), "not_running" | "not_ready" | "vault_unavailable")
+                || (!matches!(code.as_str(), ACCOUNT_DELETED | DELETION_PENDING)
+                    && known_helper_reason(code).is_none()))
+    }
+
     /// The request and the account that a refusal names, if it names them.
     pub(crate) fn names(&self) -> (Option<&str>, Option<&str>) {
         let member = |name: &str| match self {
@@ -315,40 +331,23 @@ impl ErrorBody {
     }
 }
 
-/// The code and sentence shown for a helper's refusal. Its own message never reaches the
-/// terminal, but an unknown code does: it is the only clue to what went wrong.
-fn helper_refusal(code: &str) -> (&str, &'static str) {
-    match code {
-        "not_running" => ("not_running", "Connected Devices is not running."),
-        "not_ready" => ("not_ready", "Connected Devices is not ready yet."),
-        "join_cancelled" => ("join_cancelled", "the join was cancelled"),
-        "device_removed" => ("device_removed", "This device was removed"),
-        "write_failed" => ("write_failed", "Could not save the name"),
-        "vault_unavailable" => ("vault_unavailable", "The vault is not available."),
-        "already_joined" => (code, "This computer has already joined an account."),
-        "already_active" => (
-            code,
-            "This computer is in your account already, so this join can't be stopped.",
-        ),
-        "already_waiting" => (code, "Another request of this computer is still waiting."),
-        "no_machine_key" => (code, "The vault has no account key for this computer."),
-        "ended" => (code, "The request has ended."),
-        "account_key_mismatch" => (
-            code,
-            "This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
-        ),
-        _ if is_printable_code(code) => (code, UNKNOWN_REASON),
-        _ => ("helper_refused", UNKNOWN_REASON),
-    }
-}
-
-/// The code and sentence shown when Connected Devices couldn't be reached. That mostly
-/// means the computer was just switched on, so an unknown code gets advice, too.
-fn helper_unavailable(code: &str) -> (&str, &'static str) {
-    match helper_refusal(code) {
-        (code, UNKNOWN_REASON) => (code, STARTING),
-        known => known,
-    }
+/// The public message for a known helper reason. The helper's own message is never shown.
+fn known_helper_reason(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "not_running" => "Connected Devices is not running.",
+        "not_ready" => "Connected Devices is not ready yet.",
+        "join_cancelled" => "the join was cancelled",
+        "device_removed" => "This device was removed",
+        "write_failed" => "Could not save the name",
+        "vault_unavailable" => "The vault is not available.",
+        "already_joined" => "This computer has already joined an account.",
+        "already_active" => "This computer is in your account already, so this join can't be stopped.",
+        "already_waiting" => "Another request of this computer is still waiting.",
+        "no_machine_key" => "The vault has no account key for this computer.",
+        "ended" => "The request has ended.",
+        "account_key_mismatch" => "This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
+        _ => return None,
+    })
 }
 
 const STARTING: &str = "It may still be starting. Try again in a minute.";
@@ -604,6 +603,7 @@ fn unavailable(message: &str) -> StepError {
     StepError::Unavailable {
         code: "not_started".into(),
         message: message.into(),
+        helper_replied: false,
     }
 }
 
@@ -622,11 +622,13 @@ fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
         _ => {}
     }
     let reason = reply.error.reason();
-    let (code, message) = if exit == 4 {
-        helper_unavailable(reason)
+    let code = if is_printable_code(reason) {
+        reason
     } else {
-        helper_refusal(reason)
+        "helper_refused"
     };
+    let message =
+        known_helper_reason(reason).unwrap_or(if exit == 4 { STARTING } else { UNKNOWN_REASON });
     let (code, message) = (code.to_owned(), message.to_owned());
     match exit {
         3 => StepError::Refused {
@@ -634,7 +636,11 @@ fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
             message,
             detail: reply.error.detail,
         },
-        4 => StepError::Unavailable { code, message },
+        4 => StepError::Unavailable {
+            code,
+            message,
+            helper_replied: true,
+        },
         _ => StepError::Failed { code, message },
     }
 }
@@ -650,9 +656,10 @@ mod tests {
     #[test]
     fn a_refusal_is_named_by_its_reason_then_its_code() {
         let refusal = |body: &str| {
-            let reply: ErrorReply = serde_json::from_str(body).unwrap();
-            let (code, message) = helper_refusal(reply.error.reason());
-            (code.to_owned(), message)
+            let StepError::Refused { code, message, .. } = error_reply(3, body.as_bytes()) else {
+                panic!("expected a refusal");
+            };
+            (code, message)
         };
         assert_eq!(
             refusal(
@@ -660,12 +667,12 @@ mod tests {
             ),
             (
                 "already_joined".into(),
-                "This computer has already joined an account."
+                "This computer has already joined an account.".into()
             )
         );
         assert_eq!(
             refusal(r#"{"error":{"code":"refused","message":"m","detail":{"reason":"mismatch"}}}"#),
-            ("mismatch".into(), UNKNOWN_REASON)
+            ("mismatch".into(), UNKNOWN_REASON.into())
         );
         for detail in [
             r#""text""#,

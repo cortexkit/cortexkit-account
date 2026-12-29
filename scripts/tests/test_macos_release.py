@@ -61,6 +61,12 @@ class MacOSReleaseScriptTests(unittest.TestCase):
         path.chmod(0o700)
 
     def install_tool_stubs(self):
+        self.executable('lipo', '''printf 'lipo:%s\\n' "$*" >> "$HOME/tool-order"
+        [[ "$1" == -archs && -f "$2" ]] || exit 99
+        printf '%s\\n' "${STUB_ARCH:-arm64}"''')
+        self.executable('otool', '''[[ "$1" == -L && -f "$2" ]] || exit 99
+        printf '%s:\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n' "$2"
+        [[ -z "${STUB_LIBRARY:-}" ]] || printf '\\t%s (compatibility version 1.0.0)\\n' "$STUB_LIBRARY"''')
         self.executable('security', '''printf 'security:%s\\n' "$*" >> "$HOME/tool-order"
         [[ "$*" == 'find-identity -v -p codesigning' ]] || exit 99
         case "${IDENTITY_MODE:-one}" in
@@ -82,6 +88,8 @@ class MacOSReleaseScriptTests(unittest.TestCase):
             [[ -f "$HOME/quarantine-path" && -f "$HOME/quarantine-value" ]] || exit 91
             [[ "$(< "$HOME/quarantine-path")" == "$target" ]] || exit 92
             [[ "$(< "$HOME/quarantine-value")" == '0083;00000000;Safari;' ]] || exit 93 ;;
+          '--verify --strict --test-requirement==anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '*)
+            [[ "${DEVELOPER_ID_CHECK:-ok}" == ok ]] || exit 1 ;;
           '--verify --strict '*)
             if [[ -n "${STRICT_FAILURE_ON:-}" && "$target" == *"$STRICT_FAILURE_ON"* ]]; then
               exit 1
@@ -141,8 +149,11 @@ class MacOSReleaseScriptTests(unittest.TestCase):
         exec "$REAL_SHASUM" "$@"''')
 
     def run_script(self, **env):
+        return self.run_macos_script(self.binary, self.notices, self.archive, **env)
+
+    def run_macos_script(self, *args, **env):
         return subprocess.run(
-            ['bash', str(SCRIPT), str(self.binary), str(self.notices), str(self.archive)],
+            ['bash', str(SCRIPT), *map(str, args)],
             env=dict(self.env, **env), text=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=20,
         )
@@ -192,6 +203,39 @@ class MacOSReleaseScriptTests(unittest.TestCase):
         self.assertIn('/quarantined/ck-account', quarantine_path)
         self.assertNotIn('/extracted/', quarantine_path)
         self.assertNotIn('stapler', '\n'.join(self.events()))
+
+    def test_wrong_macos_processor_is_refused_before_signing_or_packing(self):
+        for platform, expected, actual in (('arm64', 'arm64', 'x86_64'), ('x64', 'x86_64', 'arm64'),
+                                           ('x64', 'x86_64', 'x86_64 arm64')):
+            with self.subTest(platform=platform, actual=actual):
+                self.archive = self.archive.with_name(f'ck-account-darwin-{platform}.zip')
+                self.assert_refused(self.run_script(STUB_ARCH=actual), f'requires {expected}')
+                self.assertFalse(any(event.startswith('codesign:--force') for event in self.events()))
+                self.assertFalse(self.archive.exists())
+
+    def test_library_from_outside_macos_is_refused_before_signing_or_packing(self):
+        for library in ('/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib', '@rpath/libx.dylib'):
+            with self.subTest(library=library):
+                self.assert_refused(self.run_script(STUB_LIBRARY=library), library)
+                self.assertFalse(any(event.startswith('codesign:--force') for event in self.events()))
+                self.assertFalse(self.archive.exists())
+
+    def test_intel_archive_can_be_verified_without_signing_credentials(self):
+        self.archive = self.archive.with_name('ck-account-darwin-x64.zip')
+        signed = self.run_script(STUB_ARCH='x86_64')
+        self.assertEqual(signed.returncode, 0, signed.stdout)
+        (self.root / 'tool-order').unlink()
+        self.key.unlink()
+        for fault, message in (({}, None), ({'DEVELOPER_ID_CHECK': 'fail'}, 'not signed with an Apple Developer ID'),
+                               ({'NOTARIZED_CHECK': 'fail'}, 'Apple did not confirm notarization')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                result = self.run_macos_script('--verify-only', self.archive, scratch, STUB_ARCH='x86_64', **fault)
+                if message:
+                    self.assert_refused(result, message)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual((Path(scratch) / 'extracted/ck-account').read_bytes(), self.binary.read_bytes())
+        self.assertFalse(any(event.startswith(('security:', 'codesign:--force', 'xcrun:')) for event in self.events()))
 
     def test_missing_or_unreadable_notary_credentials_refuse_before_signing(self):
         cases = (

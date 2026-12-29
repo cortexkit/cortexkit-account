@@ -512,7 +512,7 @@ fn a_request_that_ended_since_the_last_run_is_named_before_the_new_sign_in() {
 }
 
 /// Reads what the run shows up to and including the line with `last`.
-fn shown_until(stream: &Stream, last: &str) -> String {
+pub(super) fn shown_until(stream: &Stream, last: &str) -> String {
     let mut shown = String::new();
     while !shown.contains(last) {
         let line = stream
@@ -525,7 +525,7 @@ fn shown_until(stream: &Stream, last: &str) -> String {
 }
 
 /// Ctrl-C in the terminal of a waiting run.
-fn interrupt(mut stream: Stream) {
+pub(super) fn interrupt(mut stream: Stream) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -1153,6 +1153,7 @@ fn no_answer() -> Result<JoinStatus, StepError> {
     Err(StepError::Unavailable {
         code: "not_running".into(),
         message: "Connected Devices is not running.".into(),
+        helper_replied: true,
     })
 }
 

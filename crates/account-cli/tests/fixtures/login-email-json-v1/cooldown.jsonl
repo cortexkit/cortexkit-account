@@ -1,0 +1,3 @@
+{"event":"link","url":"https://account.example.test/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"refused","code":"service_refused","message":"An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.","retry_after_s":18000,"causes":[{"code":"enrollment_cooldown","group":"wait"}]}

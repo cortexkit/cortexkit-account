@@ -81,7 +81,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
         "notice_not_found" => "This notice is no longer in this computer's inbox.",
         "notice_changed" => "The notice changed on the server. Run `ck account devices list` again.",
         "challenge_expired" | "challenge_spent" => {
-            "The signing window closed before the signature arrived. Run the command again for a fresh one."
+            "This confirmation can't be used any more. Run the command again for a new one."
         }
         "approver_removed" | "approver_changed" => {
             "This computer's approval authority changed, so the signature was not accepted. Sign in again on a current device."
@@ -911,7 +911,17 @@ impl Principal {
         }
         let key_id = self.key_id()?;
         let bytes = action_transcript(challenge, key_id)?;
-        let signature = self.sign(signer, &bytes)?;
+        let signature = if matches!(action, Action::Approve) {
+            let signature = signer.sign_device_approval(&bytes)?;
+            if signature.public_key_hex != self.machine.public_key_hex {
+                return Err(Error::Vault.into());
+            }
+            // Only the service decides whether the answer came too late. This computer's
+            // clock may be wrong, and would then refuse every approval.
+            signature.signature_hex
+        } else {
+            self.sign(signer, &bytes)?
+        };
         let reply: ActionReply = self
             .send(
                 client,

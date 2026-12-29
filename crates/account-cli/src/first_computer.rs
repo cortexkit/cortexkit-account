@@ -101,7 +101,15 @@ impl AppSignIn {
     /// it names. The app may keep stdin open; what follows the line is not read on purpose.
     pub fn from_stdin() -> Result<Self, InputError> {
         let line = line_within(stdin_file().map_err(|_| InputError::Invalid)?, LINE_TIMEOUT)?;
-        Self::parse(&line)
+        let sign_in = Self::parse(&line)?;
+        #[cfg(feature = "test-seam")]
+        let sign_in = match std::env::var("CK_ACCOUNT_TEST_SIGN_IN_AGE_SECONDS") {
+            Ok(seconds) => sign_in.aged(Duration::from_secs(
+                seconds.parse().expect("sign-in age in seconds"),
+            )),
+            Err(_) => sign_in,
+        };
+        Ok(sign_in)
     }
 
     fn parse(line: &[u8]) -> Result<Self, InputError> {
@@ -161,6 +169,12 @@ impl AppSignIn {
     /// Whether enough of the sign-in's lifetime is left to ask again with another key.
     pub fn lasts_for_another_key(&self) -> bool {
         time_left(self.age()) >= LEAST_TIME_FOR_ANOTHER_KEY
+    }
+
+    /// Stop waiting for the local helper with the same reserve as for another key.
+    pub(crate) fn deadline_for_another_key(&self) -> Instant {
+        self.read_at
+            + (SIGN_IN_LIFETIME - LEAST_TIME_FOR_ANOTHER_KEY).saturating_sub(self.extra_age)
     }
 
     /// Asks the service to let this computer join as the account's first one. A request

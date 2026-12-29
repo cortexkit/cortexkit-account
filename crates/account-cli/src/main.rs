@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use cortexkit_cli_output::{errln, write_all, Report};
 use serde_json::json;
 use thiserror::Error;
@@ -70,7 +70,7 @@ it can start and how to cancel, or why it was cancelled. A deleted account\n\
 prints signed_in=false and exits 5. `ck account login` clears it and signs in anew,\n\
 and `ck account forget` only clears it.";
 const LOGIN_SUMMARY: &str =
-    "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access";
+    "Enroll this machine with GitHub, Google, Apple, Passkey or Email for persistent account access";
 const RENAME_SUMMARY: &str = "Rename this computer on your account and in Connected Devices";
 const RENAME_LONG: &str = "Rename this computer on your account and in Connected Devices. \
 No approval is needed. This computer keeps this name when it signs in again.\n\n\
@@ -138,16 +138,19 @@ enum Command {
     Forget,
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
+        /// Print the supported computer and confirmation methods as one JSON line, without signing in.
+        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "finish", "json", "signed_in", "resume"])]
+        methods: bool,
         /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
-        /// github (default), passkey, apple or google.
+        /// github (default), google, apple, passkey or email.
         #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
         /// Print the sign-in link without opening a browser, and paste the completion
         /// code instead of using a local redirect.
         #[arg(long)]
         paste: bool,
-        /// Expected sign-in: GitHub login (optional @), verified Apple or Google sign-in email,
-        /// or account identifier (ULID). Only the ULID matches for passkey or Apple or Google without a verified email.
+        /// Expected sign-in: GitHub login (optional @), verified email from Email, Apple or Google,
+        /// or account identifier (ULID). Only the ULID matches for passkey or a sign-in without a verified email or GitHub login.
         /// A match skips confirmation; required when stdin or stdout is not a terminal.
         #[arg(long)]
         account: Option<String>,
@@ -375,6 +378,7 @@ fn exit_code(error: &AppError) -> i32 {
         }
         AppError::Machine(
             machine::Error::EnrollmentCancelled
+            | machine::Error::EnrollmentDeclined
             | machine::Error::EnrollmentMissing
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
@@ -419,6 +423,27 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             publisher_cli::run(command, base_url, cli.no_browser).await?;
             return Ok(0);
         }
+        Some(Command::Login { methods: true, .. }) => {
+            // Clap checks the login options, but it does not detect conflicts with
+            // the browser options parsed by the parent command.
+            let browser_flag = if cli.paste {
+                Some("--paste")
+            } else if cli.no_browser {
+                Some("--no-browser")
+            } else {
+                None
+            };
+            if let Some(flag) = browser_flag {
+                let error = Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("the argument '--methods' cannot be used with '{flag}'"),
+                );
+                let _ = error.print();
+                return Ok(error.exit_code());
+            }
+            write_all(login_choice::methods_json_line().as_bytes())?;
+            return Ok(0);
+        }
         Some(Command::Login { finish: true, .. }) => {
             return Ok(cortexkit_account_cli::login_finish::run(base_url).await);
         }
@@ -431,6 +456,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             signed_in,
             resume,
             finish: false,
+            methods: false,
         }) => {
             let output = login_output::Output::new(json);
             let options = LoginOptions {
@@ -983,21 +1009,27 @@ async fn login(
     // Set once Connected Devices says that it is in an account already. The run then adds
     // only the vault key, and only to that account.
     let mut connected_devices_account: Option<String> = None;
+    let mut showed_email_approval = false;
+    let mut material_wait = pair_login::MaterialWait::new(output);
     loop {
+        if app_sign_in.is_none() && method == LoginMethod::Email && !showed_email_approval {
+            output.human_line(format_args!("\n{}", login_choice::EMAIL_APPROVAL));
+            showed_email_approval = true;
+        }
         let result: Result<String, AppError> = async {
             let public = signer.ensure_key(|| output.vault_may_ask())?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
                 output.vault_may_ask();
                 signer.grant_connected_devices_read()?;
-                // Connected Devices stages its keys before the browser opens, so a stopped
-                // Connected Devices fails before the person signs in.
+                // Stage the keys before opening the browser or sending the app's sign-in.
                 let id = signer.credential_id();
+                let sign_in = app_sign_in.as_ref();
                 let fetched = if enrollment_state::load_registration(&registration_path)?.is_some()
                 {
-                    pair_login::Staged::fetch_beside_saved(&join, id, &public)
+                    pair_login::Staged::fetch_beside_saved(&join, id, &public, &mut material_wait, sign_in).await
                 } else {
-                    pair_login::Staged::fetch_anew(&join, id, &public)
+                    pair_login::Staged::fetch_anew(&join, id, &public, &mut material_wait, sign_in).await
                 };
                 match fetched {
                     Ok(keys) => staged = Some(keys),

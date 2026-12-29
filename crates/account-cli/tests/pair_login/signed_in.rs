@@ -121,6 +121,75 @@ fn the_first_computer_joins_at_once_without_a_browser() {
     assert_eq!(machine.signin_method.as_deref(), Some("email"));
 }
 
+#[test]
+fn a_new_pair_with_the_apps_sign_in_waits_without_extra_json() {
+    let mut replay = signed_in(PairReplay::new());
+    replay.active = true;
+    let mut steps = vec![replay.first_step()];
+    steps.extend(join_steps(&replay));
+    let server = StandIn::new(steps);
+    let mut script = vec![
+        material_error(&replay, 4, "fed_target_unavailable"),
+        material_error(&replay, 4, "not_ready"),
+        replay.material(&server.base),
+    ];
+    script.extend(joined_script(&replay));
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, script, None);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay
+        .stream(command)
+        .finish(recorded("joined.jsonl", &server.base), 0);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n");
+    replay.finish_script();
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/machine/enroll/first")
+            .count(),
+        1
+    );
+    server.finish();
+    assert_joined(&replay);
+    assert_nothing_stored(&replay);
+}
+
+#[test]
+fn new_pair_never_ready_ends_with_the_original_refusal_and_no_request() {
+    let replay = signed_in(PairReplay::new());
+    let server = StandIn::new(vec![]);
+    let refusals = vec![material_error(&replay, 4, "fed_target_unavailable"); 20];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, refusals, None);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay.stream(command).finish(vec![starting_refusal()], 4);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n".repeat(20));
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
+    assert_nothing_stored(&replay);
+}
+
+#[test]
+fn new_pair_stops_waiting_before_spending_the_apps_sign_in_reserve() {
+    let replay = signed_in(PairReplay::new());
+    let server = StandIn::new(vec![]);
+    let refusals = vec![material_error(&replay, 4, "fed_target_unavailable"); 3];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, refusals, None);
+    // At 263 seconds old, only two full polls fit before the 30-second reserve.
+    command
+        .env("CK_ACCOUNT_TEST_SIGN_IN_AGE_SECONDS", "263")
+        .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay.stream(command).finish(vec![starting_refusal()], 4);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n");
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
+    assert_nothing_stored(&replay);
+}
+
 /// The app has just signed the person in to a new account, and has no terminal for `forget`.
 #[test]
 fn a_computer_of_a_deleted_account_joins_with_the_apps_sign_in() {

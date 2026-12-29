@@ -31,6 +31,8 @@
 //!
 //! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
 //! `needs_account` before any `link`. An earlier request goes on without them.
+//! A new pair sign-in can take up to a minute longer if Connected Devices is still starting.
+//! No event marks this wait, which happens before the link or use of the app's sign-in.
 //!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
@@ -87,13 +89,15 @@ use thiserror::Error;
 
 use crate::{error_text, exit_code, line_causes, retry_after_s, AppError};
 
-pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
+pub const HELP: &str = "Enroll this machine once for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
 
 In a terminal, a new sign-in asks two questions:
   1. Where to open the sign-in page:
      Open browser here: sign in on this computer. If prompted, paste the completion code here.
      Show link to copy: open the link on another device, then paste its completion code here.
-  2. Which method: GitHub, Google, Apple or passkey.
+  2. Which method: GitHub, Google, Apple, Passkey or Email.
+Email can add a computer only when the account asks one of its devices for approval.
+The browser tells you if the account can't use email to add this computer.
 --paste prints the link without opening a browser and uses a pasted completion code, not a local redirect.
 --no-browser prints the link without changing how the code returns. Both flags skip question 1.
 --method skips question 2.
@@ -104,6 +108,10 @@ Leave either menu answer blank to stop before sign-in starts.
 At the completion code prompt, press Enter with no code to stop this sign-in.
 Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
+
+--methods prints one JSON line with the computer and confirmation methods supported by this
+version. It runs offline without a vault or a saved account, and takes no other login options.
+An older version gives a usage error for --methods.
 
 If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
 terminal for one more sign-in to the same account and then signs in Connected Devices. It offers
@@ -121,6 +129,9 @@ Before the link, the Credential Vault may ask the person to confirm: in its own 
 computer's screen, or on another device. It can ask twice, for a new key and to let Connected Devices
 read it. The run waits up to 5 minutes for each answer and then ends with vault_error. No event tells
 of these questions.
+
+A new pair sign-in can take up to a minute longer if Connected Devices is still starting. No event
+marks the wait, which happens before the link or use of the app's sign-in.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
@@ -351,7 +362,7 @@ impl Terminal for Output {
 pub enum Refusal {
     #[error("JSON pair login cannot read a pasted completion code; run without --paste.")]
     PasteRequiresInput,
-    #[error("A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add GitHub, Google or Apple to your account: `ck account link --primary email`. It takes effect after up to 48 hours.")]
+    #[error("This sign-in method can't add a computer.")]
     UnsupportedMethod,
     #[error("This computer reports no name. Set its name in the system settings, then run ck account login again.")]
     MissingMachineName,
@@ -363,7 +374,7 @@ pub enum Refusal {
     NothingToResume,
     /// The request was cancelled before this computer ever waited for it, and this computer has
     /// a new key since. The account makes only the old key wait after a cancellation.
-    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    #[error("This computer's request has ended without a yes. Run `ck account login` to start a new request.")]
     CancelledBeforeItWaited,
 }
 
@@ -437,7 +448,9 @@ fn machine_code(error: &machine::Error) -> &'static str {
     match error {
         Error::NotEnrolled => "not_enrolled",
         // An app has to do the same for both. Only the message differs.
-        Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
+        Error::EnrollmentCancelled | Error::EnrollmentDeclined | Error::EnrollmentMissing => {
+            "enrollment_cancelled"
+        }
         Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
@@ -452,6 +465,8 @@ fn machine_code(error: &machine::Error) -> &'static str {
         }
         Error::Vault
         | Error::VaultLocked
+        | Error::ApprovalVerificationDeclined
+        | Error::ApprovalVerificationUnavailable
         | Error::VaultKeyGone
         | Error::Helper(_)
         | Error::VaultProcess(_) => "vault_error",

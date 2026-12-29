@@ -2467,6 +2467,21 @@ fn unbind_without_a_terminal_uses_account_order_or_github_if_unreadable() {
     full_unbind_step_up("github", Some(Value::Null), None);
 }
 
+#[test]
+fn unbind_refuses_email_before_sign_in_or_step_up() {
+    let server = Server::new_guarded(unbind_reads(unbind_status(), None));
+    let output = run_unbind(&server, dir().path(), Some("email"), false, "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("An email code can't confirm this change."));
+    assert_eq!(
+        server.requests.lock().unwrap().len(),
+        3,
+        "only the relay lookup ran"
+    );
+    server.finish();
+}
+
 #[cfg(feature = "test-seam")]
 #[test]
 fn unbind_with_a_terminal_uses_the_number_chosen_after_a_wrong_number() {
@@ -3578,7 +3593,7 @@ fn cancelled_recovery_ends_the_run_and_the_next_login_keeps_the_key() {
             assert_eq!(ended.status.code(), Some(3));
             let shown = String::from_utf8_lossy(&ended.stderr).into_owned();
             assert!(
-                shown.contains("only 24 hours after the cancellation"),
+                shown.contains("It can ask again 24 hours after that."),
                 "{shown}"
             );
         }

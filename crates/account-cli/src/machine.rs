@@ -53,8 +53,12 @@ const REMOVAL_AUD: &str = "cortexkit-account:step-up:machine_revoke_other";
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
+    #[error(
+        "This computer's request has ended without a yes. It can ask again 24 hours after that."
+    )]
     EnrollmentCancelled,
+    #[error("This computer was declined, on another device or through the warning email. It can ask again in 24 hours.")]
+    EnrollmentDeclined,
     /// The account doesn't find the request. That can have other reasons than a cancellation, and
     /// only after a cancellation the next request has to wait.
     #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
@@ -91,6 +95,10 @@ pub enum Error {
     Vault,
     #[error("{}", crate::helper_io::VAULT_LOCKED_MESSAGE)]
     VaultLocked,
+    #[error("You didn't confirm that it's you, so nothing was approved.")]
+    ApprovalVerificationDeclined,
+    #[error("This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices.")]
+    ApprovalVerificationUnavailable,
     /// The vault answers and doesn't have the key. This command's own files stay when the vault is
     /// moved away, for example at a fresh start of CortexKit, and then still name the old key.
     #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. To sign in with a new key, run `ck account login --pair`.")]
@@ -461,7 +469,8 @@ impl Machine {
                         key_is_fresh,
                         error,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| request_end_during_wait(error, shown.is_some()))?;
                     join_lost = true;
                     (true, false)
                 }
@@ -552,6 +561,7 @@ impl Machine {
                     }
                     Err(error) => {
                         if let Some(ended) = end_of_request(&error, pair) {
+                            let ended = request_end_during_wait(ended, shown.is_some());
                             return self
                                 .cancelled_enrollment(
                                     client,
@@ -664,14 +674,10 @@ impl Machine {
                     return self.finish_join(key_id, enrollment_path, &enrollment, terminal);
                 }
                 "cancelled" => {
+                    let ended =
+                        request_end_during_wait(Error::EnrollmentCancelled, shown.is_some());
                     return self
-                        .cancelled_enrollment(
-                            client,
-                            signer,
-                            enrollment_path,
-                            &enrollment,
-                            Error::EnrollmentCancelled,
-                        )
+                        .cancelled_enrollment(client, signer, enrollment_path, &enrollment, ended)
                         .await;
                 }
                 _ => {
@@ -1352,6 +1358,15 @@ pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
     end_of_request(error, pair).is_some()
 }
 
+/// A pending answer from this run means it ended while we held the enrollment lock.
+/// A pre-existing end tells us nothing about who stopped the request.
+fn request_end_during_wait(error: Error, saw_pending: bool) -> Error {
+    match error {
+        Error::EnrollmentCancelled if saw_pending => Error::EnrollmentDeclined,
+        other => other,
+    }
+}
+
 /// What the person is told if the refusal says that the request has ended.
 fn end_of_request(error: &Error, pair: bool) -> Option<Error> {
     match error {
@@ -1534,7 +1549,7 @@ fn hand_over(
                 crate::enrollment_state::save_loaded(&enrollment.state_path, &enrollment.state)?;
             Ok(true)
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half of the request is kept here and handed over as soon as it answers.")))?;
                 *told_unavailable = true;
@@ -1600,7 +1615,7 @@ fn join_active(
                 _ => Err(Error::JoinUnreadable),
             }
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half is checked again on the next poll.")))?;
                 *told_unavailable = true;
@@ -2391,8 +2406,9 @@ impl Handoff {
         .await
     }
 
-    /// Login treats a blank completion code as stopping this sign-in. Old-service
-    /// removal and relay unbinding use `receive` for their own confirmation steps.
+    /// Login treats a blank completion code as stopping this sign-in. `receive` serves the
+    /// confirmation of a relay disconnect, and of a removal at an account service that
+    /// doesn't offer the one-step removal yet.
     /// `ask_before_opening` is false when the person has just chosen
     /// to open the browser on this computer, so they are not asked to press Enter for
     /// the same decision a second time; the codes are still printed first.

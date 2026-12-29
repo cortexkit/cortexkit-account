@@ -247,11 +247,8 @@ async fn device_flow(
             Err(error) => {
                 if let FlowError::Client(cause) = &error {
                     if let Some(seconds) = cause.retry_read_after(wait) {
-                        // The service could have completed the poll as soon as we sent
-                        // it. Leave time to send the next one before that reply expires.
                         let seconds = if matches!(cause, crate::client::ClientError::Transport(_)) {
-                            let left = POLL_RESULT_REPLAY.saturating_sub(sent_at.elapsed());
-                            seconds.min(left.as_secs().saturating_sub(1))
+                            wait_after_lost_poll(seconds, sent_at.elapsed())
                         } else {
                             seconds
                         };
@@ -297,6 +294,13 @@ fn poll_remaining(now: Instant, deadline: Instant) -> Result<Duration, FlowError
         .checked_duration_since(now)
         .filter(|time| !time.is_zero())
         .ok_or(FlowError::Expired)
+}
+
+/// The service could have completed the poll as soon as it was sent, and keeps that result
+/// for a limited time. This leaves time to ask for it again before then.
+fn wait_after_lost_poll(seconds: u64, since_sent: Duration) -> u64 {
+    let left = POLL_RESULT_REPLAY.saturating_sub(since_sent).as_secs();
+    seconds.min(left.saturating_sub(1))
 }
 
 fn poll_delay(now: Instant, deadline: Instant, seconds: u64) -> Result<Duration, FlowError> {
@@ -811,6 +815,17 @@ pub enum FlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_poll_is_repeated_before_its_kept_result_expires() {
+        for (sent_ago, expected) in [(0, 30), (29, 30), (30, 29), (45, 14), (59, 0), (90, 0)] {
+            assert_eq!(
+                wait_after_lost_poll(30, Duration::from_secs(sent_ago)),
+                expected
+            );
+        }
+        assert_eq!(wait_after_lost_poll(5, Duration::from_secs(10)), 5);
+    }
 
     #[test]
     fn poll_wait_never_exceeds_the_local_interval_limit_or_remaining_deadline() {
