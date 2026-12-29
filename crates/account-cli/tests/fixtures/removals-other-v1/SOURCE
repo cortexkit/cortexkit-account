@@ -1,0 +1,12 @@
+Recorded account service replies for the removals-other-v1 contract.
+
+removals-other-v1/routes.json 5cdd76f56d775302566d6c061281c6ab1a76d005b201c06d89857f543b9b1dd0
+removals-other-v1.1/routes.json 686f637b41eb4d15debaac44a904f1c150853b4f94ffdf132351a6577688bcd1
+
+Includes the ck account replies and the machine feature-off refusal from v1,
+and the machine self challenge (step 74) from v1.1. No requests are included.
+Reply bodies are the original bytes except for credential placeholders:
+${OPEN_TOKEN}, ${SEALED_CHALLENGE} and ${ATTESTATION}. The hand-back Location
+headers use ${HANDOFF_SECRET} and ${COMPLETION_CODE} instead of the recorded values.
+
+replies.json 835f5bfd934b4463ceccdc3244ad1c9704b753e69bcc8b2d2f8042dffefb8576

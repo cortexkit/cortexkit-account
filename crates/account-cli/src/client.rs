@@ -2,7 +2,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_tls::Fault;
 use std::time::Duration;
 
-use reqwest::{header::HeaderValue, StatusCode, Url};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    StatusCode, Url,
+};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -10,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::{
     connected_devices::DeviceCopy,
     deletion::{self, TerminalRefusal},
+    device_scalar::{validate_hex32, validate_ulid},
 };
 
 pub const ACCOUNT_ORIGIN: &str = "https://account.cortexkit.io";
@@ -141,6 +145,18 @@ impl AccountClient {
         bearer: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<T, ClientError> {
+        let request = self.machine_builder(method, path, body, bearer, step_up)?;
+        self.decode(request.send().await?).await
+    }
+
+    fn machine_builder(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, ClientError> {
         let mut request = self.http.request(method, self.url(path)?);
         if let Some(body) = body {
             request = request.json(body);
@@ -151,7 +167,7 @@ impl AccountClient {
         if let Some(attestation) = step_up {
             request = request.header("CK-Step-Up", sensitive_header(attestation)?);
         }
-        self.decode(request.send().await?).await
+        Ok(request)
     }
 
     /// Asks for the challenge of a new pair. This is the only request that says which copy of
@@ -247,17 +263,30 @@ impl AccountClient {
         bearer: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<RawReply, ClientError> {
-        let mut request = self.http.request(method, self.url(path)?);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        if let Some(bearer) = bearer {
-            request = request.bearer_auth(bearer);
-        }
-        if let Some(attestation) = step_up {
-            request = request.header("CK-Step-Up", sensitive_header(attestation)?);
-        }
+        let request = self.machine_builder(method, path, body, bearer, step_up)?;
         Self::raw_reply(request.send().await?).await
+    }
+
+    /// Like `machine_raw`, with the account and removal headers of a successful reply.
+    pub async fn machine_raw_with_metadata(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<ReplyWithMetadata, ClientError> {
+        let response = self
+            .machine_builder(method, path, body, bearer, step_up)?
+            .send()
+            .await?;
+        let metadata = if response.status().is_success() {
+            ReplyMetadata::parse(response.headers())
+        } else {
+            ReplyMetadata::default()
+        };
+        let reply = Self::raw_reply(response).await?;
+        Ok(ReplyWithMetadata { reply, metadata })
     }
 
     /// Sends a JSON request without account authorization headers.
@@ -386,6 +415,173 @@ impl RawReply {
         let code = refusal_code(&self.body);
         let wait = named_wait(self.status, &code, &self.body, self.retry_after);
         Some((self.status, code, wait))
+    }
+
+    pub(crate) fn api_error(&self) -> ClientError {
+        api_error(self.status, &self.body, self.retry_after)
+    }
+}
+
+pub struct ReplyWithMetadata {
+    pub reply: RawReply,
+    pub metadata: ReplyMetadata,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReplyHeader<T> {
+    #[default]
+    Absent,
+    Malformed,
+    Present(T),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountFeatures {
+    pub removals_other: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemovalScope {
+    Account,
+    Entry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RemovalEntry {
+    Machine(String),
+    Rendezvous(String),
+}
+
+impl RemovalEntry {
+    fn parse(item: &str) -> Option<Self> {
+        let (roster, id) = item.split_once(':')?;
+        match roster {
+            "machine" if validate_ulid("key_id", id).is_ok() => Some(Self::Machine(id.into())),
+            "rendezvous" if validate_hex32("device_id", id).is_ok() => {
+                Some(Self::Rendezvous(id.into()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMetadata {
+    pub features: ReplyHeader<AccountFeatures>,
+    pub removal_scope: ReplyHeader<RemovalScope>,
+    pub removal_entries: ReplyHeader<Vec<RemovalEntry>>,
+    pub last_approver: ReplyHeader<()>,
+}
+
+impl ReplyMetadata {
+    fn parse(headers: &HeaderMap) -> Self {
+        Self {
+            features: list_header(
+                headers,
+                "ck-account-features",
+                |item| {
+                    (!item.is_empty()
+                        && item
+                            .bytes()
+                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')))
+                    .then_some(item == "removals-other")
+                },
+                |tokens| {
+                    Some(AccountFeatures {
+                        removals_other: tokens.contains(&true),
+                    })
+                },
+            ),
+            removal_scope: single_header(headers, "ck-removal-scope", |value| match value {
+                "account" => Some(RemovalScope::Account),
+                "entry" => Some(RemovalScope::Entry),
+                _ => None,
+            }),
+            removal_entries: list_header(
+                headers,
+                "ck-removal-entries",
+                RemovalEntry::parse,
+                |entries| {
+                    let distinct: std::collections::HashSet<_> = entries.iter().collect();
+                    (distinct.len() == entries.len()).then_some(entries)
+                },
+            ),
+            last_approver: single_header(headers, "ck-last-approver", |value| {
+                (value == "true").then_some(())
+            }),
+        }
+    }
+
+    /// Checks the entry list against the independently advertised scope and the requested target.
+    /// An absent list stays absent; a list that does not fit the requested removal is malformed.
+    pub fn entries_for_other(
+        &self,
+        scope: RemovalScope,
+        target_key_id: &str,
+        own_key_id: &str,
+    ) -> ReplyHeader<&[RemovalEntry]> {
+        match &self.removal_entries {
+            ReplyHeader::Absent => ReplyHeader::Absent,
+            ReplyHeader::Malformed => ReplyHeader::Malformed,
+            ReplyHeader::Present(entries) => match entries.split_first() {
+                Some((RemovalEntry::Machine(first), rest))
+                    if first == target_key_id
+                        && first != own_key_id
+                        && (scope == RemovalScope::Account || rest.is_empty())
+                        && !rest.iter().any(
+                            |entry| matches!(entry, RemovalEntry::Machine(id) if id == own_key_id),
+                        ) =>
+                {
+                    ReplyHeader::Present(entries)
+                }
+                _ => ReplyHeader::Malformed,
+            },
+        }
+    }
+}
+
+fn single_header<T>(
+    headers: &HeaderMap,
+    name: &'static str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> ReplyHeader<T> {
+    let mut lines = headers.get_all(name).iter();
+    let Some(value) = lines.next() else {
+        return ReplyHeader::Absent;
+    };
+    if lines.next().is_some() {
+        return ReplyHeader::Malformed;
+    }
+    value
+        .to_str()
+        .ok()
+        .and_then(parse)
+        .map_or(ReplyHeader::Malformed, ReplyHeader::Present)
+}
+
+fn list_header<I, T>(
+    headers: &HeaderMap,
+    name: &'static str,
+    parse_item: impl Fn(&str) -> Option<I>,
+    finish: impl FnOnce(Vec<I>) -> Option<T>,
+) -> ReplyHeader<T> {
+    let mut items = Vec::new();
+    for line in headers.get_all(name).iter() {
+        let Ok(line) = std::str::from_utf8(line.as_bytes()) else {
+            return ReplyHeader::Malformed;
+        };
+        for item in line.split(',') {
+            let Some(item) = parse_item(item.trim_matches([' ', '\t'])) else {
+                return ReplyHeader::Malformed;
+            };
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        ReplyHeader::Absent
+    } else {
+        finish(items).map_or(ReplyHeader::Malformed, ReplyHeader::Present)
     }
 }
 

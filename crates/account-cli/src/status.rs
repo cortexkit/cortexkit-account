@@ -7,12 +7,12 @@
 use std::io::{self, IsTerminal, Write};
 
 use cortexkit_cli_output::{errln, write_all, Report as OutputReport};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     callosum_account::{self, Account as ConnectedAccount},
-    client::{is_printable_code, AccountClient, ClientError, Pause},
+    client::{is_printable_code, AccountClient, ClientError, Pause, ReplyWithMetadata},
     devices::{self, DevicesError, Joining, Session},
     enrollment_state,
     flow::LoginMethod,
@@ -270,6 +270,69 @@ pub(crate) async fn read_account(
     client
         .machine_request(Method::GET, "/v1/machine/account", None, Some(jwt), None)
         .await
+}
+
+/// A discovery read retains the reply separately from the account it documents.
+pub enum AccountRead {
+    Available {
+        account: AccountSelf,
+        response: ReplyWithMetadata,
+    },
+    NotSupported {
+        response: ReplyWithMetadata,
+    },
+}
+
+/// Reads the account for removal discovery. Only the exact endpoint-not-found
+/// response allows an older service to proceed without an account object.
+pub async fn read_account_with_metadata(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<AccountRead, ClientError> {
+    let response = client
+        .machine_raw_with_metadata(Method::GET, "/v1/machine/account", None, Some(jwt), None)
+        .await?;
+    let body = &response.reply.body;
+    match response.reply.status {
+        StatusCode::OK => {
+            let account = decode_account_object(body).map_err(ClientError::MalformedResponse)?;
+            Ok(AccountRead::Available { account, response })
+        }
+        StatusCode::NOT_FOUND if endpoint_not_found(body) => {
+            Ok(AccountRead::NotSupported { response })
+        }
+        _ => Err(response.reply.api_error()),
+    }
+}
+
+fn decode_account_object(body: &[u8]) -> serde_json::Result<AccountSelf> {
+    let value: serde_json::Value = serde_json::from_slice(body)?;
+    if !value.is_object()
+        || !value["methods"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(serde_json::Value::is_object))
+    {
+        return Err(serde::de::Error::custom(
+            "expected an account object with method objects",
+        ));
+    }
+    // Decode the original body so serde still rejects duplicate members that a Value folds into one.
+    serde_json::from_slice(body)
+}
+
+fn endpoint_not_found(body: &[u8]) -> bool {
+    // Allow formatting whitespace, not escaped spellings, additional members or trailing data.
+    let Ok(mut rest) = std::str::from_utf8(body) else {
+        return false;
+    };
+    const JSON_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    for token in ["{", "\"error\"", ":", "\"not_found\"", "}"] {
+        let Some(next) = rest.trim_start_matches(JSON_SPACE).strip_prefix(token) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.trim_start_matches(JSON_SPACE).is_empty()
 }
 
 pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyList, ClientError> {

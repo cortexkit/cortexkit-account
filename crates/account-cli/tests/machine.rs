@@ -5,6 +5,8 @@ mod support;
 #[cfg(feature = "test-seam")]
 #[path = "machine/login_choice.rs"]
 mod login_choice;
+#[path = "machine/removal_step_up.rs"]
+mod removal_step_up;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_account_cli::{
     approval::KeyResult,
@@ -1516,6 +1518,7 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
     for bad in [
         target.replace(flow, ACCOUNT),
         target.replace(&secret, &URL_SAFE_NO_PAD.encode([9; 32])),
+        target.replace(&format!("code={code}"), "error=declined"),
         format!("{target}&flow={flow}"),
         target.replace("/complete?", "/other?"),
     ] {
