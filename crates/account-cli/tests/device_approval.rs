@@ -1778,7 +1778,6 @@ fn relay_look_steps(source: &str, parents: Option<&[&str]>) -> Vec<Step> {
 /// The vault gives one connection to all computers, and it ends with the computer that made it.
 #[test]
 fn removing_the_computer_that_made_the_connection_names_the_way_back() {
-    const BACKUP: &str = "This doesn't change your cloud backup: the removed computer may still be able to read it.\n";
     const GITHUB: &str = "GitHub events came through that computer's connection. To get them again, run `ck account relay connect github` on this computer.\n";
     // The relay has heard of the removal already, and doesn't say whose credential the last was.
     const ENDED: &str = "GitHub events don't reach this computer any more. To get them again, run `ck account relay connect github` on this computer.\n";
@@ -1840,7 +1839,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         let (_, after) = text
             .split_once("If no other computer backs up, use your recovery key on another computer to regain access.\n")
             .unwrap();
-        assert_eq!(after, format!("{expected}{BACKUP}"), "{text}");
+        assert_eq!(after, expected, "{text}");
     }
 }
 
