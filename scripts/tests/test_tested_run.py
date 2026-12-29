@@ -23,6 +23,7 @@ RUN = 51772777788
 MATRIX = json.dumps({'include': [{'platform': platform} for platform in RUNNERS]})
 ARTIFACTS = ['rehearsal-manifest', 'rehearsal-causes', *(f'rehearsal-{platform}' for platform in RUNNERS)]
 MANIFEST = '{"requires_core":"1.2.3"}\n'
+INTEL_PROOF = {'name': 'Verify Intel Mac package natively', 'status': 'completed', 'conclusion': 'success'}
 
 RELEASE = {}
 REHEARSAL = {'rehearse': True}
@@ -48,6 +49,9 @@ if args[0] == "api":
     if "/artifacts?" in path:
         for artifact in state["artifacts"][path.split("/runs/")[1].split("/")[0]]:
             print(json.dumps(artifact))
+    elif "/jobs?filter=latest&" in path:
+        for job in state["jobs"][path.split("/runs/")[1].split("/")[0]]:
+            print(json.dumps(job))
     elif "/runs?" in path:
         for run in state["runs"]:
             print(json.dumps(run))
@@ -181,9 +185,10 @@ class TestedRun(unittest.TestCase):
     def artifacts_of(self, *names, expired=()):
         return [{'name': name, 'expired': name in expired} for name in names]
 
-    def set_runs(self, *runs):
+    def set_runs(self, *runs, jobs=None):
         (self.root / 'state.json').write_text(json.dumps({
-            'runs': [run for run, _ in runs], 'artifacts': {str(run['id']): artifacts for run, artifacts in runs}}))
+            'runs': [run for run, _ in runs], 'artifacts': {str(run['id']): artifacts for run, artifacts in runs},
+            'jobs': {str(run['id']): [INTEL_PROOF] if jobs is None else jobs for run, _ in runs}}))
 
     def calls(self, verb):
         log = self.root / 'calls'
@@ -262,6 +267,16 @@ class TestedRun(unittest.TestCase):
                 self.assert_no_run_picked(self.pick(str(RUN)), f"run {RUN} can't be released")
         self.set_runs()
         self.assert_no_run_picked(self.pick(), 'run a rehearsal of that commit first')
+
+    def test_publishing_refuses_a_rehearsal_without_the_exact_successful_intel_job(self):
+        for jobs in ([], [dict(INTEL_PROOF, conclusion='skipped')], [dict(INTEL_PROOF, conclusion='failure')],
+                     [dict(INTEL_PROOF, name='Verify a different package')], [INTEL_PROOF, INTEL_PROOF]):
+            with self.subTest(jobs=jobs):
+                self.set_runs((self.run_of(RUN), self.artifacts_of(*ARTIFACTS)), jobs=jobs)
+                self.assert_no_run_picked(self.pick(str(RUN)), "successful 'Verify Intel Mac package natively' job")
+                self.assert_no_run_picked(self.pick(), 'no successful rehearsal with the Intel Mac proof')
+        self.assertEqual(self.calls(['run', 'download']), [])
+        self.assertEqual(self.calls(['release']), [])
 
     def test_a_missing_expired_or_doubled_artifact_is_refused(self):
         for artifact in ARTIFACTS:
@@ -395,7 +410,8 @@ class TestedRun(unittest.TestCase):
             (draft / (name + '.sha256')).write_text(f'{digest(rebuilt)}  {name}\n')
 
         cases = ((replaced, digests, f'other bytes than the tested run for {name}'),
-                 (lambda: (draft / 'ck-account-darwin-x64.zip').write_bytes(b'left over'), digests, 'unexpected ck-account-darwin-x64.zip'),
+                 (lambda: (draft / 'ck-account-linux-riscv64.zip').write_bytes(b'left over'), digests,
+                  'unexpected ck-account-linux-riscv64.zip'),
                  (lambda: (draft / 'notes.txt').write_text('left over'), digests, 'unexpected notes.txt'),
                  (lambda: None, '{}', 'missing'), (lambda: None, '', 'REFUSING'))
         for change, tested, message in cases:
@@ -502,11 +518,27 @@ class TestedRun(unittest.TestCase):
                 ({'tag': 'v1.2.3', 'rehearse': False, 'rehearse_publish': False},
                  {'prepare', 'tested_packages', 'verify', 'publish'}),
                 (TRIAL, {'prepare', 'tested_packages', 'verify'}),
-                (REHEARSAL, {'prepare', 'assets', 'verify'})):
+                (REHEARSAL, {'prepare', 'assets', 'verify_intel_mac', 'verify'})):
             with self.subTest(inputs=inputs):
                 results = job_results(inputs)
                 self.assertEqual({name for name, result in results.items() if result == 'success'}, running)
                 self.assertEqual({result for name, result in results.items() if name not in running}, {'skipped'})
+
+    def test_intel_proof_downloads_the_rehearsed_zip_and_uses_native_toolchain(self):
+        job = JOBS['verify_intel_mac']
+        self.assertEqual(job['name'], INTEL_PROOF['name'])
+        self.assertEqual(job['runs-on'], 'macos-15-intel')
+        self.assertEqual(job['needs'], ['prepare', 'assets'])
+        steps = job['steps']
+        self.assertEqual(steps[0]['with']['ref'], '${{ needs.prepare.outputs.checked_sha }}')
+        self.assertRegex(steps[1]['with']['toolchain'], r'^\d+\.\d+\.\d+-x86_64-apple-darwin$')
+        self.assertEqual(steps[3]['with'], {'name': 'rehearsal-darwin-x64', 'path': 'dist'})
+        self.assertEqual(steps[4]['env']['PLATFORM'], 'darwin-x64')
+        run = steps[4]['run']
+        order = [run.index(command) for command in ('tested-run.py verify-platform dist',
+                 'macos-sign-notarize.sh --verify-only dist/ck-account-darwin-x64.zip',
+                 'release-smoke.sh "$work/extracted/ck-account"')]
+        self.assertEqual(order, sorted(order))
 
     def test_nothing_runs_after_a_failed_or_cancelled_job(self):
         for inputs in (RELEASE, TRIAL, REHEARSAL):
@@ -527,6 +559,7 @@ class TestedRun(unittest.TestCase):
         self.assertEqual({name: job['permissions'] for name, job in JOBS.items()}, {
             'prepare': {'contents': 'write', 'actions': 'read'},
             'assets': {'contents': 'read'},
+            'verify_intel_mac': {'contents': 'read'},
             'tested_packages': {'contents': 'write', 'actions': 'read'},
             # GitHub shows a draft release only to a token that may write.
             'verify': {'contents': 'write', 'actions': 'read'},

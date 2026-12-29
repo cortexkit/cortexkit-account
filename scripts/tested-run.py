@@ -35,6 +35,7 @@ from release_causes import CAUSES, CAUSES_CHECKSUM, check_causes, source_bytes
 WORKFLOW = ".github/workflows/release.yml"
 MANIFEST = "release-manifest.json"
 CAUSES_ARTIFACT = "rehearsal-causes"
+INTEL_MAC_JOB = "Verify Intel Mac package natively"
 
 
 def platform_assets(platform: str) -> list[str]:
@@ -52,7 +53,8 @@ def expected_artifacts(matrix: str) -> dict[str, list[str]]:
     return artifacts
 
 
-def objection(run: dict, artifacts: list[dict], sha: str, needed: dict[str, list[str]]) -> str | None:
+def objection(run: dict, artifacts: list[dict], jobs: list[dict], sha: str,
+              needed: dict[str, list[str]]) -> str | None:
     """Say why a release of commit `sha` can't use this run, or None when it can."""
     for field, wanted in (("path", WORKFLOW), ("event", "workflow_dispatch"), ("head_sha", sha),
                           ("status", "completed"), ("conclusion", "success")):
@@ -64,12 +66,18 @@ def objection(run: dict, artifacts: list[dict], sha: str, needed: dict[str, list
     if missing:
         return f"it doesn't hold exactly one unexpired {', '.join(missing)}"
     extra = set(usable) - needed.keys()
-    return f"it holds unexpected artifacts: {', '.join(sorted(extra))}" if extra else None
+    if extra:
+        return f"it holds unexpected artifacts: {', '.join(sorted(extra))}"
+    # A successful run can still contain a skipped job. Require the proof by name.
+    intel = [job for job in jobs if job["name"] == INTEL_MAC_JOB]
+    if len(intel) != 1 or (intel[0]["status"], intel[0]["conclusion"]) != ("completed", "success"):
+        return f"it doesn't have exactly one successful '{INTEL_MAC_JOB}' job"
+    return None
 
 
-def choose(runs: list[tuple[dict, list[dict]]], sha: str, needed: dict[str, list[str]], named: str) -> int:
-    """Return the id of the one usable run. `runs` pairs each run with its artifacts."""
-    objections = {run["id"]: objection(run, artifacts, sha, needed) for run, artifacts in runs}
+def choose(runs: list[tuple[dict, list[dict], list[dict]]], sha: str, needed: dict[str, list[str]], named: str) -> int:
+    """Return the id of the one usable run from runs with their artifacts and jobs."""
+    objections = {run["id"]: objection(run, artifacts, jobs, sha, needed) for run, artifacts, jobs in runs}
     usable = [run_id for run_id, reason in objections.items() if reason is None]
     if len(usable) == 1:
         return usable[0]
@@ -80,8 +88,8 @@ def choose(runs: list[tuple[dict, list[dict]]], sha: str, needed: dict[str, list
     if named:
         raise ValueError(f"run {named} can't be released: {'; '.join(map(str, objections.values()))}")
     raise ValueError(
-        f"commit {sha} has no successful rehearsal that still holds all its packages, so run a "
-        "rehearsal of that commit first (rehearse=true) and test its packages.")
+        f"commit {sha} has no successful rehearsal with the Intel Mac proof and all its packages, "
+        "so run a rehearsal of that commit first (rehearse=true) and test its packages.")
 
 
 def gh(*arguments: str) -> str:
@@ -108,7 +116,13 @@ def pick(manifest: Path) -> None:
     else:
         found = api_list(f"{actions}/workflows/{Path(WORKFLOW).name}/runs?event=workflow_dispatch"
                          f"&head_sha={sha}&", "workflow_runs")
-    runs = [(run, api_list(f"{actions}/runs/{run['id']}/artifacts?", "artifacts")) for run in found]
+    runs = []
+    for run in found:
+        api_run = f"{actions}/runs/{run['id']}"
+        artifacts = api_list(f"{api_run}/artifacts?", "artifacts")
+        # Ask for the latest execution of each job if the rehearsal was retried.
+        jobs = api_list(f"{api_run}/jobs?filter=latest&", "jobs")
+        runs.append((run, artifacts, jobs))
     run_id = choose(runs, sha, needed, named)
 
     with tempfile.TemporaryDirectory() as directory:

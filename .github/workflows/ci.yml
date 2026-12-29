@@ -68,16 +68,28 @@ jobs:
           ln -s "$RUNNER_TEMP/cortexkit-share/bin/ck-account" "$RUNNER_TEMP/cortexkit-path/ck-account"
           PATH="$RUNNER_TEMP/cortexkit-path:$PATH" ck-account --help
 
-  # The oldest macOS that CortexKit supports. The release workflow tests the newest one.
+  # Test both architectures in parallel on the oldest supported macOS.
   cli-macos:
-    name: Account CLI (macOS 15)
-    runs-on: macos-15
+    name: Account CLI (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS 15
+            runner: macos-15
+            host: aarch64-apple-darwin
+          - label: macOS 15 Intel
+            runner: macos-15-intel
+            host: x86_64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          toolchain: 1.100.1-${{ matrix.host }}
 
       - name: Test
         run: cargo test --locked --workspace --features test-seam

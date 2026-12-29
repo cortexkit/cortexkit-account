@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / '.github/workflows/release.yml').read_text()
 RUNNERS = {
     'darwin-arm64': ('macos-15', 'ARM64', 'aarch64-apple-darwin'),
+    'darwin-x64': ('macos-15', 'ARM64', 'aarch64-apple-darwin'),
     'linux-x64': ('ubuntu-latest', 'X64', 'x86_64-unknown-linux-gnu'),
     'linux-arm64': ('ubuntu-24.04-arm', 'ARM64', 'aarch64-unknown-linux-gnu'),
     'windows-x64': ('windows-latest', 'X64', 'x86_64-pc-windows-msvc'),
@@ -104,7 +105,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(key, 'matrix')
         return value
 
-    def test_release_matrix_and_native_tests_cover_all_five_platforms(self):
+    def test_release_matrix_covers_six_platforms_and_intel_build_cross_compiles(self):
         rows = json.loads(self.release_matrix())['include']
         self.assertCountEqual([row['platform'] for row in rows], RUNNERS.keys())
         for row in rows:
@@ -113,9 +114,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(row['rust_target'], row['host'])
                 self.assertRegex(row['zig_sha256'], r'^[0-9a-f]{64}$')
                 self.assertRegex(row['zigbuild_sha256'], r'^[0-9a-f]{64}$')
-        body = step('Test workspace')
-        self.assertNotIn('        if:', body)
-        self.assertIn('cargo test --locked --workspace --features test-seam', body)
+            if row['platform'] == 'darwin-x64':
+                self.assertEqual(row['rust_target'], 'x86_64-apple-darwin')
+        self.assertIn("if: matrix.platform != 'darwin-x64'", step('Test workspace'))
+        for label in ('Test workspace', 'Test workspace natively on Intel Mac'):
+            self.assertIn('cargo test --locked --workspace --features test-seam', step(label))
+        self.assertIn("if: matrix.platform == 'darwin-x64'", step('Install the Intel Mac Rust target'))
+        self.assertIn('rustup target add "$RUST_TARGET"', step('Install the Intel Mac Rust target'))
+        self.assertIn("format('target/{0}/release', matrix.rust_target)", WORKFLOW)
         self.assertIn('matrix: ${{ fromJSON(needs.prepare.outputs.asset_matrix) }}', WORKFLOW)
         self.assertIn('ASSET_MATRIX: ${{ needs.prepare.outputs.asset_matrix }}',
                       step('Verify uploaded asset names and checksums'))
@@ -129,7 +135,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         }
         rows = json.loads(self.release_matrix())['include']
         self.assertEqual({row['platform']: (row['zig_sha256'], row['zigbuild_sha256'])
-                          for row in rows if 'rust_target' in row}, expected)
+                          for row in rows if row['platform'].startswith('linux-')}, expected)
         install = step('Install Zig and cargo-zigbuild')
         for line in ("if: runner.os == 'Linux'", "ZIG_VERSION: '0.15.2'", "CARGO_ZIGBUILD_VERSION: '0.23.0'",
                      'ZIG_SHA256: ${{ matrix.zig_sha256 }}', 'CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}'):
@@ -150,7 +156,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             runner_os = {'linux': 'Linux', 'darwin': 'macOS', 'windows': 'Windows'}[platform.split('-')[0]]
             target = row.get('rust_target', '')
             with self.subTest(platform=platform):
-                result = self.run_step('Build release binaries', RUNNER_OS=runner_os, LINUX_RUST_TARGET=target,
+                result = self.run_step('Build release binaries', RUNNER_OS=runner_os, RUST_TARGET=target,
                                        CK_BUILD_REV=SHA, CARGO_HOME='/cargo-home', CFLAGS='',
                                        TEST_HOST=row['host'])
                 self.assert_ok(result)
@@ -159,8 +165,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 written = (self.root / config[1]).read_text()
                 self.assertEqual('+crt-static' in written, runner_os == 'Windows')
                 self.assertIn('--remap-path-prefix=/toolchain=/rust', written)
-                args = (['zigbuild', *config, '--locked', '--release', '--target', f'{target}.2.28'] if target else
-                        ['build', *config, '--locked', '--release'])
+                args = ['zigbuild' if runner_os == 'Linux' else 'build', *config, '--locked', '--release']
+                if target:
+                    args += ['--target', f'{target}.2.28' if runner_os == 'Linux' else target]
                 self.assertEqual(result.stdout.splitlines(), [SHA, *args, '--bin', 'ck-account',
                                                               'CFLAGS=' + c_flags.get(platform, '')])
         labels = [label.removeprefix('name: ') for label, _ in steps()]
@@ -179,7 +186,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(action.search(generate)[1], action.search(check)[1])
         inputs = ('manifest-paths: crates/account-cli/Cargo.toml\n',
                   # The Linux programs are linked by Zig against glibc 2.28.
-                  "target: ${{ matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}\n",
+                  "target: ${{ matrix.rust_target || matrix.host }}${{ runner.os == 'Linux' && '.2.28' || '' }}\n",
                   "linker: ${{ runner.os == 'Linux' && 'zig' || '' }}\n", 'program-name: ck account\n')
         for text in inputs:
             self.assertIn(text, generate)
@@ -290,7 +297,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             condition = '!inputs.rehearse' if 'Refuse' in label else '!inputs.rehearse && !inputs.rehearse_publish'
             self.assertIn('        if: ${{ ' + condition + ' }}\n', body, label)
         self.assertIn('  verify:\n', WORKFLOW)
-        self.assertIn('    needs: [prepare, assets, tested_packages]\n',
+        self.assertIn('    needs: [prepare, assets, verify_intel_mac, tested_packages]\n',
                       WORKFLOW.split('  verify:\n')[1].split('  publish:\n')[0])
         publish = WORKFLOW.split('  publish:\n')[1]
         self.assertIn("    if: ${{ !cancelled() && !inputs.rehearse && !inputs.rehearse_publish && "
@@ -299,7 +306,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for label in ('Upload rehearsal manifest', 'Upload rehearsal causes', 'Upload rehearsal archives',
                       'Download rehearsal artifacts'):
             self.assertIn('        if: inputs.rehearse\n', step(label))
-        for label in ('Build release binaries', 'Verify the platform archive inventory', 'Verify packaged versions and revisions',
+        self.assertIn("if: matrix.platform != 'darwin-x64'", step('Verify packaged versions and revisions'))
+        for label in ('Build release binaries', 'Verify the platform archive inventory',
                       'Verify uploaded asset names and checksums'):
             self.assertNotIn('        if:', step(label))
         self.assertIn("        if: runner.os != 'macOS'\n", step('Package assets'))
@@ -365,7 +373,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assert_ok(self.run_step(label, CHECKED_SHA=SHA, GITHUB_OUTPUT=str(output)))
 
     def test_packaged_binary_has_the_expected_version_and_full_checked_revision(self):
-        self.copy_scripts('check_windows_imports.py', 'lib/ckdev-binary.sh', 'release_causes.py', 'tested-run.py')
+        self.copy_scripts('check_windows_imports.py', 'lib/ckdev-binary.sh', 'release-smoke.sh',
+                          'release_causes.py', 'tested-run.py')
         revision_at_head = commit_causes(self.root)
         self.env['STUB_CAUSES'] = SAMPLE_CAUSES.decode('utf-8')
         self.executable('dumpbin.exe', '''test -f "$3" || exit 99
@@ -498,6 +507,7 @@ esac''')
         captured = capture.read_text()
         self.assertIn('It needs CortexKit 9.8.7 or newer.', captured)
         self.assertIn('run `ck setup`, or `ck upgrade`', captured)
+        self.assertIn('`ck-account-darwin-arm64.zip` for Apple silicon or `ck-account-darwin-x64.zip` for Intel', captured)
         self.assertEqual((self.root / 'title').read_text(), 'CortexKit Account (ck account) 0.1.0')
         self.assertTrue(captured.endswith(extra))
         env['PUBLISHED'] = 'true'
@@ -572,6 +582,18 @@ if [[ "$*" == *'--json isDraft'* ]]; then echo false; fi''')
                     self.assert_refused(self.run_step(label, **env), f"{asset.name} doesn't match its checksum file")
                 asset.write_bytes(original)
         self.assert_ok(self.run_step(label, **env))
+
+    def test_comparison_requires_six_package_pairs_and_three_metadata_files(self):
+        assets, env = self.uploaded_release()
+        digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in assets.iterdir()}
+        label = 'Compare the draft with the tested run'
+        result = self.run_step(label, **env, TESTED_SHA256=json.dumps(digests))
+        self.assert_ok(result)
+        self.assertIn('all 15 files of the draft release are the tested ones', result.stdout)
+        for filename in ('ck-account-darwin-x64.zip', 'ck-account-darwin-x64.zip.sha256'):
+            with self.subTest(filename=filename):
+                partial = {name: digest for name, digest in digests.items() if name != filename}
+                self.assert_refused(self.run_step(label, **env, TESTED_SHA256=json.dumps(partial)), f'missing {filename}')
 
     def test_asset_gate_rejects_a_sidecar_for_another_zip_but_allows_crlf(self):
         assets, env = self.uploaded_release()
