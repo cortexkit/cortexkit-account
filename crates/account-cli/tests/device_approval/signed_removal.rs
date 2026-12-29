@@ -15,12 +15,13 @@ use std::{
     time::Duration,
 };
 
-const START: &str = "/v1/machine/step-up/start";
-const CHALLENGE: &str = "/v1/machine/removals/other/challenge";
-const DECIDE: &str = "/v1/machine/removals/other";
-const FRESH_BEARER: &str = "local.renewed.machine";
-const LINKED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-const SECOND_LINKED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+pub(super) const START: &str = "/v1/machine/step-up/start";
+pub(super) const CHALLENGE: &str = "/v1/machine/removals/other/challenge";
+pub(super) const DECIDE: &str = "/v1/machine/removals/other";
+pub(super) const FRESH_BEARER: &str = "local.renewed.machine";
+pub(super) const LINKED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+pub(super) const SECOND_LINKED: &str =
+    "2222222222222222222222222222222222222222222222222222222222222222";
 
 struct CountSigner {
     seed: [u8; 32],
@@ -90,7 +91,7 @@ fn impact(step: Step, scope: &str, linked: &[&str]) -> Step {
         .header("ck-removal-entries", entries)
 }
 
-fn jwt(payload: Value) -> String {
+pub(super) fn jwt(payload: Value) -> String {
     format!("e30.{}.eA", URL_SAFE_NO_PAD.encode(payload.to_string()))
 }
 
@@ -209,7 +210,7 @@ impl Ceremony {
     }
 }
 
-fn browser_get(port: u16, path: &str) -> String {
+pub(super) fn browser_get(port: u16, path: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -224,7 +225,7 @@ fn browser_get(port: u16, path: &str) -> String {
     response
 }
 
-fn reexchange() -> [Step; 2] {
+pub(super) fn reexchange() -> [Step; 2] {
     [
         Step::new("POST", "/v1/machine/token/challenge", token_challenge()).expect(|req| {
             assert!(req.bearer().is_none());
@@ -238,7 +239,7 @@ fn reexchange() -> [Step; 2] {
     ]
 }
 
-fn signed_challenge(expires_at_ms: u64) -> RemovalChallenge {
+pub(super) fn signed_challenge(expires_at_ms: u64) -> RemovalChallenge {
     let target_public = public_key([9; 32]);
     let mut challenge = RemovalChallenge {
         challenge_id: CHALLENGE_ID.into(),
@@ -277,7 +278,7 @@ fn reply(scope: &str, linked: &[&str]) -> Value {
     json!({"removal": machine_removal("retiring"), "scope": scope, "entries": entries})
 }
 
-fn decision_step(body: Value, challenge: &RemovalChallenge) -> Step {
+pub(super) fn decision_step(body: Value, challenge: &RemovalChallenge) -> Step {
     let text = challenge.transcript.clone();
     Step::new("POST", DECIDE, body).expect(move |req| {
         assert!(

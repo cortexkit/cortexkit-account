@@ -7,6 +7,9 @@
 
 #[path = "device_approval/list.rs"]
 mod list;
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/removal_cli.rs"]
+mod removal_cli;
 #[path = "device_approval/removal_metadata.rs"]
 mod removal_metadata;
 #[cfg(feature = "test-seam")]
@@ -326,7 +329,7 @@ fn token_steps() -> Vec<support::standin::Step> {
 
 fn keys_step(keys: Value) -> Step {
     Step::new("GET", "/v1/machine/keys", json!({"keys": keys})).expect(|request| {
-        assert_eq!(request.bearer(), Some(WORKER_JWT));
+        assert!(request.bearer() == Some(WORKER_JWT));
         assert!(request.raw_body.is_empty());
     })
 }
@@ -337,7 +340,7 @@ fn account_methods_step(methods: Value) -> Step {
         "/v1/machine/account",
         json!({"account_id": ACCOUNT, "created_at_ms": 1_800_000_000_000u64, "methods": methods}),
     )
-    .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT)))
+    .expect(|request| assert!(request.bearer() == Some(WORKER_JWT)))
 }
 
 fn live_key(id: &str, label: &str, last_used: Option<u64>) -> Value {
@@ -1308,7 +1311,7 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
                     "browser_url": format!("http://{}/login/passkey#fresh-removal-login", request.header("host").unwrap()),
                 })),
             Step::new("POST", "/v1/login/verify", signed_in).expect(|request| {
-                assert_eq!(request.body(), &json!({"login_handle": "fresh-removal-login", "code": "12345678"}));
+                assert!(request.body() == &json!({"login_handle": "fresh-removal-login", "code": "12345678"}));
                 assert_eq!(request.bearer(), None);
             }),
         ]
@@ -1343,7 +1346,7 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
     steps.extend([
         Step::new("POST", "/v1/machine/step-up/start", Value::Null).reply_with(move |request| {
             exactly(request.body(), &["method", "ed25519_pubkey_hex", "operation", "target", "mutation_body", "handoff_mode"]);
-            assert_eq!(request.bearer(), Some("fresh.human.jwt"));
+            assert!(request.bearer() == Some("fresh.human.jwt"));
             assert_eq!(request.body()["method"], method);
             assert_eq!(request.body()["operation"], "machine_revoke_other");
             assert_eq!(request.body()["target"], json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID}));
@@ -1352,15 +1355,16 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
             let public = request.body()["ed25519_pubkey_hex"].as_str().unwrap();
             assert_ne!(public, COMPUTER_PUBLIC, "step-up uses an ephemeral key, not the vault key");
             started.lock().unwrap()["public"] = json!(public);
+            let open_token = machine::random_secret();
             json!({
-                "flow_id": CHALLENGE_ID, "open_token": NONCE,
-                "approval_url": format!("http://{}/v1/machine/enroll?flow_id={CHALLENGE_ID}&open_token={NONCE}", request.header("host").unwrap()),
+                "flow_id": CHALLENGE_ID, "open_token": open_token,
+                "approval_url": format!("http://{}/v1/machine/enroll?flow_id={CHALLENGE_ID}&open_token={open_token}", request.header("host").unwrap()),
                 "comparison_phrase": "1234-abcd-5678", "paste_user_code": "ABCD-EFGH",
                 "expires_at_ms": machine::now_ms() + 300_000,
             })
         }),
         Step::new("POST", "/v1/machine/complete/challenge", Value::Null).reply_with(move |request| {
-            assert_eq!(request.body(), &json!({"flow_id": CHALLENGE_ID, "completion_code": NONCE}));
+            assert!(request.body() == &json!({"flow_id": CHALLENGE_ID, "completion_code": NONCE}));
             assert_eq!(request.bearer(), None);
             let mut ceremony = challenged.lock().unwrap();
             let public = ceremony["public"].as_str().unwrap();
@@ -1384,9 +1388,9 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
                 exactly(request.body(), &["flow_id", "completion_code", "challenge", "sig_hex"]);
                 assert_eq!(request.bearer(), None);
                 assert_eq!(request.body()["flow_id"], CHALLENGE_ID);
-                assert_eq!(request.body()["completion_code"], NONCE);
+                assert!(request.body()["completion_code"] == NONCE);
                 let ceremony = completed.lock().unwrap();
-                assert_eq!(request.body()["challenge"], ceremony["challenge"]);
+                assert!(request.body()["challenge"] == ceremony["challenge"]);
                 let public = ceremony["public"].as_str().unwrap();
                 let transcript = format!("cortexkit-machine-complete|v1|account.cortexkit.io|{ACCOUNT}|{CHALLENGE_ID}|{}|{}|{}",
                     hex(&Sha256::digest(unhex32(public))), hex(&Sha256::digest([0; 32])), ceremony["challenge"].as_str().unwrap());
@@ -1394,10 +1398,8 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
             }),
         Step::new("DELETE", format!("/v1/machine/keys/{OTHER_KEY_ID}"), reply).status(status)
             .expect(move |request| {
-                assert_eq!(request.bearer(), Some("fresh.human.jwt"));
-                assert_ne!(request.bearer(), Some(WORKER_JWT));
-                assert_ne!(request.bearer(), Some("stepup.human.jwt"));
-                assert_eq!(request.header("ck-step-up"), Some(attestation.as_str()));
+                assert!(request.bearer() == Some("fresh.human.jwt"));
+                assert!(request.header("ck-step-up") == Some(attestation.as_str()));
                 assert!(request.raw_body.is_empty());
             }),
     ]);
