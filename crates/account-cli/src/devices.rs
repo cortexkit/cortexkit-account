@@ -1031,8 +1031,12 @@ impl Devices<'_> {
             Ok(()) => enrollment.cancel(self.client, &session.signer).await,
             Err(error) => Err(ApprovalError::Machine(error)),
         };
+        let mut retry_after = None;
         let ended = match withdrawn {
-            Ok(_) => None,
+            Ok(reply) => {
+                retry_after = reply.retry_after_s;
+                None
+            }
             Err(error) => {
                 let refusal = refusal_behind(&error);
                 if let Some(refusal) =
@@ -1068,12 +1072,19 @@ impl Devices<'_> {
         }
         machine.drop_request(&path, &enrollment)?;
         match ended {
-            Some(ended @ MachineError::EnrollmentCancelled) => println!("{ended}"),
+            Some(
+                ended @ (MachineError::EnrollmentCancelled
+                | MachineError::EnrollmentEndedWithWait { .. }),
+            ) => println!("{ended}"),
             Some(_) => {
                 println!("This computer's request was over already. Nothing waits any more.")
             }
             None => {
-                println!("This computer's request was cancelled. It can ask again in 24 hours.")
+                let end = retry_after.map_or_else(
+                    || "in 24 hours".into(),
+                    |seconds| crate::client::cooldown_end(Some(seconds), false),
+                );
+                println!("This computer's request was cancelled. It can ask again {end}.")
             }
         }
         if let Some(line) = join_left {
@@ -1156,6 +1167,9 @@ impl Devices<'_> {
             "Cancelled the request for {} ({}). Cancellation is final.",
             cancelled.enrollment_id, cancelled.device_name
         );
+        if cancelled.vault_key_hex() == Some(session.machine.public_key_hex.as_str()) {
+            crate::cooldown::cancelled(&session.enrollment_path, &cancelled.account, None);
+        }
         // A cancelled request for this same computer also clears its stored token.
         if cancelled.roster == "machine" && cancelled.device_id == session.machine.public_key_hex {
             if let Some(pending) = &session.pending {

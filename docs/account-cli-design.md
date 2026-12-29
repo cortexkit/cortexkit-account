@@ -45,6 +45,10 @@ ck account human-token [--method github|google|email|apple|passkey]
   acts as if both `--no-browser` and `--paste` were set. It prints the link without waiting
   for Enter. If the service confirms that an earlier request was cancelled, the command
   stops. Run it again to sign in after any waiting period set by the service.
+- After a cancellation, decline, or refusal asking this computer to wait, a terminal login
+  warns before it makes a new sign-in link and asks whether to continue. The reminder is advisory:
+  an explicitly different account ID, a pending request being resumed, or a noninteractive or
+  JSON login does not ask. The service still decides whether the computer can join.
 - In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
   this computer's saved state and before any new vault key, Connected Devices step,
   enrollment request or browser launch: first "Open browser here" or
@@ -80,6 +84,9 @@ ck account human-token [--method github|google|email|apple|passkey]
 - Machine metadata and the owner-only pending enrollment token live under
   `$XDG_STATE_HOME/cortexkit/account/`, else `~/.local/state/cortexkit/account/`.
   Ordinary commands never silently fall back to a saved human JWT.
+  The local wait reminder is in a separate owner-only `enrollment-cooldown.json`, not in
+  `machine.json`. Successful login to the noted account or expiry discards the reminder. An
+  unreadable reminder or one more than 48 hours ahead is also discarded.
   Pending tokens are bound to their issuing account-service origin and are not sent
   to another `--base-url`. Older records without an origin must be recovered by
   `login` with the enrolling machine key, rather than reusing an unbound bearer.

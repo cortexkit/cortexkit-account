@@ -1718,6 +1718,10 @@ impl Enrollment {
             .get_or_insert_with(|| crate::enrollment_state::view_machine_key_id(view).into());
     }
 
+    fn remember_refusal(&self, error: &ClientError) {
+        crate::cooldown::remember_refusal(&self.state_path, Some(&self.account), error);
+    }
+
     async fn get_status(&self, client: &AccountClient) -> Result<EnrollmentStatus> {
         self.state.check_origin(client)?;
         let status: EnrollmentStatus = client
@@ -1728,9 +1732,14 @@ impl Enrollment {
                 Some(&self.state.enrollment_token),
                 None,
             )
-            .await?;
+            .await
+            .inspect_err(|error| self.remember_refusal(error))?;
         if !self.matches_view(&status.enrollment) {
             return Err(ApprovalError::Invalid);
+        }
+        if status.enrollment.state == "cancelled" {
+            // The status delay is for polling, not for starting another enrollment.
+            crate::cooldown::cancelled(&self.state_path, &self.account, None);
         }
         Ok(status)
     }
@@ -1759,7 +1768,8 @@ impl Enrollment {
                 Some(&self.state.enrollment_token),
                 None,
             )
-            .await?;
+            .await
+            .inspect_err(|error| self.remember_refusal(error))?;
         let target_ed25519 = challenge
             .target_ed25519_hex()
             .ok_or(ApprovalError::Invalid)?;
@@ -1824,7 +1834,8 @@ impl Enrollment {
                 Some(&self.state.enrollment_token),
                 None,
             )
-            .await?;
+            .await
+            .inspect_err(|error| self.remember_refusal(error))?;
         let (token, expires) = reply.parsed();
         self.state.enrollment_token = token;
         self.state.token_expires_at_ms = expires;
@@ -1866,7 +1877,7 @@ impl Enrollment {
         if first && matches!(reply, Err(ClientError::Terminal(_))) {
             self.mark_collect_sent(false)?;
         }
-        let reply = reply?;
+        let reply = reply.inspect_err(|error| self.remember_refusal(error))?;
         if let Some((status, code, retry_after)) = reply.refusal() {
             let not_yet =
                 status == reqwest::StatusCode::SERVICE_UNAVAILABLE && code == "activation_pending";
@@ -1879,12 +1890,9 @@ impl Enrollment {
                     retry_after.unwrap_or(RETRY_SECONDS),
                 ));
             }
-            return Err(ClientError::Api {
-                status,
-                code,
-                pause: retry_after.map(Pause),
-            }
-            .into());
+            let error = reply.api_error();
+            self.remember_refusal(&error);
+            return Err(error.into());
         }
         let reply: Collected =
             serde_json::from_slice(&reply.body).map_err(|_| ApprovalError::Invalid)?;
@@ -1913,7 +1921,7 @@ impl Enrollment {
         &self,
         client: &AccountClient,
         signer: &impl MachineSigner,
-    ) -> Result<EnrollmentView> {
+    ) -> Result<EnrollmentReply> {
         let signed = self.possession(client, signer, "withdraw").await?;
         let reply: EnrollmentReply = client
             .machine_request(
@@ -1925,7 +1933,8 @@ impl Enrollment {
                 Some(&self.state.enrollment_token),
                 None,
             )
-            .await?;
+            .await
+            .inspect_err(|error| self.remember_refusal(error))?;
         if !self.matches_view(&reply.enrollment)
             || reply.enrollment.state != "cancelled"
             || crate::enrollment_state::view_machine_key_id(&reply.enrollment)
@@ -1933,7 +1942,8 @@ impl Enrollment {
         {
             return Err(ApprovalError::Invalid);
         }
-        Ok(reply.enrollment)
+        crate::cooldown::cancelled(&self.state_path, &self.account, reply.retry_after_s);
+        Ok(reply)
     }
 }
 

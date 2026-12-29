@@ -715,13 +715,17 @@ pub(crate) fn wait_in_body(bytes: &[u8]) -> Option<u64> {
         .map(|wait| wait.retry_after_s)
 }
 
-/// The wait that a refusal asks for, normally in the `Retry-After` header. The answer
-/// `approval_unavailable` also has it in its body, so a missing header doesn't lose it.
+/// The wait that a refusal asks for, normally in the `Retry-After` header. Some
+/// refusals also report it in the body.
 fn named_wait(status: StatusCode, code: &str, bytes: &[u8], header: Option<u64>) -> Option<u64> {
     header.or_else(|| {
-        (status == StatusCode::SERVICE_UNAVAILABLE && code == "approval_unavailable")
-            .then(|| wait_in_body(bytes))
-            .flatten()
+        matches!(
+            (status, code),
+            (StatusCode::SERVICE_UNAVAILABLE, "approval_unavailable")
+                | (StatusCode::CONFLICT, "enrollment_cancelled")
+        )
+        .then(|| wait_in_body(bytes))
+        .flatten()
     })
 }
 
@@ -740,14 +744,21 @@ fn rate_limited_text(seconds: Option<u64>) -> String {
 
 /// When a cancelled computer may ask again. Rounded up, so that a person who waits that
 /// long is never early.
-fn cooldown_end(seconds: Option<u64>) -> String {
+pub fn cooldown_end(seconds: Option<u64>, approximate: bool) -> String {
     let (count, unit) = match seconds {
         None => return "24 hours after that".into(),
         Some(seconds) if seconds <= 90 * 60 => (seconds.div_ceil(60).max(1), "minute"),
         Some(seconds) => (seconds.div_ceil(60 * 60), "hour"),
     };
-    format!("in {count} {unit}{}", if count == 1 { "" } else { "s" })
+    let about = if approximate { "about " } else { "" };
+    format!(
+        "in {about}{count} {unit}{}",
+        if count == 1 { "" } else { "s" }
+    )
 }
+
+pub const EARLIER_REQUEST_ENDED: &str =
+    "An earlier request to join this computer was cancelled or declined.";
 
 fn refusal_code(bytes: &[u8]) -> String {
     serde_json::from_slice::<WireError>(bytes)
@@ -1101,7 +1112,7 @@ pub enum ClientError {
         #[source]
         pause: Option<Pause>,
     },
-    #[error("An earlier request to join this computer was cancelled or declined. The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0))]
+    #[error("{EARLIER_REQUEST_ENDED} The account accepts a new one {}. Run the same command again then.", cooldown_end(*.0, false))]
     EnrollmentCooldown(Option<u64>),
     /// A 429 `rate_limited` refusal that carries `Retry-After` in its seconds, if sent.
     #[error("{}", rate_limited_text(*.0))]

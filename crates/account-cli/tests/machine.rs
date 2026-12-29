@@ -698,12 +698,14 @@ async fn google_completion_matches_only_the_account_id_or_verified_email() {
             steps.push(method_enrollment(recording, "complete"));
         }
         let server = Server::new_guarded(steps);
+        let dir = platform::tempdir();
         let result = complete_enrollment(
             &server.client(),
             &TestSigner,
             PUBLIC,
             s(&request, "flow_id"),
             s(&request, "completion_code"),
+            &dir.path().join("machine.json"),
             &Confirmation {
                 expected_account: Some(expected),
                 expected_method: Some(cortexkit_account_cli::flow::LoginMethod::Google),
