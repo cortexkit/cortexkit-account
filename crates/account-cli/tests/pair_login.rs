@@ -648,11 +648,21 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
             .unwrap(),
     ));
     let reader = Reader::default();
+    let before = machine::now_ms();
     let ended = Machine::load(&run.paths.machine)
         .unwrap()
         .wait_for_join(&client, &signer, &run.paths.enrollment, &reader, &join)
         .await;
     assert!(matches!(ended, Err(machine::Error::EnrollmentDeclined)));
+    let note: Value = serde_json::from_slice(
+        &std::fs::read(run.paths.machine.with_file_name("enrollment-cooldown.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(note["account"], registered["enrollment"]["account"]);
+    let until = note["until_ms"].as_u64().unwrap();
+    let day = 24 * 60 * 60 * 1000;
+    // The status reply only says when to poll. The cancellation itself starts the usual wait.
+    assert!((before + day..=machine::now_ms() + day).contains(&until));
     server.finish();
 
     let shown = reader.0.lock().unwrap();

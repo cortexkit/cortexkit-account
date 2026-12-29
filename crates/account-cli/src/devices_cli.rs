@@ -37,6 +37,8 @@ pub enum Command {
     ///
     /// To remove this very computer, use `this-computer` or its key ID. A name that turns out
     /// to be this computer asks first, and without a terminal it is refused.
+    /// If none of your other devices can approve a new one, `this-computer` and its key ID ask
+    /// first, too, and without a terminal they are refused.
     ///
     /// Removing this very computer takes only its account key. Connected Devices stays signed
     /// in here; to remove that, too, run `ck callosum devices remove this-computer`.
@@ -44,9 +46,12 @@ pub enum Command {
         /// A name or key ID from `ck account devices list`, `this-computer`, or this computer's
         /// public key.
         device: String,
-        /// Use this sign-in method to confirm: github, google, apple or passkey. Otherwise, choose
-        /// from your account's methods.
-        #[arg(long, value_enum, hide_possible_values = true)]
+        #[arg(
+            long,
+            value_enum,
+            hide_possible_values = true,
+            help = "Use this sign-in method to confirm: github, google, apple or passkey. Email also works if the account service can remove a computer with one sign-in. Otherwise, choose from your account's methods."
+        )]
         method: Option<LoginMethod>,
     },
     /// Cancel a pending device removal.
@@ -72,6 +77,7 @@ pub async fn run(
         paste,
     };
     let terminal = LiveTerminal;
+    let removing = matches!(command, Command::Remove { .. });
     let result = match command {
         Command::List { all } => devices.list(&terminal, all).await,
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
@@ -85,7 +91,10 @@ pub async fn run(
     };
     if let Err(error) = &result {
         if let Some(step) = describe(error) {
-            eprintln!("{step}");
+            cortexkit_cli_output::errln!("{step}");
+        }
+        if removing && matches!(error, DevicesError::Output(_)) {
+            cortexkit_cli_output::errln!("Nothing was removed.");
         }
     }
     result

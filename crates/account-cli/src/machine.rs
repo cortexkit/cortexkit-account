@@ -708,6 +708,7 @@ impl Machine {
         terminal: &impl Terminal,
     ) -> Result<JoinOutcome, Error> {
         self.keep_key(key_id, enrollment_path, enrollment)?;
+        crate::cooldown::signed_in(enrollment_path, &self.account);
         terminal.enrollment_progress(EnrollmentProgress::Approved {
             pair: enrollment.state.pair.is_some(),
         })?;
@@ -894,7 +895,8 @@ impl Machine {
         }
         let result = self
             .ask_for_recovery(client, signer, expected_account)
-            .await?;
+            .await
+            .inspect_err(|error| remember_enrollment_refusal(path, Some(&self.account), error))?;
         let outcome = finish_or_store(
             client,
             self.clone(),
@@ -999,6 +1001,7 @@ impl Machine {
         let Error::Client(refusal) = &error else {
             return error;
         };
+        crate::cooldown::remember_refusal(path, Some(&self.account), refusal);
         let settled = match refusal {
             ClientError::Terminal(crate::deletion::TerminalRefusal::Pending) => !repeated,
             ClientError::Api { code, .. } if code == "rate_limited" => !repeated,
@@ -1778,25 +1781,16 @@ impl<'de> Deserialize<'de> for RemovalCompletion {
 
 /// A removal attestation whose claims agree with the requested removal. The
 /// service still verifies its signature, request hash and single use.
-pub struct RemovalAttestation {
-    value: Zeroizing<String>,
-    expires_at_s: u64,
-}
+pub struct RemovalAttestation(Zeroizing<String>);
 
 impl RemovalAttestation {
     pub fn header_value(&self) -> &str {
-        &self.value
-    }
-
-    pub fn expires_at_s(&self) -> u64 {
-        self.expires_at_s
+        &self.0
     }
 }
 
 #[derive(Debug, Error)]
 pub enum RemovalCompletionError {
-    #[error("By this computer's clock, the confirmation is already too old. Check the date and time on this computer, then run the command again. Nothing was removed.")]
-    Expired,
     #[error("{0} Nothing was removed.")]
     Failed(#[from] Error),
 }
@@ -1883,15 +1877,8 @@ pub async fn complete_removal(
     {
         return Err(Error::Invalid.into());
     }
-    let expires_at_s = claims["exp"].as_u64().ok_or(Error::Invalid)?;
-    // This early stop uses the local clock; the service decides by its own clock.
-    if now_ms() / 1000 >= expires_at_s {
-        return Err(RemovalCompletionError::Expired);
-    }
-    Ok(RemovalAttestation {
-        value: reply.0,
-        expires_at_s,
-    })
+    claims["exp"].as_u64().ok_or(Error::Invalid)?;
+    Ok(RemovalAttestation(reply.0))
 }
 
 async fn complete_for_account<T: serde::de::DeserializeOwned>(
@@ -1940,18 +1927,38 @@ pub async fn complete_enrollment(
     public: &str,
     flow: &str,
     code: &str,
+    state_path: &Path,
     confirmation: &Confirmation<'_, impl Confirmer>,
 ) -> Result<ConfirmedEnrollment, Error> {
     let body = completion_request(flow, code);
-    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None).await?;
+    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None)
+        .await
+        .inspect_err(|error| {
+            remember_enrollment_refusal(
+                state_path,
+                confirmation
+                    .connected_devices_account
+                    .or(confirmation.expected_account),
+                error,
+            )
+        })?;
     // Validate every binding before asking the person, then sign the exact challenge
     // whose sealed identity they saw. Never fetch a replacement after confirmation.
     complete_transcript(flow, public, code, &challenge.challenge)?;
     let identity = completion_identity(&challenge.challenge)?;
     confirmation.confirm(&identity)?;
-    let credentials =
-        complete_challenged(client, signer, public, flow, code, &challenge.challenge).await?;
+    let credentials = complete_challenged(client, signer, public, flow, code, &challenge.challenge)
+        .await
+        .inspect_err(|error| {
+            remember_enrollment_refusal(state_path, Some(&identity.account), error)
+        })?;
     ConfirmedEnrollment::bind(identity, credentials)
+}
+
+fn remember_enrollment_refusal(path: &Path, account: Option<&str>, error: &Error) {
+    if let Error::Client(refusal) = error {
+        crate::cooldown::remember_refusal(path, account, refusal);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2033,7 +2040,16 @@ where
         account,
         method,
         credentials: completed,
-    } = complete_enrollment(client, signer, public, &start.flow_id, code, confirmation).await?;
+    } = complete_enrollment(
+        client,
+        signer,
+        public,
+        &start.flow_id,
+        code,
+        &paths.machine,
+        confirmation,
+    )
+    .await?;
     let signed_in_at = Instant::now();
     let claims = enrollment_claims(&completed.attestation)?;
     let signin_method = method.map(|method| method.as_str().into());
@@ -2189,6 +2205,7 @@ fn finish_or_store(
             if !matches_machine_view(&state, &cancelled.enrollment, "cancelled", loaded_pending) {
                 return Err(Error::EnrollmentIdentityMismatch);
             }
+            crate::cooldown::cancelled(path, &state.account);
             if let Some(pending) =
                 loaded_pending.filter(|p| crate::enrollment_state::belongs_to(p, &state))
             {

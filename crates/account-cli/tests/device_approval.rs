@@ -5,10 +5,22 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(any(unix, all(windows, feature = "test-seam")))]
 
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/interrupt.rs"]
+mod interrupt;
 #[path = "device_approval/list.rs"]
 mod list;
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/local_approval.rs"]
+mod local_approval;
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/removal_cli.rs"]
+mod removal_cli;
 #[path = "device_approval/removal_metadata.rs"]
 mod removal_metadata;
+#[cfg(feature = "test-seam")]
+#[path = "device_approval/signed_removal.rs"]
+mod signed_removal;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -128,7 +140,7 @@ fn fake_vault(root: &std::path::Path) -> PathBuf {
     let exe = format!("{:?}", std::env::current_exe().unwrap().to_string_lossy());
     let content = format!(
         r#"#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
+import json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 ids = pathlib.Path(__file__).with_name("vault-ids.json")
 if args == ["list", "--json"] and ids.exists():
@@ -142,6 +154,12 @@ payload = sys.stdin.buffer.read()
 with open({log:?}, "ab") as log:
     log.write(payload + b"\n")
 refusal = pathlib.Path(__file__).with_name("approval-refusal")
+wait_path = pathlib.Path(__file__).with_name("approval-vault-pid")
+if payload.startswith(b"cortexkit-machine-approve|v1|") and wait_path.exists():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    wait_path.write_text(str(os.getpid()))
+    time.sleep(20)
+    sys.exit(1)
 if payload.startswith(b"cortexkit-machine-approve|v1|") and refusal.exists():
     print("private vault diagnostic", file=sys.stderr)
     sys.exit(int(refusal.read_text()))
@@ -323,7 +341,7 @@ fn token_steps() -> Vec<support::standin::Step> {
 
 fn keys_step(keys: Value) -> Step {
     Step::new("GET", "/v1/machine/keys", json!({"keys": keys})).expect(|request| {
-        assert_eq!(request.bearer(), Some(WORKER_JWT));
+        assert!(request.bearer() == Some(WORKER_JWT));
         assert!(request.raw_body.is_empty());
     })
 }
@@ -334,7 +352,7 @@ fn account_methods_step(methods: Value) -> Step {
         "/v1/machine/account",
         json!({"account_id": ACCOUNT, "created_at_ms": 1_800_000_000_000u64, "methods": methods}),
     )
-    .expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT)))
+    .expect(|request| assert!(request.bearer() == Some(WORKER_JWT)))
 }
 
 fn live_key(id: &str, label: &str, last_used: Option<u64>) -> Value {
@@ -1305,7 +1323,7 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
                     "browser_url": format!("http://{}/login/passkey#fresh-removal-login", request.header("host").unwrap()),
                 })),
             Step::new("POST", "/v1/login/verify", signed_in).expect(|request| {
-                assert_eq!(request.body(), &json!({"login_handle": "fresh-removal-login", "code": "12345678"}));
+                assert!(request.body() == &json!({"login_handle": "fresh-removal-login", "code": "12345678"}));
                 assert_eq!(request.bearer(), None);
             }),
         ]
@@ -1340,7 +1358,7 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
     steps.extend([
         Step::new("POST", "/v1/machine/step-up/start", Value::Null).reply_with(move |request| {
             exactly(request.body(), &["method", "ed25519_pubkey_hex", "operation", "target", "mutation_body", "handoff_mode"]);
-            assert_eq!(request.bearer(), Some("fresh.human.jwt"));
+            assert!(request.bearer() == Some("fresh.human.jwt"));
             assert_eq!(request.body()["method"], method);
             assert_eq!(request.body()["operation"], "machine_revoke_other");
             assert_eq!(request.body()["target"], json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID}));
@@ -1349,15 +1367,16 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
             let public = request.body()["ed25519_pubkey_hex"].as_str().unwrap();
             assert_ne!(public, COMPUTER_PUBLIC, "step-up uses an ephemeral key, not the vault key");
             started.lock().unwrap()["public"] = json!(public);
+            let open_token = machine::random_secret();
             json!({
-                "flow_id": CHALLENGE_ID, "open_token": NONCE,
-                "approval_url": format!("http://{}/v1/machine/enroll?flow_id={CHALLENGE_ID}&open_token={NONCE}", request.header("host").unwrap()),
+                "flow_id": CHALLENGE_ID, "open_token": open_token,
+                "approval_url": format!("http://{}/v1/machine/enroll?flow_id={CHALLENGE_ID}&open_token={open_token}", request.header("host").unwrap()),
                 "comparison_phrase": "1234-abcd-5678", "paste_user_code": "ABCD-EFGH",
                 "expires_at_ms": machine::now_ms() + 300_000,
             })
         }),
         Step::new("POST", "/v1/machine/complete/challenge", Value::Null).reply_with(move |request| {
-            assert_eq!(request.body(), &json!({"flow_id": CHALLENGE_ID, "completion_code": NONCE}));
+            assert!(request.body() == &json!({"flow_id": CHALLENGE_ID, "completion_code": NONCE}));
             assert_eq!(request.bearer(), None);
             let mut ceremony = challenged.lock().unwrap();
             let public = ceremony["public"].as_str().unwrap();
@@ -1381,9 +1400,9 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
                 exactly(request.body(), &["flow_id", "completion_code", "challenge", "sig_hex"]);
                 assert_eq!(request.bearer(), None);
                 assert_eq!(request.body()["flow_id"], CHALLENGE_ID);
-                assert_eq!(request.body()["completion_code"], NONCE);
+                assert!(request.body()["completion_code"] == NONCE);
                 let ceremony = completed.lock().unwrap();
-                assert_eq!(request.body()["challenge"], ceremony["challenge"]);
+                assert!(request.body()["challenge"] == ceremony["challenge"]);
                 let public = ceremony["public"].as_str().unwrap();
                 let transcript = format!("cortexkit-machine-complete|v1|account.cortexkit.io|{ACCOUNT}|{CHALLENGE_ID}|{}|{}|{}",
                     hex(&Sha256::digest(unhex32(public))), hex(&Sha256::digest([0; 32])), ceremony["challenge"].as_str().unwrap());
@@ -1391,10 +1410,8 @@ fn protected_removal_steps(reply: Value, status: u16, method: &'static str) -> V
             }),
         Step::new("DELETE", format!("/v1/machine/keys/{OTHER_KEY_ID}"), reply).status(status)
             .expect(move |request| {
-                assert_eq!(request.bearer(), Some("fresh.human.jwt"));
-                assert_ne!(request.bearer(), Some(WORKER_JWT));
-                assert_ne!(request.bearer(), Some("stepup.human.jwt"));
-                assert_eq!(request.header("ck-step-up"), Some(attestation.as_str()));
+                assert!(request.bearer() == Some("fresh.human.jwt"));
+                assert!(request.header("ck-step-up") == Some(attestation.as_str()));
                 assert!(request.raw_body.is_empty());
             }),
     ]);
@@ -1500,10 +1517,10 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
     }
 }
 
-/// An exact ID asks nothing, so the person reads it before anything is signed. A list that can't
+/// An exact ID asks nothing in a script, so the person reads it before anything is signed. A list that can't
 /// be read doesn't stop the removal.
 #[test]
-fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
+fn an_exact_id_in_a_script_says_that_this_is_the_last_computer_and_asks_nothing() {
     const LAST: &str = "It is the last computer in your account.\n";
     let _home = StateHome::with_machine();
     let challenge = self_challenge();
@@ -1655,6 +1672,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.push(keys_step(json!([])).refusal(404, "not_found"));
+    steps.push(account_methods_step(json!([])).refusal(404, "not_found"));
     steps.extend(protected_removal_steps(
         json!({"status": "pending", "removal": machine_removal("pending")}),
         200,
@@ -1681,7 +1699,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     assert!(text.contains("`ck callosum devices remove`"), "{text}");
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
-    assert_eq!(server.requests().len(), 9);
+    assert_eq!(server.requests().len(), 10);
     server.finish();
 }
 
@@ -1689,7 +1707,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
 fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.push(keys_step(json!([])));
+    steps.extend([keys_step(json!([])), account_methods_step(json!([]))]);
     steps.extend(protected_removal_steps(
         message_refusal("device_approval_required"),
         403,
@@ -1706,7 +1724,7 @@ fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("device_approval_required"));
     assert_eq!(
         server.requests().len(),
-        9,
+        10,
         "a refusal must not retry with any other credential"
     );
     server.finish();
@@ -1716,7 +1734,7 @@ fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
 fn removing_by_name_with_passkey_uses_passkey_for_both_sign_ins() {
     remove_by_name_with_passkey(
         json!({"status": "retiring", "removal": machine_removal("retiring")}),
-        "Work laptop is retired once the record shows it is removed.",
+        "Work laptop is removed from your account.\nThis decision is final. Your other devices are still being told.",
     );
 }
 
@@ -1813,6 +1831,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
             "Work laptop",
             None
         )])));
+        steps.push(account_methods_step(json!([])));
         steps.extend(protected_removal_steps(
             json!({"revoked": true, "relay_propagation": "pending"}),
             200,
@@ -1832,7 +1851,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
         let (_, after) = text
-            .split_once("Until then it still gets shared logins and keys.\n")
+            .split_once("If no other computer backs up, use your recovery key on another computer to regain access.\n")
             .unwrap();
         assert_eq!(after, expected, "{text}");
     }
@@ -1866,6 +1885,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
             "Work laptop",
             None
         )])));
+        steps.push(account_methods_step(json!([])));
         steps.extend(protected_removal_steps(
             message_refusal("machine_revoked"),
             401,
@@ -1888,7 +1908,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
         assert!(output.status.success(), "{error}");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
-            text.contains(" was already removed from your account."),
+            text.contains(" was already removed from your account.\nAnother entry of that computer may still be there. Check with `ck callosum devices list`."),
             "{text}"
         );
     }
@@ -2007,30 +2027,30 @@ fn removing_another_computer_picks_an_account_method_without_a_terminal() {
 /// it, so no code is sent and email is not offered.
 #[cfg(feature = "test-seam")]
 #[test]
-fn an_email_code_is_never_used_to_confirm_a_removal() {
+fn an_email_code_cannot_confirm_a_legacy_removal() {
     let _home = StateHome::with_machine();
     let only_email = account_methods_step(json!([{"kind": "email", "label": "me@example.com"}]));
     let unknown = account_methods_step(json!([])).refusal(404, "not_found");
     for (args, methods, fragment) in [
         (
             &[OTHER_KEY_ID, "--method", "email"][..],
-            None,
+            account_methods_step(json!([{"kind": "email", "label": "Email"}])),
             "An email code can't confirm this change.",
         ),
         (
             &[OTHER_KEY_ID][..],
-            Some(only_email),
+            only_email,
             "Add GitHub, Google or Apple with `ck account link`",
         ),
         (
             &[OTHER_KEY_ID][..],
-            Some(unknown),
+            unknown,
             "  4. Passkey\nSelect 1-4, or press Enter to cancel: ",
         ),
     ] {
         let mut steps = token_steps();
         steps.push(keys_step(json!([])));
-        steps.extend(methods);
+        steps.push(methods);
         let expected = steps.len();
         let server = StandIn::new(steps);
         let output = run_protected_removal(&server, args, "\n", true);
@@ -2165,8 +2185,7 @@ fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
     }
 }
 
-/// If the account's sign-in methods can't be read, the person is offered all of them. But a
-/// reply that the account is deleted ends the command.
+/// Discovery must honor terminal refusals before asking how the person will sign in.
 #[test]
 fn a_deleted_account_ends_a_removal_before_the_method_question() {
     let _home = StateHome::with_machine();
@@ -2179,6 +2198,19 @@ fn a_deleted_account_ends_a_removal_before_the_method_question() {
     let output = run_protected_removal(&server, &[OTHER_KEY_ID], "", false);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
     server.finish();
+}
+
+#[test]
+fn remove_help_explains_email_and_the_last_approver_question() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["devices", "remove", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("If none of your other devices can approve a new one, `this-computer` and its key ID ask first, too, and without a terminal they are refused."), "{text}");
+    assert!(text.contains("Use this sign-in method to confirm: github, google, apple or passkey. Email also works if the account service can remove a computer with one sign-in. Otherwise, choose from your account's methods."), "{text}");
 }
 
 #[test]
@@ -3335,8 +3367,10 @@ async fn reply_self_removal_is_bound_before_signing() {
             "matching-public" => COMPUTER_PUBLIC,
             _ => KEY_ID,
         };
-        // Only a name asks first. Any other prompt would find no answer here and fail.
-        let answers: &[&str] = if matches!(mismatch, "matching-name" | "matching-scrubbed-name") {
+        // The last computer asks once, also if a name was given. Any other prompt would find no
+        // answer here and fail.
+        let last = mismatch != "matching-shadowed-id";
+        let answers: &[&str] = if mismatch.starts_with("matching") && last {
             &["y"]
         } else {
             &[]

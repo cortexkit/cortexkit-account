@@ -6,6 +6,8 @@
 mod account_key;
 #[path = "connect.rs"]
 mod connect;
+#[path = "cooldown.rs"]
+mod cooldown;
 #[path = "copied.rs"]
 mod copied;
 #[path = "deleted.rs"]

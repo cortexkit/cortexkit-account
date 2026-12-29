@@ -587,6 +587,9 @@ pub async fn register(
         .0
         .pair_challenge(&body, copy.as_ref())
         .await
+        .inspect_err(|error| {
+            crate::cooldown::remember_refusal(&paths.machine, Some(&account), error)
+        })
         .map_err(|error| match conflict_code(&error) {
             Some("device_replaced") => PairError::DeviceReplaced,
             _ => refusal(error),
@@ -850,7 +853,13 @@ async fn send_journal(
             .0
             .post_saved_json::<Registered>("/v1/device/pair", registration.body.as_bytes())
             .await
-        {
+            .inspect_err(|error| {
+                crate::cooldown::remember_refusal(
+                    &paths.machine,
+                    Some(&registration.account),
+                    error,
+                )
+            }) {
             Ok(reply) => {
                 let pending = store_reply(registration, state, reply, paths)
                     .map_err(|_| PairError::ReplyUnconfirmed(None))?;

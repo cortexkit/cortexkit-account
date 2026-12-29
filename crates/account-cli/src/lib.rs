@@ -3,6 +3,7 @@ mod browser;
 mod callosum_account;
 pub mod client;
 pub mod connected_devices;
+pub mod cooldown;
 pub mod deletion;
 mod device_list;
 pub mod device_scalar;

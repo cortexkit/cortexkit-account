@@ -4,12 +4,18 @@
 //! This layer holds the human-facing rules. An approve needs the exact enrollment id
 //! and a retyped 12-digit code that matches the locally computed one; every card is
 //! rebuilt from a freshly fetched challenge and refused if an immutable field changed.
-//! The protected removal of another device asks for a fresh human sign-in and its
-//! exact-target step-up, and never falls back to the machine credential.
+//! Removing another device uses the account's advertised removal flow. Neither
+//! flow can fall back to the other once sign-in starts.
 
 use std::{
+    cell::Cell,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use cortexkit_cli_output::{write_all, Report as OutputReport};
@@ -18,10 +24,12 @@ use serde_json::json;
 use crate::{
     approval::{
         refusal_next_step, Action, ApprovalError, DeleteReply, Enrollment, EnrollmentStatus,
-        OperationContext, Principal, RemovalAction, ENROLLMENT_TOKEN_LIFETIME_MS,
+        OperationContext, OtherRemovalConfirmation, OtherRemovalError, OtherRemovalRefusal,
+        Principal, RemovalAction, RemovalImpact, VerifiedOtherRemoval,
+        ENROLLMENT_TOKEN_LIFETIME_MS,
     },
-    client::{AccountClient, ClientError, Pause, RawReply},
-    connected_devices::{ConnectedDevices, StepError},
+    client::{AccountClient, ClientError, Pause, RemovalEntry, RemovalScope, ReplyHeader},
+    connected_devices::{ConnectedDevices, JoinSteps, StepError},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
@@ -36,8 +44,16 @@ use crate::{
         MergeView, NoticeView, RemovalView,
     },
     pair_login, relay,
-    status::{self, MachineKey},
+    status::{self, AccountRead, MachineKey},
+    terminal_echo,
 };
+
+macro_rules! removal_reportln {
+    ($($arg:tt)*) => {{
+        let mut report = OutputReport::new(io::stdout().lock());
+        let _ = writeln!(report, $($arg)*).and_then(|()| report.flush());
+    }};
+}
 
 /// The terminal side of one command: prompts, the clock and the waits between polls.
 /// Tests drive a deterministic implementation, a person gets the real one.
@@ -169,6 +185,22 @@ pub enum DevicesError {
     Usage(String),
     #[error("{0}")]
     Pending(String),
+    #[error("{0} Nothing was removed.")]
+    RemovalStopped(#[source] Box<DevicesError>),
+    #[error("{0}")]
+    SignedRemoval(#[source] OtherRemovalError),
+    #[error("{message}")]
+    RemovalRefused {
+        message: String,
+        #[source]
+        refusal: ClientError,
+    },
+    #[error("{message}")]
+    RemovalUncertain {
+        message: String,
+        #[source]
+        terminal: Option<TerminalRefusal>,
+    },
     /// A name that wasn't looked up says nothing about whether the computer exists.
     #[error("The computer was not looked up, because the list of your computers can't be read now ({0}). Nothing was removed. Try again.")]
     NotLookedUp(#[source] ClientError),
@@ -203,9 +235,26 @@ pub fn pending_notice(error: &DevicesError) -> Option<String> {
 }
 
 pub fn describe(error: &DevicesError) -> Option<String> {
-    let DevicesError::Approval(ApprovalError::Client(ClientError::Api { code, status, .. })) =
-        error
-    else {
+    let refusal = match error {
+        DevicesError::Approval(ApprovalError::Client(refusal)) => refusal,
+        DevicesError::RemovalStopped(error) => {
+            // The top-level line for a terminal refusal must keep the service's own guidance.
+            return if TerminalRefusal::from_error(error.as_ref()).is_some() {
+                Some("Nothing was removed.".into())
+            } else {
+                describe(error)
+            };
+        }
+        DevicesError::SignedRemoval(OtherRemovalError::Refused { error, .. }) => error,
+        DevicesError::RemovalUncertain {
+            message,
+            terminal: Some(_),
+        } => {
+            return Some(message.clone());
+        }
+        _ => return None,
+    };
+    let ClientError::Api { code, status, .. } = refusal else {
         return None;
     };
     let step = refusal_next_step(code)?;
@@ -284,6 +333,7 @@ impl Session {
             &self.machine,
             &self.enrollment_path,
             pending.clone(),
+            false,
         )
         .await;
         let report = match report {
@@ -476,6 +526,7 @@ pub(crate) async fn joining(
     machine: &Machine,
     path: &std::path::Path,
     pending: enrollment_state::Pending,
+    show_local_approval: bool,
 ) -> Result<Joining, ClientError> {
     let pair = pending.pair.is_some();
     // Each half of a pair can leave the account by itself. Once the account may have given out
@@ -544,7 +595,14 @@ pub(crate) async fn joining(
             lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
-            (JoiningState::Waiting, lines.join(" "))
+            let hint = (show_local_approval && !pair)
+                .then(|| local_approval_line(&view))
+                .flatten();
+            let message = match hint {
+                Some(hint) => format!("{}\n{hint}\n{}", lines[0], lines[1..].join(" ")),
+                None => lines.join(" "),
+            };
+            (JoiningState::Waiting, message)
         }
     };
     Ok(report)
@@ -618,10 +676,19 @@ pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, j
 /// The facts a person needs while a request waits: the locally computed code, and whether
 /// and when the computer joins without an approval.
 pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
+    pending_text_with_hint(enrollment, now_ms, None)
+}
+
+fn pending_text_with_hint(
+    enrollment: &EnrollmentView,
+    now_ms: u64,
+    local_approval: Option<String>,
+) -> String {
     let mut lines = vec!["Approve this computer on another device of yours.".to_owned()];
     if let Ok(target) = enrollment.target() {
         lines.push(format!("  Code: {}", target.code));
     }
+    lines.extend(local_approval);
     let mut timer = timer_lines(enrollment, now_ms).into_iter();
     lines.extend(
         timer
@@ -638,6 +705,19 @@ pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
     lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost.".into());
     lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
     lines.join("\n")
+}
+
+/// A hint is optional; a slow or unavailable helper must not hold up the wait for long.
+fn local_approval_line(enrollment: &EnrollmentView) -> Option<String> {
+    if enrollment.state != "pending" || enrollment.roster != "machine" {
+        return None;
+    }
+    validate_ulid("enrollment_id", &enrollment.enrollment_id).ok()?;
+    let status = ConnectedDevices::until(Instant::now() + Duration::from_secs(3))
+        .status()
+        .ok()?;
+    (status.state == "active" && status.account.as_deref() == Some(enrollment.account.as_str()))
+        .then(|| format!("Connected Devices on this computer is in your account already, so you can allow it here: `ck callosum devices approve join {}`", enrollment.enrollment_id))
 }
 
 /// The same facts about a request to sign in only Connected Devices. `saved` is missing if this
@@ -670,6 +750,11 @@ pub(crate) fn join_date(date: &str, now_ms: u64) -> String {
 
 pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
     println!("\n{}\n", pending_text(enrollment, now_ms));
+}
+
+pub fn print_pending_with_local_approval(enrollment: &EnrollmentView, now_ms: u64) {
+    let hint = local_approval_line(enrollment);
+    println!("\n{}\n", pending_text_with_hint(enrollment, now_ms, hint));
 }
 
 /// The command that finishes a request of this computer, also hours after it was approved:
@@ -876,11 +961,14 @@ impl Devices<'_> {
             Action::Approve,
             &target.approval_fingerprint,
         )?;
-        terminal.show("The Credential Vault may now ask you to verify it's you.\n");
-        let approved = principal
-            .sign_action(self.client, &session.signer, Action::Approve, &challenge)
-            .await
-            .map_err(operation_reply_error)?;
+        let approved = approve_with_interrupt(
+            self.client,
+            &principal,
+            session.signer,
+            &challenge,
+            terminal,
+        )
+        .await?;
         println!(
             "Approved {} ({}). It is now active for this account.",
             approved.enrollment_id, approved.device_name
@@ -1114,6 +1202,9 @@ impl Devices<'_> {
             "Cancelled the request for {} ({}). Cancellation is final.",
             cancelled.enrollment_id, cancelled.device_name
         );
+        if cancelled.vault_key_hex() == Some(session.machine.public_key_hex.as_str()) {
+            crate::cooldown::cancelled(&session.enrollment_path, &cancelled.account);
+        }
         // A cancelled request for this same computer also clears its stored token.
         if cancelled.roster == "machine" && cancelled.device_id == session.machine.public_key_hex {
             if let Some(pending) = &session.pending {
@@ -1128,10 +1219,8 @@ impl Devices<'_> {
         Ok(())
     }
 
-    /// Removes one device exactly. A self-removal is signed by this machine's own key. Removing
-    /// another device asks the account for a protected removal with a fresh human
-    /// sign-in and its exact-target step-up, and then shows the removal's state: it is
-    /// never called removed while it is still pending.
+    /// Removes one device exactly. Self removal only takes this computer's account key.
+    /// Removing another computer needs a fresh sign-in and uses the flow the account advertises.
     ///
     /// A name can turn out to be this very computer, for example when the other computer with
     /// that name is gone already. This computer is then removed only if the person agrees.
@@ -1156,8 +1245,8 @@ impl Devices<'_> {
             .await;
         let (jwt, listed) = match exchanged {
             Ok(jwt) => {
-                let listed = status::read_keys(self.client, &jwt).await;
-                (Some(jwt), listed.map_err(DevicesError::from))
+                let listed = status::read_keys_for_removal(self.client, &jwt).await;
+                (jwt, listed)
             }
             // A computer that can't use the account any more, or not yet, gets the service's own
             // answer. Any other failure says nothing about it.
@@ -1171,29 +1260,32 @@ impl Devices<'_> {
                     error.into()
                 });
             }
-            Err(error) => (None, Err(error.into())),
+            Err(error) if target == THIS_COMPUTER => return Err(lookup_failed(error.into())),
+            Err(error) => return Err(removal_stopped(lookup_failed(error.into()))),
         };
-        let keys = match listed {
-            Ok(list) => list.keys,
+        let (listed, list_error) = match listed {
+            Ok(list) => (Some(list), None),
             // An exact key ID needs the list only for the computer's name, and an older
             // service has no list.
             Err(error) if is_key_id(target) && TerminalRefusal::from_error(&error).is_none() => {
-                Vec::new()
+                (None, Some(error))
             }
             // Also for `this-computer`: without the list nobody knows whether another computer has
             // that name, so nothing is removed.
-            Err(error) => return Err(lookup_failed(error)),
+            Err(error) if target == THIS_COMPUTER => return Err(lookup_failed(error.into())),
+            Err(error) => return Err(removal_stopped(lookup_failed(error.into()))),
         };
-        let worker_jwt = jwt.as_ref().map_or("", |jwt| jwt.as_str());
-        let keys = keys.as_slice();
+        let keys = listed.as_ref().map_or(&[][..], |list| list.keys.as_slice());
+        let worker_jwt = jwt.as_str();
         if target == THIS_COMPUTER {
             let own = session.machine.key_id.as_deref();
             // The shortcut counts as a match for this computer, even if its listed name differs.
-            let named: Vec<_> = live_keys(keys, worker_jwt)
-                .filter(|key| own != Some(&key.key_id))
-                .filter(|key| listed_name_matches(key, THIS_COMPUTER, worker_jwt))
-                .map(|key| key.key_id.as_str())
-                .collect();
+            let named = distinct_ids(
+                live_keys(keys, worker_jwt)
+                    .filter(|key| own != Some(&key.key_id))
+                    .filter(|key| listed_name_matches(key, THIS_COMPUTER, worker_jwt))
+                    .map(|key| key.key_id.as_str()),
+            );
             if !named.is_empty() {
                 let ids = own.into_iter().chain(named).collect::<Vec<_>>().join(", ");
                 return Err(DevicesError::Usage(format!(
@@ -1201,7 +1293,9 @@ impl Devices<'_> {
                 )));
             }
             let last = is_last_computer(keys, worker_jwt);
-            return self.self_revoke(&session, jwt, Some(last), terminal).await;
+            return self
+                .self_revoke(&session, Some(jwt), Some(last), terminal)
+                .await;
         }
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
@@ -1210,32 +1304,81 @@ impl Devices<'_> {
             let last = is_last_computer(keys, worker_jwt);
             confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
             // The question named it already.
-            return self.self_revoke(&session, jwt, Some(false), terminal).await;
+            return self
+                .self_revoke(&session, Some(jwt), Some(false), terminal)
+                .await;
         }
-        let subject = name.as_deref().unwrap_or("The other computer").to_owned();
-        if keys
-            .iter()
-            .any(|key| key.key_id == key_id && key.revoked_at_ms.is_some())
-        {
-            println!("{subject} was already removed from your account.");
+        let mut selected = keys.iter().filter(|key| key.key_id == key_id);
+        let row = selected.next();
+        if selected.next().is_some() {
+            return Err(duplicate_removal_key());
+        }
+        let label = row.map_or("", |key| key.label.as_str());
+        let name = OtherComputer::new(label, &[worker_jwt]);
+        if row.is_some_and(|key| key.revoked_at_ms.is_some()) {
+            name.already_removed();
             return Ok(());
         }
-        terminal
-            .show_list(
-                &format!(
-                    "Removing {} ({key_id}).\n",
-                    name.as_deref().unwrap_or("the other computer")
-                ),
-                true,
-            )
-            .map_err(DevicesError::Output)?;
-        let method = login_choice::for_confirmation(
-            self.client,
-            requested_method,
-            &session.machine.account,
-            jwt.as_ref().map(|jwt| jwt.as_str()),
-        )
-        .await?;
+
+        let (account, one_step) = match status::read_account_with_metadata(self.client, worker_jwt)
+            .await
+            .map_err(|error| removal_stopped(refuse(error)))?
+        {
+            AccountRead::NotSupported { .. } => (None, false),
+            AccountRead::Available { account, response } => {
+                let one_step = match response.metadata.features {
+                    ReplyHeader::Absent => false,
+                    ReplyHeader::Present(features) => features.removals_other,
+                    ReplyHeader::Malformed => return Err(invalid_removal_account()),
+                };
+                if account.account_id != session.machine.account {
+                    return Err(invalid_removal_account());
+                }
+                (Some(account), one_step)
+            }
+        };
+        let signed_target = if one_step {
+            let list = listed
+                .as_ref()
+                .ok_or_else(|| lookup_failed(list_error.expect("the key list failed").into()))?;
+            let key = row.ok_or_else(unknown_computer)?;
+            if !list.validates_target(key_id) {
+                return Err(DevicesError::Usage(format!(
+                    "The account service returned an invalid entry for {}. Nothing was removed.",
+                    name.inside()
+                )));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        required_removal_text(
+            terminal,
+            &format!("Removing {} ({key_id}).\n", name.inside()),
+        )?;
+        let method = login_choice::for_removal(requested_method, account.as_ref(), one_step)
+            .map_err(removal_flow_error)?;
+        let principal = Principal {
+            machine: session.machine,
+            jwt,
+        };
+        if let Some(key) = signed_target {
+            self.remove_with_signature(&principal, &session.signer, key, method, terminal)
+                .await
+        } else {
+            self.remove_with_delete(&principal, key_id, label, method)
+                .await
+        }
+    }
+
+    async fn remove_with_delete(
+        &self,
+        principal: &Principal,
+        key_id: &str,
+        label: &str,
+        method: LoginMethod,
+    ) -> Result<(), DevicesError> {
+        let worker_jwt = principal.jwt.as_str();
         let human = flow::authenticate(
             self.client,
             method,
@@ -1244,16 +1387,20 @@ impl Devices<'_> {
             flow::Binding::Ordinary,
             self.no_browser,
         )
-        .await?
+        .await
+        .map_err(removal_flow_error)?
         .token;
         let signer = StepUpSigner::generate();
-        let public = signer.public_key()?;
-        let handoff = machine::Handoff::new(self.paste)?;
+        let public = signer
+            .public_key()
+            .map_err(|error| removal_stopped(error.into()))?;
+        let handoff =
+            machine::Handoff::new(self.paste).map_err(|error| removal_stopped(error.into()))?;
         let mut body = json!({
             "method": method.as_str(),
             "ed25519_pubkey_hex": public,
             "operation": "machine_revoke_other",
-            "target": {"account": session.machine.account, "key_id": key_id},
+            "target": {"account": principal.machine.account, "key_id": key_id},
             "mutation_body": {},
         });
         handoff.fields(&mut body);
@@ -1269,29 +1416,49 @@ impl Devices<'_> {
             .await;
         let start = match start {
             Err(error) if self.already_removed(&error, worker_jwt, key_id).await => {
-                println!("{subject} was already removed from your account.");
+                OtherComputer::new(label, &[worker_jwt, &human]).already_removed();
                 return Ok(());
             }
-            start => start.map_err(refuse)?,
+            start => start.map_err(|error| removal_stopped(refuse(error)))?,
         };
         let code = handoff
             .receive(self.client, &start, self.no_browser)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                MachineError::Flow(error) => removal_flow_error(error),
+                other => removal_stopped(other.into()),
+            })?;
         let completed = machine::complete(
             self.client,
             &signer,
             &public,
             &start.flow_id,
             &code,
-            &session.machine.account,
+            &principal.machine.account,
         )
-        .await?;
+        .await
+        .map_err(|error| removal_stopped(error.into()))?;
+        let name = OtherComputer::new(
+            label,
+            &[
+                worker_jwt,
+                &human,
+                &completed.authorization,
+                &completed.attestation,
+                &code,
+                &start.open_token,
+                &start.approval_url,
+                &start.comparison_phrase,
+                start.paste_user_code.as_deref().map_or("", String::as_str),
+                body["handoff_secret"].as_str().unwrap_or(""),
+            ],
+        );
         // The human bearer and the step-up attestation are the only credentials this
         // DELETE accepts from here: the machine credential is never tried instead, so a
         // failed ceremony or DELETE ends the command rather than falling back.
-        let reply: RawReply = self
+        let response = self
             .client
-            .machine_raw(
+            .machine_raw_with_metadata(
                 reqwest::Method::DELETE,
                 &format!("/v1/machine/keys/{key_id}"),
                 None,
@@ -1300,57 +1467,157 @@ impl Devices<'_> {
             )
             .await
             .map_err(refuse)?;
-        if let Some((status, code, retry_after)) = reply.refusal() {
+        if let Some((status, code, retry_after)) = response.reply.refusal() {
             let error = ClientError::Api {
                 status,
                 code,
                 pause: retry_after.map(Pause),
             };
             if self.already_removed(&error, worker_jwt, key_id).await {
-                println!("{subject} was already removed from your account.");
+                name.already_removed();
                 return Ok(());
             }
             return Err(refuse(error));
         }
-        match DeleteReply::decode(&reply.body).map_err(DevicesError::Approval)? {
-            DeleteReply::Pending(removal) => {
-                show_removal(&removal, &session.machine);
-                println!("The removal is pending. It has not happened yet.");
-                println!("{ONLY_THE_ACCOUNT}");
+        let account_scope =
+            response.metadata.removal_scope == ReplyHeader::Present(RemovalScope::Account);
+        let reply = DeleteReply::decode(&response.reply.body).map_err(|_| name.uncertain(None))?;
+        let validate_target = |removal: &RemovalView| {
+            if removal.account != principal.machine.account
+                || removal.target_roster != "machine"
+                || removal.target_device_id != key_id
+                || removal.kind != "revoke"
+                || removal.state == "rotated"
+            {
+                return Err(name.uncertain(None));
+            }
+            Ok(())
+        };
+        let subject = name.subject();
+        match reply {
+            DeleteReply::Pending(mut removal) => {
+                validate_target(&removal)?;
+                // A decision reply must not introduce a new label to the terminal.
+                removal.device_name = name.inside().to_owned();
+                show_removal(&removal, &principal.machine);
+                removal_reportln!("The removal is pending. It has not happened yet.");
+                if account_scope {
+                    removal_reportln!(
+                        "If it is carried out, {} is removed from your account.",
+                        name.inside()
+                    );
+                } else {
+                    removal_reportln!("{ONLY_THE_ACCOUNT}");
+                }
+                return Ok(());
             }
             DeleteReply::Retiring(removal) => {
-                show_removal(&removal, &session.machine);
-                let name = name.or_else(|| {
-                    (removal.account == session.machine.account
-                        && removal.target_roster == "machine"
-                        && removal.target_device_id == key_id)
-                        .then(|| {
-                            safe_computer_name(
-                                &removal.device_name,
-                                &[
-                                    worker_jwt,
-                                    &human,
-                                    &completed.authorization,
-                                    &completed.attestation,
-                                    &code,
-                                ],
-                            )
-                        })
-                        .flatten()
-                });
-                let subject = name.as_deref().unwrap_or("The other computer");
-                println!("The removal is recorded. {subject} is retired once the record shows it is removed.");
-                println!("{ONLY_THE_ACCOUNT}");
+                validate_target(&removal)?;
+                removal_reportln!("{subject} is removed from your account.");
+                if removal.state == "retiring" {
+                    removal_reportln!("{FINAL_REMOVAL}");
+                }
             }
             DeleteReply::Revoked => {
-                // The key stopped working when the service answered. Only the relay for
-                // GitHub events hears about it a little later.
-                println!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
-                println!("{ONLY_THE_ACCOUNT}");
-                self.tell_ended_events(key_id).await;
+                removal_reportln!("{subject} is removed from your account. Its connection for GitHub events ends in a moment.");
             }
         }
+        if !account_scope {
+            removal_reportln!("{ONLY_THE_ACCOUNT}");
+        }
+        self.finish_other_removal(&name, key_id).await;
         Ok(())
+    }
+
+    async fn remove_with_signature(
+        &self,
+        principal: &Principal,
+        signer: &VaultSigner,
+        target: &MachineKey,
+        method: LoginMethod,
+        terminal: &impl Terminal,
+    ) -> Result<(), DevicesError> {
+        let ephemeral = StepUpSigner::generate();
+        let handoff =
+            machine::Handoff::new(self.paste).map_err(|error| removal_stopped(error.into()))?;
+        let key_id = &target.key_id;
+        let worker_jwt = principal.jwt.as_str();
+        let started = principal
+            .start_other_removal(
+                self.client,
+                key_id,
+                &target.public_key,
+                &ephemeral,
+                handoff,
+                method,
+            )
+            .await;
+        let started = match started {
+            Ok(started) => started,
+            Err(error) => {
+                let name = OtherComputer::new(&target.label, &[worker_jwt]);
+                if matches!(
+                    error,
+                    OtherRemovalError::Refused {
+                        row: OtherRemovalRefusal::StartMachineNotFound
+                            | OtherRemovalRefusal::StartMachineRevoked,
+                        ..
+                    }
+                ) {
+                    match status::read_keys(self.client, worker_jwt).await {
+                        Ok(list)
+                            if !live_keys(&list.keys, worker_jwt)
+                                .any(|key| &key.key_id == key_id) =>
+                        {
+                            name.already_removed();
+                            return Ok(());
+                        }
+                        Err(error @ ClientError::Terminal(_)) => return Err(refuse(error)),
+                        _ => {}
+                    }
+                }
+                return name.other_error(error);
+            }
+        };
+        let start = started.start_reply();
+        let name = OtherComputer::new(
+            &target.label,
+            &[
+                worker_jwt,
+                &start.open_token,
+                &start.approval_url,
+                &start.comparison_phrase,
+                start.paste_user_code.as_deref().map_or("", String::as_str),
+            ],
+        );
+        show_removal_impact(terminal, &name, started.impact())?;
+        let challenged = match started.challenge(signer, self.no_browser).await {
+            Ok(challenged) => challenged,
+            Err(error) => return name.other_error(error),
+        };
+        let confirmation = if let Some((before, after)) = challenged.changed_impact() {
+            confirm_changed_removal(terminal, &name, before, after)?;
+            OtherRemovalConfirmation::ConfirmedChangedImpact
+        } else {
+            OtherRemovalConfirmation::NotGiven
+        };
+        let decision = match challenged.decide(signer, confirmation).await {
+            Ok(decision) => decision,
+            Err(error) => return name.other_error(error),
+        };
+        name.show_signed_decision(&decision);
+        self.finish_other_removal(&name, key_id).await;
+        Ok(())
+    }
+
+    async fn finish_other_removal(&self, name: &OtherComputer, key_id: &str) {
+        removal_reportln!(
+            "\nChange the API keys and passwords that were on {}. Removing it from your account does not erase its copies.",
+            name.inside()
+        );
+        removal_reportln!("\nCortexKit cannot tell which keys and passwords it had.");
+        removal_reportln!("\nThis doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.");
+        self.tell_ended_events(key_id).await;
     }
 
     fn relay(&self) -> Option<relay::Relay> {
@@ -1374,7 +1641,7 @@ impl Devices<'_> {
             } else {
                 format!("{label} events don't reach this computer any more.")
             };
-            println!(
+            removal_reportln!(
                 "{ended} To get them again, run `{}` on this computer.",
                 source.connect_command()
             );
@@ -1450,6 +1717,10 @@ impl Devices<'_> {
             .map_err(DevicesError::Output)?;
         if last_approver {
             confirm_last_approver_self_removal(terminal)?;
+        } else if say_last && terminal.interactive() {
+            // The heading names the consequence. A script that names this computer goes on
+            // without a question, as before.
+            confirm_self_removal(terminal)?;
         }
         // Only the service decides whether the answer came too late: this clock can be wrong.
         let removal = principal
@@ -1707,9 +1978,240 @@ fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
     (name != "[unavailable]").then_some(name)
 }
 
+const ANOTHER_ENTRY: &str =
+    "Another entry of that computer may still be there. Check with `ck callosum devices list`.";
+const FINAL_REMOVAL: &str = "This decision is final. Your other devices are still being told.";
+
+struct OtherComputer(Option<String>);
+
+impl OtherComputer {
+    fn new(label: &str, secrets: &[&str]) -> Self {
+        Self(safe_computer_name(label, secrets).filter(|name| {
+            !name.trim().eq_ignore_ascii_case("this computer")
+                && !label.chars().any(display::unsafe_character)
+        }))
+    }
+
+    fn inside(&self) -> &str {
+        self.0.as_deref().unwrap_or("the other computer")
+    }
+
+    fn subject(&self) -> &str {
+        self.0.as_deref().unwrap_or("The other computer")
+    }
+
+    fn already_removed(&self) {
+        removal_reportln!("{} was already removed from your account.", self.subject());
+        removal_reportln!("{ANOTHER_ENTRY}");
+    }
+
+    fn uncertain(&self, terminal: Option<TerminalRefusal>) -> DevicesError {
+        DevicesError::RemovalUncertain {
+            message: format!("It is not known whether {} was removed. Run `ck account devices list` before you try again.", self.inside()),
+            terminal,
+        }
+    }
+
+    fn other_error(&self, error: OtherRemovalError) -> Result<(), DevicesError> {
+        use OtherRemovalRefusal as Row;
+
+        let OtherRemovalError::Refused {
+            row,
+            error: refusal,
+        } = error
+        else {
+            return Err(match error {
+                OtherRemovalError::Uncertain => self.uncertain(None),
+                OtherRemovalError::UncertainTerminal(terminal) => self.uncertain(Some(terminal)),
+                OtherRemovalError::Handoff(machine::RemovalHandoffError::Output(error)) => {
+                    DevicesError::Output(error)
+                }
+                other => DevicesError::SignedRemoval(other),
+            });
+        };
+        let message = match row {
+            Row::TargetNotFound => {
+                removal_reportln!("The account entry of {} is already gone. {ANOTHER_ENTRY}", self.inside());
+                return Ok(());
+            }
+            Row::Changed => "What would be removed has changed. Nothing was removed. Run the command again to review it.",
+            Row::RemovalSelf => "The target is this computer. To remove its account key, run `ck account devices remove this-computer`. Nothing was removed.",
+            Row::ConfirmationInvalid => "The confirmation does not fit or is too old. Nothing was removed. Run the command again.",
+            Row::ConfirmationSpent => "The confirmation was already used. Check `ck account devices list` first.",
+            Row::NotSupported => "The service does not support this removal now. Nothing was removed.",
+            Row::MachineRevoked | Row::StartMachineRevoked => {
+                return Err(DevicesError::RemovalRefused {
+                    message: format!("This computer was removed from your account, so it cannot remove another one. This command did not remove {}.", self.inside()),
+                    refusal,
+                });
+            }
+            Row::StartMachineNotFound | Row::General => {
+                return Err(DevicesError::SignedRemoval(OtherRemovalError::Refused { row, error: refusal }));
+            }
+        };
+        Err(DevicesError::RemovalRefused {
+            message: message.into(),
+            refusal,
+        })
+    }
+
+    fn show_signed_decision(&self, decision: &VerifiedOtherRemoval) {
+        match decision.scope {
+            RemovalScope::Account if linked_entries(&decision.entries) => {
+                removal_reportln!(
+                    "{} is removed from your account and from Connected Devices.",
+                    self.subject()
+                );
+            }
+            RemovalScope::Account => {
+                removal_reportln!("{} is removed from your account.", self.subject())
+            }
+            RemovalScope::Entry => removal_reportln!(
+                "The account entry of {} is removed. {ANOTHER_ENTRY}",
+                self.inside()
+            ),
+        }
+        if decision.removal.state == "retiring" {
+            removal_reportln!("{FINAL_REMOVAL}");
+        }
+    }
+}
+
+fn linked_entries(entries: &[RemovalEntry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| matches!(entry, RemovalEntry::Rendezvous(_)))
+}
+
+fn required_removal_text(terminal: &impl Terminal, text: &str) -> Result<(), DevicesError> {
+    terminal.show_list(text, true).map_err(DevicesError::Output)
+}
+
+fn show_removal_impact(
+    terminal: &impl Terminal,
+    name: &OtherComputer,
+    impact: &RemovalImpact,
+) -> Result<(), DevicesError> {
+    let name = name.inside();
+    let scope = match impact.scope {
+        RemovalScope::Account if linked_entries(&impact.entries) => {
+            format!("This removes {name} from your account and from Connected Devices.\n")
+        }
+        RemovalScope::Account => format!("This removes {name} from your account. Its entry in Connected Devices is already gone.\n"),
+        RemovalScope::Entry => format!("This removes only the account entry of {name}. {ANOTHER_ENTRY}\n"),
+    };
+    required_removal_text(terminal, &scope)?;
+    let further_machine_ids = impact
+        .entries
+        .iter()
+        .skip(1)
+        .filter_map(|entry| match entry {
+            RemovalEntry::Machine(id) => Some(id.as_str()),
+            RemovalEntry::Rendezvous(_) => None,
+        })
+        .collect::<Vec<_>>();
+    if !further_machine_ids.is_empty() {
+        required_removal_text(
+            terminal,
+            &format!(
+                "Its other account entries go with it: {}.\n",
+                further_machine_ids.join(", ")
+            ),
+        )?;
+    }
+    if impact.last_approver {
+        required_removal_text(terminal, &format!("Once {name} has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n"))?;
+    }
+    Ok(())
+}
+
+fn confirm_changed_removal(
+    terminal: &impl Terminal,
+    name: &OtherComputer,
+    before: &RemovalImpact,
+    after: &RemovalImpact,
+) -> Result<(), DevicesError> {
+    required_removal_text(terminal, "This removal has changed since you signed in.\n")?;
+    show_removal_impact(terminal, name, after)?;
+    for line in changed_entries(&before.entries, &after.entries) {
+        required_removal_text(terminal, &line)?;
+    }
+    if terminal.interactive() {
+        required_removal_text(terminal, &format!("Remove {} now? [y/N]: ", name.inside()))?;
+        let answer = removal_prompt(terminal, "").map_err(removal_stopped)?;
+        if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+            return Ok(());
+        }
+    } else {
+        terminal
+            .show_required_error("Run this command in a terminal to confirm.\n")
+            .map_err(DevicesError::Output)?;
+    }
+    Err(DevicesError::Usage("Nothing was removed.".into()))
+}
+
+fn changed_entries(before: &[RemovalEntry], after: &[RemovalEntry]) -> Vec<String> {
+    let left: Vec<_> = before
+        .iter()
+        .filter(|entry| !after.contains(entry))
+        .collect();
+    let joined: Vec<_> = after
+        .iter()
+        .filter(|entry| !before.contains(entry))
+        .collect();
+    let display_id = |id: &str| {
+        let prefix: String = id.chars().take(8).collect();
+        if before.iter().chain(after).any(|entry| {
+            matches!(entry, RemovalEntry::Rendezvous(other) if other != id && other.starts_with(&prefix))
+        }) {
+            id.to_owned()
+        } else {
+            prefix
+        }
+    };
+    if let ([RemovalEntry::Rendezvous(old)], [RemovalEntry::Rendezvous(new)]) =
+        (left.as_slice(), joined.as_slice())
+    {
+        return vec![format!(
+            "The entry in Connected Devices changed from {} to {}.\n",
+            display_id(old),
+            display_id(new)
+        )];
+    }
+    let display_entry = |entry: &RemovalEntry| match entry {
+        RemovalEntry::Machine(id) => format!("account entry {id}"),
+        RemovalEntry::Rendezvous(id) => format!("Connected Devices entry {}", display_id(id)),
+    };
+    left.into_iter()
+        .map(|entry| {
+            format!(
+                "No longer part of this removal: {}.\n",
+                display_entry(entry)
+            )
+        })
+        .chain(
+            joined
+                .into_iter()
+                .map(|entry| format!("Now also part of this removal: {}.\n", display_entry(entry))),
+        )
+        .collect()
+}
+
 fn listed_name_matches(key: &MachineKey, target: &str, jwt: &str) -> bool {
     let shown = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
     machine::nfc_name(&shown) == target
+}
+
+fn distinct_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
+fn duplicate_removal_key() -> DevicesError {
+    DevicesError::Usage(
+        "The list of your computers has more than one entry for this key ID. Nothing was removed."
+            .into(),
+    )
 }
 
 fn resolve_computer<'a>(
@@ -1730,12 +2232,13 @@ fn resolve_computer<'a>(
     // before checking whether the name is complete enough to select any one of them.
     let mut matching = keys.filter(|key| listed_name_matches(key, target, jwt));
     let key = matching.next().ok_or_else(unknown_computer)?;
-    let mut ids = matching.map(|key| key.key_id.as_str()).peekable();
-    if ids.peek().is_some() {
-        let ids = std::iter::once(key.key_id.as_str())
-            .chain(ids)
-            .collect::<Vec<_>>()
-            .join(", ");
+    let mut others = matching.map(|key| key.key_id.as_str()).peekable();
+    if others.peek().is_some() {
+        let ids = distinct_ids(std::iter::once(key.key_id.as_str()).chain(others));
+        if ids.len() == 1 {
+            return Err(duplicate_removal_key());
+        }
+        let ids = ids.join(", ");
         return Err(DevicesError::Usage(format!(
             "More than one computer has that name. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
         )));
@@ -1782,7 +2285,6 @@ fn confirm_this_computer(
 
 fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
     const WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
-    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
     if !terminal.interactive() {
         terminal
             .show_required_error(&format!(
@@ -1794,6 +2296,11 @@ fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), De
     terminal
         .show_list(WARNING, true)
         .map_err(DevicesError::Output)?;
+    confirm_self_removal(terminal)
+}
+
+fn confirm_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
+    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
     terminal
         .show_list(QUESTION, true)
         .map_err(DevicesError::Output)?;
@@ -1810,6 +2317,24 @@ fn removal_prompt(terminal: &impl Terminal, label: &str) -> Result<String, Devic
         DevicesError::Flow(flow::FlowError::Io(error)) => DevicesError::Output(error),
         other => other,
     })
+}
+
+fn removal_stopped(error: DevicesError) -> DevicesError {
+    match error {
+        DevicesError::Output(_) | DevicesError::NotLookedUp(_) => error,
+        other => DevicesError::RemovalStopped(Box::new(other)),
+    }
+}
+
+fn removal_flow_error(error: flow::FlowError) -> DevicesError {
+    match error {
+        flow::FlowError::Io(error) => DevicesError::Output(error),
+        other => removal_stopped(other.into()),
+    }
+}
+
+fn invalid_removal_account() -> DevicesError {
+    DevicesError::Usage("The account service returned a malformed or mismatched account reply. Nothing was removed.".into())
 }
 
 fn is_key_id(target: &str) -> bool {
@@ -1829,7 +2354,7 @@ fn lookup_failed(error: DevicesError) -> DevicesError {
 
 fn unknown_computer() -> DevicesError {
     DevicesError::Usage(
-        "Computer not found. Use its exact name or key ID from `ck account devices list`. To remove a Connected Device, use `ck callosum devices remove`."
+        "Computer not found. Use its exact name or key ID from `ck account devices list`. To remove a Connected Device, use `ck callosum devices remove`. Nothing was removed."
             .into(),
     )
 }
@@ -1842,15 +2367,75 @@ fn approval_refusal(code: &str) -> DevicesError {
     )
 }
 
+async fn approve_with_interrupt(
+    client: &AccountClient,
+    principal: &Principal,
+    signer: VaultSigner,
+    challenge: &ActionChallenge,
+    terminal: &impl Terminal,
+) -> Result<EnrollmentView, DevicesError> {
+    use crate::helper_io::RunError;
+
+    let bytes = principal.action_bytes(Action::Approve, challenge)?;
+    let mut interrupts = terminal_echo::interrupts().map_err(MachineError::Io)?;
+    terminal.show("The Credential Vault may now ask you to verify it's you.\n");
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let child_interrupt = Arc::clone(&interrupted);
+    let mut signing = tokio::task::spawn_blocking(move || {
+        signer.sign_device_approval_interruptibly(&bytes, &child_interrupt)
+    });
+    let signature = tokio::select! {
+        biased;
+        _ = interrupts.recv() => {
+            interrupted.store(true, Ordering::Relaxed);
+            // Wait for the worker to kill and reap ck-auth before ending this process.
+            let _ = signing.await;
+            approval_interrupted(false);
+        }
+        result = &mut signing => result.map_err(|_| ApprovalError::Machine(MachineError::Vault))?,
+    };
+    let signature = match signature {
+        // A terminal can deliver Ctrl-C directly to ck-auth before we see it ourselves.
+        Err(MachineError::VaultProcess(RunError::Interrupted)) => approval_interrupted(false),
+        result => principal.check_approval_signature(result.map_err(ApprovalError::Machine)?)?,
+    };
+
+    let submitting = Cell::new(false);
+    let submit = async {
+        // Once the HTTP request is polled, the service might receive it even if we stop waiting.
+        submitting.set(true);
+        principal
+            .submit_action(client, Action::Approve, challenge, signature)
+            .await
+    };
+    tokio::select! {
+        biased;
+        _ = interrupts.recv() => approval_interrupted(submitting.get()),
+        result = submit => result.map_err(operation_reply_error),
+    }
+}
+
+fn approval_interrupted(submitting: bool) -> ! {
+    let message = if submitting {
+        OPERATION_UNCONFIRMED
+    } else {
+        "Nothing was approved."
+    };
+    cortexkit_cli_output::errln!("{message}");
+    terminal_echo::end_by_interrupt();
+}
+
+const OPERATION_UNCONFIRMED: &str = "the requested outcome is unconfirmed; local enrollment state was kept. Run the command again to check the operation's state.";
+
 fn operation_reply_error(error: ApprovalError) -> DevicesError {
     // The operation may have completed even if its reply was lost or unreadable.
     // Keep local recovery state and ask for a fresh view rather than claim success.
     match error {
         ApprovalError::Client(
-            ClientError::MalformedResponse(_) | ClientError::ResponseTooLarge | ClientError::Transport(_),
-        ) => DevicesError::Usage(
-            "the requested outcome is unconfirmed; local enrollment state was kept. Run the command again to check the operation's state.".into(),
-        ),
+            ClientError::MalformedResponse(_)
+            | ClientError::ResponseTooLarge
+            | ClientError::Transport(_),
+        ) => DevicesError::Usage(OPERATION_UNCONFIRMED.into()),
         other => DevicesError::Approval(other),
     }
 }

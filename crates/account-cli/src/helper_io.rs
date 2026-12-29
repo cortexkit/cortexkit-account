@@ -1,7 +1,10 @@
 use std::{
     io::{self, Read, Write},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +31,8 @@ pub enum RunError {
     OutputLimit(&'static str),
     #[error("the helper did not finish in time")]
     Timeout,
+    #[error("the helper was interrupted")]
+    Interrupted,
 }
 
 enum Done {
@@ -68,30 +73,50 @@ pub(crate) fn run_vault_command(
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Result<CheckedReply, RunError> {
-    run_checking_diagnostic(
+    run_vault_command_interruptibly(command, input, timeout, deadline, None)
+}
+
+pub(crate) fn run_vault_command_interruptibly(
+    command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    interrupted: Option<&AtomicBool>,
+) -> Result<CheckedReply, RunError> {
+    run_command(
         command,
         input,
         timeout,
         deadline,
         Some(VAULT_LOCKED_DIAGNOSTIC),
+        interrupted,
     )
 }
 
 /// Compare an older helper's first error line without passing its diagnostics to the caller.
 /// The byte limit and the deadline apply even when the first line matches.
 pub(crate) fn run_checking_diagnostic(
-    mut command: Command,
+    command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
     deadline: Option<Instant>,
     first_line: Option<&'static str>,
 ) -> Result<CheckedReply, RunError> {
+    run_command(command, input, timeout, deadline, first_line, None)
+}
+
+fn run_command(
+    mut command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    first_line: Option<&'static str>,
+    interrupted: Option<&AtomicBool>,
+) -> Result<CheckedReply, RunError> {
     let now = Instant::now();
     let own_deadline = now + timeout;
     let deadline = deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
-    if deadline <= now {
-        return Err(RunError::Timeout);
-    }
+    remaining_time(deadline, interrupted)?;
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -158,8 +183,14 @@ pub(crate) fn run_checking_diagnostic(
         let mut matched = false;
         let mut only_line = false;
         while pending > 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match receive.recv_timeout(remaining) {
+            let remaining = remaining_time(deadline, interrupted)?;
+            // Check for Ctrl-C even when the child still has both output pipes open.
+            let interval = if interrupted.is_some() {
+                remaining.min(EXIT_CHECK_INTERVAL)
+            } else {
+                remaining
+            };
+            match receive.recv_timeout(interval) {
                 Ok(event) => {
                     match event? {
                         Done::Input => {}
@@ -174,15 +205,13 @@ pub(crate) fn run_checking_diagnostic(
                     }
                     pending -= 1;
                 }
+                Err(RecvTimeoutError::Timeout) if interrupted.is_some() => continue,
                 Err(RecvTimeoutError::Timeout) => return Err(RunError::Timeout),
                 Err(RecvTimeoutError::Disconnected) => return Err(RunError::Output),
             }
         }
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(RunError::Timeout);
-            }
+            let remaining = remaining_time(deadline, interrupted)?;
             if let Some(status) = child.try_wait().map_err(|_| RunError::Output)? {
                 return Ok(CheckedReply {
                     status,
@@ -196,11 +225,28 @@ pub(crate) fn run_checking_diagnostic(
     })();
     if result.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
+        let status = child.wait();
         // A descendant could still hold a pipe open. Do not join the I/O threads
         // on refusal; they exit when their bounded I/O finishes or the pipe closes.
+        if interrupted.is_some() && status.is_ok_and(crate::terminal_echo::was_interrupted) {
+            return Err(RunError::Interrupted);
+        }
     }
     result
+}
+
+fn remaining_time(
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+) -> Result<Duration, RunError> {
+    if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(RunError::Interrupted);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(RunError::Timeout);
+    }
+    Ok(remaining)
 }
 
 #[cfg(test)]

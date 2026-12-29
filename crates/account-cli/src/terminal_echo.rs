@@ -75,12 +75,8 @@ fn set_mode((terminal, mode): &Mode) {
 fn restore_on_interrupt() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        #[cfg(unix)]
-        let interrupts = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
-        #[cfg(windows)]
-        let interrupts = tokio::signal::windows::ctrl_c();
         // Without a handler the prompt still works, so a failure isn't worth ending it.
-        let Ok(mut interrupts) = interrupts else {
+        let Ok(mut interrupts) = interrupts() else {
             return;
         };
         tokio::spawn(async move {
@@ -93,19 +89,44 @@ fn restore_on_interrupt() {
 }
 
 #[cfg(unix)]
-fn end_by_interrupt() {
+pub(crate) fn interrupts() -> io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+}
+
+#[cfg(windows)]
+pub(crate) fn interrupts() -> io::Result<tokio::signal::windows::CtrlC> {
+    tokio::signal::windows::ctrl_c()
+}
+
+#[cfg(unix)]
+pub(crate) fn was_interrupted(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(libc::SIGINT)
+}
+
+#[cfg(windows)]
+const CONTROL_C_EXIT: i32 = 0xC000_013A_u32 as i32;
+
+#[cfg(windows)]
+pub(crate) fn was_interrupted(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(CONTROL_C_EXIT)
+}
+
+#[cfg(unix)]
+pub(crate) fn end_by_interrupt() -> ! {
     // With the default action back in place, the signal ends this process, and its parent
     // sees that it was interrupted.
     unsafe {
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::raise(libc::SIGINT);
     }
+    std::process::exit(130);
 }
 
 #[cfg(windows)]
-fn end_by_interrupt() {
+pub(crate) fn end_by_interrupt() -> ! {
     // STATUS_CONTROL_C_EXIT, with which Windows itself ends an interrupted program.
-    std::process::exit(0xC000_013A_u32 as i32);
+    std::process::exit(CONTROL_C_EXIT);
 }
 
 #[cfg(windows)]

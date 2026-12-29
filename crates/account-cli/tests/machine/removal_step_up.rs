@@ -296,7 +296,7 @@ fn completion_step(payload: &Value, code: &str, body: Value) -> Step {
 }
 
 #[tokio::test]
-async fn removal_completion_binds_attestation_claims_and_checks_local_expiry() {
+async fn removal_completion_binds_attestation_claims_and_requires_numeric_expiry() {
     let now_s = now_ms() / 1000;
     let expires_at_s = now_s + 300;
     for (case, field, wrong) in [
@@ -322,7 +322,6 @@ async fn removal_completion_binds_attestation_claims_and_checks_local_expiry() {
         ),
         ("target array", "target", json!([ACCOUNT, OTHER_KEY_ID])),
         ("non-numeric expiry", "exp", json!(expires_at_s.to_string())),
-        ("expired", "exp", json!(now_s.saturating_sub(1))),
     ] {
         let code = random_secret();
         let payload = challenge_payload(&code);
@@ -361,11 +360,6 @@ async fn removal_completion_binds_attestation_claims_and_checks_local_expiry() {
                     result.header_value() == value,
                     "attestation header value changed"
                 );
-                assert_eq!(result.expires_at_s(), expires_at_s);
-            }
-            "expired" => {
-                assert!(matches!(result, Err(RemovalCompletionError::Expired)));
-                assert_eq!(result.err().unwrap().to_string(), "By this computer's clock, the confirmation is already too old. Check the date and time on this computer, then run the command again. Nothing was removed.");
             }
             _ => assert!(
                 matches!(result, Err(RemovalCompletionError::Failed(Error::Invalid))),
