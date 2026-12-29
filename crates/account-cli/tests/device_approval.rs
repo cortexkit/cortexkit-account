@@ -139,6 +139,10 @@ assert args[2] == "signing:ck-account-machine:1", args
 payload = sys.stdin.buffer.read()
 with open({log:?}, "ab") as log:
     log.write(payload + b"\n")
+refusal = pathlib.Path(__file__).with_name("approval-refusal")
+if payload.startswith(b"cortexkit-machine-approve|v1|") and refusal.exists():
+    print("private vault diagnostic", file=sys.stderr)
+    sys.exit(int(refusal.read_text()))
 r = subprocess.run([{exe}, "--ignored", "--exact", "device_vault_signing_subprocess", "--nocapture"], input=payload, capture_output=True, check=True)
 lines = (r.stdout + r.stderr).decode().splitlines()
 print(next(l for l in lines if l.startswith("{{")))
@@ -489,9 +493,70 @@ async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
         .approve(ENROLLMENT_ID, &terminal)
         .await;
     assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(terminal
+        .shown
+        .lock()
+        .unwrap()
+        .contains("The Credential Vault may now ask you to verify it's you.\n"));
     assert!(terminal.waited().is_empty());
     server.finish();
     let _ = home;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approve_verification_refusals_do_not_send_or_expose_vault_diagnostics() {
+    for (exit_code, expected) in [
+        (7, "You didn't confirm that it's you, so nothing was approved."),
+        (8, "This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices."),
+    ] {
+        let home = StateHome::with_machine();
+        fs::write(home._dir.path().join("approval-refusal"), exit_code.to_string()).unwrap();
+        let target = public_key([9; 32]);
+        let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+        let mut steps = token_steps();
+        steps.push(Step::new("GET", "/v1/machine/approvals", json!({"enrollments": [view.clone()], "cursor": null})));
+        steps.push(Step::new("POST", format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"), action_challenge(&view, "approve")));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let terminal = Scripted::new(&[&code(&target)]);
+        let error = devices(&server, &client).approve(ENROLLMENT_ID, &terminal).await.unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!error.to_string().contains("private vault diagnostic"));
+        server.finish();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approve_expired_after_signing_sends_no_approval() {
+    let home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut challenge = action_challenge(&view, "approve");
+    challenge["expires_at_ms"] = json!("1");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [view], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "POST",
+        format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"),
+        challenge,
+    ));
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let terminal = Scripted::new(&[&code(&target)]);
+    let error = devices(&server, &client)
+        .approve(ENROLLMENT_ID, &terminal)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "The signing window closed before the signature arrived. Run the command again for a fresh one.");
+    let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
+    assert!(signed.contains("cortexkit-machine-approve|v1|"));
+    server.finish();
 }
 
 /// The retyped code is the one thing standing between a person and approving a request

@@ -870,6 +870,7 @@ impl Devices<'_> {
             Action::Approve,
             &target.approval_fingerprint,
         )?;
+        terminal.show("The Credential Vault may now ask you to verify it's you.\n");
         let approved = principal
             .sign_action(self.client, &session.signer, Action::Approve, &challenge)
             .await

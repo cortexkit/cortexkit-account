@@ -33,6 +33,8 @@ pub enum ApprovalError {
     Invalid,
     #[error("Approval is recorded but activation is still in progress; try again in {0} seconds.")]
     ActivationPending(u64),
+    #[error("The signing window closed before the signature arrived. Run the command again for a fresh one.")]
+    SigningWindowClosed,
     #[error(transparent)]
     Transcript(#[from] TranscriptError),
     #[error(transparent)]
@@ -715,7 +717,22 @@ impl Principal {
         }
         let key_id = self.key_id()?;
         let bytes = action_transcript(challenge, key_id)?;
-        let signature = self.sign(signer, &bytes)?;
+        let signature = if matches!(action, Action::Approve) {
+            let signature = signer.sign_device_approval(&bytes)?;
+            if signature.public_key_hex != self.machine.public_key_hex {
+                return Err(Error::Vault.into());
+            }
+            let expires: u64 = challenge
+                .expires_at_ms
+                .parse()
+                .map_err(|_| ApprovalError::Invalid)?;
+            if crate::machine::now_ms() >= expires {
+                return Err(ApprovalError::SigningWindowClosed);
+            }
+            signature.signature_hex
+        } else {
+            self.sign(signer, &bytes)?
+        };
         let reply: ActionReply = self
             .send(
                 client,

@@ -52,7 +52,7 @@ pub(crate) struct CheckedReply {
     pub status: ExitStatus,
     pub stdout: Zeroizing<Vec<u8>>,
     pub matched: bool,
-    only_line: bool,
+    pub(crate) only_line: bool,
 }
 
 impl CheckedReply {
