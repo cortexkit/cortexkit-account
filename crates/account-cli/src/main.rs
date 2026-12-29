@@ -52,6 +52,7 @@ use cortexkit_account_cli::{
 // that command, never the `ck-account` file.
 const STATUS_SUMMARY: &str = "Show the signed-in account and this computer";
 const STATUS_LONG: &str = "Show the signed-in account and this computer.\n\n\
+In a terminal, also check whether Connected Devices is signed in to the same account.\n\n\
 With --json, prints one object with this shape (null fields remain present):\n\
 {\"signed_in\": bool, \"account_id\": string|null, \"methods\": [{\"kind\",\"label\"}]|null, \"computer\": {\"label\",\"key_id\",\"created_at_ms\",\"last_used_at_ms\",\"revoked\": bool}|null, \"deletion\": object|null, \"reachable\": bool, \"error\": {\"code\",\"message\"}|null}.\n\
 Times are Unix milliseconds or null when no live key record was read. A removed\n\
@@ -138,8 +139,8 @@ enum Command {
         /// github (default), passkey, apple or google.
         #[arg(long, value_enum, hide_possible_values = true)]
         method: Option<LoginMethod>,
-        /// Paste the browser's completion code instead of receiving its local redirect.
-        /// Like --no-browser, it skips the question about where the sign-in page opens.
+        /// Print the sign-in link without opening a browser, and paste the completion
+        /// code instead of using a local redirect.
         #[arg(long)]
         paste: bool,
         /// Expected sign-in: GitHub login (optional @), verified Apple or Google sign-in email,
@@ -446,10 +447,8 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 login(&client, options).await
             }
             .await;
-            if result.is_ok() && !pair && login_choice::interactive(json) {
-                output.human_line(format_args!(
-                    "If this computer doesn’t appear on your other devices, run `ck account login --pair`."
-                ));
+            if result.is_ok() && !pair && !resume && login_choice::interactive(json) {
+                output.human_line(format_args!("{}", login_choice::PAIR_TIP));
             }
             return output.finish(result);
         }
@@ -812,6 +811,7 @@ async fn login(
         path: &path,
         output,
         method,
+        paste,
         no_browser,
         pair,
         resume,
@@ -960,6 +960,9 @@ async fn login(
     let interactive = login_choice::interactive(output.is_json());
     if expected_account.is_none() && !interactive {
         return Err(machine::Error::NeedsAccount.into());
+    }
+    if interactive && !pair {
+        output.human_line(format_args!("{}", login_choice::PAIR_TIP));
     }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
@@ -1207,6 +1210,7 @@ struct BothHalves<'a> {
     path: &'a std::path::Path,
     output: &'a login_output::Output,
     method: Option<LoginMethod>,
+    paste: bool,
     no_browser: bool,
     pair: bool,
     resume: bool,
@@ -1263,13 +1267,14 @@ impl BothHalves<'_> {
         joined_with: Option<&str>,
         saved: &std::path::Path,
     ) -> Result<Option<join_enroll::Request>, AppError> {
-        let method =
-            login_choice::once_more(self.method, joined_with, &mut login_choice::LiveTerminal)?;
+        let terminal = &mut login_choice::LiveTerminal;
+        let no_browser = login_choice::returning_no_browser(self.paste, self.no_browser, terminal)?;
+        let method = login_choice::once_more(self.method, joined_with, terminal)?;
         let Authenticated {
             token,
             signin_context,
             ..
-        } = ordinary_sign_in(self.client, method, None, self.no_browser).await?;
+        } = ordinary_sign_in(self.client, method, None, no_browser).await?;
         let context = signin_context.ok_or(AppError::MissingSigninContext)?;
         Ok(join_enroll::enroll(
             self.join, account, &token, &context, saved,

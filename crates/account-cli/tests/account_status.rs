@@ -163,6 +163,262 @@ fn live_steps(
     steps
 }
 
+fn local_bus(
+    home: &StateHome,
+) -> (
+    std::net::TcpListener,
+    subc_transport::connection_file::ConnectionInfo,
+    PathBuf,
+) {
+    use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let info = ConnectionInfo {
+        schema: SCHEMA_VERSION,
+        wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+        endpoints: vec![Endpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        }],
+        key: vec![7; 32],
+        daemon_id: [8; 16],
+        pid: std::process::id(),
+        daemon_ver: "test".into(),
+    };
+    let path = home.dir.path().join("local.connection");
+    connection_file::write_atomic(&path, &info).unwrap();
+    (listener, info, path)
+}
+
+#[test]
+fn terminal_status_makes_one_read_only_connected_devices_account_check() {
+    use std::{thread, time::Duration};
+    use subc_protocol::{frame::Frame, Flags, FrameType, Priority};
+    use subc_transport::{authenticate_server, read_frame, write_frame};
+
+    let other = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let error = |code| json!({"code":code,"message":"synthetic local response"});
+    let signed_out = "Connected Devices is signed out on this computer. Run `ck account login --pair` to connect it to your other devices.";
+    let still_waiting = "Connected Devices hasn't finished signing in on this computer. Run `ck account login --pair` to see where it stands.";
+    let saved = |account| {
+        json!({
+            "account": account,
+            "enrollment_id": support::standin::ENROLLMENT_ID,
+            "code": "4862-0469-1599",
+            "activate_after_ms": "1800000000000",
+        })
+        .to_string()
+    };
+    for (kind, reply, expected, saved_request) in [
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(still_waiting),
+            Some(saved(ACCOUNT)),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            Some(saved(other)),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            Some("unreadable request".into()),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            None,
+        ),
+        (
+            FrameType::Response,
+            json!({"account_id":other}),
+            Some("Connected Devices uses a different account on this computer."),
+            None,
+        ),
+        (
+            FrameType::Response,
+            json!({"account_id":ACCOUNT}),
+            None,
+            None,
+        ),
+        (
+            FrameType::Error,
+            json!({"code":"account_deleted","message":"synthetic local response","detail":{"account_id":other}}),
+            Some("Connected Devices still belongs to a deleted account on this computer."),
+            None,
+        ),
+        (
+            FrameType::Error,
+            error("credential_invalid"),
+            Some("Connected Devices can't read its sign-in on this computer."),
+            None,
+        ),
+        (FrameType::Error, error("fed_not_ready"), None, None),
+        (FrameType::Error, error("account_deleted"), None, None),
+        (
+            FrameType::Response,
+            json!({"account_id":"not-an-account"}),
+            None,
+            None,
+        ),
+    ] {
+        let home = StateHome::new(true);
+        let saved_path = home
+            .dir
+            .path()
+            .join("cortexkit/account/connected-devices-request.json");
+        let saved_before = saved_request.map(|saved| {
+            cortexkit_account_cli::secret_file::write_secret_atomic(&saved_path, saved.as_bytes())
+                .unwrap();
+            fs::read(&saved_path).unwrap()
+        });
+        let remote = StandIn::new(live_steps(json!([]), None, None));
+        let (listener, info, path) = local_bus(&home);
+        let bus = thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    authenticate_server(&mut stream, &info.key, &info.daemon_id, &info.daemon_ver, Duration::from_secs(3)).await.unwrap();
+                    for (channel, epoch, kind, body) in [
+                        (0, 0, FrameType::Response, json!({"op":"route.open","route_channel":7,"route_epoch":11})),
+                        (7, 11, kind, reply),
+                    ] {
+                        let request = read_frame(&mut stream).await.unwrap().unwrap();
+                        assert_eq!((request.header.channel, request.header.epoch), (channel, epoch));
+                        let request_body: Value = serde_json::from_slice(&request.body).unwrap();
+                        if channel == 0 {
+                            assert!(matches!(serde_json::from_value::<subc_control::ClientControlRequest>(request_body),
+                                Ok(subc_control::ClientControlRequest::RouteOpen {
+                                    target: subc_protocol::RouteTarget::ManagementSurface {module_id},
+                                    consumer_identity: None, ..
+                                }) if module_id == "callosum"));
+                        } else {
+                            assert!(request_body == json!({"method":"callosum.account_read","params":{}}));
+                        }
+                        let frame = Frame::build(kind, Flags::new(false, Priority::Interactive, true), channel, epoch, request.header.corr, body.to_string().into_bytes()).unwrap();
+                        write_frame(&mut stream, &frame).await.unwrap();
+                    }
+                    assert!(read_frame(&mut stream).await.unwrap().is_none(), "sent more than one local read");
+                }).await.expect("status did not finish its local read");
+            });
+        });
+        let mut command = home.command(Some(&remote.base), &["status"]);
+        #[cfg(unix)]
+        let unexpected_call = {
+            let helper = home.dir.path().join("ck");
+            let marker = home.dir.path().join("ck-called");
+            fs::write(&helper, "#!/bin/sh\n: > \"$CK_CALL_MARKER\"\nexit 1\n").unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            command.env("CK_BIN", helper).env("CK_CALL_MARKER", &marker);
+            marker
+        };
+        let out = command
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("SUBC_CONNECTION_FILE", path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains(other));
+        assert!(!text.contains("synthetic local response"));
+        assert!(
+            text.lines()
+                .find(|line| line.starts_with("Connected Devices"))
+                == expected,
+            "wrong Connected Devices status for this reply"
+        );
+        assert!(out.stderr.is_empty());
+        bus.join().unwrap();
+        remote.finish();
+        #[cfg(unix)]
+        assert!(
+            !unexpected_call.exists(),
+            "status called a Connected Devices helper"
+        );
+        match saved_before {
+            Some(saved) => assert!(
+                fs::read(&saved_path).unwrap() == saved,
+                "status rewrote the saved request"
+            ),
+            None => assert!(!saved_path.exists(), "status created a saved request"),
+        }
+    }
+}
+
+#[test]
+fn status_waiting_for_approval_omits_connected_devices_account_check() {
+    use cortexkit_account_cli::enrollment_state::{self, Pending};
+    use support::standin::{fingerprint, machine_enrollment, ENROLLMENT_ID};
+
+    let home = StateHome::new(false);
+    let state_dir = home.dir.path().join("cortexkit/account");
+    let mut machine = support::machine();
+    machine.key_id = None;
+    machine.save(&state_dir.join("machine.json")).unwrap();
+    let mut view = machine_enrollment(ENROLLMENT_ID, &machine.public_key_hex, "pending");
+    view["account"] = json!(ACCOUNT);
+    let remote = StandIn::new(vec![Step::new(
+        "GET",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+        json!({"enrollment":view,"retry_after_s":60}),
+    )]);
+    let pending = Pending {
+        service_origin: Some(remote.base.clone()),
+        loaded: None,
+        write_id: None,
+        account: ACCOUNT.into(),
+        device_id: ENROLLMENT_ID.into(),
+        target_machine_key_id: None,
+        ed25519_pubkey_hex: machine.public_key_hex.clone(),
+        approval_fingerprint: fingerprint(&machine.public_key_hex),
+        enrollment_token: zeroize::Zeroizing::new("synthetic enrollment token".into()),
+        token_expires_at_ms: None,
+        pair: None,
+    };
+    enrollment_state::save(&state_dir.join("enrollment.json"), &pending).unwrap();
+    let (listener, _, path) = local_bus(&home);
+    let out = home
+        .command(Some(&remote.base), &["status"])
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("SUBC_CONNECTION_FILE", path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("This computer waits for approval on another device of yours."));
+    assert!(!shown.contains("Connected Devices"));
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "an enrollment report should not ask for the local Connected Devices account"
+    );
+    remote.finish();
+}
+
+#[test]
+fn json_and_redirected_status_do_not_ask_connected_devices() {
+    for (args, assume_tty) in [(&["status"][..], false), (&["status", "--json"][..], true)] {
+        let home = StateHome::new(false);
+        let (listener, _, path) = local_bus(&home);
+        let mut command = home.command(None, args);
+        command
+            .env("SUBC_CONNECTION_FILE", path)
+            .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
+        if assume_tty {
+            command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
+        }
+        assert!(command.output().unwrap().status.success());
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+}
+
 fn vector_observation(name: &str) -> Value {
     serde_json::from_str::<Value>(VECTORS).unwrap()["observations"]
         .as_array()
@@ -475,7 +731,7 @@ fn status_not_signed_in_human_and_json_exit_zero() {
     assert!(human.stderr.is_empty(), "{human:?}");
     assert_eq!(
         String::from_utf8(human.stdout).unwrap(),
-        "Not signed in. Run `ck account login`.\n"
+        "Not signed in. Run `ck account login`.\nTo connect this computer to your other devices with one sign-in, run `ck account login --pair`.\n"
     );
 
     let json_output = home.run(None, &["status", "--json"]);
@@ -494,6 +750,96 @@ fn status_not_signed_in_human_and_json_exit_zero() {
             "error": null,
         })
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn login_and_status_distinguish_a_password_locked_vault_without_a_key_lookup() {
+    let locked = "The Credential Vault is locked. Enter its password with `ck auth unlock`.";
+    let generic = "Check that it is running: ck auth status";
+    let key_gone = "This computer's account key isn't in the Credential Vault any more";
+    for (saved, args, behavior, expected, calls) in [
+        (
+            false,
+            &["login", "--method", "github"][..],
+            "locked",
+            locked,
+            "list\n",
+        ),
+        (
+            true,
+            &["login", "--method", "github"][..],
+            "locked",
+            locked,
+            "sign\n",
+        ),
+        (true, &["status"][..], "locked", locked, "sign\n"),
+        (true, &["status", "--json"][..], "locked", locked, "sign\n"),
+        (true, &["status"][..], "stopped", generic, "sign\nlist\n"),
+        (true, &["status"][..], "suffix", generic, "sign\nlist\n"),
+        (true, &["status"][..], "stdout", generic, "sign\nlist\n"),
+        (true, &["status"][..], "wrong_code", generic, "sign\nlist\n"),
+        (true, &["status"][..], "absent", key_gone, "sign\nlist\n"),
+    ] {
+        let home = StateHome::new(saved);
+        let log = home.dir.path().join("vault-calls");
+        let server = StandIn::new(if saved && args[0] == "login" {
+            vec![token_steps().remove(0)]
+        } else {
+            Vec::new()
+        });
+        fs::write(&home.vault, r#"#!/usr/bin/env python3
+import os, sys
+mode = os.environ['VAULT_FIXTURE']
+verb = sys.argv[1]
+with open(os.environ['VAULT_CALLS'], 'a') as log:
+    print(verb, file=log)
+if verb == 'sign':
+    sys.stdin.buffer.read()
+elif mode != 'locked':
+    credentials = '[]' if mode == 'absent' else '[{"id":"signing:ck-account-machine:1","state":"active"}]'
+    print('{"v":1,"credentials":' + credentials + '}')
+    sys.exit(0)
+if mode in ('locked', 'suffix', 'stdout', 'wrong_code'):
+    print("error: Locked. Enter the vault's password with `ck auth unlock`.", file=sys.stderr)
+if mode == 'stdout':
+    print('synthetic-helper-output')
+if mode == 'suffix':
+    print('synthetic-helper-output', file=sys.stderr)
+if mode in ('stopped', 'absent'):
+    print('synthetic-helper-output', file=sys.stderr)
+sys.exit(3 if mode == 'wrong_code' else 4)
+"#).unwrap();
+        let out = home
+            .command(Some(&server.base), args)
+            .env("VAULT_CALLS", &log)
+            .env("VAULT_FIXTURE", behavior)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{} / {saved} / {behavior}",
+            args[0]
+        );
+        if args.contains(&"--json") {
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(report["error"]["code"] == "vault_error");
+            assert!(report["error"]["message"] == expected);
+            assert!(out.stderr.is_empty());
+        } else {
+            let shown = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                shown.contains(expected),
+                "{} / {saved} / {behavior}: wrong vault advice",
+                args[0]
+            );
+            assert!(!shown.contains("synthetic-helper-output"));
+            assert!(!shown.contains("error: Locked"));
+        }
+        assert_eq!(fs::read_to_string(log).unwrap(), calls);
+        server.finish();
+    }
 }
 
 #[test]
@@ -590,9 +936,10 @@ fn status_revoked_and_unknown_key_refusals_human_and_json() {
                     })
                 );
             } else {
-                assert_eq!(
-                    String::from_utf8(output.stdout).unwrap(),
-                    format!("{message}\n")
+                assert!(
+                    String::from_utf8(output.stdout).unwrap() ==
+                    format!("{message}\nTo connect this computer to your other devices with one sign-in, run `ck account login --pair`.\n"),
+                    "the removed computer needs both its status and the pair guidance"
                 );
             }
         }

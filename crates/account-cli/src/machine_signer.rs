@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_bounded, RunError},
+    helper_io::{run_vault_command, RunError},
     machine::{hex, unhex, Error},
     relay_vault::Vault,
 };
@@ -112,11 +112,21 @@ impl VaultSigner {
     }
 
     pub fn machine_inventory(&self) -> Result<Vec<String>, Error> {
-        let mut ids = self.vault().inventory().map_err(vault_error)?;
+        let mut ids = self.inventory()?;
         ids.retain(|id| machine_key_number(id).is_ok());
         ids.sort_unstable();
         ids.dedup();
         Ok(ids)
+    }
+
+    fn inventory(&self) -> Result<Vec<String>, Error> {
+        let output = self.run(&["list", "--json"], VAULT_ANSWERS)?;
+        let text = std::str::from_utf8(&output).map_err(|_| Error::Vault)?;
+        crate::relay_vault::parse_inventory(text).map_err(vault_error)
+    }
+
+    fn present(&self) -> Result<bool, Error> {
+        Ok(self.inventory()?.iter().any(|entry| entry == &self.id))
     }
 
     pub fn remove_machine_record(&self) -> Result<(), Error> {
@@ -160,12 +170,15 @@ impl VaultSigner {
         let mut command = self.command()?;
         command.args(args);
         let limit = test_limit().unwrap_or(limit);
-        let (status, stdout) =
-            run_bounded(command, None, limit, self.deadline).map_err(|_| Error::Vault)?;
-        if !status.success() {
+        let reply =
+            run_vault_command(command, None, limit, self.deadline).map_err(|_| Error::Vault)?;
+        if reply.vault_password_locked() {
+            return Err(Error::VaultLocked);
+        }
+        if !reply.status.success() {
             return Err(Error::Vault);
         }
-        Ok(stdout)
+        Ok(reply.stdout)
     }
 
     /// Every grant of the vault, as the table that `ck auth grants` prints.
@@ -221,7 +234,7 @@ impl VaultSigner {
     /// This key's public half. The key is made first if it doesn't exist. The vault may ask the
     /// person before it makes one, so `announce` shows `VAULT_MAY_ASK` then.
     pub fn ensure_key(&self, announce: impl FnOnce()) -> Result<String, Error> {
-        let present = self.vault().present(&self.id).map_err(vault_error)?;
+        let present = self.present()?;
         if !present {
             announce();
             let output = self.run(
@@ -283,7 +296,7 @@ impl MachineSigner for VaultSigner {
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
         let mut command = self.command()?;
         command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
-        let (status, stdout) = run_bounded(
+        let reply = run_vault_command(
             command,
             Some(payload),
             Duration::from_secs(30),
@@ -293,20 +306,22 @@ impl MachineSigner for VaultSigner {
             RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
             _ => Error::Vault,
         })?;
-        if !status.success() {
+        if reply.vault_password_locked() {
+            return Err(Error::VaultLocked);
+        }
+        if !reply.status.success() {
             // Only a vault that lists its keys without this one proves that it is gone.
-            let gone = machine_key_number(&self.id).is_ok()
-                && matches!(self.vault().present(&self.id), Ok(false));
+            let gone = machine_key_number(&self.id).is_ok() && matches!(self.present(), Ok(false));
             return Err(if gone {
                 Error::VaultKeyGone
             } else {
                 Error::Vault
             });
         }
-        if stdout.len() > 8192 {
+        if reply.stdout.len() > 8192 {
             return Err(Error::Vault);
         }
-        parse_signature(&stdout, payload)
+        parse_signature(&reply.stdout, payload)
     }
 }
 

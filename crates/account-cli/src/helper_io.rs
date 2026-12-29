@@ -11,6 +11,10 @@ use zeroize::Zeroizing;
 const STDOUT_LIMIT: u64 = 1024 * 1024;
 const STDERR_LIMIT: u64 = 64 * 1024;
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+const VAULT_LOCKED_DIAGNOSTIC: &str =
+    "error: Locked. Enter the vault's password with `ck auth unlock`.";
+pub(crate) const VAULT_LOCKED_MESSAGE: &str =
+    "The Credential Vault is locked. Enter its password with `ck auth unlock`.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -29,7 +33,7 @@ pub enum RunError {
 enum Done {
     Input,
     Stdout(Zeroizing<Vec<u8>>),
-    Stderr(bool),
+    Stderr { matched: bool, only_line: bool },
 }
 
 /// Without `input` the helper reads nothing. It never gets this program's own input: its output
@@ -48,6 +52,29 @@ pub(crate) struct CheckedReply {
     pub status: ExitStatus,
     pub stdout: Zeroizing<Vec<u8>>,
     pub matched: bool,
+    only_line: bool,
+}
+
+impl CheckedReply {
+    pub(crate) fn vault_password_locked(&self) -> bool {
+        // The exit code alone is also used for other vault and key errors.
+        self.status.code() == Some(4) && self.stdout.is_empty() && self.only_line
+    }
+}
+
+pub(crate) fn run_vault_command(
+    command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<CheckedReply, RunError> {
+    run_checking_diagnostic(
+        command,
+        input,
+        timeout,
+        deadline,
+        Some(VAULT_LOCKED_DIAGNOSTIC),
+    )
 }
 
 /// Compare an older helper's first error line without passing its diagnostics to the caller.
@@ -111,12 +138,14 @@ pub(crate) fn run_checking_diagnostic(
             io::copy(&mut reader, &mut io::sink())
         };
         let result = match drained {
-            Ok(n) if n <= STDERR_LIMIT => Ok(Done::Stderr(first_line.is_some_and(|expected| {
-                std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|s| s.lines().next())
-                    == Some(expected)
-            }))),
+            Ok(n) if n <= STDERR_LIMIT => {
+                let mut lines = std::str::from_utf8(&bytes).unwrap_or_default().lines();
+                let matched = first_line.is_some_and(|expected| lines.next() == Some(expected));
+                Ok(Done::Stderr {
+                    matched,
+                    only_line: matched && lines.next().is_none(),
+                })
+            }
             Ok(_) => Err(RunError::OutputLimit("stderr")),
             Err(_) => Err(RunError::Output),
         };
@@ -127,6 +156,7 @@ pub(crate) fn run_checking_diagnostic(
         let mut pending = 2 + usize::from(input.is_some());
         let mut stdout = Zeroizing::new(Vec::new());
         let mut matched = false;
+        let mut only_line = false;
         while pending > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match receive.recv_timeout(remaining) {
@@ -134,7 +164,13 @@ pub(crate) fn run_checking_diagnostic(
                     match event? {
                         Done::Input => {}
                         Done::Stdout(bytes) => stdout = bytes,
-                        Done::Stderr(found) => matched = found,
+                        Done::Stderr {
+                            matched: found,
+                            only_line: single,
+                        } => {
+                            matched = found;
+                            only_line = single;
+                        }
                     }
                     pending -= 1;
                 }
@@ -152,6 +188,7 @@ pub(crate) fn run_checking_diagnostic(
                     status,
                     stdout,
                     matched,
+                    only_line,
                 });
             }
             thread::sleep(remaining.min(EXIT_CHECK_INTERVAL));

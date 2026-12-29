@@ -231,6 +231,43 @@ fn one_more_sign_in_signs_in_connected_devices() {
     }
 }
 
+#[test]
+fn returning_connected_devices_honors_paste_and_offers_the_browser_choice() {
+    for (flag, answer, opens_browser) in [
+        (Some("--paste"), "", false),
+        (Some("--no-browser"), "", false),
+        (None, "2\n", false),
+        (None, "1\n", true),
+    ] {
+        let replay = in_the_account();
+        let server = account_with(sign_in("github", ACCOUNT));
+        let mut script = missing(&replay);
+        script.push(answer_for("it_joins_at_once", ACCOUNT));
+        fs::write(replay.script_path(), json!(with_dates(script)).to_string()).unwrap();
+        let browser_log = replay.run._dir.path().join("browser.log");
+        let mut command = replay.cli(&server.base);
+        command
+            .args(["login", "--pair", "--method", "github"])
+            .args(flag)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser_log)
+            .env("DISPLAY", ":0");
+        let (exit, stdout, _) = run(&mut command, answer);
+        assert_eq!(exit, Some(0), "returning sign-in did not finish");
+        assert_eq!(
+            stdout.contains("Where should the sign-in page open?"),
+            flag.is_none()
+        );
+        assert_eq!(
+            stdout.contains("Open this URL manually: https://github.com/login/device"),
+            !opens_browser
+        );
+        assert_eq!(browser_log.exists(), opens_browser);
+        replay.finish_script();
+        server.finish();
+    }
+}
+
 /// Connected Devices doesn't know the account of this computer's key. It would join any account
 /// that the person signs in to, so it may not even hear of this sign-in.
 #[test]

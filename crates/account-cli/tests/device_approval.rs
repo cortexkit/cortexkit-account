@@ -3134,6 +3134,8 @@ async fn reply_self_removal_is_bound_before_signing() {
         "generation",
         "matching",
         "matching-name",
+        "matching-scrubbed-name",
+        "matching-shadowed-id",
         "matching-word",
         "matching-public",
     ] {
@@ -3152,7 +3154,16 @@ async fn reply_self_removal_is_bound_before_signing() {
             _ => {}
         }
         let mut steps = token_steps();
-        steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+        let name = if mismatch == "matching-scrubbed-name" {
+            "Local\u{200b} computer"
+        } else {
+            "Local computer"
+        };
+        let mut keys = vec![live_key(KEY_ID, name, None)];
+        if mismatch == "matching-shadowed-id" {
+            keys.push(live_key(OTHER_KEY_ID, KEY_ID, None));
+        }
+        steps.push(keys_step(json!(keys)));
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -3168,13 +3179,13 @@ async fn reply_self_removal_is_bound_before_signing() {
         let server = StandIn::new(steps);
         let client = server.client();
         let target = match mismatch {
-            "matching-name" => "Local computer",
+            "matching-name" | "matching-scrubbed-name" => "Local computer",
             "matching-word" => "this-computer",
             "matching-public" => COMPUTER_PUBLIC,
             _ => KEY_ID,
         };
         // Only a name asks first. Any other prompt would find no answer here and fail.
-        let answers: &[&str] = if mismatch == "matching-name" {
+        let answers: &[&str] = if matches!(mismatch, "matching-name" | "matching-scrubbed-name") {
             &["y"]
         } else {
             &[]
@@ -3192,14 +3203,13 @@ async fn reply_self_removal_is_bound_before_signing() {
     }
 }
 
-/// `this-computer` is also a name that a computer can have.
 #[tokio::test]
-async fn the_word_for_this_computer_is_refused_if_another_one_has_it_as_its_name() {
+async fn the_shortcut_is_ambiguous_with_another_computers_displayed_name() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.push(keys_step(json!([
         live_key(KEY_ID, "Local computer", None),
-        live_key(OTHER_KEY_ID, "this-computer", None),
+        live_key(OTHER_KEY_ID, "this-\u{200b}computer", None),
     ])));
     let server = StandIn::new(steps);
     let client = server.client();
@@ -3209,10 +3219,44 @@ async fn the_word_for_this_computer_is_refused_if_another_one_has_it_as_its_name
         .unwrap_err()
         .to_string();
     for part in ["Nothing was removed", KEY_ID, OTHER_KEY_ID] {
-        assert!(error.contains(part), "{error}");
+        assert!(error.contains(part));
     }
     // Nothing was asked of the service after the list.
     server.finish();
+}
+
+#[tokio::test]
+async fn removal_counts_displayed_name_collisions_and_rejects_truncated_names() {
+    for (target, local, other, expected) in [
+        (
+            "Desk".to_owned(),
+            "Desk",
+            "De\u{200b}sk".to_owned(),
+            "More than one computer",
+        ),
+        (
+            "x".repeat(64),
+            "Desk",
+            "x".repeat(65),
+            "doesn't show the full name",
+        ),
+    ] {
+        let _home = StateHome::with_machine();
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([
+            live_key(KEY_ID, local, None),
+            live_key(OTHER_KEY_ID, &other, None),
+        ])));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let result = devices(&server, &client)
+            .remove(&target, None, &Scripted::new(&[]))
+            .await;
+        assert!(
+            matches!(result, Err(DevicesError::Usage(text)) if text.contains(expected) && text.contains("key ID"))
+        );
+        server.finish();
+    }
 }
 
 #[tokio::test]
