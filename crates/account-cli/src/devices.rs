@@ -1654,20 +1654,6 @@ impl Devices<'_> {
                 ),
                 other => DevicesError::Approval(other),
             })?;
-        let still_fresh = || {
-            if challenge
-                .expires_at_ms
-                .parse::<u64>()
-                .is_ok_and(|deadline| deadline > terminal.now_ms())
-            {
-                Ok(())
-            } else {
-                Err(DevicesError::Usage(
-                    "The removal challenge has expired. Nothing was removed.".into(),
-                ))
-            }
-        };
-        still_fresh()?;
         let mut heading = format!(
             "Removing this computer from account {}.\n",
             session.machine.account
@@ -1683,7 +1669,7 @@ impl Devices<'_> {
         if last_approver {
             confirm_last_approver_self_removal(terminal)?;
         }
-        still_fresh()?;
+        // Only the service decides whether the answer came too late: this clock can be wrong.
         let removal = principal
             .sign_removal(
                 self.client,
