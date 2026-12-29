@@ -22,6 +22,8 @@ use std::{cell::RefCell, path::Path};
 
 const CASES: &str = include_str!("../fixtures/join-enroll-v2/cases.json");
 const EARLIER_CASES: &str = include_str!("../fixtures/join-enroll-v1/cases.json");
+/// The answers with the date on which a waiting computer joins by itself.
+const DATE_CASES: &str = include_str!("../fixtures/join-waiting-date-v1/cases.json");
 /// The account and the request in the recorded answers.
 const RECORDED_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const REQUEST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -801,6 +803,43 @@ fn a_connected_devices_wait_updates_only_the_date_and_keeps_the_same_code() {
     server.finish();
 }
 
+/// The recorded answers in the order in which a person can meet them. An answer without a date
+/// and one that failed leave the shown date as it is.
+#[test]
+fn the_recorded_waiting_dates_are_shown_once_each() {
+    let dated = |name: &str| recorded_answer(DATE_CASES, name, ACCOUNT);
+    let replay = in_the_account();
+    let server = account_with([]);
+    save_request(&replay, ACCOUNT, DUE);
+    let script = vec![
+        dated("initial_date"),
+        dated("date_moves_later"),
+        dated("saved_date_during_floor"),
+        dated("missing_cloud_date"),
+        dated("date_moves_earlier"),
+        dated("legacy_pending"),
+        answer("status_after_the_approval"),
+    ];
+    let mut command = person(&replay, &server, script);
+    command.env(
+        "CK_ACCOUNT_TEST_WAIT_LOG",
+        replay.run._dir.path().join("waits"),
+    );
+    command.env("CK_ACCOUNT_TEST_NOW_MS", "1000");
+    let (exit, stdout, stderr) = run(&mut command, "");
+    assert_eq!(exit, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.matches(REQUEST_CODE).count(), 1);
+    let mut rest = stdout.as_str();
+    for name in ["initial_date", "date_moves_later", "date_moves_earlier"] {
+        let date = s(&recorded(DATE_CASES, name)["reply"], "activate_after_ms").to_owned();
+        let shown = cortexkit_account_cli::notice::local_moment(date.parse().unwrap());
+        assert_eq!(stdout.matches(&shown).count(), 1, "{name}: {stdout}");
+        rest = rest.split_once(&shown).unwrap().1;
+    }
+    replay.finish_script();
+    server.finish();
+}
+
 #[test]
 fn only_an_old_helpers_argument_refusal_allows_a_plain_status_retry() {
     let usage = "ck-callosum: unexpected argument \"--with-waiting-date\"\nRun 'ck callosum join status --help' for usage.";
@@ -1170,6 +1209,7 @@ fn the_recorded_cases_match_their_checksums() {
         "join-enroll-v2",
         "join-cancel-v1",
         "join-copy-v1",
+        "join-waiting-date-v1",
     ]
     .map(|name| fixtures.join(name))
     {
