@@ -9,19 +9,106 @@ refuse() {
 }
 
 if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <ck-account> <third-party-notices> <darwin-zip>" >&2
+  echo "usage: $0 <ck-account> <third-party-notices> <darwin-zip> | --verify-only <darwin-zip> <scratch-dir>" >&2
   exit 1
 fi
-binary=$1
-notices=$2
-archive=$3
+if [[ "$1" == --verify-only ]]; then
+  archive=$2
+  work=$3
+else
+  binary=$1
+  notices=$2
+  archive=$3
+fi
 archive_name=${archive##*/}
 case "$archive_name" in
-  ck-account-darwin-*.zip) ;;
-  *) refuse "macOS archive must be named ck-account-darwin-<target>.zip" ;;
+  ck-account-darwin-arm64.zip) expected_arch=arm64 ;;
+  ck-account-darwin-x64.zip) expected_arch=x86_64 ;;
+  *) refuse "macOS archive must be named ck-account-darwin-arm64.zip or ck-account-darwin-x64.zip" ;;
 esac
+
+verify_architecture() {
+  local architectures
+  architectures=$(lipo -archs "$1") || refuse "cannot read the Mach-O architecture of $1"
+  # A single-architecture ZIP must not contain a different slice or a universal binary.
+  [[ "$architectures" == "$expected_arch" ]] ||
+    refuse "$archive_name requires $expected_arch, but $1 has $architectures"
+}
+
+verify_libraries() {
+  local libraries foreign
+  # A library from Homebrew exists on the build Mac but not on the Macs of most people.
+  libraries=$(otool -L "$1" | awk 'NR > 1 { print $1 }') || refuse "cannot read the libraries of $1"
+  if foreign=$(grep -Ev '^(/usr/lib|/System/Library)/' <<< "$libraries"); then
+    refuse "$1 needs libraries that macOS doesn't have: $foreign"
+  fi
+}
+
+verify_developer_id() {
+  local path=$1 signature flags identifier team_id authority entitlements
+  codesign --verify --strict "$path" || refuse "strict signature verification failed for $path"
+  if [[ -z "${identity:-}" ]]; then
+    # The verifier has no signing keychain. Require Apple's Developer ID Application
+    # certificate type, rather than trusting the authority's displayed name alone.
+    codesign --verify --strict \
+      --test-requirement='=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+      "$path" || refuse "$path is not signed with an Apple Developer ID Application identity"
+  fi
+  if ! signature=$(codesign -dv --verbose=4 "$path" 2>&1); then
+    refuse "cannot inspect the signature on $path"
+  fi
+  identifier=$(sed -n 's/^Identifier=//p' <<< "$signature")
+  [[ "$identifier" == ck-account ]] || refuse "$path has the wrong signing identifier: $identifier"
+  flags=$(sed -n 's/^CodeDirectory .*flags=\([^ ]*\).*/\1/p' <<< "$signature")
+  [[ "$flags" == *runtime* ]] || refuse "$path lacks the hardened runtime: $flags"
+  authority=$(sed -n 's/^Authority=//p' <<< "$signature")
+  if [[ -n "${identity:-}" ]]; then
+    [[ "${authority%%$'\n'*}" == "$identity" ]] || refuse "$path is not anchored at $identity"
+  fi
+  team_id=$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")
+  [[ "$team_id" =~ ^[A-Z0-9]+$ ]] || refuse "$path has no Developer ID Team ID"
+  if ! entitlements=$(codesign -d --entitlements - "$path" 2>/dev/null); then
+    refuse "cannot inspect entitlements on $path"
+  fi
+  [[ "$entitlements" != *'<key>'* ]] || refuse "ck-account must carry no entitlements"
+}
+
+verify_archive() {
+  # Inspect the program from the finished ZIP, not the build tree.
+  local extracted="$work/extracted" quarantined="$work/quarantined"
+  local quarantined_binary="$work/quarantined/ck-account" actual_quarantine
+  local quarantine_value='0083;00000000;Safari;'
+  mkdir "$extracted" "$quarantined"
+  unzip -q "$archive" -d "$extracted"
+  [[ -f "$extracted/ck-account" ]] || refuse "the final ZIP does not contain ck-account"
+  verify_architecture "$extracted/ck-account"
+  verify_libraries "$extracted/ck-account"
+  verify_developer_id "$extracted/ck-account"
+
+  # Assess a fresh, unexecuted copy with a browser download's quarantine attribute.
+  # --check-notarization asks Apple online for the ticket for this bare executable.
+  cp "$extracted/ck-account" "$quarantined_binary"
+  xattr -w com.apple.quarantine "$quarantine_value" "$quarantined_binary" ||
+    refuse "cannot apply quarantine to the packaged copy"
+  actual_quarantine=$(xattr -p com.apple.quarantine "$quarantined_binary") ||
+    refuse "cannot read back quarantine on the packaged copy"
+  [[ "$actual_quarantine" == "$quarantine_value" ]] || refuse "quarantine was not applied to the packaged copy"
+  codesign --verify --strict --check-notarization --test-requirement="=notarized" "$quarantined_binary" ||
+    refuse "Apple did not confirm notarization for a quarantined copy of $archive_name"
+}
+
+if [[ "$1" == --verify-only ]]; then
+  # The workflow checks the archive inventory and checksum before calling this.
+  identity=
+  verify_archive
+  printf 'Verified signature and notarization for %s\n' "$archive_name"
+  exit 0
+fi
+
 [[ -f "$binary" && -x "$binary" ]] || refuse "ck-account is missing or not executable: $binary"
 [[ -r "$notices" ]] || refuse "third-party notices are not readable: $notices"
+verify_architecture "$binary"
+verify_libraries "$binary"
 
 : "${APP_STORE_CONNECT_API_KEY_PATH:?missing App Store Connect API key file}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?missing App Store Connect API key ID}"
@@ -48,26 +135,6 @@ if [[ -z "$identities" || "$identities" == *$'\n'* ]]; then
   refuse "release requires exactly one valid Developer ID Application signing identity"
 fi
 identity=$identities
-
-verify_developer_id() {
-  local path=$1 signature flags identifier team_id authority entitlements
-  codesign --verify --strict "$path" || refuse "strict signature verification failed for $path"
-  if ! signature=$(codesign -dv --verbose=4 "$path" 2>&1); then
-    refuse "cannot inspect the signature on $path"
-  fi
-  identifier=$(sed -n 's/^Identifier=//p' <<< "$signature")
-  [[ "$identifier" == ck-account ]] || refuse "$path has the wrong signing identifier: $identifier"
-  flags=$(sed -n 's/^CodeDirectory .*flags=\([^ ]*\).*/\1/p' <<< "$signature")
-  [[ "$flags" == *runtime* ]] || refuse "$path lacks the hardened runtime: $flags"
-  authority=$(sed -n 's/^Authority=//p' <<< "$signature")
-  [[ "${authority%%$'\n'*}" == "$identity" ]] || refuse "$path is not anchored at $identity"
-  team_id=$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")
-  [[ "$team_id" =~ ^[A-Z0-9]+$ ]] || refuse "$path has no Developer ID Team ID"
-  if ! entitlements=$(codesign -d --entitlements - "$path" 2>/dev/null); then
-    refuse "cannot inspect entitlements on $path"
-  fi
-  [[ "$entitlements" != *'<key>'* ]] || refuse "ck-account must carry no entitlements"
-}
 
 # The identifier is pinned because macOS privacy grants are bound to it. Hardened
 # runtime prevents debugger attachment while the CLI holds account data. The CLI
@@ -124,29 +191,5 @@ fi
   shasum -c "$archive_name.sha256"
 )
 
-# Inspect the program from the finished ZIP, not the build tree. This catches a
-# packaging mix-up and rechecks the complete Developer ID signature contract.
-extracted="$work/extracted"
-mkdir "$extracted"
-unzip -q "$archive" -d "$extracted"
-[[ -f "$extracted/ck-account" ]] || refuse "the final ZIP does not contain ck-account"
-verify_developer_id "$extracted/ck-account"
-
-# Assess a fresh copy which has never been executed, with the quarantine attribute a
-# browser download would carry. --check-notarization makes codesign ask Apple's online
-# service. Without it, the `notarized` requirement fails for a notarized bare program
-# too, because this computer has no ticket for it yet.
-quarantined="$work/quarantined"
-mkdir "$quarantined"
-quarantined_binary="$quarantined/ck-account"
-cp "$extracted/ck-account" "$quarantined_binary"
-quarantine_value='0083;00000000;Safari;'
-xattr -w com.apple.quarantine "$quarantine_value" "$quarantined_binary" || \
-  refuse "cannot apply quarantine to the packaged copy"
-actual_quarantine=$(xattr -p com.apple.quarantine "$quarantined_binary") || \
-  refuse "cannot read back quarantine on the packaged copy"
-[[ "$actual_quarantine" == "$quarantine_value" ]] || refuse "quarantine was not applied to the packaged copy"
-codesign --verify --strict --check-notarization --test-requirement="=notarized" "$quarantined_binary" || \
-  refuse "Apple did not confirm notarization for a quarantined copy of $archive_name"
-
+verify_archive
 printf 'Signed, notarized and verified %s\n' "$archive_name"

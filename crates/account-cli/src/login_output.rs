@@ -27,15 +27,19 @@
 //!   again.
 //! - `refused`: `code` is a stable CLI code; `message` is the human error message.
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
+//!   `causes` is present when the refusal has a known cause from `--causes`.
 //!
 //! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
 //! `needs_account` before any `link`. An earlier request goes on without them.
+//! A new pair sign-in can take up to a minute longer if Connected Devices is still starting.
+//! No event marks this wait, which happens before the link or use of the app's sign-in.
 //!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
 //! person signs in to another account, or if Connected Devices doesn't name its account.
 //! If only this computer's key is in the account, `connected_devices_refused` says how to
 //! sign in Connected Devices: a pair can't be added to a key that the account has.
+//! The code is the same if another computer has taken this one's place.
 //!
 //! `join_ended`, `join_refused` and `join_unreadable` mean that Connected Devices can't go on
 //! with the join, and that the account didn't say that the request is over. The request stays
@@ -74,33 +78,46 @@ use cortexkit_account_cli::{
     devices::{DevicesError, LiveTerminal, Terminal},
     first_computer::{known_refusal, InputError},
     machine::{self, EnrollmentProgress, Handoff, Start},
+    machine_cause::MachineCause,
     machine_identity::{Confirmer, LiveConfirmer},
     machine_signer::VAULT_MAY_ASK,
     pair_login::PairError,
 };
+use cortexkit_causes::{Group, Started};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::{error_text, exit_code, retry_after_s, AppError};
+use crate::{error_text, exit_code, line_causes, retry_after_s, AppError};
 
-pub const HELP: &str = "Enroll this machine once with GitHub, passkey, Apple or Google for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
+pub const HELP: &str = "Enroll this machine once for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
 
 In a terminal, a new sign-in asks two questions:
   1. Where to open the sign-in page:
      Open browser here: sign in on this computer. If prompted, paste the completion code here.
      Show link to copy: open the link on another device, then paste its completion code here.
-  2. Which method: GitHub, Google, Apple or passkey.
---paste or --no-browser skips question 1 and keeps its usual meaning; --method skips question 2.
+  2. Which method: GitHub, Google, Apple, Passkey or Email.
+Email can add a computer only when the account asks one of its devices for approval.
+The browser tells you if the account can't use email to add this computer.
+--paste prints the link without opening a browser and uses a pasted completion code, not a local redirect.
+--no-browser prints the link without changing how the code returns. Both flags skip question 1.
+--method skips question 2.
+On Linux without a graphical display, the terminal skips question 1, prints the link and waits for the completion code.
 With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
-An empty answer cancels before any new enrollment starts.
+Leave either menu answer blank to stop before sign-in starts.
+At the completion code prompt, press Enter with no code to stop this sign-in.
 Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
 
+--methods prints one JSON line with the computer and confirmation methods supported by this
+version. It runs offline without a vault or a saved account, and takes no other login options.
+An older version gives a usage error for --methods.
+
 If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
-terminal for one more sign-in to the same account and then signs in Connected Devices. The computer's
-account key stays as it is. If another device has to approve that, its code is shown here. After
-Ctrl-C, the same command goes on with the request.
+terminal for one more sign-in to the same account and then signs in Connected Devices. It offers
+the same browser choice; --paste and --no-browser print the link instead. The computer's account
+key stays as it is. If another device has to approve that, its code is shown here. After Ctrl-C,
+the same command goes on with the request.
 
 Notes for --pair --json:
 One flushed JSON object per stdout line. No terminal prompts or browser launch.
@@ -112,6 +129,9 @@ Before the link, the Credential Vault may ask the person to confirm: in its own 
 computer's screen, or on another device. It can ask twice, for a new key and to let Connected Devices
 read it. The run waits up to 5 minutes for each answer and then ends with vault_error. No event tells
 of these questions.
+
+A new pair sign-in can take up to a minute longer if Connected Devices is still starting. No event
+marks the wait, which happens before the link or use of the app's sign-in.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
@@ -128,7 +148,7 @@ that account was deleted. A deleted account is cleared from this computer and th
 --resume, and a sign-in to a deleted account, still end with account_deleted.
   done: account (account identifier)
   refused: code, message (human error message), and retry_after_s if the service said how many
-    seconds to wait before the next try
+    seconds to wait before the next try. Known causes from --causes appear beside these fields.
 Each object has an event field. The last event is either done or refused. Do not log sensitive events.
 
 Refusal codes: account_deleted, account_deletion_pending, paste_requires_input, unsupported_method,
@@ -148,6 +168,8 @@ If Connected Devices gives no answer at the end, the code is connected_devices_u
 key is saved then: run the command again to check Connected Devices.
 If this computer is in the account already, but Connected Devices isn't signed in, the code is
 connected_devices_refused as well, and message says how to sign it in.
+If another computer took this one's place, connected_devices_refused means the account refused
+the new request. CortexKit may still be running here. Follow the message instead of signing in again.
 
 join_ended, join_refused and join_unreadable mean that Connected Devices can't go on with the join, and
 that the account didn't say that the request is over. The request stays saved: run the command again to
@@ -224,7 +246,7 @@ impl Output {
     ) -> Result<zeroize::Zeroizing<String>, machine::Error> {
         if !self.json {
             return handoff
-                .receive_after(client, start, no_browser, ask_before_opening)
+                .receive_login(client, start, no_browser, ask_before_opening)
                 .await;
         }
         handoff
@@ -259,6 +281,7 @@ impl Output {
                 if let Some(seconds) = retry_after_s(&error) {
                     refused["retry_after_s"] = json!(seconds);
                 }
+                line_causes::add(&mut refused, refusal_cause(&error));
                 event(refused)?;
                 Ok(exit_code(&error))
             }
@@ -339,7 +362,7 @@ impl Terminal for Output {
 pub enum Refusal {
     #[error("JSON pair login cannot read a pasted completion code; run without --paste.")]
     PasteRequiresInput,
-    #[error("A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add GitHub, Google or Apple to your account: `ck account link --primary email`. It takes effect after up to 48 hours.")]
+    #[error("This sign-in method can't add a computer.")]
     UnsupportedMethod,
     #[error("This computer reports no name. Set its name in the system settings, then run ck account login again.")]
     MissingMachineName,
@@ -351,7 +374,7 @@ pub enum Refusal {
     NothingToResume,
     /// The request was cancelled before this computer ever waited for it, and this computer has
     /// a new key since. The account makes only the old key wait after a cancellation.
-    #[error("This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.")]
+    #[error("This computer's request has ended without a yes. Run `ck account login` to start a new request.")]
     CancelledBeforeItWaited,
 }
 
@@ -374,6 +397,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             | PairError::WaitsForAnother
             | PairError::OtherHalfMissing(_)
             | PairError::AccountNotNamed
+            | PairError::DeviceReplaced
             // An app never gets the ones below, because only a person is asked for the sign-in
             // that they are about.
             | PairError::OwnRequestWaits
@@ -424,7 +448,9 @@ fn machine_code(error: &machine::Error) -> &'static str {
     match error {
         Error::NotEnrolled => "not_enrolled",
         // An app has to do the same for both. Only the message differs.
-        Error::EnrollmentCancelled | Error::EnrollmentMissing => "enrollment_cancelled",
+        Error::EnrollmentCancelled | Error::EnrollmentDeclined | Error::EnrollmentMissing => {
+            "enrollment_cancelled"
+        }
         Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
@@ -437,9 +463,13 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::AccountGone(terminal) | Error::RequestAccountGone(terminal) => {
             terminal_code(*terminal)
         }
-        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
-            "vault_error"
-        }
+        Error::Vault
+        | Error::VaultLocked
+        | Error::ApprovalVerificationDeclined
+        | Error::ApprovalVerificationUnavailable
+        | Error::VaultKeyGone
+        | Error::Helper(_)
+        | Error::VaultProcess(_) => "vault_error",
         Error::Timeout => "sign_in_timeout",
         Error::JoinRefused { .. } => "join_refused",
         Error::JoinUnreadable => "join_unreadable",
@@ -474,6 +504,70 @@ fn terminal_code(terminal: TerminalRefusal) -> &'static str {
         TerminalRefusal::Deleted => deletion::ACCOUNT_DELETED,
         TerminalRefusal::Pending => deletion::DELETION_PENDING,
     }
+}
+
+fn refusal_cause(error: &AppError) -> Option<line_causes::Fact> {
+    use Group as G;
+    use Started as S;
+
+    if let Some(terminal) = TerminalRefusal::from_error(error) {
+        // A pending deletion is normally an account state. A repeat after a lost
+        // answer is different: the service checks deletion before looking for the join.
+        let held = matches!(error, AppError::Pair(PairError::HeldByDeletion(_)));
+        return Some(match terminal {
+            TerminalRefusal::Deleted => (deletion::ACCOUNT_DELETED, G::SIGN_IN, None),
+            TerminalRefusal::Pending => (
+                deletion::DELETION_PENDING,
+                G::WAIT,
+                held.then_some(S::UNKNOWN),
+            ),
+        });
+    }
+    Some(match error {
+        AppError::LoginRefusal(refusal) => match refusal {
+            Refusal::UnsupportedMethod => ("unsupported_method", G::SIGN_IN, Some(S::NO)),
+            Refusal::MissingMachineName => ("missing_machine_name", G::INPUT, Some(S::NO)),
+            Refusal::InvalidMachineName => ("invalid_machine_name", G::INPUT, Some(S::NO)),
+            Refusal::NothingToResume => ("nothing_to_resume", G::NOT_FOUND, None),
+            Refusal::CancelledBeforeItWaited => ("enrollment_cancelled", G::SIGN_IN, Some(S::YES)),
+            _ => return None,
+        },
+        AppError::Pair(pair) => match pair {
+            PairError::ReplyUnconfirmed(_)
+            | PairError::ReplyLost
+            | PairError::UnknownConflict(_) => {
+                ("pair_reply_unconfirmed", G::CONNECTION, Some(S::UNKNOWN))
+            }
+            PairError::NotReady(_) => ("pair_request_held", G::WAIT, Some(S::UNKNOWN)),
+            PairError::TooManyRequests(_) => ("rate_limited", G::WAIT, Some(S::UNKNOWN)),
+            PairError::TooManyWaiting(_) => ("too_many_waiting", G::LIMIT, None),
+            PairError::TooManyComputers => ("key_limit", G::LIMIT, None),
+            PairError::TooManyDevices => ("enroll_limit", G::LIMIT, None),
+            PairError::WaitsForAnother => ("already_waiting", G::WAIT, None),
+            PairError::OtherAccountSignedIn { .. } => ("account_mismatch", G::SIGN_IN, None),
+            PairError::ServiceBusy | PairError::Step(StepError::Unavailable { .. }) => {
+                ("connected_devices_unavailable", G::WAIT, None)
+            }
+            PairError::Step(StepError::Refused { code, .. }) if code == "account_key_mismatch" => {
+                ("account_key_mismatch", G::SIGN_IN, None)
+            }
+            PairError::Machine(error) => {
+                return MachineCause::from_machine(error).map(MachineCause::fact)
+            }
+            _ => return None,
+        },
+        AppError::Machine(error) => {
+            return MachineCause::from_machine(error).map(MachineCause::fact)
+        }
+        AppError::SignInInput(InputError::OtherAccount(machine::Error::AccountMismatch {
+            ..
+        })) => ("account_mismatch", G::SIGN_IN, Some(S::NO)),
+        AppError::Client(error) | AppError::FirstComputer(error) => {
+            return MachineCause::from_client(error).map(MachineCause::fact);
+        }
+        AppError::KeyRetired(_) => MachineCause::KeyRetired.fact(),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

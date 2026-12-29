@@ -22,31 +22,43 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ## 3. Machine login and explicit human tokens
 
 ```text
-ck account login [--method github|google|apple|passkey] [--paste]
+ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
                  [--pair [--resume] [--json [--signed-in]]]
+ck account login --methods
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
                        [--no-browser] [--base-url URL]
 ```
 
+- `login --methods` prints one JSON line and exits 0. It uses no network, vault, or state files,
+  and cannot be combined with any other login option. The lists are in menu order:
+  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"]}`.
+  They describe the CLI version, not the methods available on any particular account.
+  An older CLI reports a usage error, which is how an app can detect that it lacks this probe.
 - `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
   and waits for device approval when necessary. It does not write a human JWT or accept
   `--email`, `--register-passkey`, or `--output`. By default, the browser returns its
   single-use completion code to the CLI's numeric loopback listener; `--paste` instead
-  asks the person to paste that code for a headless ceremony. Cancelled enrollment recovery is retired before
-  a fresh explicit login, using the same key and respecting the service's cooldown.
+  asks the person to paste that code. On Linux without a graphical display, terminal login
+  acts as if both `--no-browser` and `--paste` were set. It prints the link without waiting
+  for Enter. If the service confirms that an earlier request was cancelled, the command
+  stops. Run it again to sign in after any waiting period set by the service.
 - In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
   this computer's saved state and before any new vault key, Connected Devices step,
   enrollment request or browser launch: first "Open browser here" or
-  "Show link to copy", then GitHub, Google, Apple or Passkey. Email is never offered. The
-  copied link uses `--no-browser --paste` behaviour, and before it starts the CLI explains
+  "Show link to copy", then GitHub, Google, Apple, Passkey or Email. Email can add a computer
+  only if the account asks one of its devices for approval. The CLI does not know this before
+  sign-in; the browser explains any refusal. A computer added by email waits for approval. If
+  nobody answers, it gets in after 48 hours, or up to 7 days, as determined by the service.
+  The copied link uses `--no-browser --paste` behaviour, and before it starts the CLI explains
   checking the comparison phrase, typing the terminal user code into the page, and pasting
   the completion code back into the original terminal. Choosing "Open browser here" opens
   the browser without a second "Press Enter" prompt. `--paste` or `--no-browser` skips the
-  first question with its usual meaning, and `--method` skips the second. An empty answer,
-  end of input or an unlisted number cancels without starting a new enrollment. Resuming a pending
+  first question with its usual meaning, and `--method` skips the second. At either menu, an empty
+  answer, end of input or an unlisted number cancels without starting a new enrollment. At the
+  completion code prompt a blank line stops the current sign-in without sending a code. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default. A new sign-in then needs
   `--account` or `--signed-in`, and without them it is refused before any link is made.
@@ -385,7 +397,8 @@ The signed link-token JTI is the operation ID. Before any commit batch, the endp
 - An uncommitted expired token refuses.
 - Recovery reconstructs display methods from the signed link-token claims. An unexpired duplicate may receive a fresh `account_jwt` only when the primary remains active and class=human. Once the link token expires, recovery returns committed metadata without a JWT and `fresh_login_required`; it never extends a five-minute merge authority into a 24-hour login capability. An inactive primary returns `primary_not_active`.
 - Result rows retain 24 hours and sweep opportunistically.
-- The CLI retries transport loss with the same token and proof key, then reports only the authoritative outcome.
+- If a link commit reply is lost or unreadable, or the service returns a 5xx, the CLI sends the same body once more. If that reply does not establish what happened, the CLI tells the person the link may have succeeded and asks them to check their sign-in methods.
+- Only a recovery refusal of `401 auth_failed` or `409 account_in_use` rules out a link. An expired result or a change in account state does not.
 
 ## 13. Normative stateful-secondary manifest
 
@@ -471,7 +484,7 @@ Rust tests:
 - all normal login flows and closed poll statuses;
 - ephemeral key never persisted and token-only retry cannot sign;
 - exact proof transcript vectors shared with Worker;
-- link follows prepare -> fresh primary -> bound secondary -> confirmation -> idempotent commit;
+- link prepares the operation, signs in to both accounts using that operation, asks for confirmation, and retries the same commit body at most once if the first reply is unclear;
 - TTY/LINK gate cannot be bypassed by redirected stdin;
 - output symlink/non-regular refusal, old-file preservation, Unix 0600, and durability-unknown classification;
 - captured output never contains artifacts.

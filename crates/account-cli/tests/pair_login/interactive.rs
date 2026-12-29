@@ -15,20 +15,7 @@ pub(super) fn run_in_terminal(
     steps: Vec<Value>,
     input: &str,
 ) -> Output {
-    fs::write(replay.script_path(), json!(steps).to_string()).unwrap();
-    let mut child = replay
-        .cli(base)
-        .args(["login", "--pair"])
-        .env(
-            "CK_ACCOUNT_TEST_SYSTEM_NAME",
-            s(replay.replay.computer(), "name"),
-        )
-        .env("CK_BIN", &replay.ck)
-        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
-        .env(
-            "CK_ACCOUNT_TEST_BROWSER_LOG",
-            replay.run._dir.path().join("browser.log"),
-        )
+    let mut child = terminal_command(replay, base, steps)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -42,6 +29,184 @@ pub(super) fn run_in_terminal(
         .write_all(input.as_bytes())
         .unwrap();
     finished(child)
+}
+
+fn terminal_command(replay: &PairReplay, base: &str, steps: Vec<Value>) -> Command {
+    fs::write(replay.script_path(), json!(steps).to_string()).unwrap();
+    let mut command = replay.cli(base);
+    command
+        .args(["login", "--pair"])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("DISPLAY", ":0")
+        .env(
+            "CK_ACCOUNT_TEST_BROWSER_LOG",
+            replay.run._dir.path().join("browser.log"),
+        );
+    command
+}
+
+pub(super) fn paste_start(replay: &PairReplay) -> Step {
+    let flow_id = replay.replay.flow_id();
+    let token = URL_SAFE_NO_PAD.encode([29; 32]);
+    Step::new("POST", "/v1/machine/enroll/start", Value::Null).reply_with(move |req| {
+        let base = format!("http://{}", req.header("host").unwrap());
+        json!({
+            "flow_id": flow_id, "open_token": token,
+            "approval_url": approval_url(&base, &flow_id, &token),
+            "comparison_phrase": PHRASE, "expires_at_ms": machine::now_ms() + 120_000,
+            "paste_user_code": "ABCD-EFGH"
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::new(&replay, true, start_again::join_steps(&replay));
+    let browser = replay.run._dir.path().join("browser.log");
+    let script = json!([
+        replay.material(&fresh.server.base),
+        no_copy(),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("pending"),
+        replay.status("active"),
+    ]);
+    fs::write(replay.script_path(), script.to_string()).unwrap();
+    let mut stream = Stream::start(
+        replay
+            .cli(&fresh.server.base)
+            .args(["login", "--pair", "--account", ACCOUNT])
+            .env(
+                "CK_ACCOUNT_TEST_SYSTEM_NAME",
+                s(replay.replay.computer(), "name"),
+            )
+            .env("CK_BIN", &replay.ck)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser)
+            .env_remove("DISPLAY")
+            .env("WAYLAND_DISPLAY", "wayland-0"),
+    );
+    stream.write("1\n1\n");
+    drop(stream.child.stdin.take());
+    let mut shown = String::new();
+    while !shown.contains("Waiting for you to approve") {
+        shown.push_str(&stream.lines.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    fresh.return_code();
+    let status = wait_for_exit(&mut stream.child);
+    shown.extend(stream.lines.iter());
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert!(shown.find(WHERE).unwrap() < shown.find(WHICH).unwrap());
+    assert!(shown.find(WHICH).unwrap() < shown.find("  Your code: ").unwrap());
+    assert!(!shown.contains(LINK_STEPS) && !shown.contains("Press Enter"));
+    assert!(!shown.contains("Open this page in a browser:"));
+    let url = approval_url(&fresh.server.base, &fresh.flow_id, &fresh.open_token);
+    assert_eq!(fs::read_to_string(browser).unwrap(), format!("{url}\n"));
+    assert_eq!(
+        Machine::load(&replay.run.paths.machine).unwrap().account,
+        ACCOUNT
+    );
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[test]
+fn a_blank_completion_code_stops_pair_login_and_releases_the_staged_keys() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![paste_start(&replay)]);
+    let output = run_in_terminal(
+        &replay,
+        &server.base,
+        vec![replay.material(&server.base), cancel()],
+        "2\n2\n\n",
+    );
+    server.finish();
+    replay.finish_script();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Paste the completion code"));
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "ck account: Sign-in stopped. No completion code was sent."
+    );
+}
+
+#[test]
+fn a_new_pair_in_the_terminal_waits_for_connected_devices_before_signing_in() {
+    let replay = PairReplay::new();
+    let path = replay.script_path();
+    let server = StandIn::new(vec![paste_start(&replay).expect(move |_| {
+        // Only the cancellation that follows the blank completion code remains.
+        let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(remaining, json!([cancel()]));
+    })]);
+    let script = vec![
+        material_error(&replay, 4, "not_running"),
+        material_error(&replay, 4, "fed_target_unavailable"),
+        material_error(&replay, 4, "vault_unavailable"),
+        replay.material(&server.base),
+        cancel(),
+    ];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = terminal_command(&replay, &server.base, script);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    let mut stream = Stream::start(&mut command);
+    stream.write("2\n2\n\n");
+    drop(stream.child.stdin.take());
+    let shown = connect::shown_until(&stream, "Paste the completion code");
+    assert_eq!(shown.matches(STARTING_NOTICE).count(), 1);
+    assert_eq!(wait_for_exit(&mut stream.child).code(), Some(1));
+    assert!(stream
+        .lines
+        .iter()
+        .all(|line| !line.contains(STARTING_NOTICE)));
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n3\n");
+    replay.finish_script();
+    assert_eq!(server.requests().len(), 1);
+    server.finish();
+    assert_no_pair_files(&replay);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_a_new_pair_while_connected_devices_is_starting() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let script = vec![material_error(&replay, 4, "not_ready")];
+    let mut stream = Stream::start(&mut terminal_command(&replay, &server.base, script));
+    stream.write("2\n2\n");
+    connect::shown_until(&stream, STARTING_NOTICE);
+    connect::interrupt(stream);
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
+}
+
+#[test]
+fn malformed_pasted_completion_codes_are_reprompted_on_the_same_sign_in() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![paste_start(&replay)]);
+    let output = run_in_terminal(
+        &replay,
+        &server.base,
+        vec![replay.material(&server.base), cancel()],
+        "2\n2\nAA\nnot a code!\n\n",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("Paste the full completion code").count(), 2);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "ck account: Sign-in stopped. No completion code was sent."
+    );
+    server.finish();
+    replay.finish_script();
 }
 
 #[test]
@@ -90,10 +255,10 @@ fn the_chosen_link_and_method_reach_the_pair_start_after_staging() {
     assert!(!replay.run._dir.path().join("browser.log").exists());
 }
 
-/// The account was reset, and Connected Devices still knows its signing key from before. Only
-/// the person can say whether the new key is right, so the way on is named and nothing starts.
+/// An account keeps its signing key. There is no reset that permits accepting a different
+/// one, even if the Connected Devices error message suggests it.
 #[test]
-fn an_account_with_another_signing_key_names_the_way_on() {
+fn a_signing_key_mismatch_stops_sign_in_and_points_to_support() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![]);
     let mut refused = join_error(
@@ -101,7 +266,7 @@ fn an_account_with_another_signing_key_names_the_way_on() {
         json!({"machine_key_id": replay.key_id}),
         3,
         "fed_join_refused",
-        "the signing key of this account is another one",
+        "If you reset the account, run ck callosum join accept-new-key.",
     );
     refused["reply"]["error"]["detail"] = json!({"reason": "account_key_mismatch"});
     let output = run_in_terminal(&replay, &server.base, vec![refused], "2\n3\n");
@@ -110,9 +275,11 @@ fn an_account_with_another_signing_key_names_the_way_on() {
     let shown = String::from_utf8_lossy(&shown);
     assert!(shown.contains("(account_key_mismatch)"), "{shown}");
     assert!(
-        shown.contains("`ck callosum join accept-new-key`, then `ck account login --pair`"),
+        shown.contains("Don't sign in on this computer, and ask for help at cortexkit.io/support."),
         "{shown}"
     );
+    assert!(!shown.contains("accept-new-key"), "{shown}");
+    assert!(!shown.contains("reset the account"), "{shown}");
     replay.finish_script();
     server.finish();
 }
@@ -261,26 +428,16 @@ fn resuming_a_pair_request_asks_nothing() {
 fn json_pair_login_never_asks_even_in_a_terminal() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![]);
-    let script = vec![join_error(
-        "material",
-        json!({"machine_key_id": MACHINE_KEY_ID}),
-        4,
-        "blocked",
-        "fixture refusal",
-    )];
+    let script = vec![material_error(&replay, 4, "fed_target_unavailable"); 20];
+    let waits = replay.run._dir.path().join("waits");
     // Every stdout line must be a JSON event, so a question would fail the stream.
     Stream::start(
         replay
             .command(&server.base, script, Some(ACCOUNT))
-            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1"),
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_WAIT_LOG", waits),
     )
-    .finish(
-        vec![refused(
-            "connected_devices_unavailable",
-            "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
-        )],
-        4,
-    );
+    .finish(vec![starting_refusal()], 4);
     replay.finish_script();
     server.finish();
 }

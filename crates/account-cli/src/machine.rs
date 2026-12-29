@@ -46,13 +46,19 @@ const SIGN_IN_ADDS_COMPUTERS: Duration = Duration::from_secs(5 * 60);
 
 pub const ACCOUNT_AUD: &str = "cortexkit-account";
 pub const RELAY_AUD: &str = "cortexkit-webhook-relay";
+const REMOVAL_OPERATION: &str = "machine_revoke_other";
+const REMOVAL_AUD: &str = "cortexkit-account:step-up:machine_revoke_other";
 
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Machine enrollment is missing. Run `ck account login` once on this machine.")]
     NotEnrolled,
-    #[error("This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.")]
+    #[error(
+        "This computer's request has ended without a yes. It can ask again 24 hours after that."
+    )]
     EnrollmentCancelled,
+    #[error("This computer was declined, on another device or through the warning email. It can ask again in 24 hours.")]
+    EnrollmentDeclined,
     /// The account doesn't find the request. That can have other reasons than a cancellation, and
     /// only after a cancellation the next request has to wait.
     #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
@@ -87,6 +93,12 @@ pub enum Error {
     ResumePair,
     #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]
     Vault,
+    #[error("{}", crate::helper_io::VAULT_LOCKED_MESSAGE)]
+    VaultLocked,
+    #[error("You didn't confirm that it's you, so nothing was approved.")]
+    ApprovalVerificationDeclined,
+    #[error("This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices.")]
+    ApprovalVerificationUnavailable,
     /// The vault answers and doesn't have the key. This command's own files stay when the vault is
     /// moved away, for example at a fresh start of CortexKit, and then still name the old key.
     #[error("This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. To sign in with a new key, run `ck account login --pair`.")]
@@ -457,7 +469,8 @@ impl Machine {
                         key_is_fresh,
                         error,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| request_end_during_wait(error, shown.is_some()))?;
                     join_lost = true;
                     (true, false)
                 }
@@ -502,7 +515,12 @@ impl Machine {
                             return Err(error);
                         }
                         Err(error) => {
-                            let Some(cause) = no_answer(&error) else {
+                            let cause = if quiet.is_some() {
+                                no_answer(&error)
+                            } else {
+                                read_no_answer(&error)
+                            };
+                            let Some(cause) = cause else {
                                 return Err(error);
                             };
                             if quiet.is_some() {
@@ -523,7 +541,19 @@ impl Machine {
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
                 (view.clone(), 0)
             } else {
-                match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
+                // A failed refresh can have changed the saved token on the service.
+                // Only a failed status read is safe to repeat automatically.
+                let (read, status) =
+                    match refresh_join_token(&mut enrollment, client, signer, terminal.now_ms())
+                        .await
+                    {
+                        Ok(()) => (
+                            true,
+                            enrollment.status(client).await.map_err(approval_error),
+                        ),
+                        Err(error) => (false, Err(error)),
+                    };
+                match status {
                     Ok(status) => {
                         // A collection that still gets no answer isn't told again after this.
                         told_no_answer = told_no_answer.filter(|told: &NoAnswerTold| !told.reading);
@@ -531,6 +561,7 @@ impl Machine {
                     }
                     Err(error) => {
                         if let Some(ended) = end_of_request(&error, pair) {
+                            let ended = request_end_during_wait(ended, shown.is_some());
                             return self
                                 .cancelled_enrollment(
                                     client,
@@ -541,7 +572,7 @@ impl Machine {
                                 )
                                 .await;
                         }
-                        let Some(cause) = no_answer(&error) else {
+                        let Some(cause) = read.then(|| read_no_answer(&error)).flatten() else {
                             return Err(error);
                         };
                         wait_for_an_answer(terminal, &mut told_no_answer, cause, true).await?;
@@ -643,14 +674,10 @@ impl Machine {
                     return self.finish_join(key_id, enrollment_path, &enrollment, terminal);
                 }
                 "cancelled" => {
+                    let ended =
+                        request_end_during_wait(Error::EnrollmentCancelled, shown.is_some());
                     return self
-                        .cancelled_enrollment(
-                            client,
-                            signer,
-                            enrollment_path,
-                            &enrollment,
-                            Error::EnrollmentCancelled,
-                        )
+                        .cancelled_enrollment(client, signer, enrollment_path, &enrollment, ended)
                         .await;
                 }
                 _ => {
@@ -1331,6 +1358,15 @@ pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
     end_of_request(error, pair).is_some()
 }
 
+/// A pending answer from this run means it ended while we held the enrollment lock.
+/// A pre-existing end tells us nothing about who stopped the request.
+fn request_end_during_wait(error: Error, saw_pending: bool) -> Error {
+    match error {
+        Error::EnrollmentCancelled if saw_pending => Error::EnrollmentDeclined,
+        other => other,
+    }
+}
+
 /// What the person is told if the refusal says that the request has ended.
 fn end_of_request(error: &Error, pair: bool) -> Option<Error> {
     match error {
@@ -1379,6 +1415,13 @@ fn no_answer(error: &Error) -> Option<&ClientError> {
     }
 }
 
+fn read_no_answer(error: &Error) -> Option<&ClientError> {
+    match error {
+        Error::Client(cause) if cause.retry_read_after(0).is_some() => Some(cause),
+        _ => no_answer(error),
+    }
+}
+
 /// What the person was told last about an answer that didn't come.
 struct NoAnswerTold {
     /// There was no connection. Otherwise the account can't be used for a while.
@@ -1407,7 +1450,12 @@ async fn wait_for_an_answer(
         });
     }
     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+    let fallback = crate::devices::ERROR_POLL_SECONDS;
+    let seconds = cause
+        .retry_read_after(fallback)
+        .unwrap_or(fallback)
+        .clamp(1, crate::devices::MAX_POLL_SECONDS);
+    terminal.wait(seconds).await;
     Ok(())
 }
 
@@ -1501,7 +1549,7 @@ fn hand_over(
                 crate::enrollment_state::save_loaded(&enrollment.state_path, &enrollment.state)?;
             Ok(true)
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half of the request is kept here and handed over as soon as it answers.")))?;
                 *told_unavailable = true;
@@ -1567,7 +1615,7 @@ fn join_active(
                 _ => Err(Error::JoinUnreadable),
             }
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half is checked again on the next poll.")))?;
                 *told_unavailable = true;
@@ -1691,6 +1739,68 @@ impl<'de> Deserialize<'de> for Completed {
         })
     }
 }
+
+/// A machine-bearer removal returns no human authorization token.
+pub struct RemovalCompletion(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for RemovalCompletion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = RemovalCompletion;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with one removal attestation")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Reply {
+                    #[serde(deserialize_with = "crate::client::secret")]
+                    attestation: Zeroizing<String>,
+                }
+
+                let reply = Reply::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(RemovalCompletion(reply.attestation))
+            }
+        }
+
+        // A derived struct alone would accept a JSON array containing the attestation.
+        deserializer
+            .deserialize_map(Object)
+            .map_err(|_| serde::de::Error::custom("invalid removal completion"))
+    }
+}
+
+/// A removal attestation whose claims agree with the requested removal. The
+/// service still verifies its signature, request hash and single use.
+pub struct RemovalAttestation {
+    value: Zeroizing<String>,
+    expires_at_s: u64,
+}
+
+impl RemovalAttestation {
+    pub fn header_value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn expires_at_s(&self) -> u64 {
+        self.expires_at_s
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RemovalCompletionError {
+    #[error("By this computer's clock, the confirmation is already too old. Check the date and time on this computer, then run the command again. Nothing was removed.")]
+    Expired,
+    #[error("{0} Nothing was removed.")]
+    Failed(#[from] Error),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Token {
@@ -1742,6 +1852,56 @@ pub async fn complete(
     code: &str,
     expected_account: &str,
 ) -> Result<Completed, Error> {
+    complete_for_account(client, signer, public, flow, code, expected_account).await
+}
+
+/// Finishes the sign-in received for this removal and returns only a bound attestation.
+pub async fn complete_removal(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    handback: RemovalHandback<'_>,
+    account: &str,
+    key_id: &str,
+) -> Result<RemovalAttestation, RemovalCompletionError> {
+    ulid(key_id)?;
+    let public = signer.public_key()?;
+    let reply: RemovalCompletion = complete_for_account(
+        client,
+        signer,
+        &public,
+        &handback.start.flow_id,
+        &handback.code,
+        account,
+    )
+    .await?;
+    let claims = jwt_claims(&reply.0)?;
+    if claims["account"].as_str() != Some(account)
+        || claims["purpose"].as_str() != Some("step_up")
+        || claims["operation"].as_str() != Some(REMOVAL_OPERATION)
+        || claims["aud"].as_str() != Some(REMOVAL_AUD)
+        || claims["target"] != json!({"account": account, "key_id": key_id})
+    {
+        return Err(Error::Invalid.into());
+    }
+    let expires_at_s = claims["exp"].as_u64().ok_or(Error::Invalid)?;
+    // This early stop uses the local clock; the service decides by its own clock.
+    if now_ms() / 1000 >= expires_at_s {
+        return Err(RemovalCompletionError::Expired);
+    }
+    Ok(RemovalAttestation {
+        value: reply.0,
+        expires_at_s,
+    })
+}
+
+async fn complete_for_account<T: serde::de::DeserializeOwned>(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    flow: &str,
+    code: &str,
+    expected_account: &str,
+) -> Result<T, Error> {
     let body = completion_request(flow, code);
     let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None).await?;
     let identity = completion_identity(&challenge.challenge)?;
@@ -1755,14 +1915,14 @@ pub async fn complete(
     complete_challenged(client, signer, public, flow, code, &challenge.challenge).await
 }
 
-async fn complete_challenged(
+async fn complete_challenged<T: serde::de::DeserializeOwned>(
     client: &AccountClient,
     signer: &impl MachineSigner,
     public: &str,
     flow: &str,
     code: &str,
     challenge: &str,
-) -> Result<Completed, Error> {
+) -> Result<T, Error> {
     let mut body = completion_request(flow, code);
     let transcript = complete_transcript(flow, public, code, challenge)?;
     let sig = signer.sign(transcript.as_bytes())?;
@@ -2177,6 +2337,38 @@ impl<'de> Deserialize<'de> for UniqueJson {
 pub struct Handoff {
     pub listener: Option<Loopback>,
 }
+
+/// A code received for the accompanying validated start. Keep the two together
+/// so completion cannot accidentally use another sign-in's flow.
+pub struct RemovalHandback<'a> {
+    start: &'a Start,
+    code: Zeroizing<String>,
+}
+
+#[derive(Debug, Error)]
+pub enum RemovalHandoffError {
+    #[error("The output could not be written: {0}")]
+    Output(#[source] std::io::Error),
+    #[error("The sign-in was cancelled in the browser. Nothing was removed.")]
+    Declined,
+    #[error("{0} Nothing was removed.")]
+    Stopped(#[source] Error),
+}
+
+impl From<Error> for RemovalHandoffError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Flow(crate::flow::FlowError::Io(error)) => Self::Output(error),
+            other => Self::Stopped(other),
+        }
+    }
+}
+
+const MATCH_BROWSER_CODE: &str = "Approve in the browser only if the page shows this same code.";
+const OPEN_BROWSER_PROMPT: &str = "Press Enter to open your browser...";
+const PASTE_HINT: &str = "If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.";
+const PASTE_PROMPT: &str = "Paste the completion code from the confirmed browser page: ";
+
 impl Handoff {
     pub fn new(paste: bool) -> Result<Self, Error> {
         if paste || headless() {
@@ -2208,13 +2400,19 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
     ) -> Result<Zeroizing<String>, Error> {
-        self.receive_after(client, start, no_browser, true).await
+        self.receive_with(client, start, no_browser, true, Instant::now, |label, _| {
+            Ok(crate::flow::prompt_secret(label)?)
+        })
+        .await
     }
 
-    /// Like `receive`. `ask_before_opening` is false when the person has just chosen
+    /// Login treats a blank completion code as stopping this sign-in. `receive` serves the
+    /// confirmation of a relay disconnect, and of a removal at an account service that
+    /// doesn't offer the one-step removal yet.
+    /// `ask_before_opening` is false when the person has just chosen
     /// to open the browser on this computer, so they are not asked to press Enter for
     /// the same decision a second time; the codes are still printed first.
-    pub async fn receive_after(
+    pub async fn receive_login(
         self,
         client: &AccountClient,
         start: &Start,
@@ -2227,12 +2425,70 @@ impl Handoff {
             no_browser,
             ask_before_opening,
             Instant::now,
-            crate::flow::prompt_secret,
+            |label, deadline| {
+                read_completion_code(
+                    deadline,
+                    Instant::now,
+                    || crate::flow::prompt_secret(label),
+                    |hint| {
+                        println!("{hint}");
+                        Ok(())
+                    },
+                )
+            },
         )
         .await
     }
 
-    /// `receive_after` with its clock and the reading of the pasted code supplied by the caller,
+    /// Receives the answer to an attestation-only removal sign-in. Only this
+    /// hand-back accepts a browser decline as an answer.
+    pub async fn receive_removal<'a>(
+        self,
+        client: &AccountClient,
+        start: &'a Start,
+        no_browser: bool,
+    ) -> Result<RemovalHandback<'a>, RemovalHandoffError> {
+        let url = validate_start(client, start, self.listener.is_none())?;
+        let deadline = Instant::now() + longest_sign_in();
+        removal_output(format_args!(
+            "\n  Your code: {}\n",
+            start.comparison_phrase.as_str()
+        ))?;
+        if let Some(code) = &start.paste_user_code {
+            removal_output(format_args!("  Terminal user code: {}\n", code.as_str()))?;
+        }
+        removal_output(format_args!("\n{MATCH_BROWSER_CODE}\n"))?;
+        if !no_browser && crate::login_choice::interactive(false) {
+            crate::flow::prompt(OPEN_BROWSER_PROMPT).map_err(Error::from)?;
+        }
+        still_open(deadline, Instant::now())?;
+        if no_browser || !crate::flow::start_browser(&url).opened() {
+            removal_output(format_args!("Open this page in a browser: {url}\n"))?;
+        }
+
+        let code = if let Some(listener) = self.listener {
+            removal_output(format_args!("Waiting for you to approve in the browser.\n"))?;
+            let left = still_open(deadline, Instant::now())?;
+            let code = listener
+                .wait_removal(&start.flow_id, left)
+                .await?
+                .ok_or(RemovalHandoffError::Declined)?;
+            Zeroizing::new(code)
+        } else {
+            removal_output(format_args!("{PASTE_HINT}\n"))?;
+            let code = read_completion_code(
+                deadline,
+                Instant::now,
+                || crate::flow::prompt_secret(PASTE_PROMPT),
+                |hint| removal_output(format_args!("{hint}\n")),
+            )?;
+            still_open(deadline, Instant::now())?;
+            code
+        };
+        Ok(RemovalHandback { start, code })
+    }
+
+    /// `receive` with its clock and the reading of the pasted code supplied by the caller,
     /// so a test can let the time pass without waiting for it.
     async fn receive_with(
         self,
@@ -2241,7 +2497,7 @@ impl Handoff {
         no_browser: bool,
         ask_before_opening: bool,
         now: impl Fn() -> Instant,
-        read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
+        read_code: impl FnOnce(&str, Instant) -> Result<Zeroizing<String>, Error>,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
         let deadline = now() + longest_sign_in();
@@ -2254,10 +2510,10 @@ impl Handoff {
             println!("  Terminal user code: {}", code.as_str());
         }
         println!();
-        println!("Approve in the browser only if the page shows this same code.");
+        println!("{MATCH_BROWSER_CODE}");
         // A question that goes to a file would take whatever the person types next.
         if !no_browser && ask_before_opening && crate::login_choice::interactive(false) {
-            crate::flow::prompt("Press Enter to open your browser...")?;
+            crate::flow::prompt(OPEN_BROWSER_PROMPT)?;
         }
         // The person can take any time to press Enter. A page that has ended isn't opened.
         still_open(deadline, now())?;
@@ -2279,8 +2535,8 @@ impl Handoff {
             if !opening.opened() {
                 show_link();
             }
-            println!("If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.");
-            let code = read_code("Paste the completion code from the confirmed browser page: ")?;
+            println!("{PASTE_HINT}");
+            let code = read_code(PASTE_PROMPT, deadline)?;
             raw_secret(&code)?;
             still_open(deadline, now())?;
             Ok(code)
@@ -2324,6 +2580,32 @@ impl Handoff {
             .wait(&start.flow_id, limit)
             .await
             .map(Zeroizing::new)
+    }
+}
+
+fn removal_output(args: std::fmt::Arguments<'_>) -> Result<(), RemovalHandoffError> {
+    let text = Zeroizing::new(args.to_string());
+    cortexkit_cli_output::write_all(text.as_bytes()).map_err(RemovalHandoffError::Output)
+}
+
+fn read_completion_code<E: From<Error>>(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut read: impl FnMut() -> Result<Zeroizing<String>, crate::flow::FlowError>,
+    mut retry: impl FnMut(&str) -> Result<(), E>,
+) -> Result<Zeroizing<String>, E> {
+    use crate::flow::FlowError;
+    loop {
+        match read() {
+            Ok(code) if code.is_empty() => {
+                return Err(Error::from(FlowError::NoCompletionCode).into())
+            }
+            Ok(code) if raw_secret(&code).is_ok() => return Ok(code),
+            Ok(_) | Err(FlowError::InvalidInputEncoding) => {}
+            Err(error) => return Err(Error::from(error).into()),
+        }
+        still_open(deadline, now())?;
+        retry("Paste the full completion code, or press Enter to stop.")?;
     }
 }
 
@@ -3095,7 +3377,7 @@ mod computer_name_tests {
             true,
             false,
             || start_time + Duration::from_secs(960 * looks.replace(looks.get() + 1)),
-            |_| panic!("nothing is pasted here"),
+            |_, _| panic!("nothing is pasted here"),
         ));
         assert!(matches!(result, Some(Err(Error::Timeout))));
         assert_eq!(looks.get(), 2, "it ended before the browser step");
@@ -3134,7 +3416,7 @@ mod computer_name_tests {
                     at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
                 } else {
                     at_once(
-                        handoff.receive_with(&client, &start, true, false, now, |_| {
+                        handoff.receive_with(&client, &start, true, false, now, |_, _| {
                             panic!("nothing is pasted here")
                         }),
                     )
@@ -3167,7 +3449,7 @@ mod computer_name_tests {
                 true,
                 false,
                 || start_time + passed.get(),
-                |_| {
+                |_, _| {
                     passed.set(Duration::from_secs(minutes * 60));
                     Ok(Zeroizing::new(secret.clone()))
                 },

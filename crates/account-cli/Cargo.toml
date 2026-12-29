@@ -1,6 +1,6 @@
 [package]
 name = "cortexkit-account-cli"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -26,6 +26,8 @@ path = "tests/support/vault_main.rs"
 required-features = ["test-seam"]
 
 [dependencies]
+cortexkit-causes = "=0.1.1"
+cortexkit-cli-output = "=0.1.0"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 cortexkit-tls = "0.1.2"
@@ -59,6 +61,7 @@ cortexkit-windows-program-info = "0.1"
 subc-os = { version = "=0.1.27", features = ["test-support"] }
 
 [dev-dependencies]
+os_pipe = "1.2.4"
 ring = "0.17"
 tempfile = "3"
 

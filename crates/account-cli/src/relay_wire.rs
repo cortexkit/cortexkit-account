@@ -5,7 +5,7 @@ use reqwest::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 
 use crate::{
-    client::AccountClient,
+    client::{wait_in_body, AccountClient, Pause, RawReply},
     relay::{Error, Source},
     relay_secret::Secret,
 };
@@ -228,13 +228,31 @@ pub(crate) async fn request<T: DeserializeOwned>(
     jwt: &Secret,
     method: Method,
     path: &str,
-    allow_not_found: bool,
 ) -> Result<Option<T>, Error> {
-    let (status, bytes) = client
+    let reply = relay_reply(client, jwt, method, path).await?;
+    decode(&reply, Missing::Refusal)
+}
+
+async fn relay_reply(
+    client: &AccountClient,
+    jwt: &Secret,
+    method: Method,
+    path: &str,
+) -> Result<RawReply, Error> {
+    client
         .relay_request(method, path, jwt.0.as_str())
         .await
-        .map_err(|_| Error::Transport)?;
-    decode(status, &bytes, jwt, allow_not_found)
+        .map_err(|_| Error::Transport)
+}
+
+pub(crate) async fn attempt(
+    client: &AccountClient,
+    jwt: &Secret,
+    path: &str,
+) -> Result<Option<(AttemptResult, Option<u64>)>, Error> {
+    let reply = relay_reply(client, jwt, Method::GET, path).await?;
+    let attempt = decode(&reply, Missing::Attempt)?;
+    Ok(attempt.map(|result| (result, retry_after(&reply))))
 }
 
 pub(crate) async fn status(
@@ -244,14 +262,14 @@ pub(crate) async fn status(
     source: Source,
 ) -> Result<RemoteStatus, Error> {
     match source {
-        Source::Github => request(client, jwt, Method::GET, path, false)
+        Source::Github => request(client, jwt, Method::GET, path)
             .await?
             .ok_or(Error::InvalidResponse),
         Source::GithubApps => {
             // Older relays omitted credentials for this source. Absence is not an
             // empty inventory: we cannot reconcile a pending mint without it.
             let status: RemoteStatus<Option<Vec<Credential>>> =
-                request(client, jwt, Method::GET, path, false)
+                request(client, jwt, Method::GET, path)
                     .await?
                     .ok_or(Error::InvalidResponse)?;
             Ok(RemoteStatus {
@@ -277,15 +295,18 @@ pub(crate) async fn mint(
             crate::client::ClientError::Terminal(terminal) => terminal.into(),
             _ => Error::Transport,
         })?;
-    decode(reply.status, &reply.body, jwt, false)?.ok_or(Error::InvalidResponse)
+    decode(&reply, Missing::Refusal)?.ok_or(Error::InvalidResponse)
 }
 
-fn decode<T: DeserializeOwned>(
-    status: StatusCode,
-    bytes: &[u8],
-    _jwt: &Secret,
-    allow_not_found: bool,
-) -> Result<Option<T>, Error> {
+enum Missing {
+    Refusal,
+    Attempt,
+    Revocation,
+}
+
+fn decode<T: DeserializeOwned>(reply: &RawReply, missing: Missing) -> Result<Option<T>, Error> {
+    let status = reply.status;
+    let bytes = &reply.body;
     if status.is_success() {
         return serde_json::from_slice(bytes)
             .map(Some)
@@ -303,17 +324,19 @@ fn decode<T: DeserializeOwned>(
         _ => return Err(Error::InvalidResponse),
     };
     if status == StatusCode::NOT_FOUND
-        && allow_not_found
         && matches!(
-            reason.as_str(),
-            "not_found" | "credential_not_found" | "installation_not_found"
+            (missing, reason.as_str()),
+            (Missing::Attempt, "attempt_not_found")
+                | (
+                    Missing::Revocation,
+                    "not_found" | "credential_not_found" | "installation_not_found"
+                )
         )
     {
         return Ok(None);
     }
-    let (reason, message) = refusal_text(&reason);
+    let (reason, message) = refusal_message(&reason, retry_after(reply));
     let reason = reason.into();
-    let message = message.into();
     if status == StatusCode::SERVICE_UNAVAILABLE {
         Err(Error::Retryable { reason, message })
     } else {
@@ -321,19 +344,45 @@ fn decode<T: DeserializeOwned>(
     }
 }
 
+fn retry_after(reply: &RawReply) -> Option<u64> {
+    reply.retry_after.or_else(|| wait_in_body(&reply.body))
+}
+
+pub(crate) fn refusal_message(reason: &str, wait: Option<u64>) -> (&'static str, String) {
+    let (reason, message) = refusal_text(reason);
+    let message = match wait {
+        Some(seconds) => format!("{message} {}", Pause(seconds)),
+        None if matches!(
+            reason,
+            "github_unavailable"
+                | "binding_pending"
+                | "exchange_disabled"
+                | "relay_security_unavailable"
+                | "account_unavailable"
+                | "account_status_unavailable"
+                | "consent_unavailable"
+        ) =>
+        {
+            format!("{message} Try again later.")
+        }
+        None => message.to_owned(),
+    };
+    (reason, message)
+}
+
 pub(crate) fn refusal_text(reason: &str) -> (&'static str, &'static str) {
     match reason {
         "github_not_linked" => ("github_not_linked", "Link GitHub to your CortexKit account first, then try again."),
-        "github_unavailable" => ("github_unavailable", "GitHub is temporarily unavailable. Try again in a minute."),
-        "binding_pending" => ("binding_pending", "The connection is still being confirmed. Try again in a minute."),
-        "exchange_disabled" => ("exchange_disabled", "Credential issuance is disabled. Retry after the stated delay; no new login is needed."),
-        "relay_security_unavailable" => ("relay_security_unavailable", "The relay security service is unavailable. Retry after the stated delay; no new login is needed."),
+        "github_unavailable" => ("github_unavailable", "GitHub is temporarily unavailable."),
+        "binding_pending" => ("binding_pending", "The connection is still being confirmed."),
+        "exchange_disabled" => ("exchange_disabled", "Credential issuance is disabled. No new login is needed."),
+        "relay_security_unavailable" => ("relay_security_unavailable", "The relay security service is unavailable. No new login is needed."),
         "unknown_source" => ("unknown_source", "This relay source is not supported yet."),
-        "credential_limit" => ("credential_limit", "Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
+        "credential_limit" => ("credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
         "account_inactive" => ("account_inactive", "Your CortexKit account is inactive."),
-        "account_unavailable" => ("account_unavailable", "The account service is temporarily unavailable. Please try again shortly."),
-        "account_status_unavailable" => ("account_status_unavailable", "The account service is temporarily unavailable. Please try again shortly."),
-        "consent_unavailable" => ("consent_unavailable", "The account service is temporarily unavailable. Please try again shortly."),
+        "account_unavailable" => ("account_unavailable", "The account service is temporarily unavailable."),
+        "account_status_unavailable" => ("account_status_unavailable", "The account service is temporarily unavailable."),
+        "consent_unavailable" => ("consent_unavailable", "The account service is temporarily unavailable."),
         "credential_configuration" => ("credential_configuration", "The webhook relay is not configured correctly. Please contact support."),
         "attempt_not_found" => ("attempt_not_found", "The GitHub connection attempt was not found."),
         "expired" => ("expired", "The GitHub authorization expired."),
@@ -354,7 +403,8 @@ pub(crate) async fn revoke(
 ) -> Result<Revocation, Error> {
     // Not-found can hide a different machine's child. Let the caller confirm
     // absence or ownership using its status snapshot and journaled parentage.
-    match request::<RevokeReply>(client, jwt, Method::DELETE, path, true).await? {
+    let reply = relay_reply(client, jwt, Method::DELETE, path).await?;
+    match decode::<RevokeReply>(&reply, Missing::Revocation)? {
         Some(reply) if reply.revoked => Ok(Revocation::Revoked),
         None => Ok(Revocation::NotFound),
         _ => Err(Error::InvalidResponse),

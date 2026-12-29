@@ -1,6 +1,6 @@
 //! `ck account login --pair` in a terminal, on a computer whose account key works but whose
 //! Connected Devices isn't signed in: one more sign-in finishes it. The answers of Connected
-//! Devices are the recorded ones in `fixtures/join-enroll-v1`; only the account in them differs.
+//! Devices come from `fixtures/join-enroll-v2`; only the account in them differs.
 
 use super::account_key::{
     joined_in, key_works, with_the_account_key, without_a_usable_temp_folder, ELSEWHERE,
@@ -10,7 +10,7 @@ use super::*;
 use crate::support::standin;
 use cortexkit_account_cli::{
     connected_devices::{
-        Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
+        Adopted, DeviceCopy, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
     devices::{DevicesError, Terminal},
     join_enroll::{self, Standing},
@@ -20,7 +20,10 @@ use cortexkit_account_cli::{
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, path::Path};
 
-const CASES: &str = include_str!("../fixtures/join-enroll-v1/cases.json");
+const CASES: &str = include_str!("../fixtures/join-enroll-v2/cases.json");
+const EARLIER_CASES: &str = include_str!("../fixtures/join-enroll-v1/cases.json");
+/// The answers with the date on which a waiting computer joins by itself.
+const DATE_CASES: &str = include_str!("../fixtures/join-waiting-date-v1/cases.json");
 /// The account and the request in the recorded answers.
 const RECORDED_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const REQUEST: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -33,8 +36,8 @@ const ONE_MORE: &str = "This computer is in your account, but its Connected Devi
 const FINAL_WORDS: &str = "This computer was approved and is on your account now.\n";
 const WITHDRAW: &str = "To withdraw it, press Ctrl-C and run `ck account devices cancel`.";
 
-fn recorded(name: &str) -> Value {
-    let all: Value = serde_json::from_str(CASES).unwrap();
+fn recorded(recording: &str, name: &str) -> Value {
+    let all: Value = serde_json::from_str(recording).unwrap();
     let cases = all["cases"].as_array().unwrap();
     let case = cases.iter().find(|case| case["name"] == name);
     case.unwrap_or_else(|| panic!("recorded case {name}"))
@@ -43,7 +46,11 @@ fn recorded(name: &str) -> Value {
 
 /// The answer `name` of Connected Devices, for a computer in `account`.
 fn answer_for(name: &str, account: &str) -> Value {
-    let case = recorded(name);
+    recorded_answer(CASES, name, account)
+}
+
+fn recorded_answer(recording: &str, name: &str, account: &str) -> Value {
+    let case = recorded(recording, name);
     let method = s(&case["request"], "method").to_owned();
     let step = method.strip_prefix("callosum.join_").unwrap();
     let input = match (step, name) {
@@ -124,9 +131,18 @@ fn in_the_account() -> PairReplay {
     replay
 }
 
+fn with_dates(mut script: Vec<Value>) -> Vec<Value> {
+    for step in &mut script {
+        if step["step"] == "status" && step.get("with_waiting_date").is_none() {
+            step["with_waiting_date"] = json!(true);
+        }
+    }
+    script
+}
+
 /// `login --pair` in a terminal.
 fn person(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Command {
-    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    fs::write(replay.script_path(), json!(with_dates(script)).to_string()).unwrap();
     let mut command = replay.cli(&server.base);
     command
         .args(["login", "--pair", "--no-browser"])
@@ -215,6 +231,43 @@ fn one_more_sign_in_signs_in_connected_devices() {
     }
 }
 
+#[test]
+fn returning_connected_devices_honors_paste_and_offers_the_browser_choice() {
+    for (flag, answer, opens_browser) in [
+        (Some("--paste"), "", false),
+        (Some("--no-browser"), "", false),
+        (None, "2\n", false),
+        (None, "1\n", true),
+    ] {
+        let replay = in_the_account();
+        let server = account_with(sign_in("github", ACCOUNT));
+        let mut script = missing(&replay);
+        script.push(answer_for("it_joins_at_once", ACCOUNT));
+        fs::write(replay.script_path(), json!(with_dates(script)).to_string()).unwrap();
+        let browser_log = replay.run._dir.path().join("browser.log");
+        let mut command = replay.cli(&server.base);
+        command
+            .args(["login", "--pair", "--method", "github"])
+            .args(flag)
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser_log)
+            .env("DISPLAY", ":0");
+        let (exit, stdout, _) = run(&mut command, answer);
+        assert_eq!(exit, Some(0), "returning sign-in did not finish");
+        assert_eq!(
+            stdout.contains("Where should the sign-in page open?"),
+            flag.is_none()
+        );
+        assert_eq!(
+            stdout.contains("Open this URL manually: https://github.com/login/device"),
+            !opens_browser
+        );
+        assert_eq!(browser_log.exists(), opens_browser);
+        replay.finish_script();
+        server.finish();
+    }
+}
+
 /// Connected Devices doesn't know the account of this computer's key. It would join any account
 /// that the person signs in to, so it may not even hear of this sign-in.
 #[test]
@@ -290,6 +343,7 @@ fn choosing_no_method_starts_no_sign_in() {
 #[test]
 fn every_refusal_of_the_sign_in_is_said_in_words() {
     let said = |error: PairError| error.to_string();
+    let stop = "Don't sign in on this computer, and ask for help at cortexkit.io/support.";
     let own = answer("a_persons_own_request_waits");
     let mut own_status = own.clone();
     own_status["step"] = json!("status");
@@ -317,9 +371,16 @@ fn every_refusal_of_the_sign_in_is_said_in_words() {
             said(PairError::ServiceBusy),
             4,
         ),
+        (vec![answer("the_account_has_another_key")], stop.into(), 3),
+        // The join-enroll-v1 message suggested accepting a changed key. Both
+        // versions must stop sign-in and direct the person to support instead.
         (
-            vec![answer("the_account_has_another_key")],
-            "run `ck callosum join accept-new-key`, then `ck account login --pair`".into(),
+            vec![recorded_answer(
+                EARLIER_CASES,
+                "the_account_has_another_key",
+                ACCOUNT,
+            )],
+            stop.into(),
             3,
         ),
         (
@@ -352,6 +413,7 @@ fn every_refusal_of_the_sign_in_is_said_in_words() {
         }));
         let (ended, stdout, stderr) = run(&mut person(&replay, &server, steps), "1\n");
         assert!(stderr.contains(&text), "{text}\n{stdout}\n{stderr}");
+        assert!(!format!("{stdout}{stderr}").contains("accept-new-key"));
         assert_eq!(ended, Some(exit), "{stderr}");
         assert!(!stdout.contains(FINAL_WORDS), "{stdout}");
         replay.finish_script();
@@ -415,6 +477,7 @@ fn what_is_known_before_the_sign_in_asks_for_none() {
         assert_eq!(ended, Some(exit), "{stdout}\n{stderr}");
         assert!(format!("{stdout}{stderr}").contains(text), "{stderr}");
         assert!(!stdout.contains(ONE_MORE), "{stdout}");
+        assert!(!stdout.contains("ck account login --pair"), "{stdout}");
         assert!(!saved.exists());
         replay.finish_script();
         server.finish();
@@ -449,7 +512,7 @@ fn a_request_that_ended_since_the_last_run_is_named_before_the_new_sign_in() {
 }
 
 /// Reads what the run shows up to and including the line with `last`.
-fn shown_until(stream: &Stream, last: &str) -> String {
+pub(super) fn shown_until(stream: &Stream, last: &str) -> String {
     let mut shown = String::new();
     while !shown.contains(last) {
         let line = stream
@@ -462,7 +525,7 @@ fn shown_until(stream: &Stream, last: &str) -> String {
 }
 
 /// Ctrl-C in the terminal of a waiting run.
-fn interrupt(mut stream: Stream) {
+pub(super) fn interrupt(mut stream: Stream) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -626,8 +689,10 @@ fn without_a_person_nothing_is_signed_in() {
             }
             let replay = in_the_account();
             let server = account_with([]);
-            let mut command =
-                without_a_usable_temp_folder(person(&replay, &server, not_joined(&replay)));
+            let mut script = not_joined(&replay);
+            // Only a terminal waits for Connected Devices and needs its updated date.
+            script[0]["with_waiting_date"] = json!(in_a_terminal);
+            let mut command = without_a_usable_temp_folder(person(&replay, &server, script));
             if !in_a_terminal {
                 command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
             }
@@ -682,7 +747,7 @@ fn the_quiet_run_finishes_a_waiting_request() {
         // Without the file, nothing is asked, also not on a computer that joined long ago.
         super::finish::run_quiet(&replay, &server, vec![], "none");
         let file = save_request(&replay, ACCOUNT, DUE);
-        super::finish::run_quiet(&replay, &server, script, sample);
+        super::finish::run_quiet(&replay, &server, with_dates(script), sample);
         assert_eq!(file.exists(), stays, "{sample}");
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), machine);
         server.finish();
@@ -713,7 +778,7 @@ fn the_quiet_run_finishes_a_waiting_request() {
             write_secret_atomic(path, b"not JSON").unwrap();
         }
         let server = StandIn::new(vec![]);
-        super::finish::run_quiet(&replay, &server, script, "unreachable");
+        super::finish::run_quiet(&replay, &server, with_dates(script), "unreachable");
         assert!(file.exists());
         server.finish();
     }
@@ -728,6 +793,130 @@ fn the_quiet_run_finishes_a_waiting_request() {
         let server = StandIn::new(vec![]);
         super::finish::run_quiet(&replay, &server, vec![], "none");
         assert!(file.exists());
+        server.finish();
+    }
+}
+
+fn pending_at(date: &str) -> Value {
+    step(
+        "status",
+        Value::Null,
+        json!({
+            "state":"pending", "enrollment_id": REQUEST, "activate_after_ms": date,
+        }),
+    )
+}
+
+#[test]
+fn a_connected_devices_wait_updates_only_the_date_and_keeps_the_same_code() {
+    let replay = in_the_account();
+    let server = account_with([]);
+    let path = save_request(&replay, ACCOUNT, DUE);
+    let dates = ["1924519200000", "1924951200000", "1924524600000"];
+    let mut script: Vec<_> = dates
+        .iter()
+        .flat_map(|date| [pending_at(date), pending_at(date)])
+        .collect();
+    script.push(answer("status_after_the_approval"));
+    let mut command = person(&replay, &server, script);
+    command.env(
+        "CK_ACCOUNT_TEST_WAIT_LOG",
+        replay.run._dir.path().join("waits"),
+    );
+    command.env("CK_ACCOUNT_TEST_NOW_MS", "1790000000000");
+    let (exit, stdout, stderr) = run(&mut command, "");
+    assert_eq!(exit, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.matches(REQUEST_CODE).count(), 1);
+    let rendered = |date: &str| cortexkit_account_cli::notice::local_moment(date.parse().unwrap());
+    assert!(!stdout.contains(&rendered(DUE)));
+    let mut rest = stdout.as_str();
+    for date in dates {
+        let value = rendered(date);
+        assert_eq!(stdout.matches(&value).count(), 1, "{stdout}");
+        rest = rest.split_once(&value).unwrap().1;
+    }
+    assert!(!path.exists());
+    replay.finish_script();
+    server.finish();
+}
+
+/// The recorded answers in the order in which a person can meet them. An answer without a date
+/// and one that failed leave the shown date as it is.
+#[test]
+fn the_recorded_waiting_dates_are_shown_once_each() {
+    let dated = |name: &str| recorded_answer(DATE_CASES, name, ACCOUNT);
+    let replay = in_the_account();
+    let server = account_with([]);
+    save_request(&replay, ACCOUNT, DUE);
+    let script = vec![
+        dated("initial_date"),
+        dated("date_moves_later"),
+        dated("saved_date_during_floor"),
+        dated("missing_cloud_date"),
+        dated("date_moves_earlier"),
+        dated("legacy_pending"),
+        answer("status_after_the_approval"),
+    ];
+    let mut command = person(&replay, &server, script);
+    command.env(
+        "CK_ACCOUNT_TEST_WAIT_LOG",
+        replay.run._dir.path().join("waits"),
+    );
+    command.env("CK_ACCOUNT_TEST_NOW_MS", "1000");
+    let (exit, stdout, stderr) = run(&mut command, "");
+    assert_eq!(exit, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.matches(REQUEST_CODE).count(), 1);
+    let mut rest = stdout.as_str();
+    for name in ["initial_date", "date_moves_later", "date_moves_earlier"] {
+        let date = s(&recorded(DATE_CASES, name)["reply"], "activate_after_ms").to_owned();
+        let shown = cortexkit_account_cli::notice::local_moment(date.parse().unwrap());
+        assert_eq!(stdout.matches(&shown).count(), 1, "{name}: {stdout}");
+        rest = rest.split_once(&shown).unwrap().1;
+    }
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn only_an_old_helpers_argument_refusal_allows_a_plain_status_retry() {
+    let usage = "ck-callosum: unexpected argument \"--with-waiting-date\"\nRun 'ck callosum join status --help' for usage.";
+    for (exit, stdout, stderr, fallback) in [
+        (1, None, usage, true),
+        (1, Some(""), usage, false), // A blank line is still output.
+        (1, Some("{}"), usage, false),
+        (2, None, usage, false),
+        (1, None, "helper stopped", false),
+        (1, None, "", false),
+    ] {
+        let replay = in_the_account();
+        let server = StandIn::new(vec![]);
+        save_request(&replay, ACCOUNT, DUE);
+        let mut script = vec![json!({"step":"status", "usage_error":true, "exit":exit,
+            "stdout":stdout, "stderr":stderr, "with_waiting_date":true})];
+        if fallback {
+            script.push(answer("status_while_it_waits"));
+        }
+        super::finish::run_quiet(
+            &replay,
+            &server,
+            script,
+            if fallback { "waiting" } else { "unreachable" },
+        );
+        server.finish();
+    }
+}
+
+#[test]
+fn quiet_completion_uses_only_a_valid_date_on_the_saved_request() {
+    for (date, sample) in [
+        (DUE, "waiting"),
+        ("-1", "unreachable"),
+        ("later", "unreachable"),
+    ] {
+        let replay = in_the_account();
+        let server = StandIn::new(vec![]);
+        save_request(&replay, ACCOUNT, "1924519200000");
+        super::finish::run_quiet(&replay, &server, with_dates(vec![pending_at(date)]), sample);
         server.finish();
     }
 }
@@ -900,6 +1089,9 @@ impl JoinSteps for Answers {
     fn material(&self, _: &str) -> Result<Material, StepError> {
         unreachable!("a request waits")
     }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        unreachable!("a request waits")
+    }
     fn proofs(&self, _: &ProofRequest) -> Result<Proofs, StepError> {
         unreachable!("a request waits")
     }
@@ -961,6 +1153,7 @@ fn no_answer() -> Result<JoinStatus, StepError> {
     Err(StepError::Unavailable {
         code: "not_running".into(),
         message: "Connected Devices is not running.".into(),
+        helper_replied: true,
     })
 }
 
@@ -1049,7 +1242,15 @@ async fn the_wait_ends_with_the_request() {
 #[test]
 fn the_recorded_cases_match_their_checksums() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for dir in ["join-enroll-v1", "join-cancel-v1"].map(|name| fixtures.join(name)) {
+    for dir in [
+        "join-enroll-v1",
+        "join-enroll-v2",
+        "join-cancel-v1",
+        "join-copy-v1",
+        "join-waiting-date-v1",
+    ]
+    .map(|name| fixtures.join(name))
+    {
         let sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
         let mut pinned = Vec::new();
         for line in sums.lines() {

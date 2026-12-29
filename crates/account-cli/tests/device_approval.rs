@@ -7,6 +7,8 @@
 
 #[path = "device_approval/list.rs"]
 mod list;
+#[path = "device_approval/removal_metadata.rs"]
+mod removal_metadata;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -100,6 +102,11 @@ impl Terminal for Scripted {
         self.shown.lock().unwrap().push_str(text);
     }
 
+    fn show_list(&self, text: &str, _: bool) -> std::io::Result<()> {
+        self.show(text);
+        Ok(())
+    }
+
     async fn wait(&self, seconds: u64) {
         self.waited.lock().unwrap().push(seconds);
         self.now.set(self.now.get() + seconds * 1000);
@@ -134,6 +141,10 @@ assert args[2] == "signing:ck-account-machine:1", args
 payload = sys.stdin.buffer.read()
 with open({log:?}, "ab") as log:
     log.write(payload + b"\n")
+refusal = pathlib.Path(__file__).with_name("approval-refusal")
+if payload.startswith(b"cortexkit-machine-approve|v1|") and refusal.exists():
+    print("private vault diagnostic", file=sys.stderr)
+    sys.exit(int(refusal.read_text()))
 r = subprocess.run([{exe}, "--ignored", "--exact", "device_vault_signing_subprocess", "--nocapture"], input=payload, capture_output=True, check=True)
 lines = (r.stdout + r.stderr).decode().splitlines()
 print(next(l for l in lines if l.startswith("{{")))
@@ -484,9 +495,82 @@ async fn approve_signs_the_machine_action_family_over_a_fresh_challenge() {
         .approve(ENROLLMENT_ID, &terminal)
         .await;
     assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(terminal
+        .shown
+        .lock()
+        .unwrap()
+        .contains("The Credential Vault may now ask you to verify it's you.\n"));
     assert!(terminal.waited().is_empty());
     server.finish();
     let _ = home;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approve_verification_refusals_do_not_send_or_expose_vault_diagnostics() {
+    for (exit_code, expected) in [
+        (7, "You didn't confirm that it's you, so nothing was approved."),
+        (8, "This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices."),
+    ] {
+        let home = StateHome::with_machine();
+        fs::write(home._dir.path().join("approval-refusal"), exit_code.to_string()).unwrap();
+        let target = public_key([9; 32]);
+        let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+        let mut steps = token_steps();
+        steps.push(Step::new("GET", "/v1/machine/approvals", json!({"enrollments": [view.clone()], "cursor": null})));
+        steps.push(Step::new("POST", format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"), action_challenge(&view, "approve")));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let terminal = Scripted::new(&[&code(&target)]);
+        let error = devices(&server, &client).approve(ENROLLMENT_ID, &terminal).await.unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert!(!error.to_string().contains("private vault diagnostic"));
+        server.finish();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_service_decides_that_an_approval_came_too_late() {
+    let home = StateHome::with_machine();
+    let target = public_key([9; 32]);
+    let view = machine_enrollment(ENROLLMENT_ID, &target, "pending");
+    let mut challenge = action_challenge(&view, "approve");
+    // In the past by this computer's clock, as on a computer whose clock runs ahead.
+    challenge["expires_at_ms"] = json!("1");
+    let mut steps = token_steps();
+    steps.push(Step::new(
+        "GET",
+        "/v1/machine/approvals",
+        json!({"enrollments": [view], "cursor": null}),
+    ));
+    steps.push(Step::new(
+        "POST",
+        format!("/v1/machine/approvals/{ENROLLMENT_ID}/challenge"),
+        challenge,
+    ));
+    steps.push(
+        Step::new(
+            "POST",
+            format!("/v1/machine/approvals/{ENROLLMENT_ID}/approve"),
+            json!({}),
+        )
+        .refusal(409, "challenge_expired"),
+    );
+    let server = StandIn::new(steps);
+    let client = server.client();
+    let terminal = Scripted::new(&[&code(&target)]);
+    let error = devices(&server, &client)
+        .approve(ENROLLMENT_ID, &terminal)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cortexkit_account_cli::devices::describe(&error).as_deref(),
+        Some("This confirmation can't be used any more. Run the command again for a new one. (challenge_expired, HTTP 409)")
+    );
+    let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
+    assert!(signed.contains("cortexkit-machine-approve|v1|"));
+    server.finish();
 }
 
 /// The retyped code is the one thing standing between a person and approving a request
@@ -1323,6 +1407,16 @@ fn run_protected_removal(
     input: &str,
     terminal: bool,
 ) -> std::process::Output {
+    run_removal_with_stdout(server, args, input, terminal, std::process::Stdio::piped())
+}
+
+fn run_removal_with_stdout(
+    server: &StandIn,
+    args: &[&str],
+    input: &str,
+    terminal: bool,
+    stdout: std::process::Stdio,
+) -> std::process::Output {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -1347,7 +1441,7 @@ fn run_protected_removal(
         ])
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1366,9 +1460,7 @@ const ONLY_THE_ACCOUNT_KEY: &str = "This removes this computer's account key. Co
 #[test]
 fn removing_this_computer_says_twice_that_connected_devices_stays() {
     let _home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     for refused in [false, true] {
         let mut steps = token_steps();
         steps.push(keys_step(json!([])));
@@ -1397,7 +1489,7 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
             format!("Removing this computer from account {ACCOUNT}.\n{ONLY_THE_ACCOUNT_KEY}\n");
         assert!(text.starts_with(&before), "{text}");
         let after = format!(
-            "This computer's key is retired once the removal shows it is removed.\n{ONLY_THE_ACCOUNT_KEY}\n"
+            "This computer's account key is removed.\nThis decision is final. Your other devices are still being told.\n{ONLY_THE_ACCOUNT_KEY}\n"
         );
         assert_eq!(text.ends_with(&after), !refused, "{text}");
         assert_eq!(
@@ -1414,9 +1506,7 @@ fn removing_this_computer_says_twice_that_connected_devices_stays() {
 fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
     const LAST: &str = "It is the last computer in your account.\n";
     let _home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     let own = || live_key(KEY_ID, "Local computer", None);
     let other = |gone: bool| {
         let mut key = live_key(OTHER_KEY_ID, "Work laptop", None);
@@ -1464,9 +1554,7 @@ fn an_exact_id_says_that_this_is_the_last_computer_and_asks_nothing() {
 #[test]
 fn removing_the_computer_that_made_the_connection_itself_says_what_the_others_can_do() {
     let home = StateHome::with_machine();
-    let mut challenge = reply_vector("D", Some("authorize"));
-    challenge["target_device_id"] = json!(KEY_ID);
-    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    let challenge = self_challenge();
     for (current, expected) in [
         (
             json!("credential_1"),
@@ -2394,7 +2482,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
 }
 
 #[tokio::test]
-async fn pending_login_reports_a_cancelled_request_as_final() {
+async fn pending_login_reports_an_already_ended_request_without_naming_an_actor() {
     let home = StateHome::without_machine();
     cortexkit_account_cli::enrollment_state::save(
         &home.enrollment_path(),
@@ -2430,7 +2518,10 @@ async fn pending_login_reports_a_cancelled_request_as_final() {
         matches!(error, machine::Error::EnrollmentCancelled),
         "{error}"
     );
-    assert!(error.to_string().contains("final"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "This computer's request has ended without a yes. It can ask again 24 hours after that."
+    );
     assert!(!home.enrollment_path().exists());
     assert!(Machine::load(&home.machine_path())
         .unwrap()
@@ -2663,6 +2754,48 @@ async fn a_transport_error_while_waiting_backs_off_instead_of_failing() {
     server.finish();
 }
 
+#[tokio::test]
+async fn saved_approval_retries_busy_and_unavailable_reads_until_cancelled() {
+    let home = StateHome::without_machine();
+    cortexkit_account_cli::enrollment_state::save(
+        &home.enrollment_path(),
+        &pending_state("t", None),
+    )
+    .unwrap();
+    let mut state = machine_state();
+    state.key_id = None;
+    state.save(&home.machine_path()).unwrap();
+    let read = |state, delay| {
+        Step::new(
+            "GET",
+            format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+            json!({"enrollment": machine_enrollment(ENROLLMENT_ID, COMPUTER_PUBLIC, state), "retry_after_s": delay}),
+        )
+        .expect(|request| assert!(request.bearer() == Some("t")))
+    };
+    let server = StandIn::new(vec![
+        read("pending", 60)
+            .refusal(429, "rate_limited")
+            .header("Retry-After", "1200"),
+        read("pending", 60)
+            .refusal(503, "approval_unavailable")
+            .header("Retry-After", "12"),
+        read("pending", 60).status(502),
+        read("pending", 800),
+        read("cancelled", 60),
+    ]);
+    let client = server.client();
+    bind_pending(&home, &client);
+    let terminal = Scripted::new(&[]);
+    let error = state
+        .wait_for_approval(&client, &TestSigner, &home.enrollment_path(), &terminal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
+    assert_eq!(terminal.waited(), [900, 12, ERROR_POLL_SECONDS, 800]);
+    server.finish();
+}
+
 /// Counts how often the person is told that the service gives no answer.
 struct Told(Scripted, Cell<usize>);
 
@@ -2725,7 +2858,7 @@ async fn a_request_without_an_answer_goes_on_and_says_so_once() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
     // The account that can't be used is another reason than the lost connection before it.
     assert_eq!(terminal.1.get(), 3);
     assert_eq!(terminal.0.waited()[..2], [ERROR_POLL_SECONDS; 2]);
@@ -2770,7 +2903,7 @@ async fn a_request_for_the_account_key_alone_stays_when_it_is_not_found() {
 /// The service knows best how long it needs to install the key.
 #[tokio::test]
 async fn collection_waits_as_long_as_the_service_asks_within_its_bounds() {
-    for (hint, expected) in [("60", 60), ("600", 600), ("1", 5), ("7200", 600)] {
+    for (hint, expected) in [("60", 60), ("900", 900), ("1", 5), ("7200", 900)] {
         let home = StateHome::without_machine();
         cortexkit_account_cli::enrollment_state::save(
             &home.enrollment_path(),
@@ -2913,6 +3046,22 @@ fn reply_vector(family: &str, action: Option<&str>) -> Value {
     challenge
 }
 
+fn self_challenge() -> Value {
+    let mut challenge = reply_vector("D", Some("authorize"));
+    challenge["target_device_id"] = json!(KEY_ID);
+    challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+    challenge["expires_at_ms"] = json!(EXPIRES.max(machine::now_ms() + 60_000).to_string());
+    with_self_transcript(challenge)
+}
+
+fn with_self_transcript(mut challenge: Value) -> Value {
+    use cortexkit_account_cli::device_transcript::{removal_transcript, RemovalChallenge};
+    let typed: RemovalChallenge = serde_json::from_value(challenge.clone()).unwrap();
+    let transcript = removal_transcript(&typed, KEY_ID).unwrap();
+    challenge["transcript"] = json!(String::from_utf8(transcript).unwrap());
+    challenge
+}
+
 fn reply_enrollment(c: &Value, state: &str) -> Value {
     let mut view = machine_enrollment(
         c["enrollment_id"].as_str().unwrap(),
@@ -3004,7 +3153,10 @@ fn reply_only_list(route: &str, view: Value) -> Vec<Step> {
 
 fn reply_nothing_signed(home: &StateHome, domain: &str, server: &StandIn) {
     let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
-    assert!(!signed.contains(domain), "unexpected signing: {signed}");
+    assert!(
+        !signed.contains(domain),
+        "unexpected signature for {domain}"
+    );
     assert!(!server.requests().iter().any(|r| {
         r.method == "POST"
             && (r.path.ends_with("/approve")
@@ -3127,15 +3279,16 @@ async fn reply_self_removal_is_bound_before_signing() {
         "account",
         "public-key",
         "generation",
+        "transcript",
         "matching",
         "matching-name",
+        "matching-scrubbed-name",
+        "matching-shadowed-id",
         "matching-word",
         "matching-public",
     ] {
         let home = StateHome::with_machine();
-        let mut challenge = reply_vector("D", Some("authorize"));
-        challenge["target_device_id"] = json!(KEY_ID);
-        challenge["target_approval_generation"] = challenge["actor_approval_generation"].clone();
+        let mut challenge = self_challenge();
         match mismatch {
             "target" => challenge["target_device_id"] = json!(OTHER_KEY_ID),
             "account" => challenge["account"] = json!("01K00000000000000000000080"),
@@ -3146,8 +3299,22 @@ async fn reply_self_removal_is_bound_before_signing() {
             }
             _ => {}
         }
+        challenge = with_self_transcript(challenge);
+        if mismatch == "transcript" {
+            challenge["transcript"] =
+                json!(format!("{}\n", challenge["transcript"].as_str().unwrap()));
+        }
         let mut steps = token_steps();
-        steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+        let name = if mismatch == "matching-scrubbed-name" {
+            "Local\u{200b} computer"
+        } else {
+            "Local computer"
+        };
+        let mut keys = vec![live_key(KEY_ID, name, None)];
+        if mismatch == "matching-shadowed-id" {
+            keys.push(live_key(OTHER_KEY_ID, KEY_ID, None));
+        }
+        steps.push(keys_step(json!(keys)));
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -3163,13 +3330,13 @@ async fn reply_self_removal_is_bound_before_signing() {
         let server = StandIn::new(steps);
         let client = server.client();
         let target = match mismatch {
-            "matching-name" => "Local computer",
+            "matching-name" | "matching-scrubbed-name" => "Local computer",
             "matching-word" => "this-computer",
             "matching-public" => COMPUTER_PUBLIC,
             _ => KEY_ID,
         };
         // Only a name asks first. Any other prompt would find no answer here and fail.
-        let answers: &[&str] = if mismatch == "matching-name" {
+        let answers: &[&str] = if matches!(mismatch, "matching-name" | "matching-scrubbed-name") {
             &["y"]
         } else {
             &[]
@@ -3187,14 +3354,13 @@ async fn reply_self_removal_is_bound_before_signing() {
     }
 }
 
-/// `this-computer` is also a name that a computer can have.
 #[tokio::test]
-async fn the_word_for_this_computer_is_refused_if_another_one_has_it_as_its_name() {
+async fn the_shortcut_is_ambiguous_with_another_computers_displayed_name() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.push(keys_step(json!([
         live_key(KEY_ID, "Local computer", None),
-        live_key(OTHER_KEY_ID, "this-computer", None),
+        live_key(OTHER_KEY_ID, "this-\u{200b}computer", None),
     ])));
     let server = StandIn::new(steps);
     let client = server.client();
@@ -3204,10 +3370,44 @@ async fn the_word_for_this_computer_is_refused_if_another_one_has_it_as_its_name
         .unwrap_err()
         .to_string();
     for part in ["Nothing was removed", KEY_ID, OTHER_KEY_ID] {
-        assert!(error.contains(part), "{error}");
+        assert!(error.contains(part));
     }
     // Nothing was asked of the service after the list.
     server.finish();
+}
+
+#[tokio::test]
+async fn removal_counts_displayed_name_collisions_and_rejects_truncated_names() {
+    for (target, local, other, expected) in [
+        (
+            "Desk".to_owned(),
+            "Desk",
+            "De\u{200b}sk".to_owned(),
+            "More than one computer",
+        ),
+        (
+            "x".repeat(64),
+            "Desk",
+            "x".repeat(65),
+            "doesn't show the full name",
+        ),
+    ] {
+        let _home = StateHome::with_machine();
+        let mut steps = token_steps();
+        steps.push(keys_step(json!([
+            live_key(KEY_ID, local, None),
+            live_key(OTHER_KEY_ID, &other, None),
+        ])));
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let result = devices(&server, &client)
+            .remove(&target, None, &Scripted::new(&[]))
+            .await;
+        assert!(
+            matches!(result, Err(DevicesError::Usage(text)) if text.contains(expected) && text.contains("key ID"))
+        );
+        server.finish();
+    }
 }
 
 #[tokio::test]

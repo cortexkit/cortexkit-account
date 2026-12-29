@@ -125,6 +125,8 @@ pub enum Error {
     #[error("{message}")]
     Machine {
         message: String,
+        #[serde(skip)]
+        cause: Option<crate::machine_cause::MachineCause>,
         /// Only for a person; the JSON replies don't have it.
         #[serde(skip)]
         #[source]
@@ -166,6 +168,9 @@ pub enum Error {
     GithubAppsCleanup { message: String },
     #[error("Another relay operation is running. Try again after it finishes.")]
     Busy,
+    #[error("Another connection command is running. If you're connecting GitHub, finish the steps in your browser and terminal. Then check again.")]
+    #[serde(rename = "busy")]
+    GithubStatusBusy,
     #[error("The machine token was refused. Run connect again for a fresh possession proof.")]
     ResumeLogin,
     #[error("The GitHub install wasn't finished. Run connect again to retry.")]
@@ -224,6 +229,12 @@ struct SourceState {
 struct SavedAttempt {
     attempt_id: String,
     expires_at: wire::Timestamp,
+}
+
+enum AttemptPoll {
+    Connected(AttemptResult),
+    Missing(Error),
+    Ended(Error),
 }
 
 impl SourceState {
@@ -893,7 +904,10 @@ impl Relay {
         let source = self.source(source)?;
         let source_name = source.as_str();
         let (jwt, current_key_id) = self.jwt().await?;
-        let _lock = self.lock()?;
+        let _lock = self.lock().map_err(|error| match error {
+            Error::Busy if source == Source::Github => Error::GithubStatusBusy,
+            _ => error,
+        })?;
         let state = self.load()?;
         let remote = self.remote(source, &jwt).await?;
         let id = state
@@ -1033,10 +1047,12 @@ fn machine_error(error: machine::Error) -> Error {
     if let Some(terminal) = crate::deletion::TerminalRefusal::from_error(&error) {
         return terminal.into();
     }
+    let cause = crate::machine_cause::MachineCause::from_machine(&error);
     if machine::key_was_removed(&error) {
         return Error::Machine {
             message: "This machine key is retired. Run `ck account login` to enroll a new key."
                 .into(),
+            cause: Some(crate::machine_cause::MachineCause::KeyRetired),
             pause: None,
         };
     }
@@ -1045,6 +1061,7 @@ fn machine_error(error: machine::Error) -> Error {
     } else {
         Error::Machine {
             message: error.to_string(),
+            cause,
             pause: Pause::from_error(&error),
         }
     }
@@ -1129,7 +1146,20 @@ impl Relay {
         &self,
         source: &str,
         options: ConnectOptions,
+        progress: impl FnMut(Progress),
+    ) -> Result<ConnectOutcome, Error> {
+        self.connect_with_notice(source, options, progress, |_| false)
+            .await
+    }
+
+    /// Return true from `notice` only if the person was shown the notice. Until then,
+    /// keep the ended attempt so a later terminal run can explain what happened.
+    pub async fn connect_with_notice(
+        &self,
+        source: &str,
+        options: ConnectOptions,
         mut progress: impl FnMut(Progress),
+        notice: impl FnOnce(&str) -> bool,
     ) -> Result<ConnectOutcome, Error> {
         let source = self.source(source)?;
         if source == Source::GithubApps && options.add_repositories {
@@ -1158,27 +1188,32 @@ impl Relay {
             .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
         let usable = live || options.saved == SavedConnection::Works;
         let mut installations = remote.installations.clone();
-        // A saved attempt belongs to a page that the person may have closed. They then ask
-        // for a new one, also when the connection itself works.
-        let start_anew = options.restart
-            && state
-                .sources
-                .get(source_name)
-                .is_some_and(|s| s.attempt.is_some());
+        let saved_attempt = state
+            .sources
+            .get(source_name)
+            .is_some_and(|s| s.attempt.is_some());
+        let working = usable && present && readable;
+        let has_installations = !installations.is_empty();
+        // Replacing or repairing a local credential must not wait for an old browser tab.
         let authorize = source == Source::Github
-            && (installations.is_empty() || options.add_repositories || start_anew);
-        if usable && present && readable && !authorize && !rotate {
-            return connect_outcome(
-                source_name,
-                installations,
-                ConnectionState::AlreadyConnected,
-            );
-        }
-
-        if authorize {
-            let result = self
-                .authorize(&jwt, &mut state, options.restart, &mut progress)
-                .await?;
+            && (!has_installations
+                || options.add_repositories
+                || (saved_attempt && (options.restart || (working && !rotate))));
+        let authorized = if authorize {
+            self.authorize(
+                &jwt,
+                &mut state,
+                options,
+                has_installations,
+                &mut progress,
+                notice,
+            )
+            .await?
+        } else {
+            None
+        };
+        let completed = authorized.is_some();
+        if let Some(result) = authorized {
             // One connect can link several installations; each replaces any earlier
             // record of the same installation.
             for linked in result
@@ -1192,6 +1227,12 @@ impl Relay {
                 installations.push(linked);
             }
             installations.sort_by_key(|i| i.installation_id);
+        } else if working && !rotate {
+            return connect_outcome(
+                source_name,
+                installations,
+                ConnectionState::AlreadyConnected,
+            );
         }
         let mut left_elsewhere = Vec::new();
         if rotate || !usable || !present {
@@ -1211,9 +1252,11 @@ impl Relay {
             );
             self.vault().grant("grant", &vault_id)?;
         }
-        // A connected attempt is no longer resumable once the local setup succeeds.
         if let Some(record) = state.sources.get_mut(source_name) {
-            record.attempt = None;
+            // A connected attempt stays resumable until the local setup succeeds.
+            if completed {
+                record.attempt = None;
+            }
             // Nothing here can fail any more, so the person hears of these below.
             for id in &left_elsewhere {
                 record.forget(id);
@@ -1230,115 +1273,153 @@ impl Relay {
         &self,
         jwt: &Secret,
         state: &mut State,
-        restart: bool,
+        options: ConnectOptions,
+        has_installations: bool,
         progress: &mut impl FnMut(Progress),
-    ) -> Result<AttemptResult, Error> {
+        notice: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<AttemptResult>, Error> {
         let source = Source::Github.as_str();
-        if restart {
-            if let Some(record) = state.sources.get_mut(source) {
-                record.attempt = None;
-            }
-            self.save(state)?;
-        }
-        let mut attempt = state
-            .sources
-            .get(source)
-            .and_then(|s| s.attempt.clone())
-            .filter(|a| settle_deadline(a.expires_at.millis()) > now_millis());
-        // A resumed attempt can be completed in the original tab. If that tab is
-        // gone, start a new attempt rather than persisting the old authorization URL.
-        if attempt.is_some() {
-            say(
-                progress,
-                "Resuming the GitHub connection you started earlier.",
-            );
-            say(
-                progress,
-                &format!(
-                    "Waiting for GitHub. If the original browser tab is closed, press Ctrl-C and run `ck account relay connect {source} --restart`."
-                ),
-            );
-            progress(Progress::Resumed);
-            progress(Progress::Waiting { reason: None });
-        }
         let started = Instant::now();
-        let mut restarted = false;
+        if let Some(saved) = state.sources.get(source).and_then(|s| s.attempt.clone()) {
+            if options.restart {
+                self.forget_attempt(state, &saved)?;
+            } else {
+                let error = if settle_deadline(saved.expires_at.millis()) <= now_millis() {
+                    None
+                } else {
+                    say(
+                        progress,
+                        "Resuming the GitHub connection you started earlier.",
+                    );
+                    say(progress, "Waiting for GitHub. If the original browser tab is closed, press Ctrl-C and run `ck account relay connect github --restart`.");
+                    progress(Progress::Resumed);
+                    progress(Progress::Waiting { reason: None });
+                    match self.poll_attempt(jwt, &saved, started, progress).await? {
+                        AttemptPoll::Connected(result) => return Ok(Some(result)),
+                        AttemptPoll::Missing(_) => None,
+                        AttemptPoll::Ended(error) => Some(error),
+                    }
+                };
+                if has_installations && !options.add_repositories {
+                    if notice("The earlier request to add repositories has ended; run `ck account relay connect github --add-repositories` to start a new one.") {
+                        self.forget_attempt(state, &saved)?;
+                    }
+                    return Ok(None);
+                }
+                self.forget_attempt(state, &saved)?;
+                if let Some(error) = error.filter(|_| !has_installations) {
+                    return Err(error);
+                }
+            }
+        }
+        let saved = self.start_attempt(jwt, state, progress).await?;
+        match self.poll_attempt(jwt, &saved, started, progress).await? {
+            AttemptPoll::Connected(result) => Ok(Some(result)),
+            AttemptPoll::Missing(error) | AttemptPoll::Ended(error) => {
+                self.forget_attempt(state, &saved)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn forget_attempt(&self, state: &mut State, ended: &SavedAttempt) -> Result<(), Error> {
+        if let Some(record) = state.sources.get_mut(Source::Github.as_str()) {
+            if record.attempt.as_ref().is_some_and(|saved| {
+                saved.attempt_id == ended.attempt_id
+                    && saved.expires_at.millis() == ended.expires_at.millis()
+            }) {
+                record.attempt = None;
+                self.save(state)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_attempt(
+        &self,
+        jwt: &Secret,
+        state: &mut State,
+        progress: &mut impl FnMut(Progress),
+    ) -> Result<SavedAttempt, Error> {
+        let source = Source::Github.as_str();
+        say(progress, "Connect GitHub: opening GitHub authorization...");
+        let new: Attempt = wire::request(
+            &self.client,
+            jwt,
+            Method::POST,
+            &route(ROUTES.connect, Source::Github, ""),
+        )
+        .await?
+        .ok_or(Error::InvalidResponse)?;
+        safe_segment(&new.attempt_id)?;
+        if crate::display::contains_secret(&new.attempt_id, &[&jwt.0]) {
+            return Err(Error::InvalidResponse);
+        }
+        let url = crate::oauth::authorization_url(
+            &new.authorize_url,
+            crate::oauth::Provider::RelayGithub,
+            &self.client,
+            None,
+            &[jwt.0.as_str()],
+        )
+        .ok_or(Error::UnsafeUrl)?;
+        // The link is shown to the person, so it mustn't carry a relay secret either.
+        if crate::display::contains_secret(url.as_str(), &[jwt.0.as_str()]) {
+            return Err(Error::UnsafeUrl);
+        }
+        let saved = SavedAttempt {
+            attempt_id: new.attempt_id,
+            expires_at: new.expires_at,
+        };
+        state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
+        self.save(state)?;
+        (self.config.open_browser)(&url);
+        say(
+            progress,
+            "Waiting for you to finish in your browser. Press Ctrl-C to stop.",
+        );
+        progress(Progress::Waiting { reason: None });
+        Ok(saved)
+    }
+
+    async fn poll_attempt(
+        &self,
+        jwt: &Secret,
+        active: &SavedAttempt,
+        started: Instant,
+        progress: &mut impl FnMut(Progress),
+    ) -> Result<AttemptPoll, Error> {
+        safe_segment(&active.attempt_id)?;
+        let mut deadline = settle_deadline(active.expires_at.millis());
         let mut last_pending_reason: Option<String> = None;
         loop {
-            if attempt.is_none() {
-                say(progress, "Connect GitHub: opening GitHub authorization...");
-                let new: Attempt = wire::request(
-                    &self.client,
-                    jwt,
-                    Method::POST,
-                    &route(ROUTES.connect, Source::Github, ""),
-                    false,
-                )
-                .await?
-                .ok_or(Error::InvalidResponse)?;
-                safe_segment(&new.attempt_id)?;
-                if crate::display::contains_secret(&new.attempt_id, &[&jwt.0]) {
-                    return Err(Error::InvalidResponse);
-                }
-                let url = crate::oauth::authorization_url(
-                    &new.authorize_url,
-                    crate::oauth::Provider::RelayGithub,
-                    &self.client,
-                    None,
-                    &[jwt.0.as_str()],
-                )
-                .ok_or(Error::UnsafeUrl)?;
-                // The link is shown to the person, so it mustn't carry a relay secret either.
-                if crate::display::contains_secret(url.as_str(), &[jwt.0.as_str()]) {
-                    return Err(Error::UnsafeUrl);
-                }
-                let saved = SavedAttempt {
-                    attempt_id: new.attempt_id,
-                    expires_at: new.expires_at,
-                };
-                state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
-                self.save(state)?;
-                (self.config.open_browser)(&url);
-                say(
-                    progress,
-                    "Waiting for you to finish in your browser. Press Ctrl-C to stop.",
-                );
-                progress(Progress::Waiting { reason: None });
-                attempt = Some(saved);
+            let until_expiry = Duration::from_millis(deadline.saturating_sub(now_millis()));
+            if until_expiry.is_zero() {
+                return Ok(AttemptPoll::Ended(Error::TimedOut));
             }
-            let active = attempt.as_ref().ok_or(Error::InvalidResponse)?;
-            safe_segment(&active.attempt_id)?;
-            let remaining = Duration::from_millis(
-                settle_deadline(active.expires_at.millis()).saturating_sub(now_millis()),
-            )
-            .min(self.config.poll_timeout.saturating_sub(started.elapsed()));
+            let remaining =
+                until_expiry.min(self.config.poll_timeout.saturating_sub(started.elapsed()));
             if remaining.is_zero() {
-                state.sources.entry(source.into()).or_default().attempt = None;
-                self.save(state)?;
                 return Err(Error::TimedOut);
             }
             let response = tokio::time::timeout(
                 remaining,
-                wire::request::<AttemptResult>(
+                wire::attempt(
                     &self.client,
                     jwt,
-                    Method::GET,
                     &route(ROUTES.attempt, Source::Github, &active.attempt_id),
-                    false,
                 ),
             )
             .await
             .map_err(|_| Error::TimedOut)?;
-            let result = match response {
+            let (result, wait) = match response {
                 Err(Error::Unauthorized) => return Err(Error::ResumeLogin),
-                Err(Error::Refused { reason, .. })
-                    if reason == "attempt_not_found" && !restarted =>
-                {
-                    state.sources.entry(source.into()).or_default().attempt = None;
-                    self.save(state)?;
-                    attempt = None;
-                    restarted = true;
-                    continue;
+                Ok(None) => {
+                    let (reason, message) = wire::refusal_message("attempt_not_found", None);
+                    return Ok(AttemptPoll::Missing(Error::Refused {
+                        reason: reason.into(),
+                        message,
+                    }));
                 }
                 other => other?.ok_or(Error::InvalidResponse)?,
             };
@@ -1346,25 +1427,23 @@ impl Relay {
                 return Err(Error::InvalidResponse);
             }
             match result.state {
-                AttemptState::Connected => return Ok(result),
+                AttemptState::Connected => return Ok(AttemptPoll::Connected(result)),
                 AttemptState::Refused => {
-                    state.sources.entry(source.into()).or_default().attempt = None;
-                    self.save(state)?;
-                    let (reason, message) =
-                        wire::refusal_text(result.reason.as_deref().ok_or(Error::InvalidResponse)?);
-                    return Err(Error::AttemptEnded {
+                    let (reason, message) = wire::refusal_message(
+                        result.reason.as_deref().ok_or(Error::InvalidResponse)?,
+                        wait,
+                    );
+                    return Ok(AttemptPoll::Ended(Error::AttemptEnded {
                         reason: reason.into(),
-                        message: message.into(),
-                    });
+                        message,
+                    }));
                 }
                 AttemptState::Expired => {
-                    state.sources.entry(source.into()).or_default().attempt = None;
-                    self.save(state)?;
                     let (reason, message) = wire::refusal_text("expired");
-                    return Err(Error::AttemptEnded {
+                    return Ok(AttemptPoll::Ended(Error::AttemptEnded {
                         reason: reason.into(),
                         message: message.into(),
-                    });
+                    }));
                 }
                 AttemptState::Pending => {
                     // A cancel on GitHub leaves the attempt pending with a reason. Tell a
@@ -1381,14 +1460,9 @@ impl Relay {
                         }
                     }
                     last_pending_reason = result.reason.clone();
-                    let remaining = Duration::from_millis(
-                        settle_deadline(result.expires_at.millis().min(active.expires_at.millis()))
-                            .saturating_sub(now_millis()),
-                    )
-                    .min(self.config.poll_timeout.saturating_sub(started.elapsed()));
-                    if remaining.is_zero() {
-                        return Err(Error::TimedOut);
-                    }
+                    deadline = deadline.min(settle_deadline(result.expires_at.millis()));
+                    let remaining = Duration::from_millis(deadline.saturating_sub(now_millis()))
+                        .min(self.config.poll_timeout.saturating_sub(started.elapsed()));
                     tokio::time::sleep(self.config.poll_interval.min(remaining)).await;
                 }
             }
@@ -1969,7 +2043,7 @@ pub fn connect_refusal_code(error: &Error) -> &'static str {
         Error::Vault { .. } | Error::Payload => "vault_error",
         Error::UnsafeUrl => "unsafe_url",
         Error::Cleanup { .. } | Error::GithubAppsCleanup { .. } => "cleanup_unconfirmed",
-        Error::Busy => "busy",
+        Error::Busy | Error::GithubStatusBusy => "busy",
         Error::ResumeLogin => "resume_login",
         Error::TimedOut => "timed_out",
         Error::Unsupported { .. } => "unsupported_source",
@@ -2204,6 +2278,7 @@ mod connect_refusal_code_tests {
             Error::Unauthorized,
             Error::Machine {
                 message: "machine".into(),
+                cause: None,
                 pause: None,
             },
             Error::Transport,

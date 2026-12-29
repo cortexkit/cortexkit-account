@@ -4,6 +4,8 @@
 
 #![cfg(feature = "test-seam")]
 
+#[path = "support/causes.rs"]
+mod causes;
 mod support;
 
 use std::{
@@ -212,17 +214,6 @@ impl Rig {
         }
         (stdout, stderr)
     }
-
-    fn assert_system_name_on_all_ways(&self) {
-        for way in Way::ALL {
-            let (stdout, stderr) =
-                self.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
-            assert!(
-                !stdout.contains(MARKER) && !stderr.contains(MARKER),
-                "{way:?}"
-            );
-        }
-    }
 }
 
 fn app_token(account: &str) -> String {
@@ -312,6 +303,20 @@ fn malformed_or_overlong_saved_names_count_as_none_on_all_three_ways() {
     }
 }
 
+#[test]
+fn a_directory_in_place_of_the_saved_name_counts_as_none() {
+    for way in Way::ALL {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.name_path()).unwrap();
+        fs::write(rig.name_path().join(MARKER), MARKER).unwrap();
+        let (stdout, stderr) = rig.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
+        assert!(
+            !stdout.contains(MARKER) && !stderr.contains(MARKER),
+            "{way:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn files_others_can_read_or_unsafe_entries_count_as_none() {
@@ -338,11 +343,6 @@ fn files_others_can_read_or_unsafe_entries_count_as_none() {
         write_secret_atomic(&target, br#"{"name":"Symlink Name"}"#).unwrap();
         symlink(&target, rig.name_path()).unwrap();
         rig.assert_sign_in_label(way, SYSTEM_NAME, ACCOUNT, SYSTEM_NAME);
-
-        // A directory where the file would be counts as none.
-        let rig = Rig::new();
-        fs::create_dir_all(rig.name_path()).unwrap();
-        rig.assert_system_name_on_all_ways();
 
         // A FIFO is never waited on and counts as none.
         let rig = Rig::new();
@@ -473,7 +473,21 @@ fn a_new_sign_in_without_a_usable_name_refuses_before_it_asks_anything() {
             .output()
             .unwrap();
         let line: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(line["code"], code);
+        let message = match code {
+            "invalid_machine_name" => "This computer's name can't be used for your account: it must be 1 to 64 bytes, without control characters or '|'. Rename the computer in the system settings, then run ck account login again.",
+            "missing_machine_name" => "This computer reports no name. Set its name in the system settings, then run ck account login again.",
+            _ => unreachable!(),
+        };
+        causes::assert_declared(&line);
+        assert_eq!(
+            line,
+            causes::with_cause(
+                json!({"event": "refused", "code": code, "message": message}),
+                code,
+                "input",
+                "no"
+            )
+        );
         assert_eq!(output.status.code(), Some(1));
         assert!(!rig.dir.path().join("callosum-called").exists());
         assert!(server.requests().is_empty());

@@ -85,7 +85,7 @@ fn run_in_browser(replay: &PairReplay, fresh: Fresh, before_material: Vec<Value>
 
 /// What Connected Devices is asked after its material, until it has joined.
 fn joined_script(replay: &PairReplay) -> Vec<Value> {
-    let mut script = vec![replay.proofs(), replay.adopt()];
+    let mut script = vec![no_copy(), replay.proofs(), replay.adopt()];
     if !replay.active {
         script.push(replay.status("pending"));
     }
@@ -119,6 +119,75 @@ fn the_first_computer_joins_at_once_without_a_browser() {
     let machine = Machine::load(&replay.run.paths.machine).unwrap();
     assert_eq!(machine.account, ACCOUNT);
     assert_eq!(machine.signin_method.as_deref(), Some("email"));
+}
+
+#[test]
+fn a_new_pair_with_the_apps_sign_in_waits_without_extra_json() {
+    let mut replay = signed_in(PairReplay::new());
+    replay.active = true;
+    let mut steps = vec![replay.first_step()];
+    steps.extend(join_steps(&replay));
+    let server = StandIn::new(steps);
+    let mut script = vec![
+        material_error(&replay, 4, "fed_target_unavailable"),
+        material_error(&replay, 4, "not_ready"),
+        replay.material(&server.base),
+    ];
+    script.extend(joined_script(&replay));
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, script, None);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay
+        .stream(command)
+        .finish(recorded("joined.jsonl", &server.base), 0);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n");
+    replay.finish_script();
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/machine/enroll/first")
+            .count(),
+        1
+    );
+    server.finish();
+    assert_joined(&replay);
+    assert_nothing_stored(&replay);
+}
+
+#[test]
+fn new_pair_never_ready_ends_with_the_original_refusal_and_no_request() {
+    let replay = signed_in(PairReplay::new());
+    let server = StandIn::new(vec![]);
+    let refusals = vec![material_error(&replay, 4, "fed_target_unavailable"); 20];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, refusals, None);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay.stream(command).finish(vec![starting_refusal()], 4);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n".repeat(20));
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
+    assert_nothing_stored(&replay);
+}
+
+#[test]
+fn new_pair_stops_waiting_before_spending_the_apps_sign_in_reserve() {
+    let replay = signed_in(PairReplay::new());
+    let server = StandIn::new(vec![]);
+    let refusals = vec![material_error(&replay, 4, "fed_target_unavailable"); 3];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, refusals, None);
+    // At 263 seconds old, only two full polls fit before the 30-second reserve.
+    command
+        .env("CK_ACCOUNT_TEST_SIGN_IN_AGE_SECONDS", "263")
+        .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    replay.stream(command).finish(vec![starting_refusal()], 4);
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n");
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
+    assert_nothing_stored(&replay);
 }
 
 /// The app has just signed the person in to a new account, and has no terminal for `forget`.
@@ -175,6 +244,7 @@ fn losing_the_first_place_at_the_registration_goes_on_in_the_browser_with_the_sa
     let fresh = Fresh::build(&replay, earlier, true, join_steps(&replay), ACCOUNT);
     let before = vec![
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         cancel(),
     ];
@@ -206,7 +276,12 @@ fn the_browser_sign_in_must_be_for_the_apps_account() {
         before,
         vec![cancel()],
         None,
-        vec![refused("account_mismatch", &message)],
+        vec![caused(
+            refused("account_mismatch", &message),
+            "account_mismatch",
+            "sign_in",
+            None,
+        )],
         1,
     );
 }
@@ -274,6 +349,7 @@ fn a_retired_key_is_replaced_and_the_new_one_joins_with_the_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        no_copy(),
         retired.proofs(),
         cancel(),
         replay.material(&server.base),
@@ -349,9 +425,28 @@ fn a_reply_that_stays_lost_ends_the_run_after_three_repeats() {
     refused_first(
         (0..4).map(|_| unavailable()).collect(),
         "approval_unavailable",
-        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again in a minute. [approval_unavailable]",
+        "account service refused the request (503 Service Unavailable). Approval is temporarily unavailable. Try again later. [approval_unavailable]",
         1,
     );
+}
+
+#[test]
+fn an_address_conflict_requires_both_the_status_and_the_service_code() {
+    for (status, title, attempts) in [(409, "Conflict", 1), (503, "Service Unavailable", 4)] {
+        let line = refused("service_refused", &format!("account service refused the request ({status} {title}). This address already has a CortexKit account that you opened with another way to sign in. Nothing was changed. Try again with the way you used before, for example --method passkey. [address_has_account]"));
+        let expected = if status == 409 {
+            caused(line, "address_has_account", "sign_in", None)
+        } else {
+            line
+        };
+        refused_first_with(
+            (0..attempts)
+                .map(|_| first_route().refusal(status, "address_has_account"))
+                .collect(),
+            expected,
+            1,
+        );
+    }
 }
 
 #[test]
@@ -374,10 +469,11 @@ fn a_known_refusal_keeps_the_services_code_and_an_unknown_one_does_not() {
             "This account no longer exists, so this computer didn't join it. To join another account, run `ck account login --pair`.", 5),
         (first_route().refusal(409, "account_deletion_pending"), "account_deletion_pending", deletion::PENDING_MESSAGE, 6),
     ] {
-        let keys = refused_first(vec![step], code, message, exit);
+        let line = expected_first_refusal(code, message);
+        let keys = refused_first_with(vec![step], line, exit);
         assert_eq!(keys, json!([MACHINE_KEY_ID]), "{code}");
     }
-    let mut line = refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then.");
+    let mut line = caused(refused("service_refused", "An earlier request to join this computer was cancelled or declined. The account accepts a new one in 5 hours. Run the same command again then."), "enrollment_cooldown", "wait", None);
     line["retry_after_s"] = json!(5 * 3600);
     let step = first_route().status(429).raw_reply(cooldown.to_string());
     assert_eq!(
@@ -478,11 +574,10 @@ fn an_app_that_writes_nothing_is_refused_after_ten_seconds() {
 
 #[test]
 fn a_token_of_another_account_is_refused_before_anything_happens() {
-    refuses_input(
-        &app_line(ACCOUNT, OTHER_ACCOUNT),
-        false,
-        recorded("other-account.jsonl", ""),
-    );
+    let mut lines = recorded("other-account.jsonl", "");
+    assert_eq!(lines.len(), 1);
+    let line = caused(lines.pop().unwrap(), "account_mismatch", "sign_in", "no");
+    refuses_input(&app_line(ACCOUNT, OTHER_ACCOUNT), false, vec![line]);
 }
 
 #[test]
@@ -711,6 +806,7 @@ fn vector_join_proofs(pair_case: &Value) -> crate::RecordedJoin {
         status_calls: Cell::new(0),
         before_hand_over: Cell::new(None),
         cancels: Cell::new(0),
+        copies: Cell::new(0),
     }
 }
 
@@ -1189,6 +1285,7 @@ fn binary_replays_old_key_key_retired_then_new_key_with_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        no_copy(),
         retired.proofs(),
         cancel(),
         replay.material(&server.base),
@@ -1410,11 +1507,11 @@ async fn in_process_refusals_from_service_keep_codes_and_request_shape() {
 fn table_sentence(code: &str) -> &'static str {
     match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again in a minute."
+            "The account could not be checked right now. Try again later."
         }
         "account_not_active" => "The account is inactive.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again in a minute."
+            "Approval is temporarily unavailable. Try again later."
         }
         "auth_failed" => "Authentication failed.",
         "exchange_disabled" => {
@@ -1427,7 +1524,7 @@ fn table_sentence(code: &str) -> &'static str {
             "The account has or had a computer already, so this one needs a sign-in in the browser."
         }
         "rate_limited" => {
-            "The service is receiving too many requests. Try again in a few minutes."
+            "The service is receiving too many requests. Try again later."
         }
         "sequence_exhausted" => {
             "An internal counter of the account is used up, and only we can repair it. Write to help@cortexkit.io."
@@ -1471,7 +1568,7 @@ fn stream_reports_refusals_from_refusals_json_under_their_codes() {
         let script = vec![replay.material(&server.base), cancel()];
         replay
             .stream(replay.command(&server.base, script, None))
-            .finish(vec![refused(&code, &message)], 1);
+            .finish(vec![expected_first_refusal(&code, &message)], 1);
         replay.finish_script();
         assert_eq!(server.requests().len(), 1, "{code}: not repeated");
         server.finish();
@@ -1578,6 +1675,7 @@ fn recorded_not_first_computer_at_registration_goes_on_in_browser_with_same_key(
     );
     let before = vec![
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         cancel(),
     ];
@@ -1648,7 +1746,7 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
                 // Each 503 below names its wait, so the sentence names no other time.
                 let sentence = table_sentence(code);
                 let sentence = sentence
-                    .strip_suffix(" Try again in a minute.")
+                    .strip_suffix(" Try again later.")
                     .unwrap_or(sentence);
                 (
                     format!(
@@ -1660,7 +1758,7 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
         };
 
         let mut step = first_route().status(http_status).raw_reply(recorded_body);
-        let mut line = refused(code, &message);
+        let mut line = expected_first_refusal(code, &message);
         // For a 503, longer than the sign-in's remaining five minutes allow: ends at once.
         for (applies, seconds) in [(http_status == 503, 300), (code == "rate_limited", 37)] {
             if applies {
@@ -1673,6 +1771,19 @@ fn every_other_table_code_is_reported_as_the_contract_says() {
     }
 }
 
+fn expected_first_refusal(code: &str, message: &str) -> Value {
+    let event = refused(code, message);
+    let (cause, group) = match code {
+        "label_invalid" => ("invalid_machine_name", "input"),
+        "signin_context_required" => ("signin_context_required", "sign_in"),
+        "account_deleted" => ("account_deleted", "sign_in"),
+        "account_deletion_pending" => ("account_deletion_pending", "wait"),
+        "rate_limited" => ("rate_limited", "wait"),
+        _ => return event,
+    };
+    caused(event, cause, group, None)
+}
+
 #[test]
 fn a_429_is_not_repeated_and_says_when_to_try_again() {
     assert_eq!(
@@ -1681,7 +1792,7 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
     );
     // With `Retry-After`, the refusal's sentence names the server's delay, and an app gets the
     // seconds as a member.
-    let mut line = refused(
+    let mut line = expected_first_refusal(
         "rate_limited",
         "The service is receiving too many requests. Try again in 37 seconds.",
     );
@@ -1695,10 +1806,9 @@ fn a_429_is_not_repeated_and_says_when_to_try_again() {
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));
     // Without `Retry-After`, it still points at the delay the server reports.
-    let keys = refused_first(
+    let keys = refused_first_with(
         vec![first_route().refusal(429, "rate_limited")],
-        "rate_limited",
-        table_sentence("rate_limited"),
+        expected_first_refusal("rate_limited", table_sentence("rate_limited")),
         1,
     );
     assert_eq!(keys, json!([MACHINE_KEY_ID]));

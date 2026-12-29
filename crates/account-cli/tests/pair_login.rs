@@ -6,6 +6,8 @@
 
 #![cfg(feature = "test-seam")]
 
+#[path = "support/causes.rs"]
+mod causes;
 #[path = "pair_login/json.rs"]
 mod json_cli;
 mod support;
@@ -25,7 +27,7 @@ use std::{
 use cortexkit_account_cli::{
     client::AccountClient,
     connected_devices::{
-        Adopted, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
+        Adopted, DeviceCopy, JoinStatus, JoinSteps, Material, ProofRequest, Proofs, StepError,
     },
     deletion::TerminalRefusal,
     devices::{pending_text, DevicesError, Terminal},
@@ -91,6 +93,8 @@ struct RecordedJoin {
     /// The states before the hand-over. Without one, nobody may ask then.
     before_hand_over: Cell<Option<&'static str>>,
     cancels: Cell<usize>,
+    /// How often it was asked which copy of the computer it runs in.
+    copies: Cell<usize>,
 }
 
 const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
@@ -98,6 +102,10 @@ const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
 impl JoinSteps for RecordedJoin {
     fn material(&self, _: &str) -> Result<Material, StepError> {
         unreachable!("the test stages material itself")
+    }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        self.copies.set(self.copies.get() + 1);
+        Ok(None)
     }
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError> {
         assert_eq!(request.machine_key_id, MACHINE_KEY_ID);
@@ -112,6 +120,7 @@ impl JoinSteps for RecordedJoin {
             return Err(StepError::Unavailable {
                 code: "not_running".into(),
                 message: "Connected Devices is not running".into(),
+                helper_replied: true,
             });
         }
         let handoff: Value = serde_json::from_slice(handoff).unwrap();
@@ -453,6 +462,7 @@ impl Replay {
             status_calls: Cell::new(0),
             before_hand_over: Cell::new(None),
             cancels: Cell::new(0),
+            copies: Cell::new(0),
         }
     }
 
@@ -604,12 +614,23 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
     let registered = replay.registered();
     let enrollment_id = registered["enrollment"]["enrollment_id"].as_str().unwrap();
     let machine_token = registered["machine_enrollment_token"].as_str().unwrap();
-    let waiting = registered["enrollment"].clone();
-    let mut held = waiting.clone();
+    // The service can move the date in either direction without changing state_version.
+    let mut waiting = registered["enrollment"].clone();
+    let first_date = machine::now_ms() + 48 * 3_600_000;
+    let later_date = first_date + 5 * 24 * 3_600_000;
+    let revised_date = first_date + 90 * 60_000;
+    waiting["activate_after_ms"] = json!(first_date.to_string());
+    let mut later = waiting.clone();
+    later["activate_after_ms"] = json!(later_date.to_string());
+    let mut revised = waiting.clone();
+    revised["activate_after_ms"] = json!(revised_date.to_string());
+    let mut held = revised.clone();
     held["automatic_hold"] = json!("security_email_unavailable");
     let mut cancelled = waiting.clone();
     cancelled["state"] = json!("cancelled");
-    let polls = [&waiting, &waiting, &waiting, &held, &held, &cancelled];
+    let polls = [
+        &waiting, &waiting, &waiting, &later, &later, &revised, &revised, &held, &held, &cancelled,
+    ];
     let mut steps = vec![
         (replay.case("pair challenge").clone(), None),
         (replay.case("pair").clone(), None),
@@ -631,15 +652,22 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
         .unwrap()
         .wait_for_join(&client, &signer, &run.paths.enrollment, &reader, &join)
         .await;
-    assert!(matches!(ended, Err(machine::Error::EnrollmentCancelled)));
+    assert!(matches!(ended, Err(machine::Error::EnrollmentDeclined)));
     server.finish();
 
     let shown = reader.0.lock().unwrap();
-    let [first, second] = shown.as_slice() else {
+    let [first, delayed, earlier, second] = shown.as_slice() else {
         panic!("shown {} times: {shown:?}", shown.len());
     };
     assert!(first.starts_with("Approve this computer on another device of yours.\n  Code: "));
     assert!(first.contains("\n  No other device? It turns on by itself at "));
+    for (line, date) in [
+        (first, first_date),
+        (delayed, later_date),
+        (earlier, revised_date),
+    ] {
+        assert!(line.contains(&cortexkit_account_cli::notice::local_moment(date)));
+    }
     assert!(second.contains("\n  No other device? Waiting alone isn't enough, because"));
     assert!(!second.contains("by itself at"), "{second}");
 }
@@ -751,6 +779,11 @@ async fn a_lost_reply_is_recovered_by_resending_the_saved_bytes() {
     };
     server.finish();
     assert_eq!(join.cancels.get(), 0);
+    assert_eq!(
+        join.copies.get(),
+        1,
+        "asked for the challenge, not for a repeat"
+    );
     assert_eq!(
         pending.device_id,
         replay.registered()["enrollment"]["enrollment_id"]

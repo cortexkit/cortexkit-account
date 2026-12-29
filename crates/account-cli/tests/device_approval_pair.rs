@@ -31,6 +31,115 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 #[test]
+fn email_pair_shows_the_service_date_but_keeps_device_and_machine_approval_distinct() {
+    use cortexkit_account_cli::notice::{signin_label, EnrollmentView};
+
+    let bytes = include_bytes!("fixtures/email-device-approval-v1/email-device-approval.json");
+    assert_eq!(
+        cortexkit_account_cli::machine::hex(&Sha256::digest(bytes)),
+        "2e12d14190c309ac72859db8fb83e5f85133cbdfd4ba40dddefc9861d7b49ab2"
+    );
+    let sample: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(sample["notice"]["enrollment"], sample["card"]);
+    let mut card: EnrollmentView = serde_json::from_value(sample["card"].clone()).unwrap();
+    card.validate().unwrap();
+    assert_eq!(card.roster, "pair");
+    assert_eq!(signin_label(&card.signin_method), "email code");
+    let created = card.created_at_ms.parse::<u64>().unwrap();
+    let date = card.activate_after_ms.parse::<u64>().unwrap();
+    assert_eq!(date - created, 48 * 60 * 60 * 1000);
+    let before = cortexkit_account_cli::devices::pending_text(&card, created);
+    assert!(before.contains(&card.target().unwrap().code.to_string()));
+    assert!(!before.contains("any moment now"));
+    assert!(cortexkit_account_cli::devices::pending_text(&card, date).contains("any moment now"));
+    card.activate_after_ms = (created + 7 * 24 * 60 * 60 * 1000).to_string();
+    let moved = cortexkit_account_cli::devices::pending_text(&card, date);
+    assert_ne!(before, moved);
+    assert!(!moved.contains("any moment now"));
+
+    // The sample's approver is a Connected Devices entry, not an account machine key.
+    let challenge: ActionChallenge = serde_json::from_value(sample["challenge"].clone()).unwrap();
+    assert_eq!(challenge.approver_roster, "rendezvous");
+    assert_eq!(challenge.enrollment_id, card.enrollment_id);
+    assert_eq!(challenge.target_approval_fingerprint, card.fingerprint);
+    let signed = &sample["signed_statement"];
+    assert_eq!(signed["challenge_id"], challenge.challenge_id);
+    UnparsedPublicKey::new(
+        &ED25519,
+        unhex(text(&sample, "approver_ed25519_pubkey_hex")),
+    )
+    .verify(
+        text(&sample["challenge"], "transcript").as_bytes(),
+        &unhex(text(signed, "signature")),
+    )
+    .unwrap();
+    assert_eq!(
+        action_transcript(&challenge, "01ARZ3NDEKTSV4RRFFQ69G5FAY"),
+        Err(TranscriptError::ContextMismatch("machine actor"))
+    );
+}
+
+#[test]
+fn a_waiting_computer_can_get_a_new_date_without_a_new_request_version() {
+    use cortexkit_account_cli::approval::EnrollmentStatus;
+    use cortexkit_account_cli::devices::pending_text;
+    use cortexkit_account_cli::notice::local_moment;
+
+    let bytes = include_bytes!("fixtures/waiting-join-v1/status.json");
+    assert_eq!(
+        cortexkit_account_cli::machine::hex(&Sha256::digest(bytes)),
+        "7a77bd9ae1b3a63537e23c38729d03ed56e164da647745ef652e727206cb0123"
+    );
+    let cases: Vec<Value> = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(cases.len(), 11);
+    let mut changes = vec![];
+    let mut states = [0; 3];
+    for case in cases {
+        let mut previous: Option<EnrollmentStatus> = None;
+        for reply in case["replies"].as_array().unwrap() {
+            let status: EnrollmentStatus = serde_json::from_str(reply.as_str().unwrap()).unwrap();
+            let card = &status.enrollment;
+            card.validate().unwrap();
+            match card.state.as_str() {
+                "pending" => {
+                    states[0] += 1;
+                    let now = card.created_at_ms.parse().unwrap();
+                    let time = card.activate_after_ms.parse().unwrap();
+                    let shown = pending_text(card, now);
+                    assert!(shown.contains(&local_moment(time)));
+                    if let Some(old) = &previous {
+                        let prior = &old.enrollment;
+                        assert_eq!(card.enrollment_id, prior.enrollment_id);
+                        assert_eq!(card.state_version, prior.state_version);
+                        let old_time = prior.activate_after_ms.parse().unwrap();
+                        assert!(!shown.contains(&local_moment(old_time)));
+                        changes.push((card.roster.clone(), time > old_time));
+                    }
+                }
+                "cancelled" => states[1] += 1,
+                "active" => {
+                    // Approval and collection are separate steps on both routes.
+                    assert!(!card.access_ready);
+                    states[2] += 1;
+                }
+                _ => panic!("unexpected enrollment state"),
+            }
+            previous = Some(status);
+        }
+    }
+    assert_eq!(states, [15, 3, 2]);
+    assert_eq!(
+        changes,
+        [
+            ("machine".into(), true),
+            ("machine".into(), true),
+            ("machine".into(), false),
+            ("pair".into(), true)
+        ]
+    );
+}
+
+#[test]
 fn the_copied_vectors_match_their_published_checksums() {
     let sums = std::fs::read_to_string(fixture_dir().join("SHA256SUMS")).unwrap();
     let mut checked = 0;

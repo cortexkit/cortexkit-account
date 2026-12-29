@@ -280,7 +280,10 @@ mod tests {
             )
             .await;
         assert_eq!(received.unwrap(), code);
-        assert!(browser.join().unwrap().contains("Return to your terminal."));
+        assert!(browser
+            .join()
+            .unwrap()
+            .contains("Return to your terminal to check the result."));
         assert!(!path.join("gave-up").exists() && !path.join("ended").exists());
         assert!(!link_shown.get());
 

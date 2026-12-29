@@ -4,15 +4,15 @@
 //!
 //! The order matters because the sign-in's authorization lives five minutes and is
 //! spent exactly once:
-//! 1. Connected Devices stages its keys before the browser opens, so a stopped
-//!    Connected Devices fails before the person signs in. If it is in an account already
-//!    and names it, there is no pair to join: `ck account login` then adds only the vault
-//!    key, and only to that account.
+//! 1. Connected Devices stages its keys before the browser opens, waiting briefly if it says
+//!    it isn't ready. If it is in an account already and names it, there is no pair to join:
+//!    `ck account login` then adds only the vault key, and only to that account.
 //! 2. The sign-in runs as for a machine-only login, with `pair: true` on its start. With
 //!    `--signed-in`, `first_computer.rs` gets the same credentials without a browser.
-//! 3. Rendezvous issues a challenge; this computer checks that its fingerprint and
-//!    metadata hash match what it sent, signs it with the vault key, and Connected
-//!    Devices signs it with its own keys.
+//! 3. Connected Devices says which copy of this computer it runs in, if it knows.
+//!    Rendezvous issues a challenge, unless another copy has taken this one's place. This
+//!    computer checks that its fingerprint and metadata hash match what it sent, signs it
+//!    with the vault key, and Connected Devices signs it with its own keys.
 //! 4. The registration body is saved owner-only before it is sent, because a lost reply
 //!    is recovered only by resending exactly those bytes. When that can no longer
 //!    succeed, the saved body is dropped and the person signs in again.
@@ -20,20 +20,24 @@
 //!    Connected Devices half to hand over. The approval wait then hands it over and
 //!    collects the vault key once the request is active.
 
+use std::time::{Duration, Instant};
+
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{
     client::{AccountClient, ClientError, Pause},
-    connected_devices::{JoinSteps, Material, ProofRequest, StepError},
+    connected_devices::{ConnectedDevices, JoinSteps, Material, ProofRequest, StepError},
     deletion::TerminalRefusal,
     device_scalar::{validate_ed25519, validate_hex32},
     device_transcript::{
         pair_machine_transcript, PairApprovalFingerprint, PairChallenge, PairKeys, PairMetadata,
     },
+    devices::Terminal,
     enrollment_state::{self, PairPending, PairRegistration, Pending},
-    machine::{self, ConfirmedEnrollment, Error, Machine, Paths},
+    first_computer::AppSignIn,
+    machine::{self, ConfirmedEnrollment, EnrollmentProgress, Error, Machine, Paths},
     machine_signer::MachineSigner,
     notice::EnrollmentView,
 };
@@ -57,6 +61,79 @@ impl Rendezvous {
     }
 }
 
+const STARTUP_WAIT: Duration = Duration::from_secs(60);
+const STARTUP_POLL_SECONDS: u64 = 3;
+
+/// One startup wait budget and one notice per login, even if it later needs another key.
+pub struct MaterialWait<'a, T> {
+    terminal: &'a T,
+    deadline: Option<Instant>,
+    next_poll: Option<Instant>,
+    announced: bool,
+}
+
+impl<'a, T: Terminal> MaterialWait<'a, T> {
+    pub fn new(terminal: &'a T) -> Self {
+        Self {
+            terminal,
+            deadline: None,
+            next_poll: None,
+            announced: false,
+        }
+    }
+
+    async fn material(
+        &mut self,
+        join: &ConnectedDevices,
+        machine_key_id: &str,
+        sign_in: Option<&AppSignIn>,
+    ) -> Result<Material, PairError> {
+        let first = match join.material(machine_key_id) {
+            Err(error) if error.still_starting() => error,
+            result => return result.map_err(material_refusal),
+        };
+        // The test terminal skips sleeping, but each requested pause still spends that much
+        // of the budget. The real clock also counts time spent in the helper.
+        let clock = Instant::now();
+        let mut now = clock.max(self.next_poll.unwrap_or(clock));
+        let deadline = *self.deadline.get_or_insert(now + STARTUP_WAIT);
+        let deadline = sign_in.map_or(deadline, |sign_in| {
+            deadline.min(sign_in.deadline_for_another_key())
+        });
+        loop {
+            let left = deadline.saturating_duration_since(now);
+            let seconds = left.as_secs().min(STARTUP_POLL_SECONDS);
+            if seconds == 0 {
+                break;
+            }
+            if !self.announced {
+                self.terminal.enrollment_progress(EnrollmentProgress::Notice(
+                    "Connected Devices is still starting on this computer. Waiting for up to a minute.",
+                ))?;
+                self.announced = true;
+            }
+            let delay = Duration::from_secs(seconds);
+            let next_poll = now + delay;
+            self.next_poll = Some(next_poll);
+            self.terminal.wait(seconds).await;
+            if seconds < STARTUP_POLL_SECONDS || next_poll.max(Instant::now()) >= deadline {
+                break;
+            }
+            // A repeat may itself take time. Don't let a stuck helper extend the wait.
+            match ConnectedDevices::until(deadline).material(machine_key_id) {
+                Err(error) if error.still_starting() => {}
+                Err(StepError::Unavailable {
+                    helper_replied: false,
+                    ..
+                }) if Instant::now() >= deadline => break,
+                result => return result.map_err(material_refusal),
+            }
+            now = next_poll.max(Instant::now());
+        }
+        Err(PairError::Step(first))
+    }
+}
+
 /// The keys and descriptive fields Connected Devices staged for this computer, checked
 /// before any sign-in starts.
 pub struct Staged {
@@ -70,12 +147,14 @@ impl Staged {
     /// Asks Connected Devices for its staged keys and checks them against this
     /// computer: the platform must be the one this build signs in as, and its Ed25519
     /// key must differ from the vault key, because each signs a different statement.
-    pub fn fetch(
-        join: &impl JoinSteps,
+    async fn fetch(
+        join: &ConnectedDevices,
         machine_key_id: &str,
         machine_public: &str,
+        wait: &mut MaterialWait<'_, impl Terminal>,
+        sign_in: Option<&AppSignIn>,
     ) -> Result<Self, PairError> {
-        let material = join.material(machine_key_id).map_err(material_refusal)?;
+        let material = wait.material(join, machine_key_id, sign_in).await?;
         validate_hex32("x25519_pubkey_hex", &material.x25519_pubkey_hex)
             .map_err(|_| PairError::Step(StepError::Invalid))?;
         validate_ed25519("ed25519_pubkey_hex", &material.ed25519_pubkey_hex)
@@ -95,15 +174,17 @@ impl Staged {
     /// own any more. A join that Connected Devices still keeps has then lost its other
     /// half, for example because the request was cancelled in the account. Nobody could
     /// finish it, and it would refuse every new sign-in, so it is dropped once.
-    pub fn fetch_anew(
-        join: &impl JoinSteps,
+    pub async fn fetch_anew(
+        join: &ConnectedDevices,
         machine_key_id: &str,
         machine_public: &str,
+        wait: &mut MaterialWait<'_, impl Terminal>,
+        sign_in: Option<&AppSignIn>,
     ) -> Result<Self, PairError> {
-        match Self::fetch(join, machine_key_id, machine_public) {
+        match Self::fetch(join, machine_key_id, machine_public, wait, sign_in).await {
             Err(PairError::Step(StepError::Refused { code, .. })) if code == "already_waiting" => {
                 join.cancel().map_err(PairError::Step)?;
-                Self::fetch(join, machine_key_id, machine_public)
+                Self::fetch(join, machine_key_id, machine_public, wait, sign_in).await
             }
             staged => staged,
         }
@@ -112,17 +193,21 @@ impl Staged {
     /// [`Self::fetch`] while an earlier request of this computer is still saved and nobody knows
     /// whether the account has it. If it has, that request needs the keys that Connected Devices
     /// keeps, so no join is dropped here.
-    pub fn fetch_beside_saved(
-        join: &impl JoinSteps,
+    pub async fn fetch_beside_saved(
+        join: &ConnectedDevices,
         machine_key_id: &str,
         machine_public: &str,
+        wait: &mut MaterialWait<'_, impl Terminal>,
+        sign_in: Option<&AppSignIn>,
     ) -> Result<Self, PairError> {
-        Self::fetch(join, machine_key_id, machine_public).map_err(|error| match error {
-            PairError::Step(StepError::Refused { code, .. }) if code == "already_waiting" => {
-                PairError::WaitsForAnother
-            }
-            error => error,
-        })
+        Self::fetch(join, machine_key_id, machine_public, wait, sign_in)
+            .await
+            .map_err(|error| match error {
+                PairError::Step(StepError::Refused { code, .. }) if code == "already_waiting" => {
+                    PairError::WaitsForAnother
+                }
+                error => error,
+            })
     }
 
     /// Validate the rendezvous origin before starting the sign-in.
@@ -345,6 +430,10 @@ pub enum PairError {
     ServiceBusy,
     #[error("This computer couldn't check that the answer really came from CortexKit, so nothing was saved. If you're in a company network, run `ck account login --pair` again from another one.")]
     AnswerNotProven,
+    /// The answer to the request for a pair challenge, so nothing was registered. The keys that
+    /// Connected Devices staged stay, and the next sign-in can use them.
+    #[error("Another computer has taken this one's place. CortexKit still runs here. To stop it, run `ck stack stop`.")]
+    DeviceReplaced,
     #[error("The account service sent a pair reply that does not match this computer's request; nothing was saved for it.")]
     Mismatch,
     #[error("Refusing to send pair credentials to an untrusted rendezvous URL; expected https://rdv.cortexkit.io.")]
@@ -493,17 +582,15 @@ pub async fn register(
         push_seal_pubkey_hex: material.push_seal_pubkey_hex.as_deref(),
         capabilities: material.capabilities.as_deref(),
     };
+    let copy = join.device_copy().map_err(material_refusal)?;
     let challenge: PairChallenge = rendezvous
         .0
-        .machine_json(
-            reqwest::Method::POST,
-            "/v1/device/pair/challenge",
-            Some(&body),
-            None,
-            None,
-        )
+        .pair_challenge(&body, copy.as_ref())
         .await
-        .map_err(refusal)?;
+        .map_err(|error| match conflict_code(&error) {
+            Some("device_replaced") => PairError::DeviceReplaced,
+            _ => refusal(error),
+        })?;
     if challenge.account != account || challenge.flow_id != flow_id {
         return Err(PairError::Mismatch);
     }

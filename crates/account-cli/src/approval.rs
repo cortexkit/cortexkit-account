@@ -76,7 +76,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
         "notice_not_found" => "This notice is no longer in this computer's inbox.",
         "notice_changed" => "The notice changed on the server. Run `ck account devices list` again.",
         "challenge_expired" | "challenge_spent" => {
-            "The signing window closed before the signature arrived. Run the command again for a fresh one."
+            "This confirmation can't be used any more. Run the command again for a new one."
         }
         "approver_removed" | "approver_changed" => {
             "This computer's approval authority changed, so the signature was not accepted. Sign in again on a current device."
@@ -715,7 +715,17 @@ impl Principal {
         }
         let key_id = self.key_id()?;
         let bytes = action_transcript(challenge, key_id)?;
-        let signature = self.sign(signer, &bytes)?;
+        let signature = if matches!(action, Action::Approve) {
+            let signature = signer.sign_device_approval(&bytes)?;
+            if signature.public_key_hex != self.machine.public_key_hex {
+                return Err(Error::Vault.into());
+            }
+            // Only the service decides whether the answer came too late. This computer's
+            // clock may be wrong, and would then refuse every approval.
+            signature.signature_hex
+        } else {
+            self.sign(signer, &bytes)?
+        };
         let reply: ActionReply = self
             .send(
                 client,
@@ -768,7 +778,10 @@ impl Principal {
 
     /// Requests a challenge bound to this machine, whose signature authenticates
     /// the self-revocation without requiring a fresh human sign-in.
-    pub async fn self_removal_challenge(&self, client: &AccountClient) -> Result<RemovalChallenge> {
+    pub async fn self_removal_challenge(
+        &self,
+        client: &AccountClient,
+    ) -> Result<(RemovalChallenge, bool)> {
         let body = json!({
             "account": self.machine.account,
             "target_roster": "machine",
@@ -776,19 +789,30 @@ impl Principal {
             "actor_key_id": "-",
             "kind": "revoke",
         });
-        let challenge: RemovalChallenge = self
-            .send(
-                client,
+        let response = client
+            .machine_raw_with_metadata(
                 Method::POST,
                 "/v1/machine/removals/self/challenge",
                 Some(&body),
+                Some(&self.jwt),
+                None,
             )
             .await?;
-        self.check_self_removal(&challenge)?;
-        Ok(challenge)
+        if !response.reply.status.is_success() {
+            return Err(response.reply.api_error().into());
+        }
+        let challenge = serde_json::from_slice(&response.reply.body)
+            .map_err(crate::client::ClientError::MalformedResponse)?;
+        self.self_removal_bytes(&challenge)?;
+        let last_approver = match response.metadata.last_approver {
+            crate::client::ReplyHeader::Absent => false,
+            crate::client::ReplyHeader::Present(()) => true,
+            crate::client::ReplyHeader::Malformed => return Err(ApprovalError::Invalid),
+        };
+        Ok((challenge, last_approver))
     }
 
-    fn check_self_removal(&self, challenge: &RemovalChallenge) -> Result<()> {
+    fn self_removal_bytes(&self, challenge: &RemovalChallenge) -> Result<Vec<u8>> {
         let expected = OperationContext::Removal {
             account: &self.machine.account,
             id: &challenge.removal_id,
@@ -802,7 +826,11 @@ impl Principal {
         if OperationContext::removal(challenge) != expected || challenge.action != "authorize" {
             return Err(ApprovalError::Invalid);
         }
-        Ok(())
+        let bytes = removal_transcript(challenge, self.key_id()?)?;
+        if bytes != challenge.transcript.as_bytes() {
+            return Err(ApprovalError::Invalid);
+        }
+        Ok(bytes)
     }
 
     pub async fn challenge_removal(
@@ -841,10 +869,11 @@ impl Principal {
         if challenge.action != action.word() {
             return Err(ApprovalError::Invalid);
         }
-        if self_revoke {
-            self.check_self_removal(challenge)?;
-        }
-        let bytes = removal_transcript(challenge, self.key_id()?)?;
+        let bytes = if self_revoke {
+            self.self_removal_bytes(challenge)?
+        } else {
+            removal_transcript(challenge, self.key_id()?)?
+        };
         let signature = self.sign(signer, &bytes)?;
         let path = if self_revoke {
             "/v1/machine/removals/self".to_string()

@@ -2,12 +2,19 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_tls::Fault;
 use std::time::Duration;
 
-use reqwest::{header::HeaderValue, StatusCode, Url};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    StatusCode, Url,
+};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::deletion::{self, TerminalRefusal};
+use crate::{
+    connected_devices::DeviceCopy,
+    deletion::{self, TerminalRefusal},
+    device_scalar::{validate_hex32, validate_ulid},
+};
 
 pub const ACCOUNT_ORIGIN: &str = "https://account.cortexkit.io";
 pub const RELAY_ORIGIN: &str = "https://hooks.cortexkit.io";
@@ -138,6 +145,18 @@ impl AccountClient {
         bearer: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<T, ClientError> {
+        let request = self.machine_builder(method, path, body, bearer, step_up)?;
+        self.decode(request.send().await?).await
+    }
+
+    fn machine_builder(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, ClientError> {
         let mut request = self.http.request(method, self.url(path)?);
         if let Some(body) = body {
             request = request.json(body);
@@ -146,7 +165,24 @@ impl AccountClient {
             request = request.bearer_auth(bearer);
         }
         if let Some(attestation) = step_up {
-            request = request.header("CK-Step-Up", step_up_header(attestation)?);
+            request = request.header("CK-Step-Up", sensitive_header(attestation)?);
+        }
+        Ok(request)
+    }
+
+    /// Asks for the challenge of a new pair. This is the only request that says which copy of
+    /// this computer asks, so the header is set here and never on the shared client.
+    pub(crate) async fn pair_challenge<T: DeserializeOwned>(
+        &self,
+        body: &impl Serialize,
+        copy: Option<&DeviceCopy>,
+    ) -> Result<T, ClientError> {
+        let mut request = self
+            .http
+            .post(self.url("/v1/device/pair/challenge")?)
+            .json(body);
+        if let Some(copy) = copy {
+            request = request.header("CK-Device-Copy", sensitive_header(copy.header_value())?);
         }
         self.decode(request.send().await?).await
     }
@@ -206,15 +242,14 @@ impl AccountClient {
         method: reqwest::Method,
         path: &str,
         bearer: &str,
-    ) -> Result<(StatusCode, zeroize::Zeroizing<Vec<u8>>), ClientError> {
+    ) -> Result<RawReply, ClientError> {
         let response = self
             .http
             .request(method, self.url(path)?)
             .bearer_auth(bearer)
             .send()
             .await?;
-        let reply = read_reply(response, MAX_RESPONSE_BYTES).await?;
-        Ok((reply.status, reply.body))
+        read_reply(response, MAX_RESPONSE_BYTES).await
     }
 
     /// A raw machine call whose success body the caller decodes itself, for a route
@@ -228,17 +263,30 @@ impl AccountClient {
         bearer: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<RawReply, ClientError> {
-        let mut request = self.http.request(method, self.url(path)?);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        if let Some(bearer) = bearer {
-            request = request.bearer_auth(bearer);
-        }
-        if let Some(attestation) = step_up {
-            request = request.header("CK-Step-Up", step_up_header(attestation)?);
-        }
+        let request = self.machine_builder(method, path, body, bearer, step_up)?;
         Self::raw_reply(request.send().await?).await
+    }
+
+    /// Like `machine_raw`, with the account and removal headers of a successful reply.
+    pub async fn machine_raw_with_metadata(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        bearer: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<ReplyWithMetadata, ClientError> {
+        let response = self
+            .machine_builder(method, path, body, bearer, step_up)?
+            .send()
+            .await?;
+        let metadata = if response.status().is_success() {
+            ReplyMetadata::parse(response.headers())
+        } else {
+            ReplyMetadata::default()
+        };
+        let reply = Self::raw_reply(response).await?;
+        Ok(ReplyWithMetadata { reply, metadata })
     }
 
     /// Sends a JSON request without account authorization headers.
@@ -336,9 +384,8 @@ async fn read_reply(
     })
 }
 
-fn step_up_header(attestation: &str) -> Result<HeaderValue, ClientError> {
-    let mut value =
-        HeaderValue::from_str(attestation).map_err(|_| ClientError::InvalidCredential)?;
+fn sensitive_header(value: &str) -> Result<HeaderValue, ClientError> {
+    let mut value = HeaderValue::from_str(value).map_err(|_| ClientError::InvalidCredential)?;
     value.set_sensitive(true);
     Ok(value)
 }
@@ -369,6 +416,173 @@ impl RawReply {
         let wait = named_wait(self.status, &code, &self.body, self.retry_after);
         Some((self.status, code, wait))
     }
+
+    pub(crate) fn api_error(&self) -> ClientError {
+        api_error(self.status, &self.body, self.retry_after)
+    }
+}
+
+pub struct ReplyWithMetadata {
+    pub reply: RawReply,
+    pub metadata: ReplyMetadata,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReplyHeader<T> {
+    #[default]
+    Absent,
+    Malformed,
+    Present(T),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountFeatures {
+    pub removals_other: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemovalScope {
+    Account,
+    Entry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RemovalEntry {
+    Machine(String),
+    Rendezvous(String),
+}
+
+impl RemovalEntry {
+    fn parse(item: &str) -> Option<Self> {
+        let (roster, id) = item.split_once(':')?;
+        match roster {
+            "machine" if validate_ulid("key_id", id).is_ok() => Some(Self::Machine(id.into())),
+            "rendezvous" if validate_hex32("device_id", id).is_ok() => {
+                Some(Self::Rendezvous(id.into()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMetadata {
+    pub features: ReplyHeader<AccountFeatures>,
+    pub removal_scope: ReplyHeader<RemovalScope>,
+    pub removal_entries: ReplyHeader<Vec<RemovalEntry>>,
+    pub last_approver: ReplyHeader<()>,
+}
+
+impl ReplyMetadata {
+    fn parse(headers: &HeaderMap) -> Self {
+        Self {
+            features: list_header(
+                headers,
+                "ck-account-features",
+                |item| {
+                    (!item.is_empty()
+                        && item
+                            .bytes()
+                            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-')))
+                    .then_some(item == "removals-other")
+                },
+                |tokens| {
+                    Some(AccountFeatures {
+                        removals_other: tokens.contains(&true),
+                    })
+                },
+            ),
+            removal_scope: single_header(headers, "ck-removal-scope", |value| match value {
+                "account" => Some(RemovalScope::Account),
+                "entry" => Some(RemovalScope::Entry),
+                _ => None,
+            }),
+            removal_entries: list_header(
+                headers,
+                "ck-removal-entries",
+                RemovalEntry::parse,
+                |entries| {
+                    let distinct: std::collections::HashSet<_> = entries.iter().collect();
+                    (distinct.len() == entries.len()).then_some(entries)
+                },
+            ),
+            last_approver: single_header(headers, "ck-last-approver", |value| {
+                (value == "true").then_some(())
+            }),
+        }
+    }
+
+    /// Checks the entry list against the independently advertised scope and the requested target.
+    /// An absent list stays absent; a list that does not fit the requested removal is malformed.
+    pub fn entries_for_other(
+        &self,
+        scope: RemovalScope,
+        target_key_id: &str,
+        own_key_id: &str,
+    ) -> ReplyHeader<&[RemovalEntry]> {
+        match &self.removal_entries {
+            ReplyHeader::Absent => ReplyHeader::Absent,
+            ReplyHeader::Malformed => ReplyHeader::Malformed,
+            ReplyHeader::Present(entries) => match entries.split_first() {
+                Some((RemovalEntry::Machine(first), rest))
+                    if first == target_key_id
+                        && first != own_key_id
+                        && (scope == RemovalScope::Account || rest.is_empty())
+                        && !rest.iter().any(
+                            |entry| matches!(entry, RemovalEntry::Machine(id) if id == own_key_id),
+                        ) =>
+                {
+                    ReplyHeader::Present(entries)
+                }
+                _ => ReplyHeader::Malformed,
+            },
+        }
+    }
+}
+
+fn single_header<T>(
+    headers: &HeaderMap,
+    name: &'static str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> ReplyHeader<T> {
+    let mut lines = headers.get_all(name).iter();
+    let Some(value) = lines.next() else {
+        return ReplyHeader::Absent;
+    };
+    if lines.next().is_some() {
+        return ReplyHeader::Malformed;
+    }
+    value
+        .to_str()
+        .ok()
+        .and_then(parse)
+        .map_or(ReplyHeader::Malformed, ReplyHeader::Present)
+}
+
+fn list_header<I, T>(
+    headers: &HeaderMap,
+    name: &'static str,
+    parse_item: impl Fn(&str) -> Option<I>,
+    finish: impl FnOnce(Vec<I>) -> Option<T>,
+) -> ReplyHeader<T> {
+    let mut items = Vec::new();
+    for line in headers.get_all(name).iter() {
+        let Ok(line) = std::str::from_utf8(line.as_bytes()) else {
+            return ReplyHeader::Malformed;
+        };
+        for item in line.split(',') {
+            let Some(item) = parse_item(item.trim_matches([' ', '\t'])) else {
+                return ReplyHeader::Malformed;
+            };
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        ReplyHeader::Absent
+    } else {
+        finish(items).map_or(ReplyHeader::Malformed, ReplyHeader::Present)
+    }
 }
 
 fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> ClientError {
@@ -387,7 +601,7 @@ fn api_error(status: StatusCode, bytes: &[u8], retry_after: Option<u64>) -> Clie
     }
 }
 
-fn wait_in_body(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn wait_in_body(bytes: &[u8]) -> Option<u64> {
     #[derive(Deserialize)]
     struct Wait {
         retry_after_s: u64,
@@ -442,7 +656,7 @@ fn refusal_code(bytes: &[u8]) -> String {
 pub fn refusal_text(code: &str) -> Option<&'static str> {
     Some(match code {
         "account_check_unavailable" => {
-            "The account could not be checked right now. Try again in a minute."
+            "The account could not be checked right now. Try again later."
         }
         "account_in_use" => {
             "The way to sign in that you want to add opens a CortexKit account that holds something, such as a backup. Nothing was changed. If you want to keep that account, start there and add the other way to sign in to it."
@@ -454,7 +668,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         }
         "apple_receipt_expired" => "Apple sign-in confirmation expired.",
         "approval_unavailable" => {
-            "Approval is temporarily unavailable. Try again in a minute."
+            "Approval is temporarily unavailable. Try again later."
         }
         "attestation_expired" => "Sign-in confirmation expired.",
         "attestation_spent" => "Sign-in confirmation was already used.",
@@ -506,7 +720,7 @@ pub fn refusal_text(code: &str) -> Option<&'static str> {
         "provider_denied" => "The sign-in provider denied the request.",
         "provider_error" => "The sign-in provider could not complete the request.",
         "rate_limited" => {
-            "The service is receiving too many requests. Try again in a few minutes."
+            "The service is receiving too many requests. Try again later."
         }
         "relay_security_unavailable" => "The relay security service is temporarily unavailable.",
         "replacement_conflict" => "The computer replacement conflicts with another request.",
@@ -541,7 +755,7 @@ pub(crate) fn is_printable_code(code: &str) -> bool {
 pub(crate) fn refusal_sentence(code: &str, pause: Option<Pause>) -> Option<&'static str> {
     let text = refusal_text(code)?;
     Some(match pause {
-        Some(_) => text.strip_suffix(" Try again in a minute.").unwrap_or(text),
+        Some(_) => text.strip_suffix(" Try again later.").unwrap_or(text),
         None => text,
     })
 }
@@ -794,6 +1008,22 @@ pub enum ClientError {
     InvalidCredential,
 }
 
+impl ClientError {
+    /// Delay for repeating a read, not for resending a write whose result may be lost.
+    pub(crate) fn retry_read_after(&self, fallback: u64) -> Option<u64> {
+        match self {
+            Self::Transport(_) => Some(fallback),
+            Self::RateLimited(seconds) => Some(seconds.unwrap_or(fallback)),
+            Self::Api { status, pause, .. }
+                if *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+            {
+                Some(pause.map_or(fallback, |pause| pause.0))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl From<reqwest::Error> for ClientError {
     fn from(mut error: reqwest::Error) -> Self {
         // Only the server's name is needed for a message. A path or query can carry ids
@@ -1037,7 +1267,9 @@ mod tests {
         );
         reads::<PasskeyPrepare>(json!({"login_handle": "h", "mode": "authenticate",
             "browser_url": "https://account.cortexkit.io/login/passkey#h", "expires_in": 600}));
-        reads::<LinkPrepare>(json!({"link_handle": "h", "expires_in": 600}));
+        for seconds in [600, 1800] {
+            reads::<LinkPrepare>(json!({"link_handle": "h", "expires_in": seconds}));
+        }
         reads::<FlowResult>(json!({"status": "pending", "retry_after": 5}));
         reads::<VerifyResult>(json!({"status": "complete", "account_jwt": "t"}));
     }
@@ -1094,11 +1326,39 @@ mod tests {
         let bare = br#"{"error":"approval_unavailable"}"#;
         let error = api_error(StatusCode::SERVICE_UNAVAILABLE, bare, None);
         assert_eq!(Pause::from_error(&error), None);
-        assert!(error.to_string().contains("Try again in a minute."));
+        assert!(error.to_string().contains("Try again later."));
         // No other refusal is documented to have the wait in its body.
         let other = br#"{"error":"rate_limited","retry_after_s":300}"#;
         let error = api_error(StatusCode::TOO_MANY_REQUESTS, other, None);
         assert_eq!(Pause::from_error(&error), None);
+    }
+
+    #[test]
+    fn shared_refusal_uses_only_the_named_wait_and_has_no_numeric_fallback() {
+        for (status, code, sentence) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "The service is receiving too many requests.",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "account_check_unavailable",
+                "The account could not be checked right now.",
+            ),
+        ] {
+            let body = serde_json::json!({"error": code}).to_string();
+            let prefix = format!("account service refused the request ({status}).");
+            let error = api_error(status, body.as_bytes(), Some(37));
+            assert_eq!(error.to_string(), format!("{prefix} {sentence} [{code}]"));
+            assert_eq!(Pause::from_error(&error), Some(Pause(37)));
+            let error = api_error(status, body.as_bytes(), None);
+            assert_eq!(
+                error.to_string(),
+                format!("{prefix} {sentence} Try again later. [{code}]")
+            );
+            assert_eq!(Pause::from_error(&error), None);
+        }
     }
 
     #[test]
@@ -1141,7 +1401,7 @@ mod tests {
     #[test]
     fn step_up_headers_and_link_jwts_are_redacted_in_debug() {
         let marker = "secret.account.jwt";
-        let value = step_up_header(marker).unwrap();
+        let value = sensitive_header(marker).unwrap();
         assert!(value.is_sensitive());
         assert_eq!(value.to_str().unwrap(), marker);
         assert!(!format!("{value:?}").contains(marker));

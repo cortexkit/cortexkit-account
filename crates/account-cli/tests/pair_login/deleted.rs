@@ -40,6 +40,7 @@ pub(super) fn key_answer(status: u16, code: &str) -> Step {
 /// What Connected Devices is asked after its material, until it has joined.
 fn until_joined(replay: &PairReplay) -> Vec<Value> {
     vec![
+        no_copy(),
         replay.proofs(),
         replay.adopt(),
         replay.status("pending"),
@@ -106,14 +107,22 @@ fn a_person_reads_first_that_the_account_was_deleted() {
 /// `--resume` never signs in anew, and a deletion that only waits can still be cancelled.
 #[test]
 fn a_computer_stays_as_it_is_with_resume_or_while_the_deletion_waits() {
-    for (status, code, resume, message, exit) in [
-        (403, "account_deleted", true, deletion::DELETED_MESSAGE, 5),
+    for (status, code, resume, message, exit, group) in [
+        (
+            403,
+            "account_deleted",
+            true,
+            deletion::DELETED_MESSAGE,
+            5,
+            "sign_in",
+        ),
         (
             409,
             "account_deletion_pending",
             false,
             deletion::PENDING_MESSAGE,
             6,
+            "wait",
         ),
     ] {
         let replay = in_a_deleted_account();
@@ -123,7 +132,10 @@ fn a_computer_stays_as_it_is_with_resume_or_while_the_deletion_waits() {
         if resume {
             command.arg("--resume");
         }
-        Stream::start(&mut command).finish(vec![refused(code, message)], exit);
+        Stream::start(&mut command).finish(
+            vec![caused(refused(code, message), code, group, None)],
+            exit,
+        );
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), before);
         assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID]));
         server.finish();
@@ -249,7 +261,12 @@ fn a_request_stays_if_only_connected_devices_calls_the_account_deleted() {
     Stream::start(&mut replay.command(&server.base, script, None)).finish(
         vec![
             resumed(),
-            refused("account_deleted", deletion::DELETED_MESSAGE),
+            caused(
+                refused("account_deleted", deletion::DELETED_MESSAGE),
+                "account_deleted",
+                "sign_in",
+                None,
+            ),
         ],
         5,
     );
@@ -307,7 +324,12 @@ fn resume_drops_a_request_of_a_deleted_account_and_never_signs_in() {
     Stream::start(command.arg("--resume")).finish(
         vec![
             resumed(),
-            refused("account_deleted", &asked_to_join_a_deleted_one()),
+            caused(
+                refused("account_deleted", &asked_to_join_a_deleted_one()),
+                "account_deleted",
+                "sign_in",
+                None,
+            ),
         ],
         5,
     );

@@ -127,10 +127,7 @@ struct Inbox {
 }
 
 impl Inbox {
-    /// The page, after checking that the command acknowledged exactly the notices with these
-    /// numbers, in this order. The stand-in refuses every other request.
-    async fn list(&self, all: bool, acknowledged: &[u8]) -> String {
-        let _home = StateHome::with_machine();
+    fn steps(&self, acknowledged: &[u8]) -> Vec<Step> {
         let mut steps = token_steps();
         steps.extend([
             Step::new(
@@ -173,7 +170,14 @@ impl Inbox {
                 json!({"acknowledged": true, "notice_id": id, "server_seq": seq}),
             ));
         }
-        let server = StandIn::new(steps);
+        steps
+    }
+
+    /// The page, after checking that the command acknowledged exactly the notices with these
+    /// numbers, in this order. The stand-in refuses every other request.
+    async fn list(&self, all: bool, acknowledged: &[u8]) -> String {
+        let _home = StateHome::with_machine();
+        let server = StandIn::new(self.steps(acknowledged));
         let client = server.client();
         let terminal = Scripted::new(&[]);
         assert_eq!(terminal.now_ms(), NOW);
@@ -184,6 +188,57 @@ impl Inbox {
         server.finish();
         let shown = terminal.shown.lock().unwrap().clone();
         shown
+    }
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn closed_devices_list_stdout_fails_only_for_a_page_that_acknowledges_notices() {
+    let home = temp_state_home();
+    machine_state()
+        .save(&home.path().join("cortexkit/account/machine.json"))
+        .unwrap();
+    let vault = fake_vault(home.path());
+    let pending = request(1, "Kitchen laptop", "pending", NOW - DAY);
+    let notice = told(1, &pending, NOW);
+    for (notices, closed, acks, code) in [
+        (vec![], true, &[][..], 0),
+        (vec![notice.clone()], true, &[][..], 1),
+        (vec![notice.clone()], false, &[1][..], 0),
+    ] {
+        let server = StandIn::new(
+            Inbox {
+                notices,
+                ..Inbox::default()
+            }
+            .steps(acks),
+        );
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .args(["--base-url", &server.base, "devices", "list"])
+            .env(platform::STATE_ENV, home.path())
+            .env("CK_AUTH_BIN", &vault)
+            .env("CK_BIN", home.path().join("absent-ck"));
+        if closed {
+            command.stdout(platform::closed_stdout());
+        }
+        let output = command.output().unwrap();
+        server.finish();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if code == 0 {
+            assert!(output.stderr.is_empty(), "{output:?}");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .starts_with("ck account: The output could not be written: "),
+                "{output:?}"
+            );
+        }
+        if !closed {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.starts_with("Computers in your account:\n"), "{text}");
+            assert!(text.contains("Kitchen laptop"), "{text}");
+        }
     }
 }
 

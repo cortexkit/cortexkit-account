@@ -52,6 +52,12 @@ webhook relay (`hooks.cortexkit.io`).
   pastes it (`--paste`, or the copied link, which also explains the comparison phrase and
   terminal user code first). A computer that already holds a working machine key stops at
   "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
+- **`login --pair` on a copied computer:** before a new pair challenge the command asks
+  Connected Devices (`join copy`) which copy is signing in. Only the challenge carries
+  `CK-Device-Copy`, never a saved request or a retry of the registration. An older helper
+  that does not know this step, or a reply of `{}`, means no header. Other errors stop the
+  sign-in. A `409 device_replaced` at the challenge stops before registration and leaves
+  the staged keys alone. It does not shut down CortexKit on this computer.
 - **`login --pair` after a lost reply:** the request is saved before it is sent, and a later
   login sends the same bytes again (`pair_login.rs`). The service answers a repeat of an
   accepted request for 24 hours. If it refuses the repeat for good,

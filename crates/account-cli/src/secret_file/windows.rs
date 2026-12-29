@@ -257,6 +257,12 @@ fn refuse_destination(path: &Path) -> Result<(), SecretFileError> {
     }
 }
 
+/// Checks the output before asking someone to sign in. The save must check it again.
+pub fn check_secret_output(path: &Path) -> Result<(), SecretFileError> {
+    let parent = Parent::open(path, true)?;
+    refuse_destination(&parent.leaf(path)?)
+}
+
 pub fn write_secret_atomic(path: &Path, secret: &[u8]) -> Result<(), SecretFileError> {
     write_tracked(path, secret).map(|_| ())
 }

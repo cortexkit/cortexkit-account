@@ -13,7 +13,10 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{Error as _, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -39,7 +42,12 @@ pub enum StepError {
         detail: Option<Value>,
     },
     #[error("Connected Devices is not available right now ({code}): {message}")]
-    Unavailable { code: String, message: String },
+    Unavailable {
+        code: String,
+        message: String,
+        /// True only when the helper returned a structured reply and exited with status 4.
+        helper_replied: bool,
+    },
     #[error("Connected Devices couldn't run this step ({code}): {message}")]
     Failed { code: String, message: String },
     #[error("Connected Devices returned a reply this command cannot read")]
@@ -47,6 +55,17 @@ pub enum StepError {
 }
 
 impl StepError {
+    /// Unknown reasons on exit 4 get startup advice. Deletion is not a startup problem,
+    /// even if the helper names it in `detail.reason` rather than as its error code.
+    /// `vault_unavailable` counts, too: this command has just used the vault, so it's
+    /// Connected Devices that hasn't reached it yet, as after a restart of the vault.
+    pub(crate) fn still_starting(&self) -> bool {
+        matches!(self, Self::Unavailable { helper_replied: true, code, .. }
+            if matches!(code.as_str(), "not_running" | "not_ready" | "vault_unavailable")
+                || (!matches!(code.as_str(), ACCOUNT_DELETED | DELETION_PENDING)
+                    && known_helper_reason(code).is_none()))
+    }
+
     /// The request and the account that a refusal names, if it names them.
     pub(crate) fn names(&self) -> (Option<&str>, Option<&str>) {
         let member = |name: &str| match self {
@@ -89,6 +108,42 @@ pub struct JoinStatus {
     pub account: Option<String>,
 }
 
+/// Only callers waiting for Connected Devices itself opt in. Older callers reject
+/// additional fields on plain `join status`, which can also collect an approval.
+fn dated_status(bytes: &[u8]) -> Result<(JoinStatus, Option<String>), StepError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        state: String,
+        enrollment_id: Option<String>,
+        account: Option<String>,
+        activate_after_ms: Option<String>,
+    }
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(StepError::Invalid);
+    }
+    let reply: Reply = serde_json::from_slice(bytes).map_err(|_| StepError::Invalid)?;
+    if let Some(date) = &reply.activate_after_ms {
+        if reply.state != "pending"
+            || !reply
+                .enrollment_id
+                .as_deref()
+                .is_some_and(|id| ulid(id).is_ok())
+            || decimal_value("activate_after_ms", date).is_err()
+        {
+            return Err(StepError::Invalid);
+        }
+    }
+    Ok((
+        JoinStatus {
+            state: reply.state,
+            enrollment_id: reply.enrollment_id,
+            account: reply.account,
+        },
+        reply.activate_after_ms,
+    ))
+}
+
 /// The challenge fields Connected Devices signs over, plus the vault key and the one
 /// name; it rebuilds the lines itself and never signs bytes it is handed. It reads the
 /// vault key named by `machine_key_id` itself and refuses a different key here.
@@ -119,6 +174,62 @@ pub struct Proofs {
 pub struct Adopted {
     pub enrollment_id: String,
     pub already_saved: bool,
+}
+
+/// Which copy of this computer Connected Devices runs in, as the exact text that the account
+/// service reads. It identifies the computer, so it has no `Debug` and no error quotes it.
+pub struct DeviceCopy(Zeroizing<String>);
+
+impl DeviceCopy {
+    /// Accepts only `v1 <32 lowercase hex digits> <milliseconds>`, where the number has at most
+    /// 15 digits and no leading zero.
+    fn checked(value: Zeroizing<String>) -> Option<Self> {
+        let (id, time) = value.strip_prefix("v1 ")?.split_once(' ')?;
+        let id_fits = id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let time_fits = (1..=15).contains(&time.len())
+            && time.bytes().all(|b| b.is_ascii_digit())
+            && (time == "0" || !time.starts_with('0'));
+        (id_fits && time_fits).then_some(Self(value))
+    }
+
+    pub(crate) fn header_value(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The reply of `join copy`: an object that is empty or has only `device_copy`. It is read by
+/// hand because a derived reader would also take an array.
+struct CopyReply(Option<DeviceCopy>);
+
+impl<'de> Deserialize<'de> for CopyReply {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = CopyReply;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object with at most the member device_copy")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<CopyReply, A::Error> {
+                let mut copy = None;
+                while let Some(name) = members.next_key::<String>()? {
+                    if name != "device_copy" || copy.is_some() {
+                        return Err(A::Error::custom("an unknown or repeated member"));
+                    }
+                    let value = Zeroizing::new(members.next_value::<String>()?);
+                    copy = Some(
+                        DeviceCopy::checked(value)
+                            .ok_or_else(|| A::Error::custom("device_copy has another form"))?,
+                    );
+                }
+                Ok(CopyReply(copy))
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
 }
 
 /// What `join enroll` made of a sign-in.
@@ -220,40 +331,23 @@ impl ErrorBody {
     }
 }
 
-/// The code and sentence shown for a helper's refusal. Its own message never reaches the
-/// terminal, but an unknown code does: it is the only clue to what went wrong.
-fn helper_refusal(code: &str) -> (&str, &'static str) {
-    match code {
-        "not_running" => ("not_running", "Connected Devices is not running."),
-        "not_ready" => ("not_ready", "Connected Devices is not ready yet."),
-        "join_cancelled" => ("join_cancelled", "the join was cancelled"),
-        "device_removed" => ("device_removed", "This device was removed"),
-        "write_failed" => ("write_failed", "Could not save the name"),
-        "vault_unavailable" => ("vault_unavailable", "The vault is not available."),
-        "already_joined" => (code, "This computer has already joined an account."),
-        "already_active" => (
-            code,
-            "This computer is in your account already, so this join can't be stopped.",
-        ),
-        "already_waiting" => (code, "Another request of this computer is still waiting."),
-        "no_machine_key" => (code, "The vault has no account key for this computer."),
-        "ended" => (code, "The request has ended."),
-        "account_key_mismatch" => (
-            code,
-            "The signing key of this account isn't the one that this computer knows. If you reset the account, run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't, stop and ask for help.",
-        ),
-        _ if is_printable_code(code) => (code, UNKNOWN_REASON),
-        _ => ("helper_refused", UNKNOWN_REASON),
-    }
-}
-
-/// The code and sentence shown when Connected Devices couldn't be reached. That mostly
-/// means the computer was just switched on, so an unknown code gets advice, too.
-fn helper_unavailable(code: &str) -> (&str, &'static str) {
-    match helper_refusal(code) {
-        (code, UNKNOWN_REASON) => (code, STARTING),
-        known => known,
-    }
+/// The public message for a known helper reason. The helper's own message is never shown.
+fn known_helper_reason(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "not_running" => "Connected Devices is not running.",
+        "not_ready" => "Connected Devices is not ready yet.",
+        "join_cancelled" => "the join was cancelled",
+        "device_removed" => "This device was removed",
+        "write_failed" => "Could not save the name",
+        "vault_unavailable" => "The vault is not available.",
+        "already_joined" => "This computer has already joined an account.",
+        "already_active" => "This computer is in your account already, so this join can't be stopped.",
+        "already_waiting" => "Another request of this computer is still waiting.",
+        "no_machine_key" => "The vault has no account key for this computer.",
+        "ended" => "The request has ended.",
+        "account_key_mismatch" => "This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
+        _ => return None,
+    })
 }
 
 const STARTING: &str = "It may still be starting. Try again in a minute.";
@@ -265,6 +359,10 @@ pub trait JoinSteps {
     /// (`signing:ck-account-machine:<n>`), which Connected Devices reads from the vault
     /// itself and records, so its later steps refuse any other key.
     fn material(&self, machine_key_id: &str) -> Result<Material, StepError>;
+    /// Which copy of this computer asks for a new pair, so that the account service can tell
+    /// when another copy has taken its place. `None` means that Connected Devices has nothing
+    /// to say about it, or is too old to know the step.
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError>;
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError>;
     /// Hands Connected Devices its half of the registered request. `handoff` is the
     /// JSON `{status, enrollment, device_enrollment_token, challenge_id}`; Connected
@@ -272,6 +370,9 @@ pub trait JoinSteps {
     /// holds a bearer token, so it is never logged.
     fn adopt(&self, handoff: &Zeroizing<Vec<u8>>) -> Result<Adopted, StepError>;
     fn status(&self) -> Result<JoinStatus, StepError>;
+    fn status_with_date(&self) -> Result<(JoinStatus, Option<String>), StepError> {
+        self.status().map(|status| (status, None))
+    }
     /// Drops a join that was never handed over, with the keys staged for it. A request that waits
     /// is withdrawn, whichever it is.
     fn cancel(&self) -> Result<(), StepError>;
@@ -289,6 +390,9 @@ pub struct NoJoinSteps;
 
 impl JoinSteps for NoJoinSteps {
     fn material(&self, _: &str) -> Result<Material, StepError> {
+        Err(StepError::Invalid)
+    }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
         Err(StepError::Invalid)
     }
     fn proofs(&self, _: &ProofRequest) -> Result<Proofs, StepError> {
@@ -321,6 +425,27 @@ impl JoinSteps for ConnectedDevices {
             .map_err(|_| StepError::Invalid)?;
         decode(self.run(CallosumStep::Join("material"), Some(&input))?)
     }
+    fn device_copy(&self) -> Result<Option<DeviceCopy>, StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "copy"]);
+        // Only this exact answer proves a Connected Devices without the step. After any other
+        // failure the sign-in stops, because without the header the account service couldn't
+        // tell that another copy has replaced this one.
+        let reply = run_checking_diagnostic(
+            command,
+            None,
+            STEP_TIME,
+            self.deadline,
+            Some("ck-callosum: unknown join step 'copy'"),
+        )
+        .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match reply.status.code() {
+            Some(0) => decode::<CopyReply>(reply.stdout).map(|reply| reply.0),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &reply.stdout)),
+            Some(1) if reply.stdout.is_empty() && reply.matched => Ok(None),
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
+    }
     fn proofs(&self, request: &ProofRequest) -> Result<Proofs, StepError> {
         let input = serde_json::to_vec(request).map_err(|_| StepError::Invalid)?;
         decode(self.run(CallosumStep::Join("proofs"), Some(&input))?)
@@ -330,6 +455,27 @@ impl JoinSteps for ConnectedDevices {
     }
     fn status(&self) -> Result<JoinStatus, StepError> {
         decode(self.run(CallosumStep::Join("status"), None)?)
+    }
+    fn status_with_date(&self) -> Result<(JoinStatus, Option<String>), StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "status", "--with-waiting-date"]);
+        let reply = run_checking_diagnostic(
+            command,
+            None,
+            STEP_TIME,
+            self.deadline,
+            Some("ck-callosum: unexpected argument \"--with-waiting-date\""),
+        )
+        .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match reply.status.code() {
+            Some(0) => dated_status(&reply.stdout),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &reply.stdout)),
+            // Only a refusal by the argument parser proves there was no poll.
+            Some(1) if reply.stdout.is_empty() && reply.matched => {
+                self.status().map(|status| (status, None))
+            }
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
     }
     fn cancel(&self) -> Result<(), StepError> {
         self.run(CallosumStep::Join("cancel"), None).map(|_| ())
@@ -354,7 +500,7 @@ impl JoinSteps for ConnectedDevices {
                 use crate::join_enroll::{ask, State};
                 match ask(self)? {
                     State::Nothing => Ok(()),
-                    State::Waits { request } | State::Over { request, .. }
+                    State::Waits { request, .. } | State::Over { request, .. }
                         if request.as_deref() == Some(enrollment_id) =>
                     {
                         self.cancel()
@@ -457,6 +603,7 @@ fn unavailable(message: &str) -> StepError {
     StepError::Unavailable {
         code: "not_started".into(),
         message: message.into(),
+        helper_replied: false,
     }
 }
 
@@ -475,11 +622,13 @@ fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
         _ => {}
     }
     let reason = reply.error.reason();
-    let (code, message) = if exit == 4 {
-        helper_unavailable(reason)
+    let code = if is_printable_code(reason) {
+        reason
     } else {
-        helper_refusal(reason)
+        "helper_refused"
     };
+    let message =
+        known_helper_reason(reason).unwrap_or(if exit == 4 { STARTING } else { UNKNOWN_REASON });
     let (code, message) = (code.to_owned(), message.to_owned());
     match exit {
         3 => StepError::Refused {
@@ -487,7 +636,11 @@ fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
             message,
             detail: reply.error.detail,
         },
-        4 => StepError::Unavailable { code, message },
+        4 => StepError::Unavailable {
+            code,
+            message,
+            helper_replied: true,
+        },
         _ => StepError::Failed { code, message },
     }
 }
@@ -503,9 +656,10 @@ mod tests {
     #[test]
     fn a_refusal_is_named_by_its_reason_then_its_code() {
         let refusal = |body: &str| {
-            let reply: ErrorReply = serde_json::from_str(body).unwrap();
-            let (code, message) = helper_refusal(reply.error.reason());
-            (code.to_owned(), message)
+            let StepError::Refused { code, message, .. } = error_reply(3, body.as_bytes()) else {
+                panic!("expected a refusal");
+            };
+            (code, message)
         };
         assert_eq!(
             refusal(
@@ -513,12 +667,12 @@ mod tests {
             ),
             (
                 "already_joined".into(),
-                "This computer has already joined an account."
+                "This computer has already joined an account.".into()
             )
         );
         assert_eq!(
             refusal(r#"{"error":{"code":"refused","message":"m","detail":{"reason":"mismatch"}}}"#),
-            ("mismatch".into(), UNKNOWN_REASON)
+            ("mismatch".into(), UNKNOWN_REASON.into())
         );
         for detail in [
             r#""text""#,
@@ -545,7 +699,7 @@ mod tests {
     #[test]
     fn every_recorded_answer_to_join_enroll_can_be_read() {
         let all: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v1/cases.json"))
+            serde_json::from_str(include_str!("../tests/fixtures/join-enroll-v2/cases.json"))
                 .unwrap();
         let cases = all["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 19);
@@ -624,6 +778,63 @@ mod tests {
                 matches!(read(&bad), Err(StepError::Invalid)),
                 "{member}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn a_device_copy_is_read_only_in_its_exact_form() {
+        const ID: &str = "5fe2c0cc4b013abf7e4901c328829eb1";
+        let read = |reply: &str| {
+            decode::<CopyReply>(Zeroizing::new(reply.as_bytes().to_vec())).map(|reply| reply.0)
+        };
+        assert!(matches!(read("{}"), Ok(None)));
+        for time in ["0", "7", "1800000060000", "999999999999999"] {
+            let value = format!("v1 {ID} {time}");
+            let copy = read(&serde_json::json!({ "device_copy": value }).to_string());
+            assert_eq!(copy.ok().flatten().unwrap().header_value(), value);
+        }
+        for value in [
+            String::new(),
+            format!("v2 {ID} 1"),
+            format!("V1 {ID} 1"),
+            format!("v1  {ID} 1"),
+            format!("v1 {ID}"),
+            format!("v1 {ID} "),
+            format!("v1 {ID} 01"),
+            format!("v1 {ID} 00"),
+            format!("v1 {ID} +1"),
+            format!("v1 {ID} -1"),
+            format!("v1 {ID} 1.0"),
+            format!("v1 {ID} \u{0661}"),
+            format!("v1 {ID} 1000000000000000"),
+            format!("v1 {ID} 1 1"),
+            format!(" v1 {ID} 1"),
+            format!("v1 {ID} 1 "),
+            format!("v1 {ID} 1\n"),
+            format!("v1 {} 1", ID.to_uppercase()),
+            format!("v1 {} 1", &ID[1..]),
+            format!("v1 {ID}0 1"),
+            format!("v1 {}g 1", &ID[1..]),
+        ] {
+            let reply = serde_json::json!({ "device_copy": value }).to_string();
+            assert!(matches!(read(&reply), Err(StepError::Invalid)), "{value:?}");
+        }
+        let good = format!("\"v1 {ID} 1\"");
+        for reply in [
+            String::new(),
+            "null".into(),
+            "[]".into(),
+            format!("[{good}]"),
+            good.clone(),
+            r#"{"device_copy":null}"#.into(),
+            r#"{"device_copy":1}"#.into(),
+            format!(r#"{{"device_copy":[{good}]}}"#),
+            r#"{"other":1}"#.into(),
+            format!(r#"{{"device_copy":{good},"other":1}}"#),
+            format!(r#"{{"device_copy":{good},"device_copy":{good}}}"#),
+            format!(r#"{{"device_copy":{good}}} {{}}"#),
+        ] {
+            assert!(matches!(read(&reply), Err(StepError::Invalid)), "{reply}");
         }
     }
 

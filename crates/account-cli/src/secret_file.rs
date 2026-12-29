@@ -12,9 +12,9 @@ mod darwin_acl;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{open_checked, private_lock, write_tracked, Parent};
+pub use windows::{check_secret_output, write_secret_atomic, OutputPair};
 #[cfg(windows)]
-pub use windows::{write_secret_atomic, OutputPair};
+pub(crate) use windows::{open_checked, private_lock, write_tracked, Parent};
 
 #[cfg(unix)]
 use std::{
@@ -67,6 +67,13 @@ fn windows_jwt_path(local_appdata: Option<std::ffi::OsString>) -> Result<PathBuf
         .filter(|v| !v.is_empty())
         .ok_or(SecretFileError::LocalAppDataUnavailable)?;
     Ok(PathBuf::from(root).join("cortexkit/account/account.jwt"))
+}
+
+#[cfg(unix)]
+/// Checks the output before asking someone to sign in. The save must check it again.
+pub fn check_secret_output(path: &Path) -> Result<(), SecretFileError> {
+    let (parent, destination) = open_parent(path)?;
+    refuse_unsafe_destination(parent.as_raw_fd(), &destination)
 }
 
 #[cfg(unix)]

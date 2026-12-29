@@ -24,6 +24,7 @@ use crate::{
 
 const MAX_CEREMONY: Duration = Duration::from_secs(30 * 60);
 const MAX_POLL_INTERVAL: u64 = 30;
+const POLL_RESULT_REPLAY: Duration = Duration::from_secs(60);
 const MAX_TERMINAL_LINE: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -206,9 +207,16 @@ async fn device_flow(
     open_browser(&verification_uri, no_browser)?;
 
     let mut wait = started.interval;
+    let mut retry_wait = None;
     loop {
-        sleep(poll_delay(Instant::now(), deadline, wait)?).await;
-        let remaining = poll_remaining(Instant::now(), deadline)?;
+        sleep(poll_delay(
+            Instant::now(),
+            deadline,
+            retry_wait.take().unwrap_or(wait),
+        )?)
+        .await;
+        let sent_at = Instant::now();
+        let remaining = poll_remaining(sent_at, deadline)?;
         #[derive(serde::Serialize)]
         struct Poll<'a> {
             login_handle: &'a str,
@@ -216,22 +224,40 @@ async fn device_flow(
         let body = Poll {
             login_handle: &started.login_handle,
         };
-        let result: FlowResult = if matches!(binding, Binding::AccountDelete) {
+        let reply = if matches!(binding, Binding::AccountDelete) {
             match tokio::time::timeout(remaining, client.post("/v1/login/poll", &body))
                 .await
                 .map_err(|_| FlowError::Expired)?
-                .map_err(deletion_sign_in_error)?
             {
-                DeletionPoll::Complete(result) => return Ok(deletion_authenticated(result)),
-                DeletionPoll::Waiting(result) if result.status == "complete" => {
+                Ok(DeletionPoll::Complete(result)) => return Ok(deletion_authenticated(result)),
+                Ok(DeletionPoll::Waiting(result)) if result.status == "complete" => {
                     return Err(FlowError::InvalidDeletionCompletion);
                 }
-                DeletionPoll::Waiting(result) => *result,
+                Ok(DeletionPoll::Waiting(result)) => Ok(*result),
+                Err(error) => Err(deletion_sign_in_error(error)),
             }
         } else {
             tokio::time::timeout(remaining, client.post("/v1/login/poll", &body))
                 .await
-                .map_err(|_| FlowError::Expired)??
+                .map_err(|_| FlowError::Expired)?
+                .map_err(FlowError::from)
+        };
+        let result = match reply {
+            Ok(result) => result,
+            Err(error) => {
+                if let FlowError::Client(cause) = &error {
+                    if let Some(seconds) = cause.retry_read_after(wait) {
+                        let seconds = if matches!(cause, crate::client::ClientError::Transport(_)) {
+                            wait_after_lost_poll(seconds, sent_at.elapsed())
+                        } else {
+                            seconds
+                        };
+                        retry_wait = Some(seconds);
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
         };
         match result.status.as_str() {
             "pending" | "slow_down" | "provider_error" => {
@@ -268,6 +294,13 @@ fn poll_remaining(now: Instant, deadline: Instant) -> Result<Duration, FlowError
         .checked_duration_since(now)
         .filter(|time| !time.is_zero())
         .ok_or(FlowError::Expired)
+}
+
+/// The service could have completed the poll as soon as it was sent, and keeps that result
+/// for a limited time. This leaves time to ask for it again before then.
+fn wait_after_lost_poll(seconds: u64, since_sent: Duration) -> u64 {
+    let left = POLL_RESULT_REPLAY.saturating_sub(since_sent).as_secs();
+    seconds.min(left.saturating_sub(1))
 }
 
 fn poll_delay(now: Instant, deadline: Instant, seconds: u64) -> Result<Duration, FlowError> {
@@ -594,8 +627,7 @@ pub fn decode_link_claims(token: &str) -> Result<LinkClaims, FlowError> {
 }
 
 pub fn prompt(label: &str) -> Result<String, FlowError> {
-    print!("{label}");
-    io::stdout().flush()?;
+    write_prompt(label)?;
     read_prompt_line(io::stdin().lock()).map(|line| line.to_string())
 }
 
@@ -606,14 +638,19 @@ pub(crate) fn prompt_secret(label: &str) -> Result<Zeroizing<String>, FlowError>
     } else {
         None
     };
-    print!("{label}");
-    io::stdout().flush()?;
+    write_prompt(label)?;
     let result = read_prompt_line(stdin.lock());
     if let Some(echo) = echo {
         drop(echo);
-        println!();
+        writeln!(io::stdout().lock())?;
     }
     result
+}
+
+fn write_prompt(label: &str) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(label.as_bytes())?;
+    output.flush()
 }
 
 fn read_prompt_line(input: impl BufRead) -> Result<Zeroizing<String>, FlowError> {
@@ -735,6 +772,8 @@ pub enum FlowError {
     UnknownMethod(String),
     #[error("No sign-in option was chosen, so no new sign-in was started.")]
     SignInNotChosen,
+    #[error("Sign-in stopped. No completion code was sent.")]
+    NoCompletionCode,
     #[error("Your account has no sign-in method that can confirm this change. It needs GitHub, Google, Apple or a passkey; an email code isn't enough. Add GitHub, Google or Apple with `ck account link`, then try again.")]
     NoConfirmationMethod,
     #[error("An email code can't confirm this change. Use GitHub, Google, Apple or a passkey, or leave out --method to choose from your account's methods.")]
@@ -776,6 +815,17 @@ pub enum FlowError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_poll_is_repeated_before_its_kept_result_expires() {
+        for (sent_ago, expected) in [(0, 30), (29, 30), (30, 29), (45, 14), (59, 0), (90, 0)] {
+            assert_eq!(
+                wait_after_lost_poll(30, Duration::from_secs(sent_ago)),
+                expected
+            );
+        }
+        assert_eq!(wait_after_lost_poll(5, Duration::from_secs(10)), 5);
+    }
 
     #[test]
     fn poll_wait_never_exceeds_the_local_interval_limit_or_remaining_deadline() {

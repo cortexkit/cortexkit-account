@@ -1,5 +1,7 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(feature = "test-seam")]
+#[path = "support/causes.rs"]
+mod causes;
 #[path = "relay/other_account.rs"]
 mod other_account;
 #[path = "relay/shared_connection.rs"]
@@ -77,6 +79,7 @@ struct Step {
     code: u16,
     body: Value,
     raw_body: Option<String>,
+    retry_after: Option<u64>,
     current: Option<&'static str>,
     owned: bool,
     pending_request: bool,
@@ -118,6 +121,7 @@ fn step(method: &'static str, suffix: &str, code: u16, body: Value) -> Step {
         code,
         body,
         raw_body: None,
+        retry_after: None,
         current: None,
         owned: false,
         pending_request: false,
@@ -151,6 +155,7 @@ fn step_from_vector(record: &Value, substitutions: &[(&str, &str)]) -> Step {
         code: record["status"].as_u64().unwrap() as u16,
         body: Value::Null,
         raw_body: Some(body),
+        retry_after: None,
         current: None,
         owned: false,
         pending_request: false,
@@ -465,7 +470,11 @@ impl Harness {
                         let body = expected
                             .raw_body
                             .unwrap_or_else(|| expected.body.to_string());
-                        let written = write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", expected.code, body.len(), body);
+                        let retry_after =
+                            expected.retry_after.map_or_else(String::new, |seconds| {
+                                format!("Retry-After: {seconds}\r\n")
+                            });
+                        let written = write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{retry_after}\r\n{}", expected.code, body.len(), body);
                         // A test can stop the client while it polls, so nobody may be left to
                         // read this answer. Every other answer has to arrive.
                         assert!(repeat || written.is_ok(), "{written:?}");
@@ -595,6 +604,9 @@ s = json.loads((root / 'vault.json').read_text())
 verb = args[0]
 if verb == 'list':
     assert args == ['list', '--json']
+    if 'list_diagnostic' in s:
+        print(s['list_diagnostic'], file=sys.stderr)
+        sys.exit(4)
     credentials = [{'id': 'relay:github', 'state': 'active'}] if s['present'] else []
     print(json.dumps({'v': 1, 'credentials': credentials}))
 elif verb == 'grants' and args[1:]:
@@ -1546,7 +1558,7 @@ async fn recorded_attempt_refusal_vectors_map_to_local_messages() {
         (
             "attempt-refused",
             "github_unavailable",
-            "GitHub is temporarily unavailable. Try again in a minute.",
+            "GitHub is temporarily unavailable. Try again later.",
         ),
         (
             "attempt-expired",
@@ -1558,7 +1570,7 @@ async fn recorded_attempt_refusal_vectors_map_to_local_messages() {
         (
             "attempt-refused-binding-pending",
             "binding_pending",
-            "The connection is still being confirmed. Try again in a minute.",
+            "The connection is still being confirmed. Try again later.",
         ),
     ] {
         let mut h = Harness::new(vec![
@@ -1985,8 +1997,8 @@ async fn missing_session_and_api_errors_are_plain_and_secret_free() {
     for (code, body, message) in [
         (401,json!({"error":"unauthorized"}),"The machine token was refused. Retry with a fresh possession proof."),
         (403,json!({"error":"account_inactive"}),"Your CortexKit account is inactive."),
-        (409,json!({"error":"credential_limit"}),"Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
-        (503,json!({"error":"consent_unavailable"}),"The account service is temporarily unavailable. Please try again shortly."),
+        (409,json!({"error":"credential_limit"}),"Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
+        (503,json!({"error":"consent_unavailable"}),"The account service is temporarily unavailable. Try again later."),
          (404,json!({"error":"unknown_source","message":"That source is not supported yet."}),"This relay source is not supported yet."),
     ] {
         let mut h = Harness::new(vec![step("GET","/status",code,body)]);
@@ -2568,9 +2580,9 @@ async fn relay_defense_requires_public_grammar_and_uses_a_fixed_close_reason() {
 #[tokio::test]
 async fn relay_defense_mint_refusals_preserve_reason_and_guidance() {
     for (code, reason, expected) in [
-        (409, "credential_limit", "Your account has 4 live relay credentials. ck account will not revoke credentials it did not create."),
-        (503, "exchange_disabled", "Credential issuance is disabled. Retry after the stated delay; no new login is needed."),
-        (503, "relay_security_unavailable", "The relay security service is unavailable. Retry after the stated delay; no new login is needed."),
+        (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
+        (503, "exchange_disabled", "Credential issuance is disabled. No new login is needed. Try again later."),
+        (503, "relay_security_unavailable", "The relay security service is unavailable. No new login is needed. Try again later."),
     ] {
         let mut body = vector_value("github-not-linked");
         body.as_object_mut().unwrap().remove("message");
@@ -3086,6 +3098,7 @@ async fn relay_parent_status_legacy_guidance_depends_on_journal() {
 
 mod connect_json_stream {
     use super::*;
+    use crate::causes::{assert_declared, with_cause};
     use cortexkit_account_cli::{deletion, relay::CONNECT_REFUSAL_CODES};
     use sha2::{Digest, Sha256};
     use std::{
@@ -3171,6 +3184,8 @@ mod connect_json_stream {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
+    include!("relay/connection_regressions.rs");
+
     pub(super) fn connect_command(
         h: &Harness,
         state_home: &Path,
@@ -3239,6 +3254,9 @@ mod connect_json_stream {
                 })
             })
             .collect();
+        for value in &lines {
+            assert_declared(value);
+        }
         assert_eq!(
             lines.len(),
             stdout.bytes().filter(|b| *b == b'\n').count(),
@@ -3500,6 +3518,18 @@ mod connect_json_stream {
                 200,
                 pending_reason(json!("another_reason")),
             ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("binding_pending")),
+            ),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                200,
+                pending_reason(json!("binding_pending")),
+            ),
             step("GET", "/connect/attempt_1", 200, attempt("connected")),
             mint(),
         ]);
@@ -3514,6 +3544,12 @@ mod connect_json_stream {
                 waiting_event(),
                 reason_waiting("missing_code"),
                 reason_waiting("another_reason"),
+                with_cause(
+                    reason_waiting("binding_pending"),
+                    "binding_pending",
+                    "wait",
+                    "yes"
+                ),
                 saving_event(),
                 done_event("connected", one_installation(), 3),
             ]
@@ -3521,6 +3557,123 @@ mod connect_json_stream {
         assert_no_secrets(&run.stdout);
         assert!(!h.dir.path().join("browser-opened.log").exists());
         h.finish();
+    }
+
+    #[test]
+    fn connect_reports_known_relay_refusals_without_claiming_that_nothing_started() {
+        for (status, code, message, group) in [
+            (503, "binding_pending", "The connection is still being confirmed. Try again later.", "wait"),
+            (503, "github_unavailable", "GitHub is temporarily unavailable. Try again later.", "provider"),
+            (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create.", "limit"),
+        ] {
+            let mut h = Harness::new(vec![step("GET", "/status", status, json!({
+                "error": code, "message": "worker.account.jwt",
+            }))]);
+            let state_home = cli_state_home(&h, true);
+            let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+            assert_eq!(run.code, Some(1));
+            assert_eq!(run.lines, [with_cause(refused_event(code, message), code, group, None)]);
+            assert!(run.stderr.is_empty());
+            h.finish();
+        }
+    }
+
+    #[test]
+    fn a_failed_poll_after_the_github_link_is_not_an_initial_status_failure() {
+        let mut h = Harness::new(vec![
+            step("GET", "/status", 200, status(&[], false, false)),
+            start(),
+            step(
+                "GET",
+                "/connect/attempt_1",
+                503,
+                json!({"error":"github_unavailable"}),
+            ),
+        ]);
+        let state_home = cli_state_home(&h, true);
+        let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+        assert_eq!(run.code, Some(1));
+        assert_eq!(
+            run.lines,
+            [
+                link_event(),
+                waiting_event(),
+                with_cause(
+                    refused_event(
+                        "github_unavailable",
+                        "GitHub is temporarily unavailable. Try again later.",
+                    ),
+                    "github_unavailable",
+                    "provider",
+                    "yes",
+                ),
+            ]
+        );
+        h.finish();
+    }
+
+    #[test]
+    fn a_revoked_account_key_is_not_a_missing_vault_key() {
+        for code in ["machine_revoked", "machine_not_found"] {
+            let mut h = Harness::new(vec![]);
+            fs::write(
+                h.dir.path().join("machine-refusal.json"),
+                json!({"error": code}).to_string(),
+            )
+            .unwrap();
+            let state_home = cli_state_home(&h, true);
+            let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+            let old = refused_event(
+                "machine_error",
+                "This machine key is retired. Run `ck account login` to enroll a new key.",
+            );
+            assert_eq!(run.code, Some(1));
+            assert_eq!(run.lines, [with_cause(old, "key_retired", "sign_in", None)]);
+            h.finish();
+        }
+    }
+
+    #[test]
+    fn only_connect_reports_the_proven_loss_of_a_machine_key() {
+        use cortexkit_account_cli::machine;
+
+        for gone in [true, false] {
+            let mut h = Harness::new(vec![]);
+            let state_home = cli_state_home(&h, true);
+            let vault_dir = h.dir.path().join("machine-signing");
+            fs::create_dir(&vault_dir).unwrap();
+            // A valid signature from a different key proves the saved key is gone; silence proves nothing.
+            let config = if gone {
+                json!({"mode": "relay", "seed": "01".repeat(32)})
+            } else {
+                json!({"mode": "relay", "refuse": true})
+            };
+            let vault = platform::native_vault(&vault_dir, config);
+            let message = if gone {
+                machine::Error::VaultKeyGone
+            } else {
+                machine::Error::Vault
+            }
+            .to_string();
+            for verb in ["connect", "status", "disconnect"] {
+                let mut command = relay_command(&h, &state_home, verb, "github", &["--json"]);
+                command.env("CK_AUTH_BIN", &vault);
+                let run = run_command(command);
+                assert_eq!(run.code, Some(1), "{verb}: {run:?}");
+                let expected = if verb == "connect" {
+                    let line = refused_event("machine_error", &message);
+                    if gone {
+                        with_cause(line, "vault_key_gone", "not_found", None)
+                    } else {
+                        line
+                    }
+                } else {
+                    json!({"ok": false, "error": "machine_error", "message": message, "progress": []})
+                };
+                assert_eq!(run.stdout, format!("{expected}\n"), "{verb}");
+            }
+            h.finish();
+        }
     }
 
     pub(super) fn run_text(mut command: Command) -> RunResult {
@@ -3862,13 +4015,14 @@ mod connect_json_stream {
     #[test]
     fn json_refused_last_lines_cover_codes_exit_codes_and_never_echo_secrets() {
         // Account deletion terminal refusals keep their exit codes 5 and 6.
-        for (http, wire_code, code, message, exit) in [
+        for (http, wire_code, code, message, exit, group) in [
             (
                 403,
                 "account_deleted",
                 "account_deleted",
                 deletion::DELETED_MESSAGE,
                 5,
+                "sign_in",
             ),
             (
                 409,
@@ -3876,6 +4030,7 @@ mod connect_json_stream {
                 "account_deletion_pending",
                 deletion::PENDING_MESSAGE,
                 6,
+                "wait",
             ),
         ] {
             let mut h = Harness::new(vec![step(
@@ -3888,11 +4043,9 @@ mod connect_json_stream {
             let run = run_command(connect_command(&h, &state_home, "github", &["--json"]));
             assert_eq!(run.code, Some(exit), "{run:?}");
             assert!(run.stderr.is_empty());
-            assert_eq!(run.lines, vec![refused_event(code, message)]);
-            assert_eq!(
-                assert_single_json_object(&run.stdout),
-                refused_event(code, message)
-            );
+            let expected = with_cause(refused_event(code, message), code, group, None);
+            assert_eq!(run.lines, vec![expected.clone()]);
+            assert_eq!(assert_single_json_object(&run.stdout), expected);
             assert_no_secrets(&run.stdout);
             h.finish();
         }
@@ -3945,8 +4098,13 @@ mod connect_json_stream {
             json!({"event": "link", "url": link_url(), "sensitive": true})
         );
         assert_eq!(run.lines.len(), 3);
-        assert_eq!(run.lines[2]["event"], "refused");
-        assert_eq!(run.lines[2]["code"], "relay_refused");
+        assert_eq!(
+            run.lines[2],
+            refused_event(
+                "relay_refused",
+                "The webhook relay could not complete this operation.\nRun connect again to retry."
+            )
+        );
         assert!(!run.lines[2].to_string().contains("url"));
         assert!(!run.lines[1..]
             .iter()
@@ -4012,6 +4170,74 @@ mod connect_json_stream {
         h.assert_private(&run.stdout);
         assert!(!h.dir.path().join("browser-opened.log").exists());
         h.finish();
+    }
+
+    #[cfg(unix)]
+    fn check_relay_status_vault_diagnostic(diagnostic: &str, message: &str) {
+        for json in [false, true] {
+            let mut h = Harness::new(vec![step("GET", "/status", 200, status(&[], false, false))]);
+            fs::write(
+                h.dir.path().join("vault.json"),
+                json!({"list_diagnostic": diagnostic}).to_string(),
+            )
+            .unwrap();
+            let state_home = cli_state_home(&h, true);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+            command
+                .args([
+                    "--relay-base-url",
+                    &h.base,
+                    "--base-url",
+                    &h.base,
+                    "relay",
+                    "status",
+                    "github",
+                ])
+                .env(platform::STATE_ENV, &state_home)
+                .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+                .env(
+                    "SUBC_CONNECTION_FILE",
+                    h.dir.path().join("absent.connection"),
+                );
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                output.stderr == format!("ck account: {message}\n").as_bytes(),
+                "relay status gave the wrong vault advice"
+            );
+            if json {
+                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(
+                    result
+                        == json!({"ok":false,"error":"vault_error","message":message,"progress":[]}),
+                    "relay status changed its JSON refusal"
+                );
+            } else {
+                assert!(output.stdout.is_empty());
+            }
+            h.finish();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_status_names_unlock_when_the_vault_confirms_a_password_lock() {
+        check_relay_status_vault_diagnostic(
+            "error: Locked. Enter the vault's password with `ck auth unlock`.",
+            "The Credential Vault is locked. Enter its password with `ck auth unlock`.",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_status_keeps_generic_vault_advice_for_another_exit_four_diagnostic() {
+        check_relay_status_vault_diagnostic(
+            "error: synthetic vault error",
+            "ck-auth could not complete the vault operation.",
+        );
     }
 
     #[test]
@@ -4125,6 +4351,49 @@ mod connect_json_stream {
         assert!(result["outcome"].get("source").is_some());
         assert_no_secrets(&stdout);
         h.finish();
+    }
+
+    #[test]
+    fn relay_closed_stdout_is_quiet_for_status_text_but_not_for_required_json() {
+        for (verb, args, code) in [
+            ("status", &[][..], 0),
+            ("status", &["--json"][..], 1),
+            ("disconnect", &["--json"][..], 1),
+        ] {
+            let mut steps = vec![step("GET", "/status", 200, status(&[ID], true, false))];
+            if verb == "disconnect" {
+                steps.push(revoke(ID));
+            }
+            let mut h = Harness::new(steps);
+            h.vault(true, true, false);
+            let state_home = cli_state_home(&h, true);
+            write_journal(
+                &state_home.join("cortexkit/account"),
+                &json!({"sources":{"github":{"current":ID,"ids":[ID]}}}),
+            );
+            let output = relay_command(&h, &state_home, verb, "github", args)
+                .stdout(platform::closed_stdout())
+                .output()
+                .unwrap();
+            if verb == "disconnect" {
+                assert!(cli_relay_journal(&state_home)["sources"]["github"]["current"].is_null());
+            }
+            h.finish();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{verb} {args:?}: {output:?}"
+            );
+            if code == 0 {
+                assert!(output.stderr.is_empty(), "{output:?}");
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .starts_with("ck account: The output could not be written: "),
+                    "{output:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4394,10 +4663,10 @@ mod connect_json_stream {
                     events: vec![
                         link_event(),
                         waiting_event(),
-                        refused_event(
+                        with_cause(refused_event(
                             "installation_not_authorized",
                             "Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it.\nRun connect again to retry.",
-                        ),
+                        ), "installation_not_authorized", "permission", "yes"),
                     ],
                 },
             ),
@@ -4413,10 +4682,10 @@ mod connect_json_stream {
                     journal: None,
                     vault: None,
                     exit: 1,
-                    events: vec![refused_event(
+                    events: vec![with_cause(refused_event(
                         "github_not_linked",
                         "Link GitHub to your CortexKit account first, then try again.",
-                    )],
+                    ), "github_not_linked", "sign_in", None)],
                 },
             ),
             (
@@ -4472,7 +4741,7 @@ mod connect_json_stream {
         run.stdout
     }
 
-    /// Produces and pins every file of `fixtures/relay-connect-json-v1.1/`.
+    /// Checks today's stream against the earlier recordings plus the expected causes.
     #[test]
     fn recorded_samples_match_real_cli_runs() {
         let dir =
@@ -4500,7 +4769,20 @@ mod connect_json_stream {
                     "{file}: terminal event appeared before the last line"
                 );
             }
-            write_or_compare(&dir, file, &stdout);
+            let recording = fs::read_to_string(dir.join(file)).unwrap();
+            assert_eq!(recording.lines().count(), plan.events.len(), "{file}");
+            let mut expected = String::new();
+            for (recorded, event) in recording.split_inclusive('\n').zip(&plan.events) {
+                if let Some(causes) = event.get("causes") {
+                    let mut line: Value = serde_json::from_str(recorded).unwrap();
+                    assert!(line.get("causes").is_none());
+                    line["causes"] = causes.clone();
+                    expected.push_str(&format!("{line}\n"));
+                } else {
+                    expected.push_str(recorded);
+                }
+            }
+            assert_eq!(stdout, expected, "sample {file}");
         }
 
         let json_plans = single_object_samples();

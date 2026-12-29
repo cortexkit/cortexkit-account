@@ -57,7 +57,9 @@ pub async fn run(base_url: &str) -> i32 {
         Ok(Ok(reply)) => reply,
         Err(_) => incomplete(),
         Ok(Err(Error::EnrollmentBusy)) => Reply::Busy,
-        Ok(Err(Error::EnrollmentCancelled | Error::EnrollmentMissing)) => Reply::Cancelled,
+        Ok(Err(
+            Error::EnrollmentCancelled | Error::EnrollmentDeclined | Error::EnrollmentMissing,
+        )) => Reply::Cancelled,
         Ok(Err(Error::Client(ClientError::Api {
             status: reqwest::StatusCode::CONFLICT,
             code,
@@ -83,9 +85,11 @@ fn failure_code(error: &Error) -> &'static str {
         Error::JoinRefused { .. } | Error::JoinEnded { .. } | Error::JoinUnreadable => {
             "join_failed"
         }
-        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
-            "vault_failed"
-        }
+        Error::Vault
+        | Error::VaultLocked
+        | Error::VaultKeyGone
+        | Error::Helper(_)
+        | Error::VaultProcess(_) => "vault_failed",
         Error::EnrollmentIdentityMismatch => "identity_mismatch",
         _ => "invalid_state",
     }
@@ -141,9 +145,9 @@ fn connected_devices_request(deadline: Instant) -> Reply {
         Err(_) => return Reply::Unreachable,
     }
     let own = |request: &Option<String>| request.as_ref() == Some(&saved.enrollment_id);
-    match join_enroll::ask(&ConnectedDevices::until(deadline)) {
-        Ok(State::Waits { request }) if own(&request) => Reply::Waiting {
-            by_itself_at_ms: saved.by_itself_at_ms(),
+    match join_enroll::ask_with_date(&ConnectedDevices::until(deadline)) {
+        Ok(State::Waits { request, date }) if own(&request) => Reply::Waiting {
+            by_itself_at_ms: date.map_or_else(|| saved.by_itself_at_ms(), |date| date.parse().ok()),
         },
         Ok(State::Joined { request, account })
             if own(&request) && account.as_ref() == Some(&saved.account) =>

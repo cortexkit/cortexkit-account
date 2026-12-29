@@ -5,6 +5,8 @@ mod support;
 #[cfg(feature = "test-seam")]
 #[path = "machine/login_choice.rs"]
 mod login_choice;
+#[path = "machine/removal_step_up.rs"]
+mod removal_step_up;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_account_cli::{
     approval::KeyResult,
@@ -1516,6 +1518,7 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
     for bad in [
         target.replace(flow, ACCOUNT),
         target.replace(&secret, &URL_SAFE_NO_PAD.encode([9; 32])),
+        target.replace(&format!("code={code}"), "error=declined"),
         format!("{target}&flow={flow}"),
         target.replace("/complete?", "/other?"),
     ] {
@@ -1528,9 +1531,20 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
         request(&target).starts_with("HTTP/1.1 410"),
         "a second tab must be refused without spending twice"
     );
+    // A spare browser socket gets the closing message when its header read times
+    // out. Wait for that reply before making the real GET so the spare comes first.
+    let mut spare = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    spare
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut fallback = String::new();
+    spare.read_to_string(&mut fallback).unwrap();
+    assert!(fallback.starts_with("HTTP/1.1 200"));
+    assert!(fallback.contains("Return to your terminal to check the result."));
     let clean = request("/machine-enroll/done");
     assert!(clean.starts_with("HTTP/1.1 200"));
-    for page in [&first, &clean] {
+    assert!(clean.contains("Return to your terminal to check the result."));
+    for page in [&first, &fallback, &clean] {
         for header in [
             "Cache-Control: no-store",
             "Referrer-Policy: no-referrer",
@@ -1542,7 +1556,7 @@ async fn loopback_is_exclusive_constant_time_bound_single_use_and_scrubs_query()
             assert!(!page.contains(absent));
         }
     }
-    assert_eq!(task.await.unwrap().unwrap(), code);
+    assert!(task.await.unwrap().is_ok_and(|received| received == code));
     #[cfg(feature = "test-seam")]
     assert!(
         released.upgrade().is_none(),
@@ -2451,6 +2465,21 @@ fn unbind_several_methods() -> Value {
 fn unbind_without_a_terminal_uses_account_order_or_github_if_unreadable() {
     full_unbind_step_up("google", Some(unbind_several_methods()), None);
     full_unbind_step_up("github", Some(Value::Null), None);
+}
+
+#[test]
+fn unbind_refuses_email_before_sign_in_or_step_up() {
+    let server = Server::new_guarded(unbind_reads(unbind_status(), None));
+    let output = run_unbind(&server, dir().path(), Some("email"), false, "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("An email code can't confirm this change."));
+    assert_eq!(
+        server.requests.lock().unwrap().len(),
+        3,
+        "only the relay lookup ran"
+    );
+    server.finish();
 }
 
 #[cfg(feature = "test-seam")]
@@ -3564,7 +3593,7 @@ fn cancelled_recovery_ends_the_run_and_the_next_login_keeps_the_key() {
             assert_eq!(ended.status.code(), Some(3));
             let shown = String::from_utf8_lossy(&ended.stderr).into_owned();
             assert!(
-                shown.contains("only 24 hours after the cancellation"),
+                shown.contains("It can ask again 24 hours after that."),
                 "{shown}"
             );
         }

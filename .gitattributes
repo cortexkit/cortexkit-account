@@ -3,3 +3,4 @@
 # CRLF and the SHA-256 pins in the tests no longer match.
 crates/account-cli/tests/fixtures/** -text
 test-vectors/** -text
+/causes-account.json -text

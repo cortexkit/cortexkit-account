@@ -1,0 +1,5 @@
+{"event":"link","url":"https://account.example.test/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"code","code":"6240-0849-9931","sensitive":true}
+{"event":"waiting","for":"approval"}
+{"event":"refused","code":"enrollment_cancelled","message":"This computer was declined, on another device or through the warning email. It can ask again in 24 hours.","causes":[{"code":"enrollment_cancelled_wait","group":"wait","started":"yes"}]}

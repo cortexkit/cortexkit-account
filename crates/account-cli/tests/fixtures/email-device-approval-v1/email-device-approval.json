@@ -1,0 +1,90 @@
+{
+  "test_only": "Invented addresses and device keys. Recorded from the account and Rendezvous workers.",
+  "approver_ed25519_pubkey_hex": "204040e364c10f2bec9c1fe500a1cd4c247c89d650a01ed7e82caba867877c21",
+  "notice": {
+    "account": "01R05ZQK80YWEA916Z828WD99S",
+    "enrollment": {
+      "access_ready": false,
+      "account": "01R05ZQK80YWEA916Z828WD99S",
+      "activate_after_ms": "1924519200000",
+      "automatic_hold": null,
+      "created_at_ms": "1924346400000",
+      "device_id": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b",
+      "device_name": "Studio computer",
+      "ed25519_pubkey_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "enrollment_id": "01R05ZQK80ASB51BMN1KQ2WWC6",
+      "fingerprint": "bed5e7825b86ba37eae208004e67809f915dc7dca92b7ca91e93f2885fdf5be2",
+      "installation_acknowledged": false,
+      "machine": {
+        "ed25519_pubkey_hex": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
+        "key_id": "01R05ZQK8095F69K7703MEXXTP"
+      },
+      "platform": "macos",
+      "predecessor": null,
+      "projection_failure": null,
+      "roster": "pair",
+      "signin_method": "email",
+      "state": "pending",
+      "state_version": "1",
+      "x25519_pubkey_hex": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b"
+    },
+    "kind": "device-approval-v1",
+    "notice_id": "01R05ZQK80V5N2XCAHK7T6QE26",
+    "operation_id": "01R05ZQK80ASB51BMN1KQ2WWC6",
+    "state_version": "1"
+  },
+  "card": {
+    "enrollment_id": "01R05ZQK80ASB51BMN1KQ2WWC6",
+    "account": "01R05ZQK80YWEA916Z828WD99S",
+    "roster": "pair",
+    "device_id": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b",
+    "fingerprint": "bed5e7825b86ba37eae208004e67809f915dc7dca92b7ca91e93f2885fdf5be2",
+    "ed25519_pubkey_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "x25519_pubkey_hex": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b",
+    "machine": {
+      "key_id": "01R05ZQK8095F69K7703MEXXTP",
+      "ed25519_pubkey_hex": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+    },
+    "device_name": "Studio computer",
+    "platform": "macos",
+    "signin_method": "email",
+    "created_at_ms": "1924346400000",
+    "activate_after_ms": "1924519200000",
+    "state": "pending",
+    "state_version": "1",
+    "installation_acknowledged": false,
+    "access_ready": false,
+    "automatic_hold": null,
+    "predecessor": null,
+    "projection_failure": null
+  },
+  "challenge": {
+    "challenge_id": "01R05ZQK80WCE528KC2WYAK1FD",
+    "nonce": "LFNsaxozOCYL47Xl4NlXqmPU02tCTC1BSAaj6FVCHLw",
+    "expires_at_ms": "1924346700000",
+    "account": "01R05ZQK80YWEA916Z828WD99S",
+    "lifecycle_generation": "1",
+    "enrollment_id": "01R05ZQK80ASB51BMN1KQ2WWC6",
+    "enrollment_version": "1",
+    "action": "approve",
+    "target_roster": "pair",
+    "target_device_id": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b",
+    "target_approval_fingerprint": "bed5e7825b86ba37eae208004e67809f915dc7dca92b7ca91e93f2885fdf5be2",
+    "ed25519_pubkey_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "x25519_pubkey_hex": "9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b",
+    "machine": {
+      "key_id": "01R05ZQK8095F69K7703MEXXTP",
+      "ed25519_pubkey_hex": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b"
+    },
+    "approver_roster": "rendezvous",
+    "approver_device_id": "197fc2c567dc03ee2aadf0ed86681dac24daa76e83ca555875dd3be7376e5306",
+    "approver_generation": "1",
+    "actor_key_id": "-",
+    "predecessor": null,
+    "transcript": "ck-device-approval-v1|account.cortexkit.io|01R05ZQK80YWEA916Z828WD99S|1|pair|01R05ZQK80ASB51BMN1KQ2WWC6|1|9a4503a98ab10fe8d354c9c42cbd0c9d7944f52e7d14d8ea59775e7dc9e3bf4b|bed5e7825b86ba37eae208004e67809f915dc7dca92b7ca91e93f2885fdf5be2|-|-|-|rendezvous|197fc2c567dc03ee2aadf0ed86681dac24daa76e83ca555875dd3be7376e5306|1|-|01R05ZQK80WCE528KC2WYAK1FD|LFNsaxozOCYL47Xl4NlXqmPU02tCTC1BSAaj6FVCHLw|1924346700000"
+  },
+  "signed_statement": {
+    "challenge_id": "01R05ZQK80WCE528KC2WYAK1FD",
+    "signature": "9247779841c6b15a8a68d938e54c9dce16c19c7ea04ed25d9cf1c51854b5d6febcec0a8d2e6dd00934edf7aa14df8ac5bf710b1afdc5e9d6c97644e660af1700"
+  }
+}

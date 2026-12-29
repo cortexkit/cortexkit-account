@@ -8,10 +8,11 @@
 //! exact-target step-up, and never falls back to the machine credential.
 
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
+use cortexkit_cli_output::{write_all, Report as OutputReport};
 use serde_json::json;
 
 use crate::{
@@ -47,6 +48,21 @@ pub trait Terminal {
     /// Shows finished text that ends with a line break.
     fn show(&self, text: &str) {
         print!("{text}");
+    }
+    /// Delivers list text. Receipts and pages that acknowledge notices must arrive in full.
+    fn show_list(&self, text: &str, required: bool) -> io::Result<()> {
+        if required {
+            return write_all(text.as_bytes());
+        }
+        let mut report = OutputReport::new(io::stdout().lock());
+        report.write_all(text.as_bytes())?;
+        report.flush()
+    }
+    /// Delivers instructions when this terminal cannot ask a required question.
+    fn show_required_error(&self, text: &str) -> io::Result<()> {
+        let mut output = io::stderr().lock();
+        output.write_all(text.as_bytes())?;
+        output.flush()
     }
     /// Waits without holding a lock on the terminal.
     fn wait(&self, seconds: u64) -> impl std::future::Future<Output = ()>;
@@ -137,6 +153,8 @@ pub(crate) fn record_test_wait(seconds: u64) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DevicesError {
+    #[error("The output could not be written: {0}")]
+    Output(#[source] io::Error),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error(transparent)]
@@ -356,7 +374,7 @@ impl Session {
             self.machine
                 .drop_request(&self.enrollment_path, &enrollment)?;
             self.pending = None;
-            println!("{ended}");
+            write_all(format!("{ended}\n").as_bytes()).map_err(DevicesError::Output)?;
             return Ok(Collected::Nothing);
         }
         let status = read.map_err(DevicesError::Approval)?;
@@ -570,7 +588,7 @@ pub const LOGIN_POLL_SECONDS: u64 = RETRY_SECONDS;
 /// The wait after repeated transport errors, and the floor for a server hint.
 pub const ERROR_POLL_SECONDS: u64 = 300;
 /// A server hint can slow polling without suspending a foreground command indefinitely.
-pub const MAX_POLL_SECONDS: u64 = 600;
+pub const MAX_POLL_SECONDS: u64 = 900;
 
 /// The shortest wait a server hint can ask for between two status polls.
 pub const MIN_POLL_SECONDS: u64 = 5;
@@ -633,16 +651,21 @@ pub(crate) fn join_text(saved: Option<&join_enroll::Saved>, now_ms: u64) -> Stri
             .to_owned(),
         format!("  Code: {}", saved.code),
     ];
-    lines.extend(by_itself_lines(
-        |when| format!("  No other device? It joins by itself {when} unless cancelled."),
-        &saved.activate_after_ms,
-        None,
-        true,
-        now_ms,
-    ));
+    lines.push(join_date(&saved.activate_after_ms, now_ms));
     lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost: `ck account login --pair` goes on with it.".into());
     lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
     lines.join("\n")
+}
+
+pub(crate) fn join_date(date: &str, now_ms: u64) -> String {
+    by_itself_lines(
+        |when| format!("  No other device? It joins by itself {when} unless cancelled."),
+        date,
+        None,
+        true,
+        now_ms,
+    )
+    .join("\n")
 }
 
 pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
@@ -750,10 +773,21 @@ impl Devices<'_> {
     pub async fn list(&self, terminal: &impl Terminal, all: bool) -> Result<(), DevicesError> {
         let mut session = Session::load()?;
         match session.reconcile(self.client, terminal).await? {
-            Collected::Now => println!("This computer was approved and is now enrolled."),
+            Collected::Now => {
+                terminal
+                    .show_list("This computer was approved and is now enrolled.\n", true)
+                    .map_err(DevicesError::Output)?;
+            }
             Collected::StillPending { enrollment, .. } => {
-                print_pending(&enrollment, terminal.now_ms());
-                println!("Run this command again once it is approved to see your devices.");
+                terminal
+                    .show_list(
+                        &format!(
+                            "\n{}\n\nRun this command again once it is approved to see your devices.\n",
+                            pending_text(&enrollment, terminal.now_ms())
+                        ),
+                        false,
+                    )
+                    .map_err(DevicesError::Output)?;
                 return Ok(());
             }
             Collected::Nothing => {}
@@ -787,7 +821,9 @@ impl Devices<'_> {
             },
             &computers,
         );
-        terminal.show(&page.text);
+        terminal
+            .show_list(&page.text, !page.shown.is_empty())
+            .map_err(DevicesError::Output)?;
         // A notice that the page left out stays unacknowledged, because the person has not
         // seen it. The service can hold back a waiting operation while its notices haven't
         // reached every device, but whatever isn't over is always on the page.
@@ -840,6 +876,7 @@ impl Devices<'_> {
             Action::Approve,
             &target.approval_fingerprint,
         )?;
+        terminal.show("The Credential Vault may now ask you to verify it's you.\n");
         let approved = principal
             .sign_action(self.client, &session.signer, Action::Approve, &challenge)
             .await
@@ -952,17 +989,18 @@ impl Devices<'_> {
             Ok(()) => enrollment.cancel(self.client, &session.signer).await,
             Err(error) => Err(ApprovalError::Machine(error)),
         };
-        let was_over = match withdrawn {
-            Ok(_) => false,
+        let ended = match withdrawn {
+            Ok(_) => None,
             Err(error) => {
                 let refusal = refusal_behind(&error);
                 if let Some(refusal) =
                     refusal.filter(|refusal| machine::refusal_ends_request(refusal, pair))
                 {
+                    let ended = machine::what_ended_request(refusal);
                     if matches!(refusal, ClientError::Terminal(_)) {
-                        println!("{}", machine::what_ended_request(refusal));
+                        println!("{ended}");
                     }
-                    true
+                    Some(ended)
                 } else if matches!(refusal, Some(ClientError::Api { code, .. })
                     if code == "enrollment_already_active")
                 {
@@ -977,7 +1015,7 @@ impl Devices<'_> {
         // again by the next login, and refused as cancelled.
         let _ = pair_login::retire_registration(self.client, &enrollment);
         let mut machine = session.machine.clone();
-        if was_over {
+        if ended.is_some() {
             let key = machine
                 .key_of_lost_collect(self.client, &session.signer, &enrollment)
                 .await?;
@@ -987,15 +1025,19 @@ impl Devices<'_> {
             }
         }
         machine.drop_request(&path, &enrollment)?;
-        if was_over {
-            println!("This computer's request was over already. Nothing waits any more.");
-        } else {
-            println!("The request is withdrawn. This computer won't join the account.");
+        match ended {
+            Some(ended @ MachineError::EnrollmentCancelled) => println!("{ended}"),
+            Some(_) => {
+                println!("This computer's request was over already. Nothing waits any more.")
+            }
+            None => {
+                println!("This computer's request was cancelled. It can ask again in 24 hours.")
+            }
         }
         if let Some(line) = join_left {
             println!("{line}");
         }
-        println!("{}", ask_again(finish));
+        println!("To ask again, run `{finish}`.");
         Ok(())
     }
 
@@ -1103,7 +1145,7 @@ impl Devices<'_> {
         let is_self = target == session.machine.public_key_hex
             || session.machine.key_id.as_deref() == Some(target);
         if is_self {
-            return self.self_revoke(&session, None, None).await;
+            return self.self_revoke(&session, None, None, terminal).await;
         }
         if target == THIS_COMPUTER && session.is_pending() {
             return Err(session.waiting(self.client).await);
@@ -1146,19 +1188,20 @@ impl Devices<'_> {
         let keys = keys.as_slice();
         if target == THIS_COMPUTER {
             let own = session.machine.key_id.as_deref();
-            // Somebody can have given another computer this very name and mean that one.
-            let named = live_keys(keys, worker_jwt)
+            // The shortcut counts as a match for this computer, even if its listed name differs.
+            let named: Vec<_> = live_keys(keys, worker_jwt)
                 .filter(|key| own != Some(&key.key_id))
-                .find(|key| machine::nfc_name(&key.label) == THIS_COMPUTER);
-            if let Some(other) = named {
+                .filter(|key| listed_name_matches(key, THIS_COMPUTER, worker_jwt))
+                .map(|key| key.key_id.as_str())
+                .collect();
+            if !named.is_empty() {
+                let ids = own.into_iter().chain(named).collect::<Vec<_>>().join(", ");
                 return Err(DevicesError::Usage(format!(
-                    "Another computer in your account has the name {THIS_COMPUTER}. Nothing was removed. Use a key ID: {} for that one, {} for the computer that you are using now.",
-                    other.key_id,
-                    own.unwrap_or("the one marked in `ck account devices list`"),
+                    "More than one computer matches {THIS_COMPUTER}. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
                 )));
             }
             let last = is_last_computer(keys, worker_jwt);
-            return self.self_revoke(&session, jwt, Some(last)).await;
+            return self.self_revoke(&session, jwt, Some(last), terminal).await;
         }
         let key = resolve_computer(target, keys, worker_jwt)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
@@ -1167,7 +1210,7 @@ impl Devices<'_> {
             let last = is_last_computer(keys, worker_jwt);
             confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
             // The question named it already.
-            return self.self_revoke(&session, jwt, Some(false)).await;
+            return self.self_revoke(&session, jwt, Some(false), terminal).await;
         }
         let subject = name.as_deref().unwrap_or("The other computer").to_owned();
         if keys
@@ -1177,10 +1220,15 @@ impl Devices<'_> {
             println!("{subject} was already removed from your account.");
             return Ok(());
         }
-        match &name {
-            Some(name) => println!("Removing {name} ({key_id})."),
-            None => println!("Removing the other computer ({key_id})."),
-        }
+        terminal
+            .show_list(
+                &format!(
+                    "Removing {} ({key_id}).\n",
+                    name.as_deref().unwrap_or("the other computer")
+                ),
+                true,
+            )
+            .map_err(DevicesError::Output)?;
         let method = login_choice::for_confirmation(
             self.client,
             requested_method,
@@ -1354,6 +1402,7 @@ impl Devices<'_> {
         session: &Session,
         jwt: Option<zeroize::Zeroizing<String>>,
         say_last: Option<bool>,
+        terminal: &impl Terminal,
     ) -> Result<(), DevicesError> {
         let principal = if let Some(jwt) = jwt {
             Principal {
@@ -1376,21 +1425,33 @@ impl Devices<'_> {
                 .await
                 .is_ok_and(|list| is_last_computer(&list.keys, &principal.jwt)),
         };
-        let challenge = principal
+        let (challenge, last_approver) = principal
             .self_removal_challenge(self.client)
             .await
-            .map_err(DevicesError::Approval)?;
-        if challenge.action != "authorize" || challenge.kind != "revoke" {
-            return Err(DevicesError::Approval(ApprovalError::Invalid));
-        }
-        println!(
-            "Removing this computer from account {}.",
+            .map_err(|error| match error {
+                ApprovalError::Invalid
+                | ApprovalError::Transcript(_)
+                | ApprovalError::Client(ClientError::MalformedResponse(_)) => DevicesError::Usage(
+                    "The account service returned an invalid removal challenge. Nothing was removed.".into(),
+                ),
+                other => DevicesError::Approval(other),
+            })?;
+        let mut heading = format!(
+            "Removing this computer from account {}.\n",
             session.machine.account
         );
         if say_last {
-            println!("It is the last computer in your account.");
+            heading.push_str("It is the last computer in your account.\n");
         }
-        println!("{ONLY_THE_ACCOUNT_KEY}");
+        heading.push_str(ONLY_THE_ACCOUNT_KEY);
+        heading.push('\n');
+        terminal
+            .show_list(&heading, true)
+            .map_err(DevicesError::Output)?;
+        if last_approver {
+            confirm_last_approver_self_removal(terminal)?;
+        }
+        // Only the service decides whether the answer came too late: this clock can be wrong.
         let removal = principal
             .sign_removal(
                 self.client,
@@ -1402,7 +1463,15 @@ impl Devices<'_> {
             .await
             .map_err(operation_reply_error)?;
         show_removal(&removal, &session.machine);
-        println!("This computer's key is retired once the removal shows it is removed.");
+        match removal.state.as_str() {
+            "retiring" | "removed" => {
+                println!("This computer's account key is removed.");
+                if removal.state == "retiring" {
+                    println!("This decision is final. Your other devices are still being told.");
+                }
+            }
+            _ => println!("This computer's key is retired once the removal shows it is removed."),
+        }
         println!("{ONLY_THE_ACCOUNT_KEY}");
         // This computer can't ask any more what the others use, so it says what to do if they
         // relied on its connection.
@@ -1548,7 +1617,7 @@ fn withdraw_connected_devices(
     };
     let join = ConnectedDevices::default();
     match join_enroll::ask(&join) {
-        Ok(State::Waits { request }) if request.as_ref() == Some(&saved.enrollment_id) => {}
+        Ok(State::Waits { request, .. }) if request.as_ref() == Some(&saved.enrollment_id) => {}
         Ok(State::Joined { request, .. }) if request.as_ref() == Some(&saved.enrollment_id) => {
             join_enroll::remove(&path);
             return Err(DevicesError::Usage(
@@ -1619,7 +1688,7 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
     }
     live.into_iter()
         .map(|key| {
-            let name = display::label(&key.label, 64, &[jwt]);
+            let name = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
             let own = if is_own(key) { " (this computer)" } else { "" };
             let added = local_time(key.created_at_ms);
             let used = key.last_used_at_ms.map_or_else(
@@ -1631,9 +1700,16 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
         .collect()
 }
 
+const COMPUTER_NAME_CHARS: usize = 64;
+
 fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
-    let name = display::label(label, 64, secrets);
+    let name = display::label(label, COMPUTER_NAME_CHARS, secrets);
     (name != "[unavailable]").then_some(name)
+}
+
+fn listed_name_matches(key: &MachineKey, target: &str, jwt: &str) -> bool {
+    let shown = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
+    machine::nfc_name(&shown) == target
 }
 
 fn resolve_computer<'a>(
@@ -1647,12 +1723,12 @@ fn resolve_computer<'a>(
         // The list is only used to add a name. An exact key ID works without it.
         return Ok(keys.find(|key| key.key_id == *target));
     }
-    if safe_computer_name(target, &[jwt]).as_ref() != Some(target) {
-        // A redacted, escaped or shortened label is not an exact name.
+    if display::text(target, COMPUTER_NAME_CHARS) != *target {
         return Err(unknown_computer());
     }
-    // A computer that joined with an older version can have a name in another form.
-    let mut matching = keys.filter(|key| machine::nfc_name(&key.label) == *target);
+    // Hidden characters can make two listed names look identical. Count all such rows
+    // before checking whether the name is complete enough to select any one of them.
+    let mut matching = keys.filter(|key| listed_name_matches(key, target, jwt));
     let key = matching.next().ok_or_else(unknown_computer)?;
     let mut ids = matching.map(|key| key.key_id.as_str()).peekable();
     if ids.peek().is_some() {
@@ -1661,8 +1737,18 @@ fn resolve_computer<'a>(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(DevicesError::Usage(format!(
-            "More than one computer has the name {target}. Use one of these key IDs: {ids}."
+            "More than one computer has that name. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
         )));
+    }
+    if target == "[unavailable]"
+        || display::text(&key.label, COMPUTER_NAME_CHARS + 1)
+            .chars()
+            .count()
+            > COMPUTER_NAME_CHARS
+    {
+        return Err(DevicesError::Usage(
+            "The list doesn't show the full name. Nothing was removed. Use the key ID from `ck account devices list`.".into(),
+        ));
     }
     Ok(Some(key))
 }
@@ -1682,7 +1768,7 @@ fn confirm_this_computer(
     } else {
         ""
     };
-    let answer = terminal.prompt(&format!(
+    let answer = removal_prompt(terminal, &format!(
         "{computer} is this very computer, the one that you are using now.{last}\nRemove this computer from your account? [y/N]: "
     ))?;
     if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
@@ -1692,6 +1778,38 @@ fn confirm_this_computer(
             "Nothing was removed. To see your computers and their key IDs, run `ck account devices list`.".into(),
         ))
     }
+}
+
+fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
+    const WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
+    const QUESTION: &str = "Remove this computer's account key now? [y/N]: ";
+    if !terminal.interactive() {
+        terminal
+            .show_required_error(&format!(
+                "{WARNING}Run this command in a terminal to confirm.\n"
+            ))
+            .map_err(DevicesError::Output)?;
+        return Err(DevicesError::Usage("Nothing was removed.".into()));
+    }
+    terminal
+        .show_list(WARNING, true)
+        .map_err(DevicesError::Output)?;
+    terminal
+        .show_list(QUESTION, true)
+        .map_err(DevicesError::Output)?;
+    let answer = removal_prompt(terminal, "")?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+        Ok(())
+    } else {
+        Err(DevicesError::Usage("Nothing was removed.".into()))
+    }
+}
+
+fn removal_prompt(terminal: &impl Terminal, label: &str) -> Result<String, DevicesError> {
+    terminal.prompt(label).map_err(|error| match error {
+        DevicesError::Flow(flow::FlowError::Io(error)) => DevicesError::Output(error),
+        other => other,
+    })
 }
 
 fn is_key_id(target: &str) -> bool {

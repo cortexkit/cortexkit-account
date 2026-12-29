@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_bounded, RunError},
+    helper_io::{run_vault_command, RunError, VAULT_LOCKED_MESSAGE},
     relay::Error,
     relay_secret::Secret,
 };
@@ -18,7 +18,7 @@ impl Vault<'_> {
     pub fn command(&self, args: &[&str], secret: Option<&Secret>) -> Result<String, Error> {
         let mut command = self.helper.command()?;
         command.args(args);
-        let (status, stdout) = run_bounded(
+        let reply = run_vault_command(
             command,
             secret.map(|secret| secret.0.as_bytes()),
             Duration::from_secs(120),
@@ -31,17 +31,22 @@ impl Vault<'_> {
                 message: VAULT_FAILED.into(),
             },
         })?;
-        if !status.success() {
+        if !reply.status.success() {
             return Err(Error::Vault {
-                message: VAULT_FAILED.into(),
+                message: if reply.vault_password_locked() {
+                    VAULT_LOCKED_MESSAGE
+                } else {
+                    VAULT_FAILED
+                }
+                .into(),
             });
         }
         // Only inventory commands return text.
         match args.first().copied() {
-            Some("list") => std::str::from_utf8(&stdout)
+            Some("list") => std::str::from_utf8(&reply.stdout)
                 .map(str::to_owned)
                 .map_err(|_| unrecognizable()),
-            Some("grants") => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+            Some("grants") => Ok(String::from_utf8_lossy(&reply.stdout).into_owned()),
             _ => Ok(String::new()),
         }
     }
@@ -106,7 +111,7 @@ fn unrecognizable() -> Error {
     }
 }
 
-fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
+pub(crate) fn parse_inventory(text: &str) -> Result<Vec<String>, Error> {
     let inventory: serde_json::Value = serde_json::from_str(text).map_err(|_| unrecognizable())?;
     if inventory["v"].as_u64() != Some(1) {
         return Err(unrecognizable());

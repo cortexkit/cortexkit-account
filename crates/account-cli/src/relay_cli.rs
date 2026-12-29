@@ -1,4 +1,7 @@
+use std::io::{self, Write};
+
 use clap::Subcommand;
+use cortexkit_cli_output::{errln, write_all, Report};
 use serde::Serialize;
 
 use cortexkit_account_cli::{
@@ -7,7 +10,7 @@ use cortexkit_account_cli::{
     relay::{self, Config, ConnectOptions, ConnectionState, OldConnection, Progress, Relay},
 };
 
-use crate::relay_connect_output;
+use crate::{relay_connect_output, AppError};
 
 const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach your computers";
 const STATUS_HELP: &str = "Show whether events from a relay source can reach your computers. Computers that share their keys share one connection, and one of them at a time receives the events.
@@ -76,7 +79,7 @@ pub async fn run(
     base_url: &str,
     account_base_url: &str,
     no_browser: bool,
-) -> Result<i32, relay::Error> {
+) -> Result<i32, AppError> {
     if let Command::Connect {
         source,
         rotate,
@@ -93,7 +96,7 @@ pub async fn run(
             base_url,
             account_base_url,
         )
-        .await);
+        .await?);
     }
     let json = match &command {
         Command::Unbind { .. } => false,
@@ -102,10 +105,17 @@ pub async fn run(
         | Command::Disconnect { json, .. } => *json,
     };
     let mut events = Vec::new();
+    let mut report =
+        matches!(&command, Command::Status { json: false, .. }).then(|| Report::new(io::stdout()));
+    let mut report_error = None;
     let mut progress = |event: Progress| {
         if let Progress::Message { message } = &event {
             if json {
                 events.push(event);
+            } else if let Some(report) = &mut report {
+                if report_error.is_none() {
+                    report_error = writeln!(report, "{message}").err();
+                }
             } else {
                 println!("{message}");
             }
@@ -132,7 +142,7 @@ pub async fn run(
                 relay
                     .unbind(installation_id, paste, no_browser, method)
                     .await?;
-                println!("Installation unbound for every machine.");
+                write_all(b"Installation unbound for every machine.\n")?;
                 Ok(None)
             }
             Command::Connect {
@@ -142,8 +152,9 @@ pub async fn run(
                 restart,
                 ..
             } => {
+                let mut notice_delivery = None;
                 let outcome = relay
-                    .connect(
+                    .connect_with_notice(
                         &source,
                         ConnectOptions {
                             rotate,
@@ -152,15 +163,26 @@ pub async fn run(
                             saved: plexus_relay::saved_connection(&source).await,
                         },
                         &mut progress,
+                        |message| {
+                            let delivery = write_all(format!("{message}\n").as_bytes());
+                            let delivered = delivery.is_ok();
+                            notice_delivery = Some(delivery);
+                            delivered
+                        },
                     )
                     .await?;
+                let showed_notice = notice_delivery.is_some();
+                if let Some(delivery) = notice_delivery {
+                    delivery?;
+                }
                 let shown = output(json, &outcome.message, &outcome)?;
-                warn_of_old_connection(json, outcome.old_connection, &outcome.source);
+                warn_of_old_connection(json, outcome.old_connection, &outcome.source)?;
                 if !json
+                    && !showed_notice
                     && outcome.source == "github"
                     && matches!(outcome.state, ConnectionState::AlreadyConnected)
                 {
-                    println!("To connect another GitHub account or an organization, run `ck account relay connect github --add-repositories`.");
+                    write_all(b"To connect another GitHub account or an organization, run `ck account relay connect github --add-repositories`.\n")?;
                 }
                 Ok(shown)
             }
@@ -171,33 +193,48 @@ pub async fn run(
                     progress(Progress::Message { message });
                 }
                 let outcome = outcome.with_plexus(plexus);
-                output(json, &outcome.message, &outcome)
+                if json {
+                    output(true, &outcome.message, &outcome)
+                } else {
+                    progress(Progress::Message {
+                        message: outcome.message,
+                    });
+                    Ok(None)
+                }
             }
             Command::Disconnect { source, .. } => {
                 let outcome = relay.disconnect(&source, &mut progress).await?;
                 let shown = output(json, &outcome.message, &outcome)?;
-                warn_of_old_connection(json, outcome.old_connection, &outcome.source);
+                warn_of_old_connection(json, outcome.old_connection, &outcome.source)?;
                 Ok(shown)
             }
         }
     }
     .await;
+    let report_error = report_error.or_else(|| report.and_then(|mut report| report.flush().err()));
     match result {
         Ok(outcome) => {
+            if let Some(error) = report_error {
+                return Err(error.into());
+            }
             if let Some(outcome) = outcome {
-                println!(
-                    "{}",
-                    serde_json::json!({"ok":true,"outcome":outcome,"progress":events})
-                );
+                write_json(serde_json::json!({"ok":true,"outcome":outcome,"progress":events}))?;
             }
             Ok(0)
         }
         Err(error) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"ok":false,"error":relay::connect_refusal_code(&error),"message":error.to_string(),"progress":events})
-                );
+            let json_error = match &error {
+                AppError::Relay(error) if json => write_json(serde_json::json!({
+                    "ok": false,
+                    "error": relay::connect_refusal_code(error),
+                    "message": error.to_string(),
+                    "progress": events,
+                }))
+                .err(),
+                _ => None,
+            };
+            if let Some(delivery) = report_error.or(json_error) {
+                errln!("ck account: {}", AppError::Output(delivery));
             }
             Err(error)
         }
@@ -205,10 +242,11 @@ pub async fn run(
 }
 
 /// With --json, the outcome's own member says it.
-fn warn_of_old_connection(json: bool, old: Option<OldConnection>, source: &str) {
+fn warn_of_old_connection(json: bool, old: Option<OldConnection>, source: &str) -> io::Result<()> {
     if let Some(old) = old.filter(|_| !json) {
-        println!("{}", old.warning(source));
+        write_all(format!("{}\n", old.warning(source)).as_bytes())?;
     }
+    Ok(())
 }
 
 /// Prints the result as text, or gives back its JSON for the one object that --json prints.
@@ -216,12 +254,16 @@ fn output(
     json: bool,
     message: &str,
     outcome: &impl Serialize,
-) -> Result<Option<serde_json::Value>, relay::Error> {
+) -> Result<Option<serde_json::Value>, AppError> {
     if !json {
-        println!("{message}");
+        write_all(format!("{message}\n").as_bytes())?;
         return Ok(None);
     }
     serde_json::to_value(outcome)
         .map(Some)
-        .map_err(|_| relay::Error::InvalidResponse)
+        .map_err(|_| relay::Error::InvalidResponse.into())
+}
+
+fn write_json(value: serde_json::Value) -> io::Result<()> {
+    write_all(format!("{value}\n").as_bytes())
 }

@@ -218,7 +218,13 @@ fn connected_devices_that_left_before_the_end_is_noticed() {
         let command = replay.command(&fresh.server.base, script, Some(GITHUB_LOGIN));
         let mut stream = replay.stream(without_a_usable_temp_folder(command));
         fresh.hand_back(&stream);
-        stream.finish(vec![refused(code, message)], exit);
+        let line = refused(code, message);
+        let expected = if last == "silent" {
+            caused(line, "connected_devices_unavailable", "wait", None)
+        } else {
+            line
+        };
+        stream.finish(vec![expected], exit);
         replay.finish_script();
         fresh.server.finish();
         // The account key was added all the same, and stays.
@@ -658,7 +664,7 @@ fn a_retired_key_is_replaced_without_asking_connected_devices_again() {
 
 /// `login --pair` for a person who chooses the link and GitHub, then pastes the completion
 /// code.
-fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> Output {
+pub(super) fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> Output {
     fs::write(replay.script_path(), json!(script).to_string()).unwrap();
     let mut child = replay
         .cli(&fresh.server.base)
@@ -669,6 +675,11 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
         )
         .env("CK_BIN", &replay.ck)
         .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("DISPLAY", ":0")
+        .env(
+            "CK_ACCOUNT_TEST_BROWSER_LOG",
+            replay.run._dir.path().join("browser.log"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -679,7 +690,11 @@ fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<Value>) -> O
     drop(stdin);
     let output = finished(child);
     let left = fs::read_to_string(replay.script_path()).unwrap();
-    assert_eq!(left, "[]", "{output:?}");
+    assert!(
+        left == "[]",
+        "unconsumed helper steps, exit {}",
+        output.status
+    );
     output
 }
 
@@ -698,6 +713,7 @@ fn the_vault_is_announced_and_never_reads_the_persons_input() {
     let fresh = Fresh::build_mode(&replay, vec![], true, later, ACCOUNT, asked);
     let script = json!([
         replay.material(&fresh.server.base),
+        no_copy(),
         replay.proofs(),
         replay.adopt(),
         replay.status("active"),
@@ -772,7 +788,9 @@ fn a_person_reads_what_is_added_before_signing_in() {
         };
         let fresh = Fresh::build_mode(&replay, earlier, same_account, later, ACCOUNT, PASTE);
         let script = if same_account {
-            joined_and_still(&replay, ACCOUNT, ACCOUNT)
+            let mut steps = joined_and_still(&replay, ACCOUNT, ACCOUNT);
+            steps[1]["with_waiting_date"] = json!(true);
+            steps
         } else {
             vec![material_step(&replay, 3, REFUSAL)]
         };
@@ -822,6 +840,7 @@ fn a_computer_that_is_back_with_both_halves_is_told_to_pair_again() {
         let fresh = Fresh::build_mode(&replay, earlier, true, later, ACCOUNT, asked);
         let script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("active"),
@@ -912,6 +931,7 @@ fn a_computer_whose_key_went_with_its_vault_signs_in_with_a_new_one() {
         let saved = super::connect::save_request(&replay, ACCOUNT, "1800000000000");
         let script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("active"),
@@ -957,6 +977,7 @@ fn a_new_pair_that_loses_its_join_asks_where_connected_devices_is() {
         let none = || join_state(json!({"state": "none"}));
         let mut script = vec![
             replay.material(&fresh.server.base),
+            no_copy(),
             replay.proofs(),
             replay.adopt(),
             replay.status("pending"),
@@ -1093,7 +1114,12 @@ fn a_computer_with_only_its_account_key_is_not_done() {
         (
             true,
             not_joined(&replay, none()),
-            vec![refused("nothing_to_resume", nothing)],
+            vec![caused(
+                refused("nothing_to_resume", nothing),
+                "nothing_to_resume",
+                "not_found",
+                None,
+            )],
             1,
         ),
         (
@@ -1117,7 +1143,12 @@ fn a_computer_with_only_its_account_key_is_not_done() {
                 "not_running",
                 "not running",
             )],
-            vec![refused("connected_devices_unavailable", NOT_AVAILABLE)],
+            vec![caused(
+                refused("connected_devices_unavailable", NOT_AVAILABLE),
+                "connected_devices_unavailable",
+                "wait",
+                None,
+            )],
             4,
         ),
     ] {

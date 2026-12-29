@@ -148,6 +148,10 @@ fn callosum(root: &Path, args: &[String]) {
     let mut steps: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let step = steps.remove(0);
     let mut expected = vec!["callosum", "join", step["step"].as_str().unwrap()];
+    if step["with_waiting_date"] == true {
+        assert_eq!(step["step"], "status");
+        expected.push("--with-waiting-date");
+    }
     if let Some(request) = step["enrollment"].as_str() {
         expected.extend(["--enrollment", request]);
     }
@@ -166,6 +170,7 @@ fn callosum(root: &Path, args: &[String]) {
         );
         std::process::exit(step["exit"].as_i64().unwrap() as i32);
     }
+    // This waits for the end of the input, so a caller that leaves it open is noticed.
     let mut payload = Vec::new();
     std::io::stdin().read_to_end(&mut payload).unwrap();
     if step["input"].is_null() {
@@ -182,6 +187,13 @@ fn callosum(root: &Path, args: &[String]) {
         std::thread::park_timeout(std::time::Duration::from_secs(30));
         fs::write(root.join("waited-without-a-limit"), "").unwrap();
         std::process::exit(4);
+    }
+    if step["recorded"].is_object() {
+        // Both streams and the exit code exactly as they were recorded.
+        print!("{}", step["recorded"]["stdout"].as_str().unwrap());
+        eprint!("{}", step["recorded"]["stderr"].as_str().unwrap());
+        std::io::stdout().flush().unwrap();
+        std::process::exit(step["recorded"]["exit"].as_i64().unwrap() as i32);
     }
     match step["raw_reply"].as_str() {
         Some(raw) => println!("{raw}"),

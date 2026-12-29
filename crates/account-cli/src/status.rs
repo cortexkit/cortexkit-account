@@ -4,14 +4,19 @@
 //! exists, service failures still produce a report so callers can distinguish a removed
 //! computer from a temporary failure without ever displaying credentials.
 
-use reqwest::Method;
+use std::io::{self, IsTerminal, Write};
+
+use cortexkit_cli_output::{errln, write_all, Report as OutputReport};
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    client::{is_printable_code, AccountClient, ClientError, Pause},
+    callosum_account::{self, Account as ConnectedAccount},
+    client::{is_printable_code, AccountClient, ClientError, Pause, ReplyWithMetadata},
     devices::{self, DevicesError, Joining, Session},
     enrollment_state,
     flow::LoginMethod,
+    join_enroll,
     machine::{self, Machine},
     notice::local_time,
 };
@@ -208,7 +213,11 @@ impl Report {
         }
         let code = match error {
             DevicesError::Machine(
-                Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_),
+                Error::Vault
+                | Error::VaultLocked
+                | Error::VaultKeyGone
+                | Error::Helper(_)
+                | Error::VaultProcess(_),
             ) => "vault_error",
             _ => "state_error",
         };
@@ -261,6 +270,69 @@ pub(crate) async fn read_account(
     client
         .machine_request(Method::GET, "/v1/machine/account", None, Some(jwt), None)
         .await
+}
+
+/// A discovery read retains the reply separately from the account it documents.
+pub enum AccountRead {
+    Available {
+        account: AccountSelf,
+        response: ReplyWithMetadata,
+    },
+    NotSupported {
+        response: ReplyWithMetadata,
+    },
+}
+
+/// Reads the account for removal discovery. Only the exact endpoint-not-found
+/// response allows an older service to proceed without an account object.
+pub async fn read_account_with_metadata(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<AccountRead, ClientError> {
+    let response = client
+        .machine_raw_with_metadata(Method::GET, "/v1/machine/account", None, Some(jwt), None)
+        .await?;
+    let body = &response.reply.body;
+    match response.reply.status {
+        StatusCode::OK => {
+            let account = decode_account_object(body).map_err(ClientError::MalformedResponse)?;
+            Ok(AccountRead::Available { account, response })
+        }
+        StatusCode::NOT_FOUND if endpoint_not_found(body) => {
+            Ok(AccountRead::NotSupported { response })
+        }
+        _ => Err(response.reply.api_error()),
+    }
+}
+
+fn decode_account_object(body: &[u8]) -> serde_json::Result<AccountSelf> {
+    let value: serde_json::Value = serde_json::from_slice(body)?;
+    if !value.is_object()
+        || !value["methods"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(serde_json::Value::is_object))
+    {
+        return Err(serde::de::Error::custom(
+            "expected an account object with method objects",
+        ));
+    }
+    // Decode the original body so serde still rejects duplicate members that a Value folds into one.
+    serde_json::from_slice(body)
+}
+
+fn endpoint_not_found(body: &[u8]) -> bool {
+    // Allow formatting whitespace, not escaped spellings, additional members or trailing data.
+    let Ok(mut rest) = std::str::from_utf8(body) else {
+        return false;
+    };
+    const JSON_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    for token in ["{", "\"error\"", ":", "\"not_found\"", "}"] {
+        let Some(next) = rest.trim_start_matches(JSON_SPACE).strip_prefix(token) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.trim_start_matches(JSON_SPACE).is_empty()
 }
 
 pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyList, ClientError> {
@@ -477,38 +549,97 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         report => report?,
     };
     let exit_code = report.exit_code();
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).expect("status report serialization cannot fail")
-        );
+    let delivery = if json {
+        let mut text =
+            serde_json::to_string(&report).expect("status report serialization cannot fail");
+        text.push('\n');
+        write_all(text.as_bytes())
     } else {
-        print_human(&report);
-        if let Some(pause) = report.pause {
-            println!("{pause}");
+        let connected = if report.joining.is_none()
+            && (io::stdout().is_terminal() || crate::flow::terminal_assumed())
+        {
+            callosum_account::read().await
+        } else {
+            None
+        };
+        write_human(&report, bare, connected)
+    };
+    if let Err(error) = delivery {
+        let error = DevicesError::Output(error);
+        if exit_code == 0 {
+            return Err(error);
         }
-    }
-    if bare {
-        println!("Run `ck account --help` for other commands.");
+        errln!("ck account: {error}");
     }
     Ok(exit_code)
 }
 
-fn print_human(report: &Report) {
+fn write_human(report: &Report, bare: bool, connected: Option<ConnectedAccount>) -> io::Result<()> {
+    let connected_requests_pair = matches!(connected, Some(ConnectedAccount::SignedOut));
+    let connected = connected_line(connected, report);
+    let mut output = OutputReport::new(io::stdout().lock());
+    print_human(&mut output, report)?;
+    if report.key_removed
+        || (!report.signed_in && report.joining.is_none() && report.error.is_none())
+    {
+        // The Connected Devices signed-out line already gives the same next step.
+        if !connected_requests_pair {
+            writeln!(output, "{}", crate::login_choice::PAIR_TIP)?;
+        }
+    }
+    if let Some(line) = connected {
+        writeln!(output, "{line}")?;
+    }
+    if let Some(pause) = report.pause {
+        writeln!(output, "{pause}")?;
+    }
+    if bare {
+        writeln!(output, "Run `ck account --help` for other commands.")?;
+    }
+    output.flush()
+}
+
+fn connected_line(connected: Option<ConnectedAccount>, report: &Report) -> Option<&'static str> {
+    let own_account = report.account_id.as_deref();
+    match connected? {
+        ConnectedAccount::Joined(account) if own_account.is_some_and(|own| own != account) => {
+            Some("Connected Devices uses a different account on this computer.")
+        }
+        ConnectedAccount::Joined(_) => None,
+        ConnectedAccount::SignedOut
+            if report.signed_in && !report.key_removed
+                && own_account.is_some_and(connected_request_is_saved) =>
+        {
+            Some("Connected Devices hasn't finished signing in on this computer. Run `ck account login --pair` to see where it stands.")
+        }
+        ConnectedAccount::SignedOut => Some("Connected Devices is signed out on this computer. Run `ck account login --pair` to connect it to your other devices."),
+        ConnectedAccount::Deleted => Some("Connected Devices still belongs to a deleted account on this computer."),
+        ConnectedAccount::InvalidCredential => Some("Connected Devices can't read its sign-in on this computer."),
+    }
+}
+
+fn connected_request_is_saved(account: &str) -> bool {
+    // Join status can collect an approval; the saved request is enough to explain this state.
+    join_enroll::path()
+        .ok()
+        .and_then(|path| join_enroll::load(&path))
+        .is_some_and(|saved| saved.account == account)
+}
+
+fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
     if !report.signed_in {
         if let Some(joining) = &report.joining {
-            println!("{}", joining.message);
+            writeln!(output, "{}", joining.message)?;
         } else if let Some(error) = &report.error {
-            println!("{}", error.message);
+            writeln!(output, "{}", error.message)?;
         } else {
-            println!("Not signed in. Run `ck account login`.");
+            writeln!(output, "Not signed in. Run `ck account login`.")?;
         }
-        return;
+        return Ok(());
     }
     if let Some(error) = &report.error {
         if report.key_removed {
-            println!("{}", error.message);
-            return;
+            return writeln!(output, "{}", error.message);
         }
     }
 
@@ -519,7 +650,8 @@ fn print_human(report: &Report) {
         .as_ref()
         .filter(|_| !report.deletion_status_unavailable())
     {
-        println!(
+        return writeln!(
+            output,
             "Signed in to CortexKit account {account} as \"{}\" ({}: {})",
             computer.map_or("unknown", |computer| computer.label.as_str()),
             if report.reachable {
@@ -529,17 +661,16 @@ fn print_human(report: &Report) {
             },
             error.message
         );
-        return;
     }
 
-    println!("Signed in to CortexKit account {account}");
+    writeln!(output, "Signed in to CortexKit account {account}")?;
     let methods = report.methods.as_deref().unwrap_or_default();
     if methods.is_empty() {
-        println!("  Sign-in methods: none");
+        writeln!(output, "  Sign-in methods: none")?;
     } else {
         // One method per line: an account can carry several addresses, and a single
         // comma-separated line wraps unreadably in a terminal.
-        println!("  Sign-in methods:");
+        writeln!(output, "  Sign-in methods:")?;
         let width = methods
             .iter()
             .filter(|method| !is_generic_label(&method.label))
@@ -547,7 +678,7 @@ fn print_human(report: &Report) {
             .max()
             .unwrap_or(0);
         for method in methods {
-            println!("    {}", format_method(method, width));
+            writeln!(output, "    {}", format_method(method, width))?;
         }
     }
     if let Some(computer) = computer {
@@ -562,15 +693,16 @@ fn print_human(report: &Report) {
                 format_date(last_used_at_ms, now_ms)
             ));
         }
-        println!("{line}");
+        writeln!(output, "{line}")?;
     }
     if let Some(deletion) = &report.deletion {
         for line in deletion.lines() {
-            println!("  {line}");
+            writeln!(output, "  {line}")?;
         }
     } else if report.deletion_status_unavailable() {
-        println!("{DELETION_STATUS_MESSAGE}");
+        writeln!(output, "{DELETION_STATUS_MESSAGE}")?;
     }
+    Ok(())
 }
 
 fn format_method(method: &SignInMethod, width: usize) -> String {

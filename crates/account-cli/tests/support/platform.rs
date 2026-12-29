@@ -10,6 +10,15 @@ pub const STATE_ENV: &str = "XDG_STATE_HOME";
 #[cfg(windows)]
 pub const STATE_ENV: &str = "LOCALAPPDATA";
 
+pub fn closed_stdout() -> std::process::Stdio {
+    // On Windows an exited child's stdin can report a broken pipe to the parent
+    // yet accept output when passed on as stdout. Use a pipe with no reader.
+    // The standard library provides this directly starting with Rust 1.87.
+    let (reader, writer) = os_pipe::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
 /// A temp folder the secret-file checks accept even beneath a sticky shared
 /// folder such as `/tmp`: owned and exactly `0700` on Unix. On Windows the
 /// default temp folder is kept and the private-folder rule is applied after

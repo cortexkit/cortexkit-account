@@ -15,6 +15,9 @@ const LINK_STEPS: &str = "To sign in on another device:";
 const PRESS_ENTER: &str = "Press Enter to open your browser...";
 const PRINTED_URL: &str = "Open this page in a browser: ";
 const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
+const PAIR_HINT: &str =
+    "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
+const EMAIL_APPROVAL: &str = "One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {
@@ -82,9 +85,8 @@ impl Home {
                 self.path().join("browser.log"),
             )
             .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
-            // Without a desktop session Linux returns the completion code by pasting,
-            // which the recorded ceremonies replay. Other platforms ignore these.
-            .env_remove("DISPLAY")
+            // These menus offer both a local browser and a copied link.
+            .env("DISPLAY", ":0")
             .env_remove("WAYLAND_DISPLAY");
         if terminal {
             command.env("CK_ACCOUNT_TEST_ASSUME_TTY", "1");
@@ -190,7 +192,7 @@ fn menu_number(method: &str) -> &'static str {
 }
 
 #[test]
-fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
+fn a_copied_link_returns_by_paste_for_each_non_email_method() {
     for recording in ["github", "google", "apple", "passkey"] {
         let ceremony = ceremony(recording);
         let server = Server::new(ceremony.steps.clone());
@@ -204,8 +206,9 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
         );
         server.finish();
         run.succeeded();
-        // Where first, then the copied-link steps, then which method, then the
-        // handoff's own codes; nothing launched a browser or asked to.
+        // The pair guidance comes before the browser and method questions. The copied-link
+        // steps come before the method, and the codes come after it.
+        assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
         assert!(run.at(WHERE) < run.at(SHOW_LINK));
         assert!(run.at(SHOW_LINK) < run.at(LINK_STEPS));
         assert!(run.at(LINK_STEPS) < run.at(WHICH));
@@ -216,19 +219,57 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
             "  2. Google",
             "  3. Apple",
             "  4. Passkey",
+            "  5. Email",
         ] {
             assert!(run.has(line), "{recording}: {line:?}");
         }
-        assert!(
-            !run.has("  5. "),
-            "{recording}: only four methods are offered"
-        );
+        assert!(!run.has(EMAIL_APPROVAL));
         assert!(!run.has(PRESS_ENTER));
         assert!(run.has(&format!("{PRINTED_URL}{url}")));
         assert!(run.has("Machine enrolled for account"));
+        assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
         assert!(!run.has(&ceremony.code));
         assert_eq!(home.browser_log(), None);
         ceremony.check_enrolled(&home);
+    }
+}
+
+#[test]
+fn email_enrollment_prints_the_approval_note_once_before_the_link() {
+    for (flags, terminal, input) in [
+        (&[][..], true, "2\n5\n"),
+        (&["--paste"][..], true, "5\n"),
+        (&["--method", "email", "--paste"][..], false, ""),
+    ] {
+        // The browser may refuse to give back a code. End input without one: only
+        // the enrollment start should have reached the account service.
+        let start = start_with_platform(r6_observation("r6:email:machine_enroll:start"));
+        let server = Server::new_guarded(vec![start]);
+        let home = Home::new();
+        let mut args = vec!["login", "--account", "r6@example.test"];
+        args.extend_from_slice(flags);
+        let run = home.login(&server.base, &args, terminal, input);
+        assert_eq!(run.status, Some(1));
+        assert_eq!(
+            run.stdout
+                .lines()
+                .filter(|line| *line == EMAIL_APPROVAL)
+                .count(),
+            1
+        );
+        let hint = run.stdout.find(EMAIL_APPROVAL);
+        let link = run.stdout.find(PRINTED_URL);
+        assert!(link.is_some() && hint < link);
+        assert_eq!(run.has("  5. Email"), terminal);
+        assert!(run.has("this command still waits: press Ctrl-C here to stop it"));
+        assert!(run
+            .stderr
+            .contains("Sign-in stopped. No completion code was sent."));
+        assert!(home.browser_log().is_none());
+        assert!(!home.account_file("machine.json").exists());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        server.finish();
     }
 }
 
@@ -267,12 +308,14 @@ fn an_enrolled_computer_is_not_asked_again() {
     );
     second.succeeded();
     assert!(second.has("already enrolled"));
+    assert_eq!(second.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(second.stdout.matches(PAIR_HINT).count(), 1);
     assert!(!second.has(WHERE) && !second.has(WHICH));
     server.finish();
 }
 
 #[test]
-fn an_explicit_method_skips_only_the_method_question() {
+fn an_explicit_method_still_gives_pair_guidance_before_and_after_sign_in() {
     let ceremony = ceremony("passkey");
     let server = Server::new(ceremony.steps.clone());
     let home = Home::new();
@@ -292,30 +335,57 @@ fn an_explicit_method_skips_only_the_method_question() {
     run.succeeded();
     assert!(run.has(WHERE) && run.has(LINK_STEPS));
     assert!(!run.has(WHICH));
+    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
+    assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
     ceremony.check_enrolled(&home);
 }
 
 #[test]
-fn explicit_paste_skips_the_open_question_and_keeps_its_browser_prompt() {
+fn explicit_paste_prints_the_link_without_opening_a_browser() {
     let ceremony = ceremony("apple");
     let server = Server::new(ceremony.steps.clone());
     let url = ceremony.url_on(&server.base);
     let home = Home::new();
-    // The answers: Apple, Enter to open the browser, then the completion code.
+    // The only answers are Apple and the completion code.
     let run = home.login(
         &server.base,
         &["login", "--paste", "--account", ceremony.account],
         true,
-        &format!("3\n\n{}\n", ceremony.code),
+        &format!("3\n{}\n", ceremony.code),
     );
+    assert_eq!(run.status, Some(0), "pasted sign-in did not finish");
     server.finish();
-    run.succeeded();
-    assert!(!run.has(WHERE) && !run.has(LINK_STEPS));
-    assert!(run.at(WHICH) < run.at(PRESS_ENTER));
-    // The recorded launch stands in for the browser, so the link is not printed.
-    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
-    assert!(!run.has(PRINTED_URL));
+    assert!(!run.has(WHERE) && !run.has(LINK_STEPS) && !run.has(PRESS_ENTER));
+    assert!(run.has(WHICH));
+    assert!(run.has(&format!("{PRINTED_URL}{url}")));
+    assert!(home.browser_log().is_none());
     ceremony.check_enrolled(&home);
+}
+
+#[test]
+fn a_blank_completion_code_stops_login_before_submitting_any_code() {
+    let stopped = "Sign-in stopped. No completion code was sent.";
+    for (input, retries) in [("\n", 0), ("  \t\r\n", 0), ("", 0), ("bad\n", 1)] {
+        let ceremony = ceremony("google");
+        let server = Server::new(vec![ceremony.steps[0].clone()]);
+        let home = Home::new();
+        let run = home.login(
+            &server.base,
+            &["login", "--method", "google", "--paste", "--no-browser"],
+            true,
+            input,
+        );
+        server.finish();
+        assert!(run.has("Paste the completion code"));
+        assert_eq!(
+            run.stdout.matches("Paste the full completion code").count(),
+            retries
+        );
+        assert_eq!(run.status, Some(1));
+        assert!(run.stderr.trim() == format!("ck account: {stopped}"));
+        assert!(!home.account_file("machine.json").exists());
+    }
 }
 
 #[test]
@@ -373,7 +443,10 @@ fn the_help_names_the_commands_whose_link_needs_paste_on_another_device() {
         let home = Home::new();
         let mut command = home.command(&server.base, args, false);
         // A Linux computer with a desktop session, where the page can return.
-        command.arg("--no-browser").env("DISPLAY", ":0");
+        command
+            .current_dir(home.path())
+            .arg("--no-browser")
+            .env("DISPLAY", ":0");
         let refused = run(command, "");
         assert_eq!(refused.status, Some(1), "{args:?}: {}", refused.stderr);
         server.finish();
@@ -389,48 +462,60 @@ fn the_help_names_the_commands_whose_link_needs_paste_on_another_device() {
     }
 }
 
-// The next two need the local redirect replaced by pasting, which only a Linux
-// computer without a desktop session does on its own.
 #[cfg(target_os = "linux")]
 #[test]
 fn explicit_no_browser_alone_skips_the_open_question() {
     let ceremony = ceremony("github");
     let server = Server::new(ceremony.steps.clone());
     let home = Home::new();
-    let run = home.login(
+    let mut command = home.command(
         &server.base,
         &["--no-browser", "login", "--account", ceremony.account],
         true,
-        &format!("1\n{}\n", ceremony.code),
     );
+    command.env_remove("DISPLAY");
+    let run = run(command, &format!("1\n{}\n", ceremony.code));
     server.finish();
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(PRESS_ENTER));
     assert!(run.has(WHICH));
+    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHICH).unwrap());
+    assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
     assert_eq!(home.browser_log(), None);
     ceremony.check_enrolled(&home);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
-    let ceremony = ceremony("github");
-    let server = Server::new(ceremony.steps.clone());
-    let url = ceremony.url_on(&server.base);
-    let home = Home::new();
-    let run = home.login(
-        &server.base,
-        &["login", "--account", ceremony.account],
-        true,
-        &format!("1\n1\n{}\n", ceremony.code),
-    );
-    server.finish();
-    run.succeeded();
-    assert!(run.at(WHERE) < run.at(WHICH));
-    assert!(run.at(WHICH) < run.at("  Your code: "));
-    assert!(!run.has(LINK_STEPS) && !run.has(PRESS_ENTER) && !run.has(PRINTED_URL));
-    assert_eq!(home.browser_log(), Some(format!("{url}\n")));
-    ceremony.check_enrolled(&home);
+fn screenless_login_prints_the_link_without_consuming_the_completion_code_as_enter() {
+    for paste in [false, true] {
+        let ceremony = ceremony("google");
+        let server = Server::new(ceremony.steps.clone());
+        let url = ceremony.url_on(&server.base);
+        let home = Home::new();
+        let mut command = home.command(
+            &server.base,
+            &["login", "--method", "google", "--account", ceremony.account],
+            true,
+        );
+        if paste {
+            command
+                .arg("--paste")
+                .env("DISPLAY", "")
+                .env("WAYLAND_DISPLAY", "");
+        } else {
+            command.env_remove("DISPLAY");
+        }
+        let run = run(command, &format!("{}\n", ceremony.code));
+        server.finish();
+        run.succeeded();
+        assert!(!run.has(WHERE) && !run.has(WHICH) && !run.has(PRESS_ENTER));
+        let link = run.at(&format!("{PRINTED_URL}{url}"));
+        assert!(run.at("  Your code: ") < link && link < run.at("Paste the completion code"));
+        assert_eq!(home.browser_log(), None);
+        ceremony.check_enrolled(&home);
+    }
 }
 
 #[test]
@@ -453,6 +538,7 @@ fn without_a_terminal_nothing_is_asked_and_github_is_the_default() {
     server.finish();
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(WHICH) && !run.has(PRESS_ENTER));
+    assert!(!run.has(PAIR_HINT));
     ceremony.check_enrolled(&home);
 }
 
@@ -463,10 +549,10 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         (&["login"][..], "", NOT_CHOSEN),
         (&["login"][..], "\n", NOT_CHOSEN),
         (&["login"][..], "3\n", NOT_CHOSEN),
-        // The method question, after either open answer. Email has no number.
+        // The method question, after either answer about where to open the page.
         (&["login"][..], "1\n", NOT_CHOSEN),
         (&["login"][..], "2\n\n", NOT_CHOSEN),
-        (&["login"][..], "1\n5\n", NOT_CHOSEN),
+        (&["login"][..], "1\n6\n", NOT_CHOSEN),
         (&["login"][..], "1\nemail\n", NOT_CHOSEN),
         // Flags answer one question; the other can still be cancelled.
         (&["login", "--method", "github"][..], "", NOT_CHOSEN),
@@ -480,17 +566,18 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
             "\n",
             NOT_CHOSEN,
         ),
-        // Email is refused outright, as it always was.
-        (
-            &["login", "--method", "email"][..],
-            "1\n",
-            "can join with GitHub, Google, Apple or a passkey only",
-        ),
     ] {
         let server = Server::new_guarded(vec![]);
         let home = Home::new();
         let run = home.login(&server.base, args, true, input);
         assert_eq!(run.status, Some(1), "{args:?} {input:?}: {}", run.stderr);
+        // Only a supported plain sign-in offers the alternative. A cancelled run never
+        // gets the reminder at the end, because no sign-in happened.
+        let offered_alternative = refusal == NOT_CHOSEN && !args.contains(&"--pair");
+        assert_eq!(
+            run.stdout.matches(PAIR_HINT).count(),
+            usize::from(offered_alternative)
+        );
         assert!(
             run.stderr.contains(refusal),
             "{args:?} {input:?}: {}",
