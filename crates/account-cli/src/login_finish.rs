@@ -141,9 +141,9 @@ fn connected_devices_request(deadline: Instant) -> Reply {
         Err(_) => return Reply::Unreachable,
     }
     let own = |request: &Option<String>| request.as_ref() == Some(&saved.enrollment_id);
-    match join_enroll::ask(&ConnectedDevices::until(deadline)) {
-        Ok(State::Waits { request }) if own(&request) => Reply::Waiting {
-            by_itself_at_ms: saved.by_itself_at_ms(),
+    match join_enroll::ask_with_date(&ConnectedDevices::until(deadline)) {
+        Ok(State::Waits { request, date }) if own(&request) => Reply::Waiting {
+            by_itself_at_ms: date.map_or_else(|| saved.by_itself_at_ms(), |date| date.parse().ok()),
         },
         Ok(State::Joined { request, account })
             if own(&request) && account.as_ref() == Some(&saved.account) =>

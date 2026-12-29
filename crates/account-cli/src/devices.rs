@@ -645,16 +645,21 @@ pub(crate) fn join_text(saved: Option<&join_enroll::Saved>, now_ms: u64) -> Stri
             .to_owned(),
         format!("  Code: {}", saved.code),
     ];
-    lines.extend(by_itself_lines(
-        |when| format!("  No other device? It joins by itself {when} unless cancelled."),
-        &saved.activate_after_ms,
-        None,
-        true,
-        now_ms,
-    ));
+    lines.push(join_date(&saved.activate_after_ms, now_ms));
     lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost: `ck account login --pair` goes on with it.".into());
     lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
     lines.join("\n")
+}
+
+pub(crate) fn join_date(date: &str, now_ms: u64) -> String {
+    by_itself_lines(
+        |when| format!("  No other device? It joins by itself {when} unless cancelled."),
+        date,
+        None,
+        true,
+        now_ms,
+    )
+    .join("\n")
 }
 
 pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
@@ -1573,7 +1578,7 @@ fn withdraw_connected_devices(
     };
     let join = ConnectedDevices::default();
     match join_enroll::ask(&join) {
-        Ok(State::Waits { request }) if request.as_ref() == Some(&saved.enrollment_id) => {}
+        Ok(State::Waits { request, .. }) if request.as_ref() == Some(&saved.enrollment_id) => {}
         Ok(State::Joined { request, .. }) if request.as_ref() == Some(&saved.enrollment_id) => {
             join_enroll::remove(&path);
             return Err(DevicesError::Usage(

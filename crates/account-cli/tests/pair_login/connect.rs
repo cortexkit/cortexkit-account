@@ -129,9 +129,18 @@ fn in_the_account() -> PairReplay {
     replay
 }
 
+fn with_dates(mut script: Vec<Value>) -> Vec<Value> {
+    for step in &mut script {
+        if step["step"] == "status" && step.get("with_waiting_date").is_none() {
+            step["with_waiting_date"] = json!(true);
+        }
+    }
+    script
+}
+
 /// `login --pair` in a terminal.
 fn person(replay: &PairReplay, server: &StandIn, script: Vec<Value>) -> Command {
-    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    fs::write(replay.script_path(), json!(with_dates(script)).to_string()).unwrap();
     let mut command = replay.cli(&server.base);
     command
         .args(["login", "--pair", "--no-browser"])
@@ -641,8 +650,10 @@ fn without_a_person_nothing_is_signed_in() {
             }
             let replay = in_the_account();
             let server = account_with([]);
-            let mut command =
-                without_a_usable_temp_folder(person(&replay, &server, not_joined(&replay)));
+            let mut script = not_joined(&replay);
+            // Only a terminal waits for Connected Devices and needs its updated date.
+            script[0]["with_waiting_date"] = json!(in_a_terminal);
+            let mut command = without_a_usable_temp_folder(person(&replay, &server, script));
             if !in_a_terminal {
                 command.env_remove("CK_ACCOUNT_TEST_ASSUME_TTY");
             }
@@ -697,7 +708,7 @@ fn the_quiet_run_finishes_a_waiting_request() {
         // Without the file, nothing is asked, also not on a computer that joined long ago.
         super::finish::run_quiet(&replay, &server, vec![], "none");
         let file = save_request(&replay, ACCOUNT, DUE);
-        super::finish::run_quiet(&replay, &server, script, sample);
+        super::finish::run_quiet(&replay, &server, with_dates(script), sample);
         assert_eq!(file.exists(), stays, "{sample}");
         assert_eq!(fs::read(&replay.run.paths.machine).unwrap(), machine);
         server.finish();
@@ -728,7 +739,7 @@ fn the_quiet_run_finishes_a_waiting_request() {
             write_secret_atomic(path, b"not JSON").unwrap();
         }
         let server = StandIn::new(vec![]);
-        super::finish::run_quiet(&replay, &server, script, "unreachable");
+        super::finish::run_quiet(&replay, &server, with_dates(script), "unreachable");
         assert!(file.exists());
         server.finish();
     }
@@ -743,6 +754,93 @@ fn the_quiet_run_finishes_a_waiting_request() {
         let server = StandIn::new(vec![]);
         super::finish::run_quiet(&replay, &server, vec![], "none");
         assert!(file.exists());
+        server.finish();
+    }
+}
+
+fn pending_at(date: &str) -> Value {
+    step(
+        "status",
+        Value::Null,
+        json!({
+            "state":"pending", "enrollment_id": REQUEST, "activate_after_ms": date,
+        }),
+    )
+}
+
+#[test]
+fn a_connected_devices_wait_updates_only_the_date_and_keeps_the_same_code() {
+    let replay = in_the_account();
+    let server = account_with([]);
+    let path = save_request(&replay, ACCOUNT, DUE);
+    let dates = ["1924519200000", "1924951200000", "1924524600000"];
+    let mut script: Vec<_> = dates
+        .iter()
+        .flat_map(|date| [pending_at(date), pending_at(date)])
+        .collect();
+    script.push(answer("status_after_the_approval"));
+    let mut command = person(&replay, &server, script);
+    command.env(
+        "CK_ACCOUNT_TEST_WAIT_LOG",
+        replay.run._dir.path().join("waits"),
+    );
+    command.env("CK_ACCOUNT_TEST_NOW_MS", "1790000000000");
+    let (exit, stdout, stderr) = run(&mut command, "");
+    assert_eq!(exit, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(stdout.matches(REQUEST_CODE).count(), 1);
+    let rendered = |date: &str| cortexkit_account_cli::notice::local_moment(date.parse().unwrap());
+    assert!(!stdout.contains(&rendered(DUE)));
+    let mut rest = stdout.as_str();
+    for date in dates {
+        let value = rendered(date);
+        assert_eq!(stdout.matches(&value).count(), 1, "{stdout}");
+        rest = rest.split_once(&value).unwrap().1;
+    }
+    assert!(!path.exists());
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn only_an_old_helpers_argument_refusal_allows_a_plain_status_retry() {
+    let usage = "ck-callosum: unexpected argument \"--with-waiting-date\"\nRun 'ck callosum join status --help' for usage.";
+    for (exit, stdout, stderr, fallback) in [
+        (1, None, usage, true),
+        (1, Some(""), usage, false), // A blank line is still output.
+        (1, Some("{}"), usage, false),
+        (2, None, usage, false),
+        (1, None, "helper stopped", false),
+        (1, None, "", false),
+    ] {
+        let replay = in_the_account();
+        let server = StandIn::new(vec![]);
+        save_request(&replay, ACCOUNT, DUE);
+        let mut script = vec![json!({"step":"status", "usage_error":true, "exit":exit,
+            "stdout":stdout, "stderr":stderr, "with_waiting_date":true})];
+        if fallback {
+            script.push(answer("status_while_it_waits"));
+        }
+        super::finish::run_quiet(
+            &replay,
+            &server,
+            script,
+            if fallback { "waiting" } else { "unreachable" },
+        );
+        server.finish();
+    }
+}
+
+#[test]
+fn quiet_completion_uses_only_a_valid_date_on_the_saved_request() {
+    for (date, sample) in [
+        (DUE, "waiting"),
+        ("-1", "unreachable"),
+        ("later", "unreachable"),
+    ] {
+        let replay = in_the_account();
+        let server = StandIn::new(vec![]);
+        save_request(&replay, ACCOUNT, "1924519200000");
+        super::finish::run_quiet(&replay, &server, with_dates(vec![pending_at(date)]), sample);
         server.finish();
     }
 }

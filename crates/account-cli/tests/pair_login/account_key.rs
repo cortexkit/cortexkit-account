@@ -690,7 +690,11 @@ pub(super) fn run_for_a_person(replay: &PairReplay, fresh: &Fresh, script: Vec<V
     drop(stdin);
     let output = finished(child);
     let left = fs::read_to_string(replay.script_path()).unwrap();
-    assert_eq!(left, "[]", "{output:?}");
+    assert!(
+        left == "[]",
+        "unconsumed helper steps, exit {}",
+        output.status
+    );
     output
 }
 
@@ -784,7 +788,9 @@ fn a_person_reads_what_is_added_before_signing_in() {
         };
         let fresh = Fresh::build_mode(&replay, earlier, same_account, later, ACCOUNT, PASTE);
         let script = if same_account {
-            joined_and_still(&replay, ACCOUNT, ACCOUNT)
+            let mut steps = joined_and_still(&replay, ACCOUNT, ACCOUNT);
+            steps[1]["with_waiting_date"] = json!(true);
+            steps
         } else {
             vec![material_step(&replay, 3, REFUSAL)]
         };

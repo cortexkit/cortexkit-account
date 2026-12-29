@@ -115,6 +115,7 @@ pub(crate) enum State {
     },
     Waits {
         request: Option<String>,
+        date: Option<String>,
     },
     Nothing,
     Over {
@@ -126,15 +127,25 @@ pub(crate) enum State {
 }
 
 pub(crate) fn ask(join: &impl JoinSteps) -> Result<State, StepError> {
-    match join.status() {
-        Ok(status) => {
+    status_result(join.status().map(|status| (status, None)))
+}
+
+pub(crate) fn ask_with_date(join: &impl JoinSteps) -> Result<State, StepError> {
+    status_result(join.status_with_date())
+}
+
+fn status_result(
+    reply: Result<(crate::connected_devices::JoinStatus, Option<String>), StepError>,
+) -> Result<State, StepError> {
+    match reply {
+        Ok((status, date)) => {
             let request = status.enrollment_id;
             match status.state.as_str() {
                 "active" => Ok(State::Joined {
                     request,
                     account: status.account,
                 }),
-                "pending" => Ok(State::Waits { request }),
+                "pending" => Ok(State::Waits { request, date }),
                 "none" => Ok(State::Nothing),
                 "cancelled" | "ended" => Ok(State::Over {
                     request,
@@ -169,9 +180,12 @@ pub struct Request {
 
 impl Request {
     /// The file counts only if it is about this very request.
-    fn waiting(id: Option<String>, account: &str, path: &Path) -> Self {
-        let saved = load(path)
+    fn waiting(id: Option<String>, account: &str, path: &Path, date: Option<String>) -> Self {
+        let mut saved = load(path)
             .filter(|saved| Some(&saved.enrollment_id) == id.as_ref() && saved.account == account);
+        if let (Some(saved), Some(date)) = (&mut saved, date) {
+            saved.activate_after_ms = date;
+        }
         if saved.is_none() {
             remove(path);
         }
@@ -198,7 +212,7 @@ pub fn standing(
     path: &Path,
 ) -> Result<Standing, PairError> {
     let mut was_over = false;
-    match ask(join) {
+    match ask_with_date(join) {
         Ok(State::Joined {
             account: Some(named),
             ..
@@ -206,8 +220,10 @@ pub fn standing(
             remove(path);
             return same_account(&named, account).map(|()| Standing::Joined);
         }
-        Ok(State::Waits { request }) => {
-            return Ok(Standing::Waits(Request::waiting(request, account, path)));
+        Ok(State::Waits { request, date }) => {
+            return Ok(Standing::Waits(Request::waiting(
+                request, account, path, date,
+            )));
         }
         Ok(State::PersonsOwn) => {
             remove(path);
@@ -287,8 +303,10 @@ pub fn enroll(
             None => Err(PairError::AccountNotNamed),
         },
         // Only `join status` tells a request that it can finish from a person's own one.
-        "already_waiting" if waits => match ask(join) {
-            Ok(State::Waits { request }) => Ok(Some(Request::waiting(request, account, path))),
+        "already_waiting" if waits => match ask_with_date(join) {
+            Ok(State::Waits { request, date }) => {
+                Ok(Some(Request::waiting(request, account, path, date)))
+            }
             Ok(State::PersonsOwn) => Err(PairError::OwnRequestWaits),
             Ok(State::Joined {
                 account: Some(named),
@@ -318,13 +336,26 @@ pub async fn wait(
         join_text(request.saved.as_ref(), terminal.now_ms())
     ));
     let mut told_no_answer = false;
+    let mut shown = request
+        .saved
+        .as_ref()
+        .map(|saved| saved.activate_after_ms.clone());
     let result = loop {
         let seconds = next_poll_seconds(LOGIN_POLL_SECONDS, 0, 0, terminal.now_ms());
         terminal.wait(seconds).await;
-        match ask(join) {
-            Ok(State::Waits { request: now }) => {
+        match ask_with_date(join) {
+            Ok(State::Waits { request: now, date }) => {
                 if now.is_some() && request.id.is_some() && now != request.id {
                     break Err(PairError::WaitsForAnother);
+                }
+                if let Some(date) = date.filter(|date| {
+                    now.is_some() && now == request.id && shown.as_ref() != Some(date)
+                }) {
+                    terminal.show(&format!(
+                        "\n{}\n",
+                        crate::devices::join_date(&date, terminal.now_ms())
+                    ));
+                    shown = Some(date);
                 }
                 told_no_answer = false;
             }

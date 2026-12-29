@@ -92,6 +92,42 @@ pub struct JoinStatus {
     pub account: Option<String>,
 }
 
+/// Only callers waiting for Connected Devices itself opt in. Older callers reject
+/// additional fields on plain `join status`, which can also collect an approval.
+fn dated_status(bytes: &[u8]) -> Result<(JoinStatus, Option<String>), StepError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        state: String,
+        enrollment_id: Option<String>,
+        account: Option<String>,
+        activate_after_ms: Option<String>,
+    }
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(StepError::Invalid);
+    }
+    let reply: Reply = serde_json::from_slice(bytes).map_err(|_| StepError::Invalid)?;
+    if let Some(date) = &reply.activate_after_ms {
+        if reply.state != "pending"
+            || !reply
+                .enrollment_id
+                .as_deref()
+                .is_some_and(|id| ulid(id).is_ok())
+            || decimal_value("activate_after_ms", date).is_err()
+        {
+            return Err(StepError::Invalid);
+        }
+    }
+    Ok((
+        JoinStatus {
+            state: reply.state,
+            enrollment_id: reply.enrollment_id,
+            account: reply.account,
+        },
+        reply.activate_after_ms,
+    ))
+}
+
 /// The challenge fields Connected Devices signs over, plus the vault key and the one
 /// name; it rebuilds the lines itself and never signs bytes it is handed. It reads the
 /// vault key named by `machine_key_id` itself and refuses a different key here.
@@ -335,6 +371,9 @@ pub trait JoinSteps {
     /// holds a bearer token, so it is never logged.
     fn adopt(&self, handoff: &Zeroizing<Vec<u8>>) -> Result<Adopted, StepError>;
     fn status(&self) -> Result<JoinStatus, StepError>;
+    fn status_with_date(&self) -> Result<(JoinStatus, Option<String>), StepError> {
+        self.status().map(|status| (status, None))
+    }
     /// Drops a join that was never handed over, with the keys staged for it. A request that waits
     /// is withdrawn, whichever it is.
     fn cancel(&self) -> Result<(), StepError>;
@@ -418,6 +457,27 @@ impl JoinSteps for ConnectedDevices {
     fn status(&self) -> Result<JoinStatus, StepError> {
         decode(self.run(CallosumStep::Join("status"), None)?)
     }
+    fn status_with_date(&self) -> Result<(JoinStatus, Option<String>), StepError> {
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command.args(["callosum", "join", "status", "--with-waiting-date"]);
+        let reply = run_checking_diagnostic(
+            command,
+            None,
+            STEP_TIME,
+            self.deadline,
+            Some("ck-callosum: unexpected argument \"--with-waiting-date\""),
+        )
+        .map_err(|_| unavailable(NOT_COMPLETED))?;
+        match reply.status.code() {
+            Some(0) => dated_status(&reply.stdout),
+            Some(code @ (3 | 4)) => Err(error_reply(code, &reply.stdout)),
+            // Only a refusal by the argument parser proves there was no poll.
+            Some(1) if reply.stdout.is_empty() && reply.matched => {
+                self.status().map(|status| (status, None))
+            }
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
+    }
     fn cancel(&self) -> Result<(), StepError> {
         self.run(CallosumStep::Join("cancel"), None).map(|_| ())
     }
@@ -441,7 +501,7 @@ impl JoinSteps for ConnectedDevices {
                 use crate::join_enroll::{ask, State};
                 match ask(self)? {
                     State::Nothing => Ok(()),
-                    State::Waits { request } | State::Over { request, .. }
+                    State::Waits { request, .. } | State::Over { request, .. }
                         if request.as_deref() == Some(enrollment_id) =>
                     {
                         self.cancel()
