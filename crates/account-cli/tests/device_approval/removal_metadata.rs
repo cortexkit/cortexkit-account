@@ -480,7 +480,7 @@ fn self_removal_stops_without_a_signature_on_bad_header_or_closed_stdout() {
 
 struct SelfQuestionTerminal {
     fail_at: Option<&'static str>,
-    deadline: u64,
+    now_ms: u64,
     answered: Cell<bool>,
 }
 
@@ -491,11 +491,7 @@ impl Terminal for SelfQuestionTerminal {
     }
 
     fn now_ms(&self) -> u64 {
-        if self.answered.get() {
-            self.deadline
-        } else {
-            self.deadline - 1
-        }
+        self.now_ms
     }
 
     fn show_list(&self, text: &str, required: bool) -> std::io::Result<()> {
@@ -514,17 +510,13 @@ impl Terminal for SelfQuestionTerminal {
 }
 
 #[tokio::test]
-async fn self_removal_stops_on_required_output_failure_or_a_deadline_reached_while_asking() {
-    for fail_at in [Some(SELF_WARNING), Some(SELF_QUESTION), None] {
+async fn self_removal_stops_on_required_output_failure() {
+    for fail_at in [SELF_WARNING, SELF_QUESTION] {
         let home = StateHome::with_machine();
         let challenge = self_challenge();
         let terminal = SelfQuestionTerminal {
-            fail_at,
-            deadline: challenge["expires_at_ms"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap(),
+            fail_at: Some(fail_at),
+            now_ms: 0,
             answered: Cell::new(false),
         };
         let server = StandIn::new(synthetic_self_steps(&challenge, Some("true")));
@@ -533,17 +525,54 @@ async fn self_removal_stops_on_required_output_failure_or_a_deadline_reached_whi
             .remove(KEY_ID, None, &terminal)
             .await
             .unwrap_err();
-        if fail_at.is_some() {
-            assert!(matches!(error, DevicesError::Output(_)));
-            assert!(!terminal.answered.get());
-        } else {
-            assert_eq!(
-                error.to_string(),
-                "The removal challenge has expired. Nothing was removed."
-            );
-            assert!(terminal.answered.get());
-        }
+        assert!(matches!(error, DevicesError::Output(_)));
+        assert!(!terminal.answered.get());
         reply_nothing_signed(&home, REMOVE_SIGNATURE_DOMAIN, &server);
+        server.finish();
+    }
+}
+
+/// A computer whose clock runs ahead can still be removed, and the service's own "too late" counts.
+#[tokio::test]
+async fn only_the_service_decides_that_a_self_removal_came_too_late() {
+    for refused in [false, true] {
+        let home = StateHome::with_machine();
+        let challenge = self_challenge();
+        let deadline: u64 = challenge["expires_at_ms"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let terminal = SelfQuestionTerminal {
+            fail_at: None,
+            now_ms: deadline + 3_600_000,
+            answered: Cell::new(false),
+        };
+        let mut steps = synthetic_self_steps(&challenge, Some("true"));
+        let decision = Step::new(
+            "POST",
+            "/v1/machine/removals/self",
+            json!({"removal": reply_removal(&challenge, "removed")}),
+        );
+        steps.push(if refused {
+            decision.refusal(409, "challenge_expired")
+        } else {
+            decision
+        });
+        let server = StandIn::new(steps);
+        let client = server.client();
+        let result = devices(&server, &client)
+            .remove(KEY_ID, None, &terminal)
+            .await;
+        assert!(terminal.answered.get());
+        if refused {
+            let step = cortexkit_account_cli::devices::describe(&result.unwrap_err()).unwrap();
+            assert!(step.contains("Run the command again"), "{step}");
+        } else {
+            result.unwrap();
+        }
+        let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
+        assert_eq!(signed.matches(REMOVE_SIGNATURE_DOMAIN).count(), 1);
         server.finish();
     }
 }
