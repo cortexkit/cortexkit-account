@@ -567,7 +567,7 @@ fn a_cancelled_request_ends_the_run_and_the_next_one_joins_with_the_next_key() {
     let replay = with_two_keys(SECOND_KEY_ID);
     let server = StandIn::new(vec![repeat().refusal(409, "enrollment_cancelled")]);
     save_lost_request(&replay, &server.base, after_the_challenge_expired());
-    let cancelled = "This computer's request was cancelled, and cancellation is final. Run `ck account login` to start a new request.";
+    let cancelled = "This computer's request has ended without a yes. Run `ck account login` to start a new request.";
     Stream::start(&mut replay.command(&server.base, drops_keys(), Some(ACCOUNT))).finish(
         vec![caused(
             refused("enrollment_cancelled", cancelled),

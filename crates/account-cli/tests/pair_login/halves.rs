@@ -645,7 +645,7 @@ fn a_waiting_pair_is_withdrawn_on_its_own_computer() {
     let output = withdraw(&replay, &server, script);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let shown = String::from_utf8_lossy(&output.stdout);
-    assert!(shown.contains("The request is withdrawn."), "{shown}");
+    assert!(shown.contains("This computer's request was cancelled. It can ask again in 24 hours."));
     assert!(!replay.run.paths.enrollment.exists());
     Stream::start(replay.command(&server.base, vec![], None).arg("--resume")).finish(
         vec![caused(

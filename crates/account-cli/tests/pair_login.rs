@@ -651,7 +651,7 @@ async fn a_waiting_request_is_shown_once_and_again_only_when_it_changes() {
         .unwrap()
         .wait_for_join(&client, &signer, &run.paths.enrollment, &reader, &join)
         .await;
-    assert!(matches!(ended, Err(machine::Error::EnrollmentCancelled)));
+    assert!(matches!(ended, Err(machine::Error::EnrollmentDeclined)));
     server.finish();
 
     let shown = reader.0.lock().unwrap();

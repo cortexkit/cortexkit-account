@@ -2399,7 +2399,7 @@ async fn pending_login_collects_when_the_48_hour_wait_passes() {
 }
 
 #[tokio::test]
-async fn pending_login_reports_a_cancelled_request_as_final() {
+async fn pending_login_reports_an_already_ended_request_without_naming_an_actor() {
     let home = StateHome::without_machine();
     cortexkit_account_cli::enrollment_state::save(
         &home.enrollment_path(),
@@ -2435,7 +2435,10 @@ async fn pending_login_reports_a_cancelled_request_as_final() {
         matches!(error, machine::Error::EnrollmentCancelled),
         "{error}"
     );
-    assert!(error.to_string().contains("final"), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "This computer's request has ended without a yes. It can ask again 24 hours after that."
+    );
     assert!(!home.enrollment_path().exists());
     assert!(Machine::load(&home.machine_path())
         .unwrap()
@@ -2705,7 +2708,7 @@ async fn saved_approval_retries_busy_and_unavailable_reads_until_cancelled() {
         .wait_for_approval(&client, &TestSigner, &home.enrollment_path(), &terminal)
         .await
         .unwrap_err();
-    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
     assert_eq!(terminal.waited(), [900, 12, ERROR_POLL_SECONDS, 800]);
     server.finish();
 }
@@ -2772,7 +2775,7 @@ async fn a_request_without_an_answer_goes_on_and_says_so_once() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, machine::Error::EnrollmentCancelled));
+    assert!(matches!(error, machine::Error::EnrollmentDeclined));
     // The account that can't be used is another reason than the lost connection before it.
     assert_eq!(terminal.1.get(), 3);
     assert_eq!(terminal.0.waited()[..2], [ERROR_POLL_SECONDS; 2]);

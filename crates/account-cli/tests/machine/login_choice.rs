@@ -17,6 +17,7 @@ const PRINTED_URL: &str = "Open this page in a browser: ";
 const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
 const PAIR_HINT: &str =
     "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
+const EMAIL_APPROVAL: &str = "One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {
@@ -191,7 +192,7 @@ fn menu_number(method: &str) -> &'static str {
 }
 
 #[test]
-fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
+fn a_copied_link_returns_by_paste_for_each_non_email_method() {
     for recording in ["github", "google", "apple", "passkey"] {
         let ceremony = ceremony(recording);
         let server = Server::new(ceremony.steps.clone());
@@ -218,13 +219,11 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
             "  2. Google",
             "  3. Apple",
             "  4. Passkey",
+            "  5. Email",
         ] {
             assert!(run.has(line), "{recording}: {line:?}");
         }
-        assert!(
-            !run.has("  5. "),
-            "{recording}: only four methods are offered"
-        );
+        assert!(!run.has(EMAIL_APPROVAL));
         assert!(!run.has(PRESS_ENTER));
         assert!(run.has(&format!("{PRINTED_URL}{url}")));
         assert!(run.has("Machine enrolled for account"));
@@ -233,6 +232,44 @@ fn a_copied_link_works_for_every_offered_method_and_returns_by_paste() {
         assert!(!run.has(&ceremony.code));
         assert_eq!(home.browser_log(), None);
         ceremony.check_enrolled(&home);
+    }
+}
+
+#[test]
+fn email_enrollment_prints_the_approval_note_once_before_the_link() {
+    for (flags, terminal, input) in [
+        (&[][..], true, "2\n5\n"),
+        (&["--paste"][..], true, "5\n"),
+        (&["--method", "email", "--paste"][..], false, ""),
+    ] {
+        // The browser may refuse to give back a code. End input without one: only
+        // the enrollment start should have reached the account service.
+        let start = start_with_platform(r6_observation("r6:email:machine_enroll:start"));
+        let server = Server::new_guarded(vec![start]);
+        let home = Home::new();
+        let mut args = vec!["login", "--account", "r6@example.test"];
+        args.extend_from_slice(flags);
+        let run = home.login(&server.base, &args, terminal, input);
+        assert_eq!(run.status, Some(1));
+        assert_eq!(
+            run.stdout
+                .lines()
+                .filter(|line| *line == EMAIL_APPROVAL)
+                .count(),
+            1
+        );
+        let hint = run.stdout.find(EMAIL_APPROVAL);
+        let link = run.stdout.find(PRINTED_URL);
+        assert!(link.is_some() && hint < link);
+        assert_eq!(run.has("  5. Email"), terminal);
+        assert!(run.has("this command still waits: press Ctrl-C here to stop it"));
+        assert!(run
+            .stderr
+            .contains("Sign-in stopped. No completion code was sent."));
+        assert!(home.browser_log().is_none());
+        assert!(!home.account_file("machine.json").exists());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        server.finish();
     }
 }
 
@@ -512,10 +549,10 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         (&["login"][..], "", NOT_CHOSEN),
         (&["login"][..], "\n", NOT_CHOSEN),
         (&["login"][..], "3\n", NOT_CHOSEN),
-        // The method question, after either open answer. Email has no number.
+        // The method question, after either answer about where to open the page.
         (&["login"][..], "1\n", NOT_CHOSEN),
         (&["login"][..], "2\n\n", NOT_CHOSEN),
-        (&["login"][..], "1\n5\n", NOT_CHOSEN),
+        (&["login"][..], "1\n6\n", NOT_CHOSEN),
         (&["login"][..], "1\nemail\n", NOT_CHOSEN),
         // Flags answer one question; the other can still be cancelled.
         (&["login", "--method", "github"][..], "", NOT_CHOSEN),
@@ -528,12 +565,6 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
             &["login", "--pair", "--method", "apple"][..],
             "\n",
             NOT_CHOSEN,
-        ),
-        // Email is refused outright, as it always was.
-        (
-            &["login", "--method", "email"][..],
-            "1\n",
-            "can join with GitHub, Google, Apple or a passkey only",
         ),
     ] {
         let server = Server::new_guarded(vec![]);

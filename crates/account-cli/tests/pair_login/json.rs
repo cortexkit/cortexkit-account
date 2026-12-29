@@ -41,7 +41,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpStream},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
@@ -143,18 +143,23 @@ impl Stream {
 
     fn expect(&self, expected: Value) {
         // A real approval poll can take up to 72 seconds including jitter.
+        let event = s(&expected, "event");
         let line = self
             .lines
             .recv_timeout(Duration::from_secs(100))
             .unwrap_or_else(|error| {
-                panic!("expected stream event {expected}: {error}");
+                panic!("expected stream event {event}: {error}");
             });
         assert!(line.ends_with('\n'));
         assert_no_app_secret(&line);
         assert_no_copy(&line);
         let actual: Value = serde_json::from_str(&line).unwrap();
         assert_declared(&actual);
-        assert_eq!(actual, expected);
+        if expected["sensitive"] == true {
+            assert!(actual == expected, "stream event {event} did not match");
+        } else {
+            assert_eq!(actual, expected);
+        }
     }
 
     fn finish(&mut self, tail: Vec<Value>, status: i32) {
@@ -320,10 +325,21 @@ impl PairReplay {
     }
 
     fn command(&self, base: &str, steps: Vec<Value>, expected_account: Option<&str>) -> Command {
+        let mut command = self.pair_command(base, steps, expected_account);
+        command.arg("--json");
+        command
+    }
+
+    fn pair_command(
+        &self,
+        base: &str,
+        steps: Vec<Value>,
+        expected_account: Option<&str>,
+    ) -> Command {
         fs::write(self.script_path(), json!(steps).to_string()).unwrap();
         let mut command = self.cli(base);
         command
-            .args(["login", "--pair", "--json"])
+            .args(["login", "--pair"])
             .env(
                 "CK_ACCOUNT_TEST_SYSTEM_NAME",
                 s(self.replay.computer(), "name"),
@@ -702,10 +718,11 @@ impl Fresh {
         .unwrap();
         let code_hash = machine::hash(&code_bytes);
         let github_login = (replay.method == "github").then_some(GITHUB_LOGIN);
+        let email = (replay.method == "email").then_some("pair-vector@example.test");
         let challenge_payload = json!({
             "purpose": "machine_complete", "account": account, "flow_id": flow_id,
             "key_fingerprint": fingerprint, "completion_code_hash": code_hash,
-            "signed_in_as": {"method": replay.method, "email": null, "github_login": github_login}
+            "signed_in_as": {"method": replay.method, "email": email, "github_login": github_login}
         });
         let challenge = format!(
             "{}.{}",
@@ -872,6 +889,262 @@ fn google_pair_login_without_verified_email_completes_and_saves_the_method() {
     // The Google recordings use plain paste enrollment, not loopback pairing.
     // Substitute Google for the identity and method in the recorded pair's flow.
     check_full_pair_success("google", ACCOUNT);
+}
+
+#[test]
+fn email_pair_with_paste_starts_enrollment_and_prints_the_note_before_the_link() {
+    let replay = PairReplay::with_method("email");
+    let flow = replay.replay.flow_id();
+    let token = URL_SAFE_NO_PAD.encode([29; 32]);
+    let server = StandIn::new(vec![Step::new(
+        "POST",
+        "/v1/machine/enroll/start",
+        Value::Null,
+    )
+    .expect(|req| {
+        assert_eq!(req.body()["method"], "email");
+        assert_eq!(req.body()["pair"], true);
+        assert_eq!(req.body()["handoff_mode"], "paste");
+    })
+    .reply_with(move |req| {
+        let base = format!("http://{}", req.header("host").unwrap());
+        json!({"flow_id": flow, "open_token": token,
+                    "approval_url": approval_url(&base, &flow, &token),
+                    "comparison_phrase": PHRASE, "paste_user_code": "ABCD-EFGH",
+                    "expires_at_ms": machine::now_ms() + 120_000})
+    })]);
+    let script = vec![replay.material(&server.base), cancel()];
+    let mut command = replay.pair_command(&server.base, script, Some(ACCOUNT));
+    command.args(["--paste", "--no-browser"]);
+    let output = output_of(&mut command);
+    let shown = String::from_utf8(output.stdout).unwrap();
+    let note = "One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
+    assert_eq!(shown.lines().filter(|line| *line == note).count(), 1);
+    let link = shown.find("Open this page in a browser: ");
+    assert!(link.is_some() && shown.find(note) < link);
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("Sign-in stopped. No completion code was sent."));
+    assert_eq!(output.status.code(), Some(1));
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
+fn email_pair_json_records_approval_and_decline_after_waiting() {
+    for (approved, sample, exit) in [
+        (
+            true,
+            include_str!("../fixtures/login-email-json-v1/approved.jsonl"),
+            0,
+        ),
+        (
+            false,
+            include_str!("../fixtures/login-email-json-v1/declined.jsonl"),
+            3,
+        ),
+    ] {
+        let replay = PairReplay::with_method("email");
+        let mut steps = vec![
+            replay.challenge_step(replay.challenge()),
+            replay.pair_step(),
+            replay.pending_poll(),
+        ];
+        if approved {
+            steps.extend(replay.collect_steps());
+        } else {
+            let mut view = replay.registered()["enrollment"].clone();
+            view["state"] = json!("cancelled");
+            steps.push(replay.poll(view));
+        }
+        let fresh = Fresh::new(&replay, true, steps);
+        let server = &fresh.server;
+        let script = vec![
+            replay.material(&server.base),
+            no_copy(),
+            replay.proofs(),
+            replay.adopt(),
+            replay.status("pending"),
+            replay.status(if approved { "active" } else { "pending" }),
+        ];
+        let mut stream = Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)));
+        let sample = sample.replace("https://account.example.test", &server.base);
+        let mut events = sample
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        stream.expect(events.next().unwrap());
+        stream.expect(events.next().unwrap());
+        fresh.return_code();
+        stream.finish(events.collect(), exit);
+        let state = Machine::load(&replay.run.paths.machine).unwrap();
+        assert_eq!(state.signin_method.as_deref(), Some("email"));
+        assert_eq!(state.key_id.is_some(), approved);
+        assert!(!replay.run.paths.enrollment.exists());
+        replay.finish_script();
+        fresh.server.finish();
+    }
+}
+
+#[test]
+fn email_pair_json_records_the_service_cooldown_on_a_new_attempt() {
+    let replay = PairReplay::with_method("email");
+    let steps = vec![
+        replay.challenge_step(replay.challenge()),
+        replay.pair_step().status(429).raw_reply(
+            json!({"error": "enrollment_cooldown", "retry_after_s": 18_000}).to_string(),
+        ),
+    ];
+    let fresh = Fresh::new(&replay, true, steps);
+    let script = vec![
+        replay.material(&fresh.server.base),
+        no_copy(),
+        replay.proofs(),
+        cancel(),
+    ];
+    let mut stream = Stream::start(&mut replay.command(&fresh.server.base, script, Some(ACCOUNT)));
+    let sample = include_str!("../fixtures/login-email-json-v1/cooldown.jsonl")
+        .replace("https://account.example.test", &fresh.server.base);
+    let mut events = sample
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    stream.expect(events.next().unwrap());
+    stream.expect(events.next().unwrap());
+    fresh.return_code();
+    stream.finish(events.collect(), 1);
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[test]
+fn email_login_recordings_pin_every_example_and_the_readme() {
+    use sha2::{Digest, Sha256};
+
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/login-email-json-v1");
+    let checksums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+    let mut pinned = Vec::new();
+    for line in checksums.lines() {
+        let (expected, path) = line.split_once("  ").unwrap();
+        assert_eq!(
+            expected,
+            hex(&Sha256::digest(fs::read(dir.join(path)).unwrap()))
+        );
+        pinned.push(path);
+    }
+    assert_eq!(
+        pinned,
+        [
+            "README.md",
+            "approved.jsonl",
+            "cooldown.jsonl",
+            "declined.jsonl",
+            "methods.jsonl",
+            "resume.jsonl"
+        ]
+    );
+}
+
+#[test]
+fn email_pair_json_starts_waits_resumes_and_can_be_withdrawn() {
+    let replay = PairReplay::with_method("email");
+    let view = replay.registered()["enrollment"].clone();
+    let wait = || {
+        let enrollment = view.clone();
+        replay
+            .pending_poll()
+            .reply_with(move |_| json!({"enrollment": enrollment, "retry_after_s": 60}))
+    };
+    let mut cancelled = view.clone();
+    cancelled["state"] = json!("cancelled");
+    let route = format!("/v1/machine/enrollments/{}", s(&view, "enrollment_id"));
+    let recorded = replay
+        .replay
+        .case("after approval: machine collect challenge");
+    let challenge = s(&recorded["reply"], "body").replace("collect", "withdraw");
+    let fresh = Fresh::new(
+        &replay,
+        true,
+        vec![
+            replay.challenge_step(replay.challenge()),
+            replay.pair_step(),
+            wait(),
+            replay.pending_poll(), // Read-only status between the two runs.
+            wait(),
+            Step::new("POST", format!("{route}/proof/challenge"), Value::Null)
+                .raw_reply(challenge)
+                .expect(|request| assert_eq!(request.body()["purpose"], "withdraw")),
+            Step::new(
+                "POST",
+                format!("{route}/cancel"),
+                json!({"enrollment": cancelled}),
+            ),
+        ],
+    );
+    let server = &fresh.server;
+    let stop_waiting = |mut stream: Stream| {
+        stream.child.kill().unwrap();
+        stream.child.wait().unwrap();
+        let mut stderr = Vec::new();
+        stream
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.is_empty(),
+            "waiting in JSON mode should not print a human note"
+        );
+    };
+    let script = vec![
+        replay.material(&server.base),
+        no_copy(),
+        replay.proofs(),
+        replay.adopt(),
+        replay.status("pending"),
+    ];
+    let stream = Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)));
+    fresh.hand_back(&stream);
+    stream.expect(code_event());
+    stream.expect(approval_wait());
+    stop_waiting(stream);
+    replay.finish_script();
+
+    let state = Machine::load(&replay.run.paths.machine).unwrap();
+    assert_eq!(state.signin_method.as_deref(), Some("email"));
+    assert!(state.key_id.is_none());
+    assert!(replay.run.paths.enrollment.exists());
+
+    let status = output_of(replay.cli(&server.base).args(["status", "--json"]));
+    assert_eq!(status.status.code(), Some(0));
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["signed_in"], false);
+    assert_eq!(status["joining"]["state"], "waiting");
+
+    // Resume using the saved method and never start another sign-in.
+    let resuming = PairReplay {
+        method: "github", // The command helper omits --method for the default.
+        view_method: Some("email"),
+        ..replay
+    };
+    let mut command = resuming.command(&server.base, vec![resuming.status("pending")], None);
+    let stream = Stream::start(command.arg("--resume"));
+    for line in include_str!("../fixtures/login-email-json-v1/resume.jsonl").lines() {
+        stream.expect(serde_json::from_str(line).unwrap());
+    }
+    stop_waiting(stream);
+    resuming.finish_script();
+
+    let output = halves::withdraw(
+        &resuming,
+        server,
+        vec![resuming.status("pending"), resuming.cancel_own()],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("This computer's request was cancelled. It can ask again in 24 hours."));
+    assert!(!resuming.run.paths.enrollment.exists());
+    fresh.server.finish();
 }
 
 fn check_full_pair_success(method: &'static str, expected_account: &str) {
@@ -1251,7 +1524,7 @@ fn status_says_where_the_waiting_request_of_this_computer_stands() {
         ),
         (
             Some(with("state", "cancelled")),
-            "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then.".into(),
+            "This computer's request has ended without a yes. It can ask again 24 hours after that.".into(),
         ),
         // The service doesn't answer as expected, so nothing is known about the request.
         (
@@ -1731,7 +2004,7 @@ fn streams_cancelled_approval_with_setup_exit_code() {
     let script = vec![replay.adopt(), replay.status("pending")];
     Stream::start(&mut replay.command(&server.base, script, None)).finish(vec![
         json!({"event": "resumed"}),
-        caused(refused("enrollment_cancelled", "This computer's request was cancelled, and cancellation is final. Your account accepts a new request from this computer only 24 hours after the cancellation. Run `ck account login` then."), "enrollment_cancelled_wait", "wait", "yes"),
+        caused(refused("enrollment_cancelled", "This computer's request has ended without a yes. It can ask again 24 hours after that."), "enrollment_cancelled_wait", "wait", "yes"),
     ], 3);
     replay.finish_script();
     server.finish();
@@ -1866,21 +2139,6 @@ fn a_vault_that_does_not_answer_ends_the_login() {
         drop(enrollment_state::TransitionLock::acquire(&replay.run.paths.enrollment).unwrap());
         server.finish();
     }
-}
-
-#[test]
-fn email_alone_is_refused_before_any_request() {
-    let replay = PairReplay::new();
-    let server = StandIn::new(vec![]);
-    let mut command = replay.command(&server.base, vec![], None);
-    command.args(["--method", "email"]);
-    Stream::start(&mut command).finish(
-        vec![caused(refused("unsupported_method", "A computer can join with GitHub, Google, Apple or a passkey only. If you sign in with email, first add GitHub, Google or Apple to your account: `ck account link --primary email`. It takes effect after up to 48 hours."), "unsupported_method", "sign_in", "no")],
-        1,
-    );
-    replay.finish_script();
-    assert!(server.requests().is_empty());
-    server.finish();
 }
 
 #[test]
