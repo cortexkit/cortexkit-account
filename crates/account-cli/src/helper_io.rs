@@ -11,6 +11,10 @@ use zeroize::Zeroizing;
 const STDOUT_LIMIT: u64 = 1024 * 1024;
 const STDERR_LIMIT: u64 = 64 * 1024;
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+const VAULT_LOCKED_DIAGNOSTIC: &str =
+    "error: Locked. Enter the vault's password with `ck auth unlock`.";
+pub(crate) const VAULT_LOCKED_MESSAGE: &str =
+    "The Credential Vault is locked. Enter its password with `ck auth unlock`.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -48,7 +52,29 @@ pub(crate) struct CheckedReply {
     pub status: ExitStatus,
     pub stdout: Zeroizing<Vec<u8>>,
     pub matched: bool,
-    pub only_line: bool,
+    only_line: bool,
+}
+
+impl CheckedReply {
+    pub(crate) fn vault_password_locked(&self) -> bool {
+        // The exit code alone is also used for other vault and key errors.
+        self.status.code() == Some(4) && self.stdout.is_empty() && self.only_line
+    }
+}
+
+pub(crate) fn run_vault_command(
+    command: Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> Result<CheckedReply, RunError> {
+    run_checking_diagnostic(
+        command,
+        input,
+        timeout,
+        deadline,
+        Some(VAULT_LOCKED_DIAGNOSTIC),
+    )
 }
 
 /// Compare an older helper's first error line without passing its diagnostics to the caller.

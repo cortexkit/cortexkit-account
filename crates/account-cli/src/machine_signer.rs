@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_checking_diagnostic, CheckedReply, RunError},
+    helper_io::{run_vault_command, RunError},
     machine::{hex, unhex, Error},
     relay_vault::Vault,
 };
@@ -27,7 +27,6 @@ pub const VAULT_MAY_ASK: &str = "The Credential Vault may now ask you to confirm
 const PERSON_ANSWERS: Duration = Duration::from_secs(5 * 60);
 /// How long one that only reads can take.
 const VAULT_ANSWERS: Duration = Duration::from_secs(120);
-const LOCKED_DIAGNOSTIC: &str = "error: Locked. Enter the vault's password with `ck auth unlock`.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,9 +171,8 @@ impl VaultSigner {
         command.args(args);
         let limit = test_limit().unwrap_or(limit);
         let reply =
-            run_checking_diagnostic(command, None, limit, self.deadline, Some(LOCKED_DIAGNOSTIC))
-                .map_err(|_| Error::Vault)?;
-        if password_locked(&reply) {
+            run_vault_command(command, None, limit, self.deadline).map_err(|_| Error::Vault)?;
+        if reply.vault_password_locked() {
             return Err(Error::VaultLocked);
         }
         if !reply.status.success() {
@@ -285,11 +283,6 @@ fn vault_error(error: crate::relay::Error) -> Error {
     }
 }
 
-fn password_locked(reply: &CheckedReply) -> bool {
-    // The exit code alone is also used for other vault and key errors.
-    reply.status.code() == Some(4) && reply.stdout.is_empty() && reply.only_line
-}
-
 impl MachineSigner for VaultSigner {
     fn credential_id(&self) -> &str {
         &self.id
@@ -303,18 +296,17 @@ impl MachineSigner for VaultSigner {
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
         let mut command = self.command()?;
         command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
-        let reply = run_checking_diagnostic(
+        let reply = run_vault_command(
             command,
             Some(payload),
             Duration::from_secs(30),
             self.deadline,
-            Some(LOCKED_DIAGNOSTIC),
         )
         .map_err(|error| match error {
             RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
             _ => Error::Vault,
         })?;
-        if password_locked(&reply) {
+        if reply.vault_password_locked() {
             return Err(Error::VaultLocked);
         }
         if !reply.status.success() {

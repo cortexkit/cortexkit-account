@@ -87,7 +87,7 @@ pub enum Error {
     ResumePair,
     #[error("The Credential Vault didn't sign for this computer. Check that it is running: ck auth status")]
     Vault,
-    #[error("The Credential Vault is locked. Enter its password with `ck auth unlock`.")]
+    #[error("{}", crate::helper_io::VAULT_LOCKED_MESSAGE)]
     VaultLocked,
     /// The vault answers and doesn't have the key. This command's own files stay when the vault is
     /// moved away, for example at a fresh start of CortexKit, and then still name the old key.

@@ -198,17 +198,85 @@ fn terminal_status_makes_one_read_only_connected_devices_account_check() {
 
     let other = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let error = |code| json!({"code":code,"message":"synthetic local response"});
-    for (kind, reply, expected) in [
-        (FrameType::Error, error("not_enrolled"), Some("Connected Devices is signed out on this computer. Run `ck account login --pair` to connect it to your other devices.")),
-        (FrameType::Response, json!({"account_id":other}), Some("Connected Devices uses a different account on this computer.")),
-        (FrameType::Response, json!({"account_id":ACCOUNT}), None),
-        (FrameType::Error, json!({"code":"account_deleted","message":"synthetic local response","detail":{"account_id":other}}), Some("Connected Devices still belongs to a deleted account on this computer.")),
-        (FrameType::Error, error("credential_invalid"), Some("Connected Devices can't read its sign-in on this computer.")),
-        (FrameType::Error, error("fed_not_ready"), None),
-        (FrameType::Error, error("account_deleted"), None),
-        (FrameType::Response, json!({"account_id":"not-an-account"}), None),
+    let signed_out = "Connected Devices is signed out on this computer. Run `ck account login --pair` to connect it to your other devices.";
+    let still_waiting = "Connected Devices hasn't finished signing in on this computer. Run `ck account login --pair` to see where it stands.";
+    let saved = |account| {
+        json!({
+            "account": account,
+            "enrollment_id": support::standin::ENROLLMENT_ID,
+            "code": "4862-0469-1599",
+            "activate_after_ms": "1800000000000",
+        })
+        .to_string()
+    };
+    for (kind, reply, expected, saved_request) in [
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(still_waiting),
+            Some(saved(ACCOUNT)),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            Some(saved(other)),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            Some("unreadable request".into()),
+        ),
+        (
+            FrameType::Error,
+            error("not_enrolled"),
+            Some(signed_out),
+            None,
+        ),
+        (
+            FrameType::Response,
+            json!({"account_id":other}),
+            Some("Connected Devices uses a different account on this computer."),
+            None,
+        ),
+        (
+            FrameType::Response,
+            json!({"account_id":ACCOUNT}),
+            None,
+            None,
+        ),
+        (
+            FrameType::Error,
+            json!({"code":"account_deleted","message":"synthetic local response","detail":{"account_id":other}}),
+            Some("Connected Devices still belongs to a deleted account on this computer."),
+            None,
+        ),
+        (
+            FrameType::Error,
+            error("credential_invalid"),
+            Some("Connected Devices can't read its sign-in on this computer."),
+            None,
+        ),
+        (FrameType::Error, error("fed_not_ready"), None, None),
+        (FrameType::Error, error("account_deleted"), None, None),
+        (
+            FrameType::Response,
+            json!({"account_id":"not-an-account"}),
+            None,
+            None,
+        ),
     ] {
         let home = StateHome::new(true);
+        let saved_path = home
+            .dir
+            .path()
+            .join("cortexkit/account/connected-devices-request.json");
+        let saved_before = saved_request.map(|saved| {
+            cortexkit_account_cli::secret_file::write_secret_atomic(&saved_path, saved.as_bytes())
+                .unwrap();
+            fs::read(&saved_path).unwrap()
+        });
         let remote = StandIn::new(live_steps(json!([]), None, None));
         let (listener, info, path) = local_bus(&home);
         let bus = thread::spawn(move || {
@@ -240,22 +308,96 @@ fn terminal_status_makes_one_read_only_connected_devices_account_check() {
                 }).await.expect("status did not finish its local read");
             });
         });
-        let out = home.command(Some(&remote.base), &["status"])
+        let mut command = home.command(Some(&remote.base), &["status"]);
+        #[cfg(unix)]
+        let unexpected_call = {
+            let helper = home.dir.path().join("ck");
+            let marker = home.dir.path().join("ck-called");
+            fs::write(&helper, "#!/bin/sh\n: > \"$CK_CALL_MARKER\"\nexit 1\n").unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            command.env("CK_BIN", helper).env("CK_CALL_MARKER", &marker);
+            marker
+        };
+        let out = command
             .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
             .env("SUBC_CONNECTION_FILE", path)
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(0));
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(!text.contains(other));
         assert!(!text.contains("synthetic local response"));
         assert!(
-            text.lines().find(|line| line.starts_with("Connected Devices")) == expected,
+            text.lines()
+                .find(|line| line.starts_with("Connected Devices"))
+                == expected,
             "wrong Connected Devices status for this reply"
         );
         assert!(out.stderr.is_empty());
         bus.join().unwrap();
         remote.finish();
+        #[cfg(unix)]
+        assert!(
+            !unexpected_call.exists(),
+            "status called a Connected Devices helper"
+        );
+        match saved_before {
+            Some(saved) => assert!(
+                fs::read(&saved_path).unwrap() == saved,
+                "status rewrote the saved request"
+            ),
+            None => assert!(!saved_path.exists(), "status created a saved request"),
+        }
     }
+}
+
+#[test]
+fn status_waiting_for_approval_omits_connected_devices_account_check() {
+    use cortexkit_account_cli::enrollment_state::{self, Pending};
+    use support::standin::{fingerprint, machine_enrollment, ENROLLMENT_ID};
+
+    let home = StateHome::new(false);
+    let state_dir = home.dir.path().join("cortexkit/account");
+    let mut machine = support::machine();
+    machine.key_id = None;
+    machine.save(&state_dir.join("machine.json")).unwrap();
+    let mut view = machine_enrollment(ENROLLMENT_ID, &machine.public_key_hex, "pending");
+    view["account"] = json!(ACCOUNT);
+    let remote = StandIn::new(vec![Step::new(
+        "GET",
+        format!("/v1/machine/enrollments/{ENROLLMENT_ID}"),
+        json!({"enrollment":view,"retry_after_s":60}),
+    )]);
+    let pending = Pending {
+        service_origin: Some(remote.base.clone()),
+        loaded: None,
+        write_id: None,
+        account: ACCOUNT.into(),
+        device_id: ENROLLMENT_ID.into(),
+        target_machine_key_id: None,
+        ed25519_pubkey_hex: machine.public_key_hex.clone(),
+        approval_fingerprint: fingerprint(&machine.public_key_hex),
+        enrollment_token: zeroize::Zeroizing::new("synthetic enrollment token".into()),
+        token_expires_at_ms: None,
+        pair: None,
+    };
+    enrollment_state::save(&state_dir.join("enrollment.json"), &pending).unwrap();
+    let (listener, _, path) = local_bus(&home);
+    let out = home
+        .command(Some(&remote.base), &["status"])
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("SUBC_CONNECTION_FILE", path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("This computer waits for approval on another device of yours."));
+    assert!(!shown.contains("Connected Devices"));
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "an enrollment report should not ask for the local Connected Devices account"
+    );
+    remote.finish();
 }
 
 #[test]

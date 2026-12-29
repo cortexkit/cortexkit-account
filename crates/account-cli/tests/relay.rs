@@ -597,6 +597,9 @@ s = json.loads((root / 'vault.json').read_text())
 verb = args[0]
 if verb == 'list':
     assert args == ['list', '--json']
+    if 'list_diagnostic' in s:
+        print(s['list_diagnostic'], file=sys.stderr)
+        sys.exit(4)
     credentials = [{'id': 'relay:github', 'state': 'active'}] if s['present'] else []
     print(json.dumps({'v': 1, 'credentials': credentials}))
 elif verb == 'grants' and args[1:]:
@@ -4158,6 +4161,74 @@ mod connect_json_stream {
         h.assert_private(&run.stdout);
         assert!(!h.dir.path().join("browser-opened.log").exists());
         h.finish();
+    }
+
+    #[cfg(unix)]
+    fn check_relay_status_vault_diagnostic(diagnostic: &str, message: &str) {
+        for json in [false, true] {
+            let mut h = Harness::new(vec![step("GET", "/status", 200, status(&[], false, false))]);
+            fs::write(
+                h.dir.path().join("vault.json"),
+                json!({"list_diagnostic": diagnostic}).to_string(),
+            )
+            .unwrap();
+            let state_home = cli_state_home(&h, true);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+            command
+                .args([
+                    "--relay-base-url",
+                    &h.base,
+                    "--base-url",
+                    &h.base,
+                    "relay",
+                    "status",
+                    "github",
+                ])
+                .env(platform::STATE_ENV, &state_home)
+                .env("CK_AUTH_BIN", platform::vault_path(h.dir.path()))
+                .env(
+                    "SUBC_CONNECTION_FILE",
+                    h.dir.path().join("absent.connection"),
+                );
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                output.stderr == format!("ck account: {message}\n").as_bytes(),
+                "relay status gave the wrong vault advice"
+            );
+            if json {
+                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert!(
+                    result
+                        == json!({"ok":false,"error":"vault_error","message":message,"progress":[]}),
+                    "relay status changed its JSON refusal"
+                );
+            } else {
+                assert!(output.stdout.is_empty());
+            }
+            h.finish();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_status_names_unlock_when_the_vault_confirms_a_password_lock() {
+        check_relay_status_vault_diagnostic(
+            "error: Locked. Enter the vault's password with `ck auth unlock`.",
+            "The Credential Vault is locked. Enter its password with `ck auth unlock`.",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_status_keeps_generic_vault_advice_for_another_exit_four_diagnostic() {
+        check_relay_status_vault_diagnostic(
+            "error: synthetic vault error",
+            "ck-auth could not complete the vault operation.",
+        );
     }
 
     #[test]
