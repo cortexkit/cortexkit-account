@@ -13,6 +13,19 @@ notarized by Apple, so browser downloads can pass Gatekeeper's notarization chec
 Download the build for your platform and follow the release's verification and
 installation instructions.
 
+| System | Package |
+| --- | --- |
+| macOS 15 or later, Apple silicon | `ck-account-darwin-arm64.zip` |
+| macOS 15 or later, Intel | `ck-account-darwin-x64.zip` |
+| Linux, x86-64 | `ck-account-linux-x64.zip` |
+| Linux, Arm64 | `ck-account-linux-arm64.zip` |
+| Windows, x86-64 | `ck-account-windows-x64.zip` |
+| Windows, Arm64 | `ck-account-windows-arm64.zip` |
+
+If you're unsure which Mac you have, open **Apple menu → About This Mac**. A
+**Chip** entry names Apple silicon; an Intel **Processor** entry means you need
+the Intel package.
+
 `ck-account` runs from the CortexKit installation that `ck setup` creates
 (`<root>/bin/ck-account`). It runs `ck-auth` and `ck` only from that same
 installation, after checking their ownership and permissions, and never searches
