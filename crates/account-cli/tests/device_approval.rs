@@ -9,6 +9,9 @@
 mod list;
 #[path = "device_approval/removal_metadata.rs"]
 mod removal_metadata;
+#[cfg(feature = "test-seam")]
+#[path = "device_approval/signed_removal.rs"]
+mod signed_removal;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

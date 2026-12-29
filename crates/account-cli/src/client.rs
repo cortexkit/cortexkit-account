@@ -280,12 +280,72 @@ impl AccountClient {
             .machine_builder(method, path, body, bearer, step_up)?
             .send()
             .await?;
-        let metadata = if response.status().is_success() {
-            ReplyMetadata::parse(response.headers())
+        let metadata = success_metadata(&response);
+        let reply = Self::raw_reply(response).await?;
+        Ok(ReplyWithMetadata { reply, metadata })
+    }
+
+    pub(crate) async fn other_removal_step(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        bearer: &str,
+        step_up: Option<&str>,
+    ) -> Result<ReplyWithMetadata, RemovalRequestError> {
+        let request = self.machine_builder(
+            reqwest::Method::POST,
+            path,
+            Some(body),
+            Some(bearer),
+            step_up,
+        )?;
+        self.send_removal_request(request, true).await
+    }
+
+    pub(crate) async fn other_removal_decision(
+        &self,
+        bytes: &[u8],
+        bearer: &str,
+    ) -> Result<RawReply, RemovalRequestError> {
+        let request = self
+            .http
+            .post(self.url("/v1/machine/removals/other")?)
+            .bearer_auth(bearer)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes.to_vec());
+        Ok(self.send_removal_request(request, false).await?.reply)
+    }
+
+    async fn send_removal_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        with_metadata: bool,
+    ) -> Result<ReplyWithMetadata, RemovalRequestError> {
+        let request = request.build().map_err(ClientError::from)?;
+        let response = self.http.execute(request).await.map_err(|error| {
+            if error.is_connect() {
+                RemovalRequestError::Request(error.into())
+            } else {
+                RemovalRequestError::NoResponse(error.into())
+            }
+        })?;
+        let status = response.status();
+        let retry_after = retry_after(&response);
+        let metadata = if with_metadata {
+            success_metadata(&response)
         } else {
             ReplyMetadata::default()
         };
-        let reply = Self::raw_reply(response).await?;
+        let reply = Self::raw_reply(response)
+            .await
+            .map_err(|error| match error {
+                ClientError::Terminal(terminal) => RemovalRequestError::Terminal(terminal),
+                error => RemovalRequestError::Body {
+                    status,
+                    retry_after,
+                    error,
+                },
+            })?;
         Ok(ReplyWithMetadata { reply, metadata })
     }
 
@@ -364,12 +424,7 @@ async fn read_reply(
     limit: usize,
 ) -> Result<RawReply, ClientError> {
     let status = response.status();
-    let retry_after = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<u64>().ok());
+    let retry_after = retry_after(&response);
     let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > limit.saturating_sub(body.len()) {
@@ -382,6 +437,55 @@ async fn read_reply(
         retry_after,
         body,
     })
+}
+
+fn retry_after(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+fn success_metadata(response: &reqwest::Response) -> ReplyMetadata {
+    if response.status().is_success() {
+        ReplyMetadata::parse(response.headers())
+    } else {
+        ReplyMetadata::default()
+    }
+}
+
+/// Keeps the phase of a failed removal request without changing the general client errors.
+pub(crate) enum RemovalRequestError {
+    Request(ClientError),
+    NoResponse(ClientError),
+    Body {
+        status: StatusCode,
+        retry_after: Option<u64>,
+        error: ClientError,
+    },
+    Terminal(TerminalRefusal),
+}
+
+impl From<ClientError> for RemovalRequestError {
+    fn from(error: ClientError) -> Self {
+        Self::Request(error)
+    }
+}
+
+impl RemovalRequestError {
+    pub(crate) fn lost_reply(&self) -> bool {
+        match self {
+            Self::NoResponse(_) => true,
+            Self::Body {
+                status,
+                error: ClientError::Transport(_),
+                ..
+            } => status.is_success(),
+            _ => false,
+        }
+    }
 }
 
 fn sensitive_header(value: &str) -> Result<HeaderValue, ClientError> {
@@ -475,7 +579,7 @@ pub struct ReplyMetadata {
 }
 
 impl ReplyMetadata {
-    fn parse(headers: &HeaderMap) -> Self {
+    pub(crate) fn parse(headers: &HeaderMap) -> Self {
         Self {
             features: list_header(
                 headers,
@@ -1141,6 +1245,92 @@ mod url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn local_transport(base: Url, deadline: Duration) -> AccountClient {
+        let mut tls = cortexkit_tls::client_config(tls_provider()).unwrap();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(deadline)
+            .use_preconfigured_tls(tls)
+            .build()
+            .unwrap();
+        AccountClient { base, http }
+    }
+
+    async fn read_probe(stream: &tokio::net::TcpStream) {
+        loop {
+            stream.readable().await.unwrap();
+            match stream.try_read(&mut [0; 64]) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) => panic!("could not read the probe: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_or_failed_tls_handshake_is_not_a_lost_decision() {
+        for tls in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = if tls {
+                Some(tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    // The client has started TLS, but the server closes without a handshake.
+                    read_probe(&stream).await;
+                }))
+            } else {
+                drop(listener);
+                None
+            };
+            let scheme = if tls { "https" } else { "http" };
+            let client = local_transport(
+                format!("{scheme}://{addr}").parse().unwrap(),
+                Duration::from_secs(3),
+            );
+            let result = client.other_removal_decision(b"{}", "local").await;
+            assert!(
+                matches!(result, Err(RemovalRequestError::Request(ClientError::Transport(error))) if error.is_connect())
+            );
+            if let Some(server) = server {
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_timeout_on_an_established_connection_is_a_lost_decision() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, mut received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            read_probe(&stream).await;
+            seen.send(()).unwrap();
+            // Keep the connection open with no response until the client times out.
+            std::future::pending::<()>().await;
+            drop(stream);
+        });
+        let client = local_transport(
+            format!("http://{addr}").parse().unwrap(),
+            Duration::from_millis(750),
+        );
+        let result = client.other_removal_decision(b"{}", "local").await;
+        assert!(
+            received.try_recv().is_ok(),
+            "the request never reached the connection"
+        );
+        assert!(
+            matches!(&result, Err(RemovalRequestError::NoResponse(ClientError::Transport(error))) if error.is_timeout())
+        );
+        assert!(result.is_err_and(|error| error.lost_reply()));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn the_reason_for_a_refused_certificate_is_found_inside_other_errors() {

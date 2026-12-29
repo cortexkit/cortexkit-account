@@ -1,23 +1,28 @@
 //! Client calls for the account service's device-approval routes.
 //!
-//! Every call here goes through `AccountClient`, so a refusal arrives as
-//! `ClientError::Api { status, code, .. }` and keeps the server's own code. The caller
-//! decides what to say; this module never guesses at a success it did not decode.
+//! Every call here goes through `AccountClient`. The caller decides what to say
+//! about a refusal; this module verifies decisions before returning success.
 //! Signing is always the local machine key in the vault, reached through the
 //! `MachineSigner` trait; nothing in this module holds a private key.
 
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::{
-    client::{AccountClient, ClientError, Pause},
-    device_scalar::{decimal_value, small_integer, validate_ulid, RETRY_SECONDS},
+    client::{
+        AccountClient, ClientError, Pause, RawReply, RemovalEntry, RemovalRequestError,
+        RemovalScope, ReplyHeader, ReplyMetadata,
+    },
+    deletion::TerminalRefusal,
+    device_scalar::{decimal_value, small_integer, validate_hex32, validate_ulid, RETRY_SECONDS},
     device_transcript::{
         action_transcript, merge_transcript, possession_transcript, removal_transcript,
         ActionChallenge, MergeChallenge, PossessionChallenge, RemovalChallenge, TranscriptError,
     },
-    machine::{Error, Machine},
+    flow::LoginMethod,
+    machine::{self, Error, Handoff, Machine, RemovalCompletionError, RemovalHandoffError, Start},
     machine_signer::MachineSigner,
     notice::{EnrollmentView, MachineNotice, MergeView, RemovalView},
 };
@@ -544,6 +549,135 @@ pub struct Principal {
     pub jwt: zeroize::Zeroizing<String>,
 }
 
+/// What a removal would take, independent of whether it removes the whole computer.
+pub struct RemovalImpact {
+    pub scope: RemovalScope,
+    pub entries: Vec<RemovalEntry>,
+    pub last_approver: bool,
+}
+
+impl RemovalImpact {
+    fn read(metadata: ReplyMetadata, target_key_id: &str, actor_key_id: &str) -> OtherResult<Self> {
+        let ReplyHeader::Present(scope) = metadata.removal_scope else {
+            return Err(OtherRemovalError::Invalid);
+        };
+        let ReplyHeader::Present(entries) =
+            metadata.entries_for_other(scope, target_key_id, actor_key_id)
+        else {
+            return Err(OtherRemovalError::Invalid);
+        };
+        let last_approver = match metadata.last_approver {
+            ReplyHeader::Absent => false,
+            ReplyHeader::Present(()) => true,
+            ReplyHeader::Malformed => return Err(OtherRemovalError::Invalid),
+        };
+        Ok(Self {
+            scope,
+            entries: entries.to_vec(),
+            last_approver,
+        })
+    }
+
+    fn differs_from(&self, start: &Self) -> bool {
+        self.scope != start.scope
+            || self.last_approver != start.last_approver
+            || self.entries.len() != start.entries.len()
+            || {
+                // Both lists are distinct already. Compare the sets here, but retain
+                // the challenge's wire order for verifying the decision.
+                let earlier: std::collections::HashSet<_> = start.entries.iter().collect();
+                self.entries.iter().any(|entry| !earlier.contains(entry))
+            }
+    }
+}
+
+/// A decision verified against the signed challenge, in the challenge's entry order.
+pub struct VerifiedOtherRemoval {
+    pub removal: RemovalView,
+    pub scope: RemovalScope,
+    pub entries: Vec<RemovalEntry>,
+}
+
+/// The service's exact refusal row; `General` uses the ordinary client error and wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherRemovalRefusal {
+    Changed,
+    TargetNotFound,
+    RemovalSelf,
+    StartMachineNotFound,
+    StartMachineRevoked,
+    MachineRevoked,
+    ConfirmationInvalid,
+    ConfirmationSpent,
+    NotSupported,
+    General,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OtherRemovalError {
+    #[error("The account service returned a malformed or mismatched removal reply. Nothing was removed.")]
+    Invalid,
+    #[error("The confirmation is too old. Nothing was removed. Run the command again.")]
+    Expired,
+    #[error("Nothing was removed.")]
+    NotConfirmed,
+    #[error(transparent)]
+    Handoff(#[from] RemovalHandoffError),
+    #[error(transparent)]
+    Completion(#[from] RemovalCompletionError),
+    #[error("{0} Nothing was removed.")]
+    Machine(#[source] Error),
+    #[error("{error} Nothing was removed.")]
+    Refused {
+        row: OtherRemovalRefusal,
+        #[source]
+        error: ClientError,
+    },
+    #[error("{0}")]
+    Terminal(#[source] TerminalRefusal),
+    #[error("The removal result could not be verified.")]
+    Uncertain,
+    #[error("{0}")]
+    UncertainTerminal(#[source] TerminalRefusal),
+}
+
+type OtherResult<T> = std::result::Result<T, OtherRemovalError>;
+
+struct OtherRemoval<'a> {
+    client: &'a AccountClient,
+    principal: &'a Principal,
+    actor_key_id: &'a str,
+    key_id: &'a str,
+    public_key: &'a str,
+}
+
+/// A sign-in with checked scope and entries. Deliver its impact before starting the hand-back.
+pub struct StartedOtherRemoval<'a, S> {
+    target: OtherRemoval<'a>,
+    start: Start,
+    impact: RemovalImpact,
+    handoff: Handoff,
+    ephemeral: &'a S,
+}
+
+/// A challenge bound to the selected computer and the renewed machine bearer.
+pub struct ChallengedOtherRemoval<'a> {
+    target: OtherRemoval<'a>,
+    start_impact: RemovalImpact,
+    impact: RemovalImpact,
+    challenge: RemovalChallenge,
+    transcript: Vec<u8>,
+    expires_at_ms: u64,
+    attestation_expires_at_s: u64,
+    bearer: Zeroizing<String>,
+}
+
+/// Only an answer to a fresh question about the changed impact counts here.
+pub enum OtherRemovalConfirmation {
+    NotGiven,
+    ConfirmedChangedImpact,
+}
+
 impl Principal {
     pub async fn new(
         client: &AccountClient,
@@ -554,6 +688,68 @@ impl Principal {
             .exchange(client, signer, crate::machine::ACCOUNT_AUD)
             .await?;
         Ok(Self { machine, jwt })
+    }
+
+    /// Starts a removal sign-in using the bearer of this computer, not a human token.
+    /// `target_public_key` must come from the selected account key-list row.
+    pub async fn start_other_removal<'a, S: MachineSigner>(
+        &'a self,
+        client: &'a AccountClient,
+        target_key_id: &'a str,
+        target_public_key: &'a str,
+        ephemeral: &'a S,
+        handoff: Handoff,
+        method: LoginMethod,
+    ) -> OtherResult<StartedOtherRemoval<'a, S>> {
+        let account = &self.machine.account;
+        let actor_key_id = self
+            .machine
+            .key_id
+            .as_deref()
+            .ok_or(OtherRemovalError::Invalid)?;
+        if target_key_id == actor_key_id
+            || validate_ulid("account", account).is_err()
+            || validate_ulid("actor_device_id", actor_key_id).is_err()
+            || validate_ulid("target_key_id", target_key_id).is_err()
+            || validate_hex32("public_key", target_public_key).is_err()
+        {
+            return Err(OtherRemovalError::Invalid);
+        }
+        let public = ephemeral.public_key().map_err(OtherRemovalError::Machine)?;
+        validate_hex32("ed25519_pubkey_hex", &public).map_err(|_| OtherRemovalError::Invalid)?;
+        let mut body = json!({
+            "method": method.as_str(),
+            "ed25519_pubkey_hex": public,
+            "operation": "machine_revoke_other",
+            "target": {"account": account, "key_id": target_key_id},
+            "mutation_body": {},
+        });
+        handoff.fields(&mut body);
+        let response = client
+            .other_removal_step("/v1/machine/step-up/start", &body, &self.jwt, None)
+            .await
+            .map_err(|error| request_failure(error, false))?;
+        if !response.reply.status.is_success() {
+            return Err(other_refusal(response.reply, RemovalPhase::Start));
+        }
+        let target = OtherRemoval {
+            client,
+            principal: self,
+            actor_key_id,
+            key_id: target_key_id,
+            public_key: target_public_key,
+        };
+        let impact = RemovalImpact::read(response.metadata, target.key_id, target.actor_key_id)?;
+        let start = read_object(&response.reply.body).ok_or(OtherRemovalError::Invalid)?;
+        machine::validate_start(client, &start, handoff.listener.is_none())
+            .map_err(|_| OtherRemovalError::Invalid)?;
+        Ok(StartedOtherRemoval {
+            target,
+            start,
+            impact,
+            handoff,
+            ephemeral,
+        })
     }
 
     async fn send<T: serde::de::DeserializeOwned>(
@@ -747,10 +943,14 @@ impl Principal {
             .ok_or(Error::NotEnrolled.into())
     }
 
-    fn sign(&self, signer: &impl MachineSigner, bytes: &[u8]) -> Result<String> {
+    fn sign(
+        &self,
+        signer: &impl MachineSigner,
+        bytes: &[u8],
+    ) -> std::result::Result<String, Error> {
         let signature = signer.sign(bytes)?;
         if signature.public_key_hex != self.machine.public_key_hex {
-            return Err(Error::Vault.into());
+            return Err(Error::Vault);
         }
         Ok(signature.signature_hex)
     }
@@ -990,6 +1190,565 @@ impl Action {
 pub enum RemovalAction {
     Authorize,
     Cancel,
+}
+
+impl<'a, S: MachineSigner> StartedOtherRemoval<'a, S> {
+    pub fn impact(&self) -> &RemovalImpact {
+        &self.impact
+    }
+
+    /// The start reply can be used to keep its private values out of display labels.
+    pub fn start_reply(&self) -> &Start {
+        &self.start
+    }
+
+    /// Receives the browser answer, completes the sign-in and asks for a signed removal
+    /// challenge. The old bearer is never used after completion, even if renewal fails.
+    pub async fn challenge(
+        self,
+        signer: &impl MachineSigner,
+        no_browser: bool,
+    ) -> OtherResult<ChallengedOtherRemoval<'a>> {
+        let Self {
+            target,
+            start,
+            impact: start_impact,
+            handoff,
+            ephemeral,
+        } = self;
+        let machine = &target.principal.machine;
+        let client = target.client;
+        let handback = handoff.receive_removal(client, &start, no_browser).await?;
+        let attestation =
+            machine::complete_removal(client, ephemeral, handback, &machine.account, target.key_id)
+                .await?;
+        let bearer = machine
+            .exchange(client, signer, machine::ACCOUNT_AUD)
+            .await
+            .map_err(OtherRemovalError::Machine)?;
+        let attestation_expires_at_s = attestation.expires_at_s();
+        if machine::now_ms() / 1000 >= attestation_expires_at_s {
+            return Err(OtherRemovalError::Expired);
+        }
+        let response = client
+            .other_removal_step(
+                "/v1/machine/removals/other/challenge",
+                &json!({"target_key_id": target.key_id}),
+                &bearer,
+                Some(attestation.header_value()),
+            )
+            .await
+            .map_err(|error| request_failure(error, false))?;
+        if !response.reply.status.is_success() {
+            return Err(other_refusal(response.reply, RemovalPhase::Challenge));
+        }
+        let impact = RemovalImpact::read(response.metadata, target.key_id, target.actor_key_id)?;
+        let challenge: RemovalChallenge =
+            read_object(&response.reply.body).ok_or(OtherRemovalError::Invalid)?;
+        if challenge.account != machine.account
+            || challenge.target_roster != "machine"
+            || challenge.target_device_id != target.key_id
+            || challenge.ed25519_pubkey_hex != target.public_key
+            || challenge.removal_version != "1"
+            || challenge.kind != "revoke"
+            || challenge.action != "authorize"
+        {
+            return Err(OtherRemovalError::Invalid);
+        }
+        let transcript = removal_transcript(&challenge, target.actor_key_id)
+            .map_err(|_| OtherRemovalError::Invalid)?;
+        if transcript != challenge.transcript.as_bytes() {
+            return Err(OtherRemovalError::Invalid);
+        }
+        let expires_at_ms = challenge
+            .expires_at_ms
+            .parse()
+            .map_err(|_| OtherRemovalError::Invalid)?;
+        if machine::now_ms() >= expires_at_ms {
+            return Err(OtherRemovalError::Expired);
+        }
+        Ok(ChallengedOtherRemoval {
+            target,
+            start_impact,
+            impact,
+            challenge,
+            transcript,
+            expires_at_ms,
+            attestation_expires_at_s,
+            bearer,
+        })
+    }
+}
+
+impl ChallengedOtherRemoval<'_> {
+    /// Returns the start and challenge impacts when a new confirmation is required.
+    pub fn changed_impact(&self) -> Option<(&RemovalImpact, &RemovalImpact)> {
+        self.impact
+            .differs_from(&self.start_impact)
+            .then_some((&self.start_impact, &self.impact))
+    }
+
+    /// Signs only this challenge. If the reply is lost, the one allowed repeat sends
+    /// the identical signed body and never signs again, even if time has passed.
+    pub async fn decide(
+        self,
+        signer: &impl MachineSigner,
+        confirmation: OtherRemovalConfirmation,
+    ) -> OtherResult<VerifiedOtherRemoval> {
+        if matches!(confirmation, OtherRemovalConfirmation::NotGiven)
+            && self.changed_impact().is_some()
+        {
+            return Err(OtherRemovalError::NotConfirmed);
+        }
+        // The local check stops signing an already expired challenge or proof. The
+        // service decides by its own clock.
+        let now = machine::now_ms();
+        if now >= self.expires_at_ms || now / 1000 >= self.attestation_expires_at_s {
+            return Err(OtherRemovalError::Expired);
+        }
+        let signature = Zeroizing::new(
+            self.target
+                .principal
+                .sign(signer, &self.transcript)
+                .map_err(OtherRemovalError::Machine)?,
+        );
+        #[derive(Serialize)]
+        struct Decision<'a> {
+            challenge_id: &'a str,
+            signature: &'a str,
+        }
+        let body = Zeroizing::new(
+            serde_json::to_vec(&Decision {
+                challenge_id: &self.challenge.challenge_id,
+                signature: &signature,
+            })
+            .map_err(|_| OtherRemovalError::Invalid)?,
+        );
+        let client = self.target.client;
+        let reply = match client.other_removal_decision(&body, &self.bearer).await {
+            Ok(reply) if reply.status.is_success() => reply,
+            Ok(reply) => return Err(other_refusal(reply, RemovalPhase::Decision)),
+            Err(error) if error.lost_reply() => {
+                match client.other_removal_decision(&body, &self.bearer).await {
+                    Ok(reply) if reply.status.is_success() => reply,
+                    Err(RemovalRequestError::Terminal(terminal)) => {
+                        return Err(OtherRemovalError::UncertainTerminal(terminal))
+                    }
+                    _ => return Err(OtherRemovalError::Uncertain),
+                }
+            }
+            Err(error) => return Err(request_failure(error, true)),
+        };
+        verify_other_decision(&self.challenge, self.impact, &reply.body)
+            .ok_or(OtherRemovalError::Uncertain)
+    }
+}
+
+fn verify_other_decision(
+    challenge: &RemovalChallenge,
+    impact: RemovalImpact,
+    body: &[u8],
+) -> Option<VerifiedOtherRemoval> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        roster: String,
+        device_id: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        removal: Object<RemovalView>,
+        scope: RemovalScope,
+        entries: Vec<Object<Entry>>,
+    }
+    let reply: Reply = read_object(body)?;
+    let removal = reply.removal.0;
+    if reply.scope != impact.scope
+        || reply.entries.len() != impact.entries.len()
+        || !reply.entries.iter().zip(&impact.entries).all(
+            |(Object(entry), expected)| match expected {
+                RemovalEntry::Machine(id) => entry.roster == "machine" && entry.device_id == *id,
+                RemovalEntry::Rendezvous(id) => {
+                    entry.roster == "rendezvous" && entry.device_id == *id
+                }
+            },
+        )
+        || !matches!(removal.state.as_str(), "retiring" | "removed")
+        || removal.validate().is_err()
+        || OperationContext::removal_view(&removal) != OperationContext::removal(challenge)
+        || removal.target_approval_fingerprint != challenge.target_approval_fingerprint
+    {
+        return None;
+    }
+    Some(VerifiedOtherRemoval {
+        removal,
+        scope: reply.scope,
+        entries: impact.entries,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum RemovalPhase {
+    Start,
+    Challenge,
+    Decision,
+}
+
+fn other_refusal(reply: RawReply, phase: RemovalPhase) -> OtherRemovalError {
+    use OtherRemovalRefusal as Row;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refusal {
+        error: String,
+        #[serde(default, deserialize_with = "refusal_wait")]
+        retry_after_s: Option<u64>,
+    }
+    fn refusal_wait<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<u64>, D::Error> {
+        u64::deserialize(d).map(Some)
+    }
+
+    let status = reply.status.as_u16();
+    let envelope = read_object::<Refusal>(&reply.body).filter(|wire| {
+        wire.retry_after_s.is_none()
+            || matches!(
+                (status, wire.error.as_str()),
+                (429, "rate_limited") | (503, "approval_unavailable")
+            )
+    });
+    let code = envelope
+        .as_ref()
+        .map_or("http_error", |wire| wire.error.as_str());
+    let row = match (status, code) {
+        (405, _) | (404, "removal_not_found") => Row::NotSupported,
+        (409, "removal_changed") => Row::Changed,
+        (404, "target_not_found") => Row::TargetNotFound,
+        (409, "removal_self") => Row::RemovalSelf,
+        (401, "machine_not_found") if matches!(phase, RemovalPhase::Start) => {
+            Row::StartMachineNotFound
+        }
+        (401, "machine_revoked") if matches!(phase, RemovalPhase::Start) => {
+            Row::StartMachineRevoked
+        }
+        (401, "machine_revoked") => Row::MachineRevoked,
+        (403, "step_up_required") | (409, "attestation_expired" | "challenge_expired") => {
+            Row::ConfirmationInvalid
+        }
+        (409, "attestation_spent" | "challenge_spent") => Row::ConfirmationSpent,
+        _ => Row::General,
+    };
+    let service_unavailable = matches!(
+        (status, code),
+        (503, "approval_unavailable" | "account_check_unavailable")
+    );
+    if matches!(phase, RemovalPhase::Decision)
+        && !reply.status.is_client_error()
+        && !service_unavailable
+    {
+        return OtherRemovalError::Uncertain;
+    }
+    let code = if status == 405 {
+        "http_error"
+    } else if row != Row::General || service_unavailable {
+        code
+    } else {
+        // A familiar code at the wrong status must not borrow a removal row's
+        // guidance. Unknown codes are never copied from the server to the terminal.
+        match (status, code) {
+            (401, "machine_not_found" | "signature_invalid" | "approver_removed")
+            | (429, "rate_limited" | "challenge_limit") => code,
+            (
+                _,
+                "machine_not_found"
+                | "machine_revoked"
+                | "signature_invalid"
+                | "approver_removed"
+                | "rate_limited"
+                | "challenge_limit"
+                | "approval_unavailable"
+                | "account_check_unavailable"
+                | "removal_not_found"
+                | "removal_changed"
+                | "target_not_found"
+                | "removal_self"
+                | "step_up_required"
+                | "attestation_expired"
+                | "challenge_expired"
+                | "attestation_spent"
+                | "challenge_spent"
+                | "account_deleted"
+                | "account_deletion_pending",
+            ) => "http_error",
+            (_, code)
+                if reply.status.is_client_error()
+                    && (crate::client::refusal_text(code).is_some()
+                        || refusal_next_step(code).is_some()) =>
+            {
+                code
+            }
+            _ => "http_error",
+        }
+    };
+    let wait = reply
+        .retry_after
+        .or_else(|| envelope.as_ref().and_then(|wire| wire.retry_after_s));
+    refusal(row, reply.status, code, wait)
+}
+
+fn refusal(
+    row: OtherRemovalRefusal,
+    status: StatusCode,
+    code: &str,
+    wait: Option<u64>,
+) -> OtherRemovalError {
+    OtherRemovalError::Refused {
+        row,
+        error: ClientError::Api {
+            status,
+            code: code.into(),
+            pause: wait.map(Pause),
+        },
+    }
+}
+
+fn request_failure(error: RemovalRequestError, decision: bool) -> OtherRemovalError {
+    use OtherRemovalRefusal as Row;
+
+    let error = match error {
+        RemovalRequestError::Terminal(terminal) => return OtherRemovalError::Terminal(terminal),
+        RemovalRequestError::Body {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            retry_after,
+            ..
+        } => {
+            return refusal(
+                Row::NotSupported,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "http_error",
+                retry_after,
+            );
+        }
+        RemovalRequestError::Body { status, .. } if decision && !status.is_client_error() => {
+            return OtherRemovalError::Uncertain;
+        }
+        RemovalRequestError::Body {
+            status,
+            retry_after,
+            ..
+        } if !status.is_success() => {
+            return refusal(Row::General, status, "http_error", retry_after);
+        }
+        RemovalRequestError::Request(error)
+        | RemovalRequestError::NoResponse(error)
+        | RemovalRequestError::Body { error, .. } => error,
+    };
+    OtherRemovalError::Refused {
+        row: Row::General,
+        error,
+    }
+}
+
+// Derived struct deserializers also accept positional arrays. Restrict wire
+// objects to maps without collecting into Value, which would discard duplicates.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct MapOnly<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(MapOnly(std::marker::PhantomData))
+    }
+}
+
+fn read_object<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    serde_json::from_slice::<Object<T>>(body)
+        .ok()
+        .map(|object| object.0)
+}
+
+#[cfg(test)]
+mod other_removal_recording {
+    use super::*;
+
+    fn recording() -> Vec<Value> {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/removals-other-v1/replies.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn signed_removal_replies_match_the_recorded_challenges() {
+        let mut current: Option<(RemovalChallenge, ReplyMetadata)> = None;
+        let mut counts = (0, 0, 0);
+        for reply in recording() {
+            let step = reply["step"].as_u64().unwrap();
+            let body = reply["reply_bytes"].as_str().unwrap().as_bytes();
+            let status = StatusCode::from_u16(reply["status"].as_u64().unwrap() as u16).unwrap();
+            let phase = match reply["route"].as_str().unwrap() {
+                "POST /v1/machine/removals/other/challenge" => RemovalPhase::Challenge,
+                "POST /v1/machine/removals/other" => RemovalPhase::Decision,
+                _ => continue,
+            };
+            if !status.is_success() {
+                use OtherRemovalRefusal as Row;
+                let expected = match step {
+                    17 | 34 | 58 => Row::ConfirmationSpent,
+                    53 | 57 => Row::ConfirmationInvalid,
+                    54 => Row::RemovalSelf,
+                    66 => Row::Changed,
+                    70 => Row::NotSupported,
+                    _ => panic!("unexpected recorded refusal at step {step}"),
+                };
+                let error = other_refusal(
+                    RawReply {
+                        status,
+                        retry_after: None,
+                        body: body.to_vec().into(),
+                    },
+                    phase,
+                );
+                assert!(
+                    matches!(error, OtherRemovalError::Refused { row, .. } if row == expected),
+                    "step {step}"
+                );
+                counts.0 += 1;
+            } else if matches!(phase, RemovalPhase::Challenge) {
+                let challenge: RemovalChallenge = read_object(body).unwrap();
+                let transcript =
+                    removal_transcript(&challenge, &challenge.actor_device_id).unwrap();
+                assert!(transcript == challenge.transcript.as_bytes(), "step {step}");
+                let mut headers = reqwest::header::HeaderMap::new();
+                for (name, value) in reply["headers"].as_object().unwrap() {
+                    headers.append(
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value.as_str().unwrap().parse().unwrap(),
+                    );
+                }
+                let metadata = ReplyMetadata::parse(&headers);
+                assert!(
+                    RemovalImpact::read(
+                        metadata.clone(),
+                        &challenge.target_device_id,
+                        &challenge.actor_device_id
+                    )
+                    .is_ok(),
+                    "step {step}"
+                );
+                current = Some((challenge, metadata));
+                counts.1 += 1;
+            } else {
+                let (challenge, metadata) = current.as_ref().unwrap();
+                let impact = RemovalImpact::read(
+                    metadata.clone(),
+                    &challenge.target_device_id,
+                    &challenge.actor_device_id,
+                )
+                .unwrap();
+                assert!(
+                    verify_other_decision(challenge, impact, body).is_some(),
+                    "step {step}"
+                );
+                counts.2 += 1;
+            }
+        }
+        assert_eq!(counts, (8, 6, 7));
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_challenge_rechecks_both_deadlines_before_signing() {
+        struct NoSignature;
+        impl MachineSigner for NoSignature {
+            fn public_key(&self) -> std::result::Result<String, Error> {
+                panic!("a stale challenge must not use the signer");
+            }
+            fn sign(
+                &self,
+                _: &[u8],
+            ) -> std::result::Result<crate::machine_signer::Signature, Error> {
+                panic!("a stale challenge must not be signed");
+            }
+        }
+
+        let recording = recording();
+        let reply = recording.iter().find(|row| row["step"] == 13).unwrap();
+        let challenge: RemovalChallenge =
+            read_object(reply["reply_bytes"].as_str().unwrap().as_bytes()).unwrap();
+        let principal = Principal {
+            machine: Machine {
+                account: challenge.account.clone(),
+                key_id: Some(challenge.actor_device_id.clone()),
+                public_key_hex: challenge.ed25519_pubkey_hex.clone(),
+                label: String::new(),
+                vault_key_id: None,
+                enrollment_jti: None,
+                signin_method: None,
+            },
+            jwt: "local.earlier.machine".to_owned().into(),
+        };
+        let client = AccountClient::new(crate::client::ACCOUNT_ORIGIN).unwrap();
+        let own = &challenge.actor_device_id;
+        let key = &challenge.target_device_id;
+        let public = &challenge.ed25519_pubkey_hex;
+        let entries = vec![RemovalEntry::Machine(key.clone())];
+        let now = machine::now_ms();
+        for (expires_at_ms, attestation_expires_at_s) in
+            [(now - 1, now / 1000 + 300), (now + 60_000, now / 1000 - 1)]
+        {
+            let mut challenge = challenge.clone();
+            challenge.expires_at_ms = expires_at_ms.to_string();
+            let transcript = removal_transcript(&challenge, own).unwrap();
+            challenge.transcript = String::from_utf8(transcript.clone()).unwrap();
+            let challenged = ChallengedOtherRemoval {
+                target: OtherRemoval {
+                    client: &client,
+                    principal: &principal,
+                    actor_key_id: own,
+                    key_id: key,
+                    public_key: public,
+                },
+                start_impact: RemovalImpact {
+                    scope: RemovalScope::Entry,
+                    entries: entries.clone(),
+                    last_approver: false,
+                },
+                impact: RemovalImpact {
+                    scope: RemovalScope::Account,
+                    entries: entries.clone(),
+                    last_approver: false,
+                },
+                challenge,
+                transcript,
+                expires_at_ms,
+                attestation_expires_at_s,
+                bearer: "local.renewed.machine".to_owned().into(),
+            };
+            assert!(challenged.changed_impact().is_some());
+            let result = challenged
+                .decide(
+                    &NoSignature,
+                    OtherRemovalConfirmation::ConfirmedChangedImpact,
+                )
+                .await;
+            assert!(matches!(result, Err(OtherRemovalError::Expired)));
+        }
+    }
 }
 
 impl RemovalAction {

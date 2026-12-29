@@ -219,6 +219,7 @@ pub struct Step {
     pub headers: Vec<(String, String)>,
     reply_with: Option<ReplyFactory>,
     raw_reply: Option<String>,
+    raw_http_reply: Option<String>,
     disconnect: bool,
 }
 
@@ -233,6 +234,7 @@ impl Step {
             headers: Vec::new(),
             reply_with: None,
             raw_reply: None,
+            raw_http_reply: None,
             disconnect: false,
         }
     }
@@ -271,6 +273,12 @@ impl Step {
 
     pub fn disconnect(mut self) -> Self {
         self.disconnect = true;
+        self
+    }
+
+    /// Writes a partial HTTP response, then closes the connection.
+    pub fn raw_http_reply(mut self, bytes: impl Into<String>) -> Self {
+        self.raw_http_reply = Some(bytes.into());
         self
     }
 }
@@ -357,7 +365,9 @@ impl StandIn {
                     return;
                 }
                 (step.check)(&request);
-                if !step.disconnect {
+                if let Some(raw) = &step.raw_http_reply {
+                    stream.write_all(raw.as_bytes()).unwrap();
+                } else if !step.disconnect {
                     let reply = match (&step.raw_reply, &step.reply_with) {
                         (Some(raw), _) => Cow::Borrowed(raw.as_str()),
                         (None, Some(reply)) => Cow::Owned(reply(&request).to_string()),
