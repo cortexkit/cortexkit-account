@@ -2406,8 +2406,9 @@ impl Handoff {
         .await
     }
 
-    /// Login treats a blank completion code as stopping this sign-in. Old-service
-    /// removal and relay unbinding use `receive` for their own confirmation steps.
+    /// Login treats a blank completion code as stopping this sign-in. `receive` serves the
+    /// confirmation of a relay disconnect, and of a removal at an account service that
+    /// doesn't offer the one-step removal yet.
     /// `ask_before_opening` is false when the person has just chosen
     /// to open the browser on this computer, so they are not asked to press Enter for
     /// the same decision a second time; the codes are still printed first.
