@@ -122,3 +122,28 @@ fn clear_matching(path: &Path, account: Option<&str>, now_ms: u64) {
 pub fn signed_in(beside: &Path, account: &str) {
     clear_matching(&path(beside), Some(account), machine::now_ms());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_the_same_end_again_does_not_lengthen_the_wait() {
+        let folder = tempfile::tempdir().unwrap();
+        let beside = folder.path().join("enrollment.json");
+        let account = "01J00000000000000000000000";
+        let other = "01J00000000000000000000001";
+        remember(&beside, Some(account), 3_600, machine::now_ms());
+        let until = |account| {
+            load(&path(&beside), machine::now_ms())
+                .filter(|note| note.account.as_deref() == Some(account))
+                .map(|note| note.until_ms)
+        };
+        let first = until(account).unwrap();
+        cancelled(&beside, account);
+        assert_eq!(until(account), Some(first));
+        // The end of another account's request replaces the note.
+        cancelled(&beside, other);
+        assert!(until(other).unwrap() > first);
+    }
+}
