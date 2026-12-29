@@ -983,6 +983,7 @@ async fn login(
     // Set once Connected Devices says that it is in an account already. The run then adds
     // only the vault key, and only to that account.
     let mut connected_devices_account: Option<String> = None;
+    let mut material_wait = pair_login::MaterialWait::new(output);
     loop {
         let result: Result<String, AppError> = async {
             let public = signer.ensure_key(|| output.vault_may_ask())?;
@@ -990,14 +991,14 @@ async fn login(
             if pair && connected_devices_account.is_none() {
                 output.vault_may_ask();
                 signer.grant_connected_devices_read()?;
-                // Connected Devices stages its keys before the browser opens, so a stopped
-                // Connected Devices fails before the person signs in.
+                // Stage the keys before opening the browser or sending the app's sign-in.
                 let id = signer.credential_id();
+                let sign_in = app_sign_in.as_ref();
                 let fetched = if enrollment_state::load_registration(&registration_path)?.is_some()
                 {
-                    pair_login::Staged::fetch_beside_saved(&join, id, &public)
+                    pair_login::Staged::fetch_beside_saved(&join, id, &public, &mut material_wait, sign_in).await
                 } else {
-                    pair_login::Staged::fetch_anew(&join, id, &public)
+                    pair_login::Staged::fetch_anew(&join, id, &public, &mut material_wait, sign_in).await
                 };
                 match fetched {
                     Ok(keys) => staged = Some(keys),

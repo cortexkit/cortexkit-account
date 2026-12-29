@@ -360,7 +360,7 @@ fn a_refused_sign_in_keeps_the_keys_of_a_request_that_may_have_arrived() {
 /// Connected Devices waits with a request that this computer doesn't know. Dropping that join
 /// could drop the keys of the request that is still saved here, so the person decides.
 #[test]
-fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
+fn a_new_pair_waits_beside_a_saved_request_without_dropping_it() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![]);
     save_lost_request(&replay, &server.base, machine::now_ms() - DAY_MS);
@@ -373,7 +373,14 @@ fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
         "a request of this computer is still waiting",
     );
     waiting["reply"]["error"]["detail"] = json!({"reason": "already_waiting"});
-    Stream::start(&mut replay.command(&server.base, vec![waiting], Some(ACCOUNT))).finish(
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(
+        &server.base,
+        vec![material_error(&replay, 4, "not_ready"), waiting],
+        Some(ACCOUNT),
+    );
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    Stream::start(&mut command).finish(
         vec![caused(
             refused(
                 "connected_devices_refused",
@@ -387,7 +394,11 @@ fn a_join_is_not_dropped_beside_a_request_that_may_have_arrived() {
     );
     replay.finish_script();
     server.finish();
-    assert_eq!(asked_of_connected_devices(&replay), ["material"]);
+    assert_eq!(
+        asked_of_connected_devices(&replay),
+        ["material", "material"]
+    );
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n");
     assert_eq!(fs::read(&replay.run.registration).unwrap(), saved);
 }
 

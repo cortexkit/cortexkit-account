@@ -82,7 +82,7 @@ fn app_line(account: &str, token_account: &str) -> String {
 
 fn assert_no_app_secret(text: &str) {
     for secret in [APP_TOKEN_SIGNATURE, SIGNIN_CONTEXT] {
-        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(secret), "app sign-in secret leaked");
     }
 }
 
@@ -310,8 +310,14 @@ impl PairReplay {
             }),
         )
         .expect(move |req| {
-            assert_eq!(req.body(), &request);
-            assert_eq!(req.bearer(), Some(app_token(ACCOUNT).as_str()));
+            assert!(
+                req.body() == &request,
+                "unexpected first-computer request body"
+            );
+            assert!(
+                req.bearer() == Some(app_token(ACCOUNT).as_str()),
+                "unexpected app bearer token"
+            );
         })
     }
 
@@ -353,7 +359,10 @@ impl PairReplay {
     }
 
     fn finish_script(&self) {
-        assert_eq!(fs::read_to_string(self.script_path()).unwrap(), "[]");
+        assert!(
+            fs::read_to_string(self.script_path()).unwrap() == "[]",
+            "helper script not exhausted"
+        );
     }
 
     fn challenge(&self) -> Value {
@@ -623,6 +632,39 @@ fn drops_keys() -> Vec<Value> {
 fn join_error(name: &str, input: Value, exit: i32, code: &str, message: &str) -> Value {
     json!({"step": name, "input": input, "exit": exit,
         "reply": {"error": {"code": code, "message": message}}})
+}
+
+const STARTING_NOTICE: &str =
+    "Connected Devices is still starting on this computer. Waiting for up to a minute.";
+
+fn material_error(replay: &PairReplay, exit: i32, reason: &str) -> Value {
+    let mut step = join_error(
+        "material",
+        json!({"machine_key_id": replay.key_id}),
+        exit,
+        "fed_target_unavailable",
+        "fixture message",
+    );
+    step["reply"]["error"]["detail"] = json!({"reason": reason});
+    step
+}
+
+fn starting_refusal() -> Value {
+    caused(
+        refused(
+            "connected_devices_unavailable",
+            "Connected Devices is not available right now (fed_target_unavailable): It may still be starting. Try again in a minute.",
+        ),
+        "connected_devices_unavailable",
+        "wait",
+        None,
+    )
+}
+
+fn assert_no_pair_files(replay: &PairReplay) {
+    assert!(!replay.run.paths.machine.exists());
+    assert!(!replay.run.paths.enrollment.exists());
+    assert!(!replay.run.registration.exists());
 }
 
 fn approval_url(base: &str, flow_id: &str, open_token: &str) -> String {
@@ -1642,39 +1684,81 @@ fn resumes_pair_after_committed_collect_lost_its_reply() {
 }
 
 #[test]
-fn streams_connected_devices_refusals_with_setup_exit_codes() {
-    for (exit, code, message) in [
+fn new_pair_does_not_repeat_a_refusal_vault_error_deletion_or_odd_end() {
+    for (exit, reason, code, message, final_exit) in [
         (
             3,
+            "fed_target_unavailable",
             "connected_devices_refused",
-            "Connected Devices refused this step (blocked): This version of ck account doesn't know the reason.",
+            "Connected Devices refused this step (fed_target_unavailable): This version of ck account doesn't know the reason.",
+            3,
         ),
         (
             4,
+            "vault_unavailable",
             "connected_devices_unavailable",
-            "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
+            "Connected Devices is not available right now (vault_unavailable): The vault is not available.",
+            4,
+        ),
+        (
+            4,
+            "account_deleted",
+            "connected_devices_unavailable",
+            "Connected Devices is not available right now (account_deleted): It may still be starting. Try again in a minute.",
+            4,
+        ),
+        (
+            7,
+            "fed_target_unavailable",
+            "connected_devices_unavailable",
+            "Connected Devices is not available right now (not_started): ck callosum ended unexpectedly",
+            4,
         ),
     ] {
         let replay = PairReplay::new();
         let server = StandIn::new(vec![]);
-        let script = vec![join_error(
-            "material",
-            json!({"machine_key_id": MACHINE_KEY_ID}),
-            exit,
-            "blocked",
-            "fixture refusal",
-        )];
+        let waits = replay.run._dir.path().join("waits");
+        let script = vec![material_error(&replay, exit, reason)];
         let line = refused(code, message);
-        let expected = if exit == 4 {
+        let expected = if final_exit == 4 {
             caused(line, "connected_devices_unavailable", "wait", None)
         } else {
             line
         };
-        Stream::start(&mut replay.command(&server.base, script, Some(ACCOUNT)))
-            .finish(vec![expected], exit);
+        let mut command = replay.command(&server.base, script, Some(ACCOUNT));
+        command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+        Stream::start(&mut command).finish(vec![expected], final_exit);
         replay.finish_script();
         server.finish();
+        assert!(!waits.exists());
+        assert_no_pair_files(&replay);
     }
+}
+
+#[test]
+fn new_pair_does_not_repeat_a_missing_helper() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, vec![], Some(ACCOUNT));
+    command
+        .env("CK_BIN", replay.run._dir.path().join("absent-ck"))
+        .env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    Stream::start(&mut command).finish(
+        vec![caused(
+            refused(
+                "connected_devices_unavailable",
+                "Connected Devices is not available right now (not_started): The Connected Devices helper could not complete its request.",
+            ),
+            "connected_devices_unavailable",
+            "wait",
+            None,
+        )],
+        4,
+    );
+    server.finish();
+    assert!(!waits.exists());
+    assert_no_pair_files(&replay);
 }
 
 #[test]
