@@ -582,7 +582,7 @@ pub const LOGIN_POLL_SECONDS: u64 = RETRY_SECONDS;
 /// The wait after repeated transport errors, and the floor for a server hint.
 pub const ERROR_POLL_SECONDS: u64 = 300;
 /// A server hint can slow polling without suspending a foreground command indefinitely.
-pub const MAX_POLL_SECONDS: u64 = 600;
+pub const MAX_POLL_SECONDS: u64 = 900;
 
 /// The shortest wait a server hint can ask for between two status polls.
 pub const MIN_POLL_SECONDS: u64 = 5;

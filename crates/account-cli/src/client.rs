@@ -813,6 +813,22 @@ pub enum ClientError {
     InvalidCredential,
 }
 
+impl ClientError {
+    /// Delay for repeating a read, not for resending a write whose result may be lost.
+    pub(crate) fn retry_read_after(&self, fallback: u64) -> Option<u64> {
+        match self {
+            Self::Transport(_) => Some(fallback),
+            Self::RateLimited(seconds) => Some(seconds.unwrap_or(fallback)),
+            Self::Api { status, pause, .. }
+                if *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() =>
+            {
+                Some(pause.map_or(fallback, |pause| pause.0))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl From<reqwest::Error> for ClientError {
     fn from(mut error: reqwest::Error) -> Self {
         // Only the server's name is needed for a message. A path or query can carry ids

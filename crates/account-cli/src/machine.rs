@@ -502,7 +502,12 @@ impl Machine {
                             return Err(error);
                         }
                         Err(error) => {
-                            let Some(cause) = no_answer(&error) else {
+                            let cause = if quiet.is_some() {
+                                no_answer(&error)
+                            } else {
+                                read_no_answer(&error)
+                            };
+                            let Some(cause) = cause else {
                                 return Err(error);
                             };
                             if quiet.is_some() {
@@ -523,7 +528,19 @@ impl Machine {
             let (view, retry_after_s) = if let Some(view) = &quiet_view {
                 (view.clone(), 0)
             } else {
-                match read_request(&mut enrollment, client, signer, terminal.now_ms()).await {
+                // A failed refresh can have changed the saved token on the service.
+                // Only a failed status read is safe to repeat automatically.
+                let (read, status) =
+                    match refresh_join_token(&mut enrollment, client, signer, terminal.now_ms())
+                        .await
+                    {
+                        Ok(()) => (
+                            true,
+                            enrollment.status(client).await.map_err(approval_error),
+                        ),
+                        Err(error) => (false, Err(error)),
+                    };
+                match status {
                     Ok(status) => {
                         // A collection that still gets no answer isn't told again after this.
                         told_no_answer = told_no_answer.filter(|told: &NoAnswerTold| !told.reading);
@@ -541,7 +558,7 @@ impl Machine {
                                 )
                                 .await;
                         }
-                        let Some(cause) = no_answer(&error) else {
+                        let Some(cause) = read.then(|| read_no_answer(&error)).flatten() else {
                             return Err(error);
                         };
                         wait_for_an_answer(terminal, &mut told_no_answer, cause, true).await?;
@@ -1379,6 +1396,13 @@ fn no_answer(error: &Error) -> Option<&ClientError> {
     }
 }
 
+fn read_no_answer(error: &Error) -> Option<&ClientError> {
+    match error {
+        Error::Client(cause) if cause.retry_read_after(0).is_some() => Some(cause),
+        _ => no_answer(error),
+    }
+}
+
 /// What the person was told last about an answer that didn't come.
 struct NoAnswerTold {
     /// There was no connection. Otherwise the account can't be used for a while.
@@ -1407,7 +1431,12 @@ async fn wait_for_an_answer(
         });
     }
     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-    terminal.wait(crate::devices::ERROR_POLL_SECONDS).await;
+    let fallback = crate::devices::ERROR_POLL_SECONDS;
+    let seconds = cause
+        .retry_read_after(fallback)
+        .unwrap_or(fallback)
+        .clamp(1, crate::devices::MAX_POLL_SECONDS);
+    terminal.wait(seconds).await;
     Ok(())
 }
 
@@ -2208,14 +2237,9 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
     ) -> Result<Zeroizing<String>, Error> {
-        self.receive_with(
-            client,
-            start,
-            no_browser,
-            true,
-            Instant::now,
-            crate::flow::prompt_secret,
-        )
+        self.receive_with(client, start, no_browser, true, Instant::now, |label, _| {
+            Ok(crate::flow::prompt_secret(label)?)
+        })
         .await
     }
 
@@ -2237,12 +2261,10 @@ impl Handoff {
             no_browser,
             ask_before_opening,
             Instant::now,
-            |label| {
-                let code = crate::flow::prompt_secret(label)?;
-                if code.is_empty() {
-                    return Err(crate::flow::FlowError::NoCompletionCode);
-                }
-                Ok(code)
+            |label, deadline| {
+                read_login_completion_code(deadline, Instant::now, || {
+                    crate::flow::prompt_secret(label)
+                })
             },
         )
         .await
@@ -2257,7 +2279,7 @@ impl Handoff {
         no_browser: bool,
         ask_before_opening: bool,
         now: impl Fn() -> Instant,
-        read_code: impl FnOnce(&str) -> Result<Zeroizing<String>, crate::flow::FlowError>,
+        read_code: impl FnOnce(&str, Instant) -> Result<Zeroizing<String>, Error>,
     ) -> Result<Zeroizing<String>, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
         let deadline = now() + longest_sign_in();
@@ -2296,7 +2318,10 @@ impl Handoff {
                 show_link();
             }
             println!("If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.");
-            let code = read_code("Paste the completion code from the confirmed browser page: ")?;
+            let code = read_code(
+                "Paste the completion code from the confirmed browser page: ",
+                deadline,
+            )?;
             raw_secret(&code)?;
             still_open(deadline, now())?;
             Ok(code)
@@ -2340,6 +2365,24 @@ impl Handoff {
             .wait(&start.flow_id, limit)
             .await
             .map(Zeroizing::new)
+    }
+}
+
+fn read_login_completion_code(
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut read: impl FnMut() -> Result<Zeroizing<String>, crate::flow::FlowError>,
+) -> Result<Zeroizing<String>, Error> {
+    use crate::flow::FlowError;
+    loop {
+        match read() {
+            Ok(code) if code.is_empty() => return Err(FlowError::NoCompletionCode.into()),
+            Ok(code) if raw_secret(&code).is_ok() => return Ok(code),
+            Ok(_) | Err(FlowError::InvalidInputEncoding) => {}
+            Err(error) => return Err(error.into()),
+        }
+        still_open(deadline, now())?;
+        println!("Paste the full completion code, or press Enter to stop.");
     }
 }
 
@@ -3111,7 +3154,7 @@ mod computer_name_tests {
             true,
             false,
             || start_time + Duration::from_secs(960 * looks.replace(looks.get() + 1)),
-            |_| panic!("nothing is pasted here"),
+            |_, _| panic!("nothing is pasted here"),
         ));
         assert!(matches!(result, Some(Err(Error::Timeout))));
         assert_eq!(looks.get(), 2, "it ended before the browser step");
@@ -3150,7 +3193,7 @@ mod computer_name_tests {
                     at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
                 } else {
                     at_once(
-                        handoff.receive_with(&client, &start, true, false, now, |_| {
+                        handoff.receive_with(&client, &start, true, false, now, |_, _| {
                             panic!("nothing is pasted here")
                         }),
                     )
@@ -3183,7 +3226,7 @@ mod computer_name_tests {
                 true,
                 false,
                 || start_time + passed.get(),
-                |_| {
+                |_, _| {
                     passed.set(Duration::from_secs(minutes * 60));
                     Ok(Zeroizing::new(secret.clone()))
                 },

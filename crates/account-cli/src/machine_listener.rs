@@ -3,7 +3,7 @@
 use crate::machine::{random_secret, raw_secret, ulid, Error};
 use reqwest::Url;
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ pub struct Loopback {
 }
 
 const HEADERS: &str = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nX-Frame-Options: DENY\r\n";
-const DONE: &str = "<!doctype html><html><title>CortexKit</title><p>Hand-back received. Return to your terminal.</p></html>";
+const DONE: &str = "<!doctype html><html><title>CortexKit</title><p>Return to your terminal to check the result.</p></html>";
 
 impl Loopback {
     pub fn bind() -> Result<Self, Error> {
@@ -56,7 +56,9 @@ impl Loopback {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
-                    stream.set_nonblocking(false)?;
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     let header_deadline =
                         (Instant::now() + Duration::from_millis(250)).min(clean_deadline);
                     let target = read_target(&mut stream, self.port, header_deadline);
@@ -64,28 +66,17 @@ impl Loopback {
                     if remaining.is_zero() {
                         break;
                     }
-                    stream.set_write_timeout(Some(remaining.min(Duration::from_millis(250))))?;
-                    if let Ok(target) = target {
-                        if completion.is_some() && target == "/machine-enroll/done" {
-                            respond(&mut stream, "200 OK", "", DONE);
-                            break;
-                        }
-                        if completion.is_none() {
-                            if let Ok(code) = callback(&target, self.port, flow, &self.secret) {
-                                completion = Some(code);
-                                respond(
-                                    &mut stream,
-                                    "303 See Other",
-                                    "Location: /machine-enroll/done\r\n",
-                                    "",
-                                );
-                                clean_deadline =
-                                    (Instant::now() + Duration::from_secs(2)).min(deadline);
-                                continue;
-                            }
-                        }
+                    let had_code = completion.is_some();
+                    if self.answer(flow, target, &mut completion, |status, extra, body| {
+                        stream
+                            .set_write_timeout(Some(remaining.min(Duration::from_millis(250))))?;
+                        respond(&mut stream, status, extra, body)
+                    }) {
+                        break;
                     }
-                    respond(&mut stream, "410 Gone", "", "Hand-back refused.");
+                    if !had_code && completion.is_some() {
+                        clean_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -107,6 +98,37 @@ impl Loopback {
             }
         }
         completion.ok_or(Error::Timeout)
+    }
+
+    /// Returns true once the final page has been sent. A browser can reset its own
+    /// connection even before we set the write timeout; it can't stop the listener.
+    fn answer(
+        &self,
+        flow: &str,
+        target: Result<String, Error>,
+        completion: &mut Option<String>,
+        write: impl FnOnce(&str, &str, &str) -> io::Result<()>,
+    ) -> bool {
+        if completion.is_some() {
+            // After a valid callback, a dropped or slow read can only affect the
+            // browser's closing message, not the code that the terminal received.
+            let done = match &target {
+                Ok(target) => target == "/machine-enroll/done",
+                Err(Error::Timeout | Error::Io(_)) => true,
+                Err(_) => false,
+            };
+            if done {
+                return write("200 OK", "", DONE).is_ok();
+            }
+        } else if let Ok(target) = target {
+            if let Ok(code) = callback(&target, self.port, flow, &self.secret) {
+                *completion = Some(code);
+                let _ = write("303 See Other", "Location: /machine-enroll/done\r\n", "");
+                return false;
+            }
+        }
+        let _ = write("410 Gone", "", "Hand-back refused.");
+        false
     }
 }
 
@@ -136,7 +158,10 @@ fn read_target_with(
         if now() >= deadline {
             return Err(Error::Timeout);
         }
-        if n == 0 || bytes.len() + n > 8192 {
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        if bytes.len() + n > 8192 {
             return Err(Error::Invalid);
         }
         bytes.extend_from_slice(&buf[..n]);
@@ -194,14 +219,71 @@ pub fn callback(target: &str, port: u16, flow: &str, secret: &str) -> Result<Str
     Ok(code.to_owned())
 }
 
-fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) {
-    let _ = write!(stream, "HTTP/1.1 {status}\r\n{HEADERS}{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) -> io::Result<()> {
+    write!(stream, "HTTP/1.1 {status}\r\n{HEADERS}{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_browser_socket_reset_does_not_end_the_handoff() {
+        let listener = Loopback::bind().unwrap();
+        let flow = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let mut completion = None;
+        let reset = Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
+        assert!(!listener.answer(flow, reset, &mut completion, |_, _, _| {
+            // A reset socket on macOS can fail when setting its write timeout.
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }));
+        assert!(completion.is_none());
+
+        let code = random_secret();
+        let callback = format!(
+            "/machine-enroll/complete?flow={flow}&secret={}&code={code}",
+            listener.secret,
+        );
+        assert!(
+            !listener.answer(flow, Ok(callback), &mut completion, |status, extra, _| {
+                assert_eq!(status, "303 See Other");
+                assert_eq!(extra, "Location: /machine-enroll/done\r\n");
+                Ok(())
+            })
+        );
+        assert!(completion.as_ref() == Some(&code));
+    }
+
+    #[test]
+    fn a_slow_or_lost_final_page_points_to_the_terminal_but_a_refusal_stays_refused() {
+        let listener = Loopback::bind().unwrap();
+        let flow = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let mut completion = Some(random_secret());
+        for refused in [Ok("/not-done".to_owned()), Err(Error::Invalid)] {
+            assert!(
+                !listener.answer(flow, refused, &mut completion, |status, _, body| {
+                    assert_eq!(status, "410 Gone");
+                    assert_eq!(body, "Hand-back refused.");
+                    Ok(())
+                })
+            );
+        }
+        for read in [
+            Ok("/machine-enroll/done".to_owned()),
+            Err(Error::Timeout),
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+        ] {
+            assert!(
+                listener.answer(flow, read, &mut completion, |status, _, body| {
+                    assert_eq!(status, "200 OK");
+                    assert!(body.contains("Return to your terminal to check the result."));
+                    Ok(())
+                })
+            );
+        }
+        assert!(completion.is_some());
+    }
 
     #[test]
     fn slow_headers_release_the_queue_and_late_callbacks_are_refused() {
