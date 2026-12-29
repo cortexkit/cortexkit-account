@@ -79,6 +79,7 @@ struct Step {
     code: u16,
     body: Value,
     raw_body: Option<String>,
+    retry_after: Option<u64>,
     current: Option<&'static str>,
     owned: bool,
     pending_request: bool,
@@ -120,6 +121,7 @@ fn step(method: &'static str, suffix: &str, code: u16, body: Value) -> Step {
         code,
         body,
         raw_body: None,
+        retry_after: None,
         current: None,
         owned: false,
         pending_request: false,
@@ -153,6 +155,7 @@ fn step_from_vector(record: &Value, substitutions: &[(&str, &str)]) -> Step {
         code: record["status"].as_u64().unwrap() as u16,
         body: Value::Null,
         raw_body: Some(body),
+        retry_after: None,
         current: None,
         owned: false,
         pending_request: false,
@@ -467,7 +470,11 @@ impl Harness {
                         let body = expected
                             .raw_body
                             .unwrap_or_else(|| expected.body.to_string());
-                        let written = write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", expected.code, body.len(), body);
+                        let retry_after =
+                            expected.retry_after.map_or_else(String::new, |seconds| {
+                                format!("Retry-After: {seconds}\r\n")
+                            });
+                        let written = write!(stream, "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{retry_after}\r\n{}", expected.code, body.len(), body);
                         // A test can stop the client while it polls, so nobody may be left to
                         // read this answer. Every other answer has to arrive.
                         assert!(repeat || written.is_ok(), "{written:?}");
@@ -1548,7 +1555,7 @@ async fn recorded_attempt_refusal_vectors_map_to_local_messages() {
         (
             "attempt-refused",
             "github_unavailable",
-            "GitHub is temporarily unavailable. Try again in a minute.",
+            "GitHub is temporarily unavailable. Try again later.",
         ),
         (
             "attempt-expired",
@@ -1560,7 +1567,7 @@ async fn recorded_attempt_refusal_vectors_map_to_local_messages() {
         (
             "attempt-refused-binding-pending",
             "binding_pending",
-            "The connection is still being confirmed. Try again in a minute.",
+            "The connection is still being confirmed. Try again later.",
         ),
     ] {
         let mut h = Harness::new(vec![
@@ -1988,7 +1995,7 @@ async fn missing_session_and_api_errors_are_plain_and_secret_free() {
         (401,json!({"error":"unauthorized"}),"The machine token was refused. Retry with a fresh possession proof."),
         (403,json!({"error":"account_inactive"}),"Your CortexKit account is inactive."),
         (409,json!({"error":"credential_limit"}),"Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
-        (503,json!({"error":"consent_unavailable"}),"The account service is temporarily unavailable. Please try again shortly."),
+        (503,json!({"error":"consent_unavailable"}),"The account service is temporarily unavailable. Try again later."),
          (404,json!({"error":"unknown_source","message":"That source is not supported yet."}),"This relay source is not supported yet."),
     ] {
         let mut h = Harness::new(vec![step("GET","/status",code,body)]);
@@ -2571,8 +2578,8 @@ async fn relay_defense_requires_public_grammar_and_uses_a_fixed_close_reason() {
 async fn relay_defense_mint_refusals_preserve_reason_and_guidance() {
     for (code, reason, expected) in [
         (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
-        (503, "exchange_disabled", "Credential issuance is disabled. Retry after the stated delay; no new login is needed."),
-        (503, "relay_security_unavailable", "The relay security service is unavailable. Retry after the stated delay; no new login is needed."),
+        (503, "exchange_disabled", "Credential issuance is disabled. No new login is needed. Try again later."),
+        (503, "relay_security_unavailable", "The relay security service is unavailable. No new login is needed. Try again later."),
     ] {
         let mut body = vector_value("github-not-linked");
         body.as_object_mut().unwrap().remove("message");
@@ -3174,6 +3181,8 @@ mod connect_json_stream {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
+    include!("relay/connection_regressions.rs");
+
     pub(super) fn connect_command(
         h: &Harness,
         state_home: &Path,
@@ -3550,8 +3559,8 @@ mod connect_json_stream {
     #[test]
     fn connect_reports_known_relay_refusals_without_claiming_that_nothing_started() {
         for (status, code, message, group) in [
-            (503, "binding_pending", "The connection is still being confirmed. Try again in a minute.", "wait"),
-            (503, "github_unavailable", "GitHub is temporarily unavailable. Try again in a minute.", "provider"),
+            (503, "binding_pending", "The connection is still being confirmed. Try again later.", "wait"),
+            (503, "github_unavailable", "GitHub is temporarily unavailable. Try again later.", "provider"),
             (409, "credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create.", "limit"),
         ] {
             let mut h = Harness::new(vec![step("GET", "/status", status, json!({
@@ -3589,7 +3598,7 @@ mod connect_json_stream {
                 with_cause(
                     refused_event(
                         "github_unavailable",
-                        "GitHub is temporarily unavailable. Try again in a minute.",
+                        "GitHub is temporarily unavailable. Try again later.",
                     ),
                     "github_unavailable",
                     "provider",

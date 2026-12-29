@@ -35,7 +35,7 @@
     {
       "code": "binding_pending",
       "group": "wait",
-      "about": "The GitHub connection is still being confirmed. Check again in a minute."
+      "about": "The GitHub connection is still being confirmed. Try again later."
     },
     {
       "code": "connected_devices_unavailable",
@@ -80,7 +80,7 @@
     {
       "code": "github_unavailable",
       "group": "provider",
-      "about": "GitHub isn’t available right now. Check again in a minute."
+      "about": "GitHub isn’t available right now. Try again later."
     },
     {
       "code": "installation_not_authorized",

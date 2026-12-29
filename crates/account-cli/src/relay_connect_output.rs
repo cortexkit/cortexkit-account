@@ -13,7 +13,9 @@
 //! - `resumed`: an earlier saved attempt is picked up, followed by `waiting`. There is
 //!   no new `link` for it because its URL is not saved; the caller offers `--restart`.
 //!   If the saved attempt is gone on the service (`attempt_not_found`), a new attempt
-//!   starts later in the same run with `link` and `waiting`.
+//!   starts with `link` and `waiting` when there is no working connection. Otherwise,
+//!   a plain connect reports the working connection and leaves the ended attempt for
+//!   the terminal command to explain.
 //! - `saving`: GitHub authorization is done and this machine's relay credential is being
 //!   stored in the vault. Omitted when no mint/store is needed (already-connected with a
 //!   live vault credential and grant, or `--add-repositories` that reuses the vault credential).
@@ -87,7 +89,7 @@ Events and their fields (each object has an event field):
   link: url, sensitive: true. Open this page.
   waiting: for (github), plus reason only when a pending poll reports a [a-z_]{1,64} reason for the first time or a changed reason (for example missing_code after the person left GitHub without finishing; the same link still works).
     When the reason is binding_pending, the event also carries its cause from --causes.
-  resumed: no additional fields. An earlier saved attempt is picked up and waiting follows. There is no new link because its address is not kept: offer --restart to start again. If the service no longer knows the saved attempt, link and waiting for a new attempt follow in the same run.
+  resumed: no additional fields. An earlier saved attempt is picked up and waiting follows. There is no new link because its address is not kept: offer --restart to start again. If the service no longer knows the saved attempt, link and waiting for a new attempt follow when there is no working connection. With a working connection, plain connect reports it without another link; use --add-repositories to start a new request.
   saving: GitHub is done and this machine's relay credential is being stored in the vault. Omitted when the existing vault credential is reused. It also follows when Service Connections says that the saved credential is refused.
   done: state (connected or already_connected), installations (each with installation_id, account_login, repository_count, and binding_gen if present), repositories (total repository count across installations, the same number relay status reports as repository_count), and old_connection only if this computer made a connection earlier that this account can't end (in_another_account: it may still work in another CortexKit account, until this computer is removed there). The last line on success; exit code 0.
   refused: code, message (the text a person sees on failure today), and causes for known causes from --causes. The last line on failure; exit code is the command's usual nonzero exit code (5 for account_deleted, 6 for account_deletion_pending, 1 otherwise).

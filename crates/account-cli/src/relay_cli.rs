@@ -152,8 +152,9 @@ pub async fn run(
                 restart,
                 ..
             } => {
+                let mut notice_delivery = None;
                 let outcome = relay
-                    .connect(
+                    .connect_with_notice(
                         &source,
                         ConnectOptions {
                             rotate,
@@ -162,11 +163,22 @@ pub async fn run(
                             saved: plexus_relay::saved_connection(&source).await,
                         },
                         &mut progress,
+                        |message| {
+                            let delivery = write_all(format!("{message}\n").as_bytes());
+                            let delivered = delivery.is_ok();
+                            notice_delivery = Some(delivery);
+                            delivered
+                        },
                     )
                     .await?;
+                let showed_notice = notice_delivery.is_some();
+                if let Some(delivery) = notice_delivery {
+                    delivery?;
+                }
                 let shown = output(json, &outcome.message, &outcome)?;
                 warn_of_old_connection(json, outcome.old_connection, &outcome.source)?;
                 if !json
+                    && !showed_notice
                     && outcome.source == "github"
                     && matches!(outcome.state, ConnectionState::AlreadyConnected)
                 {
