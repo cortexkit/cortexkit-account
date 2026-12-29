@@ -77,9 +77,17 @@ computer that made it, and ends when that key is removed. Therefore:
   reports `connected` or `not_home`.
 - `disconnect` ends the events of all these computers. It revokes only this computer's own
   credentials.
-- `ck account devices remove` looks, after another computer is removed, whether any other
-  credential is live for a source in this vault. If not, it names the command that connects it
-  again. A failure of this look is silent and never changes the outcome.
+- `ck account devices remove` looks, after a confirmed decision to remove another computer,
+  whether any other credential is live for a source in this vault. It does this even when
+  other devices are still being told. If no credential is live, it names the command that
+  connects the source again. A failure of this check is silent and never changes the outcome.
+  On a supported account service the removal takes one sign-in and can also remove linked
+  Connected Devices entries. On an older service, the person signs in and then confirms
+  the specific removal in a second sign-in before the command sends DELETE. A pending
+  removal does not trigger the reconnect check.
+- Removing `this-computer` or its own key ID removes only its account key and keeps the local
+  GitHub hint rather than checking other credentials. If no device would be able to approve
+  a new one afterward, the command warns and requires a yes in a terminal before it signs.
 
 All six relay route templates are in `relay::ROUTES`: connect, attempt, status,
 credential mint, credential revoke and installation unbind. Tests use recorded

@@ -100,6 +100,41 @@ Human-token and account-link authentication drivers (not machine enrollment):
 
 Browser-open failure is non-terminal. Every server-returned browser URL is origin- and path-pinned before display or launch: GitHub and Google device pages, Apple's authorization endpoint, or the account service's own passkey page with the exact prepared-handle fragment. Production requires HTTPS; only the account-service base URL may use HTTP on loopback during tests.
 
+### Removing a computer
+
+`ck account devices remove <name-or-key-id>` resolves the target before asking for
+confirmation. For another computer, it checks this account once for the
+`removals-other` feature, even with `--method`.
+
+- With the feature, the CLI shows what will be removed before opening or showing
+  a sign-in link. One sign-in confirms only this removal. It can use any linked
+  method that the CLI supports, including email. After sign-in, the CLI uses
+  this computer's account key to obtain a fresh access token. It then asks for
+  a removal challenge and checks it against the selected account key. If the
+  scope, entries, or last-approver warning changed, a new yes in a terminal is
+  required before signing. An unchanged removal needs no second confirmation.
+- On an older service without the feature, the CLI signs the person in to get
+  an access token for that sign-in rather than using this computer's token. It
+  then asks for a second sign-in to confirm this specific removal before sending
+  one DELETE. Email is not available for this flow, and the service can return
+  a pending removal. A failed discovery request does not trigger the older flow:
+  only a valid account reply without the feature or the service's exact
+  endpoint-not-found reply does.
+- `this-computer` and this computer's own key ID remove only its account key,
+  without a sign-in or feature check. If a name resolves to this computer, the
+  CLI asks to confirm the target. Independently, if the service says that no
+  device could approve a new one after removal, the CLI warns that a new device
+  will have to wait and requires a yes in a terminal before signing. That question
+  still applies after the person confirms the name; scripts are refused.
+
+The account service decides whether a confirmation came too late. In the
+one-sign-in flow, if the signed decision's reply is lost, the CLI can resend the
+same signed request once. If it cannot verify the result, it asks the person to
+run `ck account devices list` before trying again. A verified decision is final
+even when other devices are still being told. Removing a computer does not erase
+its copies of keys or passwords or change the cloud backup; the removed computer
+may still be able to read that backup.
+
 ## 4. One merge per invocation
 
 ```text
