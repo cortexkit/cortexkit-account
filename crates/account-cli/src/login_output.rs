@@ -31,6 +31,8 @@
 //!
 //! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
 //! `needs_account` before any `link`. An earlier request goes on without them.
+//! A new pair sign-in can take up to a minute longer if Connected Devices is still starting.
+//! No event marks this wait, which happens before the link or use of the app's sign-in.
 //!
 //! If Connected Devices is in an account already and names it, the run adds only this
 //! computer's key, with the same lines. It ends with `connected_devices_refused` if the
@@ -127,6 +129,9 @@ Before the link, the Credential Vault may ask the person to confirm: in its own 
 computer's screen, or on another device. It can ask twice, for a new key and to let Connected Devices
 read it. The run waits up to 5 minutes for each answer and then ends with vault_error. No event tells
 of these questions.
+
+A new pair sign-in can take up to a minute longer if Connected Devices is still starting. No event
+marks the wait, which happens before the link or use of the app's sign-in.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true

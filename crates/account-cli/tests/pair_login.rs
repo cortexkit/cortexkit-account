@@ -120,6 +120,7 @@ impl JoinSteps for RecordedJoin {
             return Err(StepError::Unavailable {
                 code: "not_running".into(),
                 message: "Connected Devices is not running".into(),
+                helper_replied: true,
             });
         }
         let handoff: Value = serde_json::from_slice(handoff).unwrap();

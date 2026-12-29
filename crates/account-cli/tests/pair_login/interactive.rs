@@ -15,21 +15,7 @@ pub(super) fn run_in_terminal(
     steps: Vec<Value>,
     input: &str,
 ) -> Output {
-    fs::write(replay.script_path(), json!(steps).to_string()).unwrap();
-    let mut child = replay
-        .cli(base)
-        .args(["login", "--pair"])
-        .env(
-            "CK_ACCOUNT_TEST_SYSTEM_NAME",
-            s(replay.replay.computer(), "name"),
-        )
-        .env("CK_BIN", &replay.ck)
-        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
-        .env("DISPLAY", ":0")
-        .env(
-            "CK_ACCOUNT_TEST_BROWSER_LOG",
-            replay.run._dir.path().join("browser.log"),
-        )
+    let mut child = terminal_command(replay, base, steps)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -43,6 +29,25 @@ pub(super) fn run_in_terminal(
         .write_all(input.as_bytes())
         .unwrap();
     finished(child)
+}
+
+fn terminal_command(replay: &PairReplay, base: &str, steps: Vec<Value>) -> Command {
+    fs::write(replay.script_path(), json!(steps).to_string()).unwrap();
+    let mut command = replay.cli(base);
+    command
+        .args(["login", "--pair"])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .env("DISPLAY", ":0")
+        .env(
+            "CK_ACCOUNT_TEST_BROWSER_LOG",
+            replay.run._dir.path().join("browser.log"),
+        );
+    command
 }
 
 pub(super) fn paste_start(replay: &PairReplay) -> Step {
@@ -130,6 +135,57 @@ fn a_blank_completion_code_stops_pair_login_and_releases_the_staged_keys() {
         String::from_utf8_lossy(&output.stderr).trim(),
         "ck account: Sign-in stopped. No completion code was sent."
     );
+}
+
+#[test]
+fn a_new_pair_in_the_terminal_waits_for_connected_devices_before_signing_in() {
+    let replay = PairReplay::new();
+    let path = replay.script_path();
+    let server = StandIn::new(vec![paste_start(&replay).expect(move |_| {
+        // Only the cancellation that follows the blank completion code remains.
+        let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(remaining, json!([cancel()]));
+    })]);
+    let script = vec![
+        material_error(&replay, 4, "not_running"),
+        material_error(&replay, 4, "fed_target_unavailable"),
+        material_error(&replay, 4, "vault_unavailable"),
+        replay.material(&server.base),
+        cancel(),
+    ];
+    let waits = replay.run._dir.path().join("waits");
+    let mut command = terminal_command(&replay, &server.base, script);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &waits);
+    let mut stream = Stream::start(&mut command);
+    stream.write("2\n2\n\n");
+    drop(stream.child.stdin.take());
+    let shown = connect::shown_until(&stream, "Paste the completion code");
+    assert_eq!(shown.matches(STARTING_NOTICE).count(), 1);
+    assert_eq!(wait_for_exit(&mut stream.child).code(), Some(1));
+    assert!(stream
+        .lines
+        .iter()
+        .all(|line| !line.contains(STARTING_NOTICE)));
+    assert_eq!(fs::read_to_string(waits).unwrap(), "3\n3\n3\n");
+    replay.finish_script();
+    assert_eq!(server.requests().len(), 1);
+    server.finish();
+    assert_no_pair_files(&replay);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_a_new_pair_while_connected_devices_is_starting() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![]);
+    let script = vec![material_error(&replay, 4, "not_ready")];
+    let mut stream = Stream::start(&mut terminal_command(&replay, &server.base, script));
+    stream.write("2\n2\n");
+    connect::shown_until(&stream, STARTING_NOTICE);
+    connect::interrupt(stream);
+    replay.finish_script();
+    server.finish();
+    assert_no_pair_files(&replay);
 }
 
 #[test]
@@ -372,26 +428,16 @@ fn resuming_a_pair_request_asks_nothing() {
 fn json_pair_login_never_asks_even_in_a_terminal() {
     let replay = PairReplay::new();
     let server = StandIn::new(vec![]);
-    let script = vec![join_error(
-        "material",
-        json!({"machine_key_id": MACHINE_KEY_ID}),
-        4,
-        "blocked",
-        "fixture refusal",
-    )];
+    let script = vec![material_error(&replay, 4, "fed_target_unavailable"); 20];
+    let waits = replay.run._dir.path().join("waits");
     // Every stdout line must be a JSON event, so a question would fail the stream.
     Stream::start(
         replay
             .command(&server.base, script, Some(ACCOUNT))
-            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1"),
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .env("CK_ACCOUNT_TEST_WAIT_LOG", waits),
     )
-    .finish(
-        vec![caused(refused(
-            "connected_devices_unavailable",
-            "Connected Devices is not available right now (blocked): It may still be starting. Try again in a minute.",
-        ), "connected_devices_unavailable", "wait", None)],
-        4,
-    );
+    .finish(vec![starting_refusal()], 4);
     replay.finish_script();
     server.finish();
 }

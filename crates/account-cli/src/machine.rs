@@ -1543,7 +1543,7 @@ fn hand_over(
                 crate::enrollment_state::save_loaded(&enrollment.state_path, &enrollment.state)?;
             Ok(true)
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half of the request is kept here and handed over as soon as it answers.")))?;
                 *told_unavailable = true;
@@ -1609,7 +1609,7 @@ fn join_active(
                 _ => Err(Error::JoinUnreadable),
             }
         }
-        Err(StepError::Unavailable { code, message }) => {
+        Err(StepError::Unavailable { code, message, .. }) => {
             if !*told_unavailable {
                 terminal.enrollment_progress(EnrollmentProgress::Notice(&format!("Connected Devices isn't available right now ({code}: {message}). Its half is checked again on the next poll.")))?;
                 *told_unavailable = true;
