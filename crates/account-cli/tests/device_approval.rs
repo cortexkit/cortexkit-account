@@ -553,7 +553,10 @@ async fn approve_expired_after_signing_sends_no_approval() {
         .approve(ENROLLMENT_ID, &terminal)
         .await
         .unwrap_err();
-    assert_eq!(error.to_string(), "The signing window closed before the signature arrived. Run the command again for a fresh one.");
+    assert_eq!(
+        error.to_string(),
+        "The time for this approval ran out, so nothing was approved. Run the command again."
+    );
     let signed = fs::read_to_string(home._dir.path().join("signed-payloads")).unwrap();
     assert!(signed.contains("cortexkit-machine-approve|v1|"));
     server.finish();

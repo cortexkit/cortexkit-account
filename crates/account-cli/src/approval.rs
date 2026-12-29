@@ -33,7 +33,7 @@ pub enum ApprovalError {
     Invalid,
     #[error("Approval is recorded but activation is still in progress; try again in {0} seconds.")]
     ActivationPending(u64),
-    #[error("The signing window closed before the signature arrived. Run the command again for a fresh one.")]
+    #[error("The time for this approval ran out, so nothing was approved. Run the command again.")]
     SigningWindowClosed,
     #[error(transparent)]
     Transcript(#[from] TranscriptError),
@@ -78,7 +78,7 @@ pub fn refusal_next_step(code: &str) -> Option<&'static str> {
         "notice_not_found" => "This notice is no longer in this computer's inbox.",
         "notice_changed" => "The notice changed on the server. Run `ck account devices list` again.",
         "challenge_expired" | "challenge_spent" => {
-            "The signing window closed before the signature arrived. Run the command again for a fresh one."
+            "The time for this approval ran out, so nothing was approved. Run the command again."
         }
         "approver_removed" | "approver_changed" => {
             "This computer's approval authority changed, so the signature was not accepted. Sign in again on a current device."
