@@ -11,19 +11,12 @@ pub const STATE_ENV: &str = "XDG_STATE_HOME";
 pub const STATE_ENV: &str = "LOCALAPPDATA";
 
 pub fn closed_stdout() -> std::process::Stdio {
-    use std::process::{Command, Stdio};
-
-    // Listing tests runs none of them. Waiting for the harness to exit ensures
-    // the reader is already gone before the command inherits the write end.
-    let mut reader = Command::new(std::env::current_exe().unwrap())
-        .arg("--list")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let writer = reader.stdin.take().unwrap();
-    assert!(reader.wait().unwrap().success());
-    Stdio::from(writer)
+    // On Windows an exited child's stdin can report a broken pipe to the parent
+    // yet accept output when passed on as stdout. Use a pipe with no reader.
+    // The standard library provides this directly starting with Rust 1.87.
+    let (reader, writer) = os_pipe::pipe().unwrap();
+    drop(reader);
+    writer.into()
 }
 
 /// A temp folder the secret-file checks accept even beneath a sticky shared
