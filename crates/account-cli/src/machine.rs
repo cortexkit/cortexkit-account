@@ -59,6 +59,8 @@ pub enum Error {
     EnrollmentCancelled,
     #[error("This computer was declined, on another device or through the warning email. It can ask again in 24 hours.")]
     EnrollmentDeclined,
+    #[error("{}", ended_with_wait(*.declined, *.seconds))]
+    EnrollmentEndedWithWait { declined: bool, seconds: u64 },
     /// The account doesn't find the request. That can have other reasons than a cancellation, and
     /// only after a cancellation the next request has to wait.
     #[error("Your account doesn't have this computer's request any more, so nothing waits for approval. Run `ck account login` to start a new request.")]
@@ -708,6 +710,7 @@ impl Machine {
         terminal: &impl Terminal,
     ) -> Result<JoinOutcome, Error> {
         self.keep_key(key_id, enrollment_path, enrollment)?;
+        crate::cooldown::signed_in(enrollment_path, &self.account);
         terminal.enrollment_progress(EnrollmentProgress::Approved {
             pair: enrollment.state.pair.is_some(),
         })?;
@@ -894,7 +897,8 @@ impl Machine {
         }
         let result = self
             .ask_for_recovery(client, signer, expected_account)
-            .await?;
+            .await
+            .inspect_err(|error| remember_enrollment_refusal(path, Some(&self.account), error))?;
         let outcome = finish_or_store(
             client,
             self.clone(),
@@ -999,6 +1003,7 @@ impl Machine {
         let Error::Client(refusal) = &error else {
             return error;
         };
+        crate::cooldown::remember_refusal(path, Some(&self.account), refusal);
         let settled = match refusal {
             ClientError::Terminal(crate::deletion::TerminalRefusal::Pending) => !repeated,
             ClientError::Api { code, .. } if code == "rate_limited" => !repeated,
@@ -1363,6 +1368,12 @@ pub(crate) fn request_is_over(error: &Error, pair: bool) -> bool {
 fn request_end_during_wait(error: Error, saw_pending: bool) -> Error {
     match error {
         Error::EnrollmentCancelled if saw_pending => Error::EnrollmentDeclined,
+        Error::EnrollmentEndedWithWait { seconds, .. } if saw_pending => {
+            Error::EnrollmentEndedWithWait {
+                declined: true,
+                seconds,
+            }
+        }
         other => other,
     }
 }
@@ -1382,8 +1393,26 @@ pub(crate) fn what_ended_request(refusal: &ClientError) -> Error {
     match refusal {
         ClientError::Terminal(gone) => Error::RequestAccountGone(*gone),
         ClientError::Api { code, .. } if code == "enrollment_not_found" => Error::EnrollmentMissing,
+        ClientError::Api {
+            pause: Some(pause), ..
+        } => Error::EnrollmentEndedWithWait {
+            declined: false,
+            seconds: pause.0,
+        },
         _ => Error::EnrollmentCancelled,
     }
+}
+
+fn ended_with_wait(declined: bool, seconds: u64) -> String {
+    let outcome = if declined {
+        "This computer was declined, on another device or through the warning email."
+    } else {
+        "This computer's request has ended without a yes."
+    };
+    format!(
+        "{outcome} It can ask again {}.",
+        crate::client::cooldown_end(Some(seconds), false)
+    )
 }
 
 fn is_deletion(refusal: &ClientError) -> bool {
@@ -1924,18 +1953,38 @@ pub async fn complete_enrollment(
     public: &str,
     flow: &str,
     code: &str,
+    state_path: &Path,
     confirmation: &Confirmation<'_, impl Confirmer>,
 ) -> Result<ConfirmedEnrollment, Error> {
     let body = completion_request(flow, code);
-    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None).await?;
+    let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None)
+        .await
+        .inspect_err(|error| {
+            remember_enrollment_refusal(
+                state_path,
+                confirmation
+                    .connected_devices_account
+                    .or(confirmation.expected_account),
+                error,
+            )
+        })?;
     // Validate every binding before asking the person, then sign the exact challenge
     // whose sealed identity they saw. Never fetch a replacement after confirmation.
     complete_transcript(flow, public, code, &challenge.challenge)?;
     let identity = completion_identity(&challenge.challenge)?;
     confirmation.confirm(&identity)?;
-    let credentials =
-        complete_challenged(client, signer, public, flow, code, &challenge.challenge).await?;
+    let credentials = complete_challenged(client, signer, public, flow, code, &challenge.challenge)
+        .await
+        .inspect_err(|error| {
+            remember_enrollment_refusal(state_path, Some(&identity.account), error)
+        })?;
     ConfirmedEnrollment::bind(identity, credentials)
+}
+
+fn remember_enrollment_refusal(path: &Path, account: Option<&str>, error: &Error) {
+    if let Error::Client(refusal) = error {
+        crate::cooldown::remember_refusal(path, account, refusal);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2017,7 +2066,16 @@ where
         account,
         method,
         credentials: completed,
-    } = complete_enrollment(client, signer, public, &start.flow_id, code, confirmation).await?;
+    } = complete_enrollment(
+        client,
+        signer,
+        public,
+        &start.flow_id,
+        code,
+        &paths.machine,
+        confirmation,
+    )
+    .await?;
     let signed_in_at = Instant::now();
     let claims = enrollment_claims(&completed.attestation)?;
     let signin_method = method.map(|method| method.as_str().into());
@@ -2173,6 +2231,7 @@ fn finish_or_store(
             if !matches_machine_view(&state, &cancelled.enrollment, "cancelled", loaded_pending) {
                 return Err(Error::EnrollmentIdentityMismatch);
             }
+            crate::cooldown::cancelled(path, &state.account, None);
             if let Some(pending) =
                 loaded_pending.filter(|p| crate::enrollment_state::belongs_to(p, &state))
             {

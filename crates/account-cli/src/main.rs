@@ -31,6 +31,7 @@ use cortexkit_account_cli::{
         AccountClient, ClientError, LinkPrepare, LinkResult, Pause, ACCOUNT_ORIGIN, RELAY_ORIGIN,
     },
     connected_devices::{ConnectedDevices, JoinSteps, StepError},
+    cooldown,
     deletion::{self, DeletionError, TerminalRefusal},
     devices::{Devices, Terminal},
     first_computer::{AppSignIn, FirstError, InputError},
@@ -379,6 +380,7 @@ fn exit_code(error: &AppError) -> i32 {
         AppError::Machine(
             machine::Error::EnrollmentCancelled
             | machine::Error::EnrollmentDeclined
+            | machine::Error::EnrollmentEndedWithWait { .. }
             | machine::Error::EnrollmentMissing
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
@@ -476,6 +478,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 login(&client, options).await
             }
             .await;
+            if let (Ok(account), Ok(path)) = (&result, machine::state_path()) {
+                cooldown::signed_in(&path, account);
+            }
             if result.is_ok() && !pair && !resume && login_choice::interactive(json) {
                 output.human_line(format_args!("{}", login_choice::PAIR_TIP));
             }
@@ -736,6 +741,7 @@ async fn login(
         enrollment: enrollment_path.clone(),
     };
     let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
+    let remaining_cooldown = cooldown::remaining(&path, expected_account);
     let mut signer = VaultSigner::from_env()?;
     let join = ConnectedDevices::default();
     let registration_path = enrollment_state::registration_path()?;
@@ -962,6 +968,17 @@ async fn login(
     if resume {
         return Err(Refusal::NothingToResume.into());
     }
+    let interactive = login_choice::interactive(output.is_json());
+    if let Some(seconds) = remaining_cooldown.filter(|_| interactive) {
+        use cortexkit_account_cli::client::{cooldown_end, EARLIER_REQUEST_ENDED};
+        let end = cooldown_end(Some(seconds), true);
+        let answer = prompt(&format!(
+            "{EARLIER_REQUEST_ENDED} Your account accepts a new one {end}. Sign in anyway? [y/N] "
+        ))?;
+        if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+            return Err(AppError::LoginNotChosen);
+        }
+    }
     // The account and the approving devices show this computer by its name, so the
     // person never types one: a name given on this computer first, else the system's
     // name. A name the account cannot store refuses before any sign-in starts, and
@@ -977,7 +994,6 @@ async fn login(
     // Somebody has to say which account this computer joins: `--account` now, or a person at
     // the terminal after the sign-in. With neither, the sign-in could only be refused at its
     // end, so it doesn't start.
-    let interactive = login_choice::interactive(output.is_json());
     if expected_account.is_none() && !interactive {
         return Err(machine::Error::NeedsAccount.into());
     }
@@ -1050,7 +1066,11 @@ async fn login(
                 // there, so Connected Devices drops the keys it staged for this attempt.
                 let signed_up = async {
                     let (flow_id, completed) = if let Some(sign_in) = &app_sign_in {
-                        let completed = sign_in.join(client, &public, label).await?;
+                        let completed = sign_in.join(client, &public, label).await.inspect_err(|error| {
+                            if let FirstError::Service(refusal) = error {
+                                cooldown::remember_refusal(&path, Some(sign_in.account()), refusal);
+                            }
+                        })?;
                         (completed.flow_id()?, completed)
                     } else {
                         let handoff = browser_handoff(output, paste)?;
@@ -1063,7 +1083,7 @@ async fn login(
                             "pair": true,
                         });
                         handoff.fields(&mut body);
-                        let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+                        let start = start_enrollment(client, &body, &path, expected_account).await?;
                         let code = output
                             .receive(handoff, client, &start, no_browser, ask_before_opening)
                             .await?;
@@ -1073,6 +1093,7 @@ async fn login(
                             &public,
                             &start.flow_id,
                             &code,
+                            &path,
                             &machine_identity::Confirmation {
                                 confirmer: output,
                                 expected_account,
@@ -1159,7 +1180,9 @@ async fn login(
                         "platform": machine::build_platform(),
                     });
                     handoff.fields(&mut body);
-                    let start: Start = client.post("/v1/machine/enroll/start", &body).await?;
+                    let start = start_enrollment(
+                        client, &body, &path, connected_devices_account.as_deref().or(expected_account),
+                    ).await?;
                     let code = output
                         .receive(handoff, client, &start, no_browser, ask_before_opening)
                         .await?;
@@ -1226,6 +1249,20 @@ async fn login(
             result => return result,
         }
     }
+}
+
+async fn start_enrollment(
+    client: &AccountClient,
+    body: &serde_json::Value,
+    path: &Path,
+    account: Option<&str>,
+) -> Result<Start, ClientError> {
+    client
+        .post("/v1/machine/enroll/start", body)
+        .await
+        .inspect_err(|error| {
+            cooldown::remember_refusal(path, account, error);
+        })
 }
 
 /// The end of a run with --pair, once this computer's account key works: `done` means that

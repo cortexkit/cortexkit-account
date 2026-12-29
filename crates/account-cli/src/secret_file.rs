@@ -298,6 +298,27 @@ where
     read(file)
 }
 
+/// Rechecks the leaf under the writer's directory lock before discarding advisory state.
+#[cfg(unix)]
+pub(crate) fn remove_state_if(path: &Path, remove: impl FnOnce(io::Result<File>) -> bool) {
+    if let Ok((parent, name)) = open_existing_parent(path) {
+        if lock_parent(&parent).is_ok() && remove(open_leaf(&parent, &name)) {
+            let _ = unlink_entry(&parent, &name);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_state_if(path: &Path, remove: impl FnOnce(io::Result<std::fs::File>) -> bool) {
+    if let Ok(parent) = Parent::open(path, false) {
+        if let (Ok(_lock), Ok(leaf)) = (parent.lock(), parent.leaf(path)) {
+            if remove(open_checked(&leaf)) {
+                let _ = std::fs::remove_file(leaf);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn lock_parent(parent: &OwnedFd) -> Result<(), SecretFileError> {
     if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_EX) } != 0 {
