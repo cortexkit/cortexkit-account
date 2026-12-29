@@ -129,7 +129,8 @@ mod tests {
 
     #[test]
     fn reading_the_same_end_again_does_not_lengthen_the_wait() {
-        let folder = crate::test_support::private_tempdir();
+        let folder =
+            crate::test_support::private_tempdir_in(&std::env::temp_dir().canonicalize().unwrap());
         let beside = folder.path().join("enrollment.json");
         let account = "01J00000000000000000000000";
         let other = "01J00000000000000000000001";
