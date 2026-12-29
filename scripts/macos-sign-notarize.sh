@@ -35,6 +35,15 @@ verify_architecture() {
     refuse "$archive_name requires $expected_arch, but $1 has $architectures"
 }
 
+verify_libraries() {
+  local libraries foreign
+  # A library from Homebrew exists on the build Mac but not on the Macs of most people.
+  libraries=$(otool -L "$1" | awk 'NR > 1 { print $1 }') || refuse "cannot read the libraries of $1"
+  if foreign=$(grep -Ev '^(/usr/lib|/System/Library)/' <<< "$libraries"); then
+    refuse "$1 needs libraries that macOS doesn't have: $foreign"
+  fi
+}
+
 verify_developer_id() {
   local path=$1 signature flags identifier team_id authority entitlements
   codesign --verify --strict "$path" || refuse "strict signature verification failed for $path"
@@ -73,6 +82,7 @@ verify_archive() {
   unzip -q "$archive" -d "$extracted"
   [[ -f "$extracted/ck-account" ]] || refuse "the final ZIP does not contain ck-account"
   verify_architecture "$extracted/ck-account"
+  verify_libraries "$extracted/ck-account"
   verify_developer_id "$extracted/ck-account"
 
   # Assess a fresh, unexecuted copy with a browser download's quarantine attribute.
@@ -98,6 +108,7 @@ fi
 [[ -f "$binary" && -x "$binary" ]] || refuse "ck-account is missing or not executable: $binary"
 [[ -r "$notices" ]] || refuse "third-party notices are not readable: $notices"
 verify_architecture "$binary"
+verify_libraries "$binary"
 
 : "${APP_STORE_CONNECT_API_KEY_PATH:?missing App Store Connect API key file}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?missing App Store Connect API key ID}"

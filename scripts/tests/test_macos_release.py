@@ -64,6 +64,9 @@ class MacOSReleaseScriptTests(unittest.TestCase):
         self.executable('lipo', '''printf 'lipo:%s\\n' "$*" >> "$HOME/tool-order"
         [[ "$1" == -archs && -f "$2" ]] || exit 99
         printf '%s\\n' "${STUB_ARCH:-arm64}"''')
+        self.executable('otool', '''[[ "$1" == -L && -f "$2" ]] || exit 99
+        printf '%s:\\n\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n' "$2"
+        [[ -z "${STUB_LIBRARY:-}" ]] || printf '\\t%s (compatibility version 1.0.0)\\n' "$STUB_LIBRARY"''')
         self.executable('security', '''printf 'security:%s\\n' "$*" >> "$HOME/tool-order"
         [[ "$*" == 'find-identity -v -p codesigning' ]] || exit 99
         case "${IDENTITY_MODE:-one}" in
@@ -207,6 +210,13 @@ class MacOSReleaseScriptTests(unittest.TestCase):
             with self.subTest(platform=platform, actual=actual):
                 self.archive = self.archive.with_name(f'ck-account-darwin-{platform}.zip')
                 self.assert_refused(self.run_script(STUB_ARCH=actual), f'requires {expected}')
+                self.assertFalse(any(event.startswith('codesign:--force') for event in self.events()))
+                self.assertFalse(self.archive.exists())
+
+    def test_library_from_outside_macos_is_refused_before_signing_or_packing(self):
+        for library in ('/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib', '@rpath/libx.dylib'):
+            with self.subTest(library=library):
+                self.assert_refused(self.run_script(STUB_LIBRARY=library), library)
                 self.assertFalse(any(event.startswith('codesign:--force') for event in self.events()))
                 self.assertFalse(self.archive.exists())
 
