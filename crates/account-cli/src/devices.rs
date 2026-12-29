@@ -1567,9 +1567,8 @@ impl Devices<'_> {
             name.inside()
         );
         removal_reportln!("\nCortexKit cannot tell which keys and passwords it had.");
-        removal_reportln!("\nThe lost computer may still access your backups. If no other computer backs up, use your recovery key on another computer to regain access.");
+        removal_reportln!("\nThis doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.");
         self.tell_ended_events(key_id).await;
-        removal_reportln!("This doesn't change your cloud backup: the removed computer may still be able to read it.");
     }
 
     fn relay(&self) -> Option<relay::Relay> {
