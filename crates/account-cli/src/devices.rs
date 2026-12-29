@@ -8,8 +8,14 @@
 //! flow can fall back to the other once sign-in starts.
 
 use std::{
+    cell::Cell,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use cortexkit_cli_output::{write_all, Report as OutputReport};
@@ -23,7 +29,7 @@ use crate::{
         ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, Pause, RemovalEntry, RemovalScope, ReplyHeader},
-    connected_devices::{ConnectedDevices, StepError},
+    connected_devices::{ConnectedDevices, JoinSteps, StepError},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
@@ -39,6 +45,7 @@ use crate::{
     },
     pair_login, relay,
     status::{self, AccountRead, MachineKey},
+    terminal_echo,
 };
 
 macro_rules! removal_reportln {
@@ -326,6 +333,7 @@ impl Session {
             &self.machine,
             &self.enrollment_path,
             pending.clone(),
+            false,
         )
         .await;
         let report = match report {
@@ -518,6 +526,7 @@ pub(crate) async fn joining(
     machine: &Machine,
     path: &std::path::Path,
     pending: enrollment_state::Pending,
+    show_local_approval: bool,
 ) -> Result<Joining, ClientError> {
     let pair = pending.pair.is_some();
     // Each half of a pair can leave the account by itself. Once the account may have given out
@@ -586,7 +595,14 @@ pub(crate) async fn joining(
             lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
-            (JoiningState::Waiting, lines.join(" "))
+            let hint = (show_local_approval && !pair)
+                .then(|| local_approval_line(&view))
+                .flatten();
+            let message = match hint {
+                Some(hint) => format!("{}\n{hint}\n{}", lines[0], lines[1..].join(" ")),
+                None => lines.join(" "),
+            };
+            (JoiningState::Waiting, message)
         }
     };
     Ok(report)
@@ -660,10 +676,19 @@ pub fn next_poll_seconds(base: u64, retry_after_s: u64, transport_errors: u32, j
 /// The facts a person needs while a request waits: the locally computed code, and whether
 /// and when the computer joins without an approval.
 pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
+    pending_text_with_hint(enrollment, now_ms, None)
+}
+
+fn pending_text_with_hint(
+    enrollment: &EnrollmentView,
+    now_ms: u64,
+    local_approval: Option<String>,
+) -> String {
     let mut lines = vec!["Approve this computer on another device of yours.".to_owned()];
     if let Ok(target) = enrollment.target() {
         lines.push(format!("  Code: {}", target.code));
     }
+    lines.extend(local_approval);
     let mut timer = timer_lines(enrollment, now_ms).into_iter();
     lines.extend(
         timer
@@ -680,6 +705,19 @@ pub fn pending_text(enrollment: &EnrollmentView, now_ms: u64) -> String {
     lines.push("Press Ctrl-C to stop waiting. The request stays open and nothing is lost.".into());
     lines.push("To withdraw it, press Ctrl-C and run `ck account devices cancel`.".into());
     lines.join("\n")
+}
+
+/// A hint is optional; a slow or unavailable helper must not hold up the wait for long.
+fn local_approval_line(enrollment: &EnrollmentView) -> Option<String> {
+    if enrollment.state != "pending" || enrollment.roster != "machine" {
+        return None;
+    }
+    validate_ulid("enrollment_id", &enrollment.enrollment_id).ok()?;
+    let status = ConnectedDevices::until(Instant::now() + Duration::from_secs(3))
+        .status()
+        .ok()?;
+    (status.state == "active" && status.account.as_deref() == Some(enrollment.account.as_str()))
+        .then(|| format!("Connected Devices on this computer is in your account already, so you can allow it here: `ck callosum devices approve join {}`", enrollment.enrollment_id))
 }
 
 /// The same facts about a request to sign in only Connected Devices. `saved` is missing if this
@@ -712,6 +750,11 @@ pub(crate) fn join_date(date: &str, now_ms: u64) -> String {
 
 pub fn print_pending(enrollment: &EnrollmentView, now_ms: u64) {
     println!("\n{}\n", pending_text(enrollment, now_ms));
+}
+
+pub fn print_pending_with_local_approval(enrollment: &EnrollmentView, now_ms: u64) {
+    let hint = local_approval_line(enrollment);
+    println!("\n{}\n", pending_text_with_hint(enrollment, now_ms, hint));
 }
 
 /// The command that finishes a request of this computer, also hours after it was approved:
@@ -918,11 +961,14 @@ impl Devices<'_> {
             Action::Approve,
             &target.approval_fingerprint,
         )?;
-        terminal.show("The Credential Vault may now ask you to verify it's you.\n");
-        let approved = principal
-            .sign_action(self.client, &session.signer, Action::Approve, &challenge)
-            .await
-            .map_err(operation_reply_error)?;
+        let approved = approve_with_interrupt(
+            self.client,
+            &principal,
+            session.signer,
+            &challenge,
+            terminal,
+        )
+        .await?;
         println!(
             "Approved {} ({}). It is now active for this account.",
             approved.enrollment_id, approved.device_name
@@ -2321,15 +2367,75 @@ fn approval_refusal(code: &str) -> DevicesError {
     )
 }
 
+async fn approve_with_interrupt(
+    client: &AccountClient,
+    principal: &Principal,
+    signer: VaultSigner,
+    challenge: &ActionChallenge,
+    terminal: &impl Terminal,
+) -> Result<EnrollmentView, DevicesError> {
+    use crate::helper_io::RunError;
+
+    let bytes = principal.action_bytes(Action::Approve, challenge)?;
+    let mut interrupts = terminal_echo::interrupts().map_err(MachineError::Io)?;
+    terminal.show("The Credential Vault may now ask you to verify it's you.\n");
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let child_interrupt = Arc::clone(&interrupted);
+    let mut signing = tokio::task::spawn_blocking(move || {
+        signer.sign_device_approval_interruptibly(&bytes, &child_interrupt)
+    });
+    let signature = tokio::select! {
+        biased;
+        _ = interrupts.recv() => {
+            interrupted.store(true, Ordering::Relaxed);
+            // Wait for the worker to kill and reap ck-auth before ending this process.
+            let _ = signing.await;
+            approval_interrupted(false);
+        }
+        result = &mut signing => result.map_err(|_| ApprovalError::Machine(MachineError::Vault))?,
+    };
+    let signature = match signature {
+        // A terminal can deliver Ctrl-C directly to ck-auth before we see it ourselves.
+        Err(MachineError::VaultProcess(RunError::Interrupted)) => approval_interrupted(false),
+        result => principal.check_approval_signature(result.map_err(ApprovalError::Machine)?)?,
+    };
+
+    let submitting = Cell::new(false);
+    let submit = async {
+        // Once the HTTP request is polled, the service might receive it even if we stop waiting.
+        submitting.set(true);
+        principal
+            .submit_action(client, Action::Approve, challenge, signature)
+            .await
+    };
+    tokio::select! {
+        biased;
+        _ = interrupts.recv() => approval_interrupted(submitting.get()),
+        result = submit => result.map_err(operation_reply_error),
+    }
+}
+
+fn approval_interrupted(submitting: bool) -> ! {
+    let message = if submitting {
+        OPERATION_UNCONFIRMED
+    } else {
+        "Nothing was approved."
+    };
+    cortexkit_cli_output::errln!("{message}");
+    terminal_echo::end_by_interrupt();
+}
+
+const OPERATION_UNCONFIRMED: &str = "the requested outcome is unconfirmed; local enrollment state was kept. Run the command again to check the operation's state.";
+
 fn operation_reply_error(error: ApprovalError) -> DevicesError {
     // The operation may have completed even if its reply was lost or unreadable.
     // Keep local recovery state and ask for a fresh view rather than claim success.
     match error {
         ApprovalError::Client(
-            ClientError::MalformedResponse(_) | ClientError::ResponseTooLarge | ClientError::Transport(_),
-        ) => DevicesError::Usage(
-            "the requested outcome is unconfirmed; local enrollment state was kept. Run the command again to check the operation's state.".into(),
-        ),
+            ClientError::MalformedResponse(_)
+            | ClientError::ResponseTooLarge
+            | ClientError::Transport(_),
+        ) => DevicesError::Usage(OPERATION_UNCONFIRMED.into()),
         other => DevicesError::Approval(other),
     }
 }

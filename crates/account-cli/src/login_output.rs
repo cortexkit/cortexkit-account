@@ -338,6 +338,13 @@ impl Terminal for Output {
 
     fn enrollment_progress(&self, progress: EnrollmentProgress<'_>) -> Result<(), machine::Error> {
         if !self.json {
+            if let EnrollmentProgress::Pending(view) = progress {
+                cortexkit_account_cli::devices::print_pending_with_local_approval(
+                    view,
+                    self.now_ms(),
+                );
+                return Ok(());
+            }
             return LiveTerminal.enrollment_progress(progress);
         }
         match progress {

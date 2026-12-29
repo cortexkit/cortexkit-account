@@ -23,7 +23,7 @@ use crate::{
     },
     flow::LoginMethod,
     machine::{self, Error, Handoff, Machine, RemovalCompletionError, RemovalHandoffError, Start},
-    machine_signer::MachineSigner,
+    machine_signer::{MachineSigner, Signature},
     notice::{EnrollmentView, MachineNotice, MergeView, RemovalView},
 };
 
@@ -900,24 +900,45 @@ impl Principal {
         action: Action,
         challenge: &ActionChallenge,
     ) -> Result<EnrollmentView> {
+        let bytes = self.action_bytes(action, challenge)?;
+        let signature = if matches!(action, Action::Approve) {
+            self.check_approval_signature(signer.sign_device_approval(&bytes)?)?
+        } else {
+            self.sign(signer, &bytes)?
+        };
+        self.submit_action(client, action, challenge, signature)
+            .await
+    }
+
+    pub(crate) fn action_bytes(
+        &self,
+        action: Action,
+        challenge: &ActionChallenge,
+    ) -> Result<Vec<u8>> {
         OperationContext::action(challenge)
             .bind(&self.machine.account, &challenge.enrollment_id)?;
         if challenge.action != action.word() {
             return Err(ApprovalError::Invalid);
         }
-        let key_id = self.key_id()?;
-        let bytes = action_transcript(challenge, key_id)?;
-        let signature = if matches!(action, Action::Approve) {
-            let signature = signer.sign_device_approval(&bytes)?;
-            if signature.public_key_hex != self.machine.public_key_hex {
-                return Err(Error::Vault.into());
-            }
-            // Only the service decides whether the answer came too late. This computer's
-            // clock may be wrong, and would then refuse every approval.
-            signature.signature_hex
-        } else {
-            self.sign(signer, &bytes)?
-        };
+        Ok(action_transcript(challenge, self.key_id()?)?)
+    }
+
+    pub(crate) fn check_approval_signature(&self, signature: Signature) -> Result<String> {
+        if signature.public_key_hex != self.machine.public_key_hex {
+            return Err(Error::Vault.into());
+        }
+        Ok(signature.signature_hex)
+    }
+
+    pub(crate) async fn submit_action(
+        &self,
+        client: &AccountClient,
+        action: Action,
+        challenge: &ActionChallenge,
+        signature: String,
+    ) -> Result<EnrollmentView> {
+        // Only the service decides whether the answer came too late. This computer's
+        // clock may be wrong, and would then refuse every approval.
         let reply: ActionReply = self
             .send(
                 client,

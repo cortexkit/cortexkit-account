@@ -400,6 +400,13 @@ pub(crate) async fn read_keys_for_removal(
 /// object if one was asked for; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
 pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
+    report_with_local_approval(client, false).await
+}
+
+async fn report_with_local_approval(
+    client: &AccountClient,
+    show_local_approval: bool,
+) -> Result<Report, DevicesError> {
     let machine = match Machine::load(&machine::state_path()?) {
         Ok(machine) => machine,
         Err(machine::Error::NotEnrolled) => return Ok(Report::signed_out()),
@@ -410,7 +417,14 @@ pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
     if let Some(pending) = enrollment_state::load(&enrollment_path)?
         .filter(|pending| enrollment_state::belongs_to(pending, &machine))
     {
-        let joining = devices::joining(client, &machine, &enrollment_path, pending).await;
+        let joining = devices::joining(
+            client,
+            &machine,
+            &enrollment_path,
+            pending,
+            show_local_approval,
+        )
+        .await;
         return Ok(joining.map_or_else(
             |error| match error {
                 // This computer was never in that account.
@@ -598,7 +612,7 @@ fn service_failure(local: Report, error: ClientError) -> Report {
 /// same renderer and adds only the documented help hint.
 pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, DevicesError> {
     debug_assert!(!(json && bare));
-    let report = match report(client).await {
+    let report = match report_with_local_approval(client, !json).await {
         Err(error) if json => Report::unread(&error),
         report => report?,
     };

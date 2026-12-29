@@ -1,7 +1,7 @@
 //! Long-lived machine possession proofs are signed by the claustrum credential
 //! vault through ck-auth, without exporting their private key. Per-ceremony
 //! step-up channel keys are generated and used only in process memory.
-use std::{process::Command, time::Duration};
+use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
 
 use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, VerifyingKey};
 use rand_core::OsRng;
@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_vault_command, RunError},
+    helper_io::{run_vault_command_interruptibly, RunError},
     machine::{hex, unhex, Error},
     relay_vault::Vault,
 };
@@ -123,13 +123,27 @@ impl VaultSigner {
     }
 
     fn inventory(&self) -> Result<Vec<String>, Error> {
-        let output = self.run(&["list", "--json"], VAULT_ANSWERS)?;
+        self.inventory_interruptibly(None)
+    }
+
+    fn inventory_interruptibly(
+        &self,
+        interrupted: Option<&AtomicBool>,
+    ) -> Result<Vec<String>, Error> {
+        let output = self.run_interruptibly(&["list", "--json"], VAULT_ANSWERS, interrupted)?;
         let text = std::str::from_utf8(&output).map_err(|_| Error::Vault)?;
         crate::relay_vault::parse_inventory(text).map_err(vault_error)
     }
 
     fn present(&self) -> Result<bool, Error> {
-        Ok(self.inventory()?.iter().any(|entry| entry == &self.id))
+        self.present_interruptibly(None)
+    }
+
+    fn present_interruptibly(&self, interrupted: Option<&AtomicBool>) -> Result<bool, Error> {
+        Ok(self
+            .inventory_interruptibly(interrupted)?
+            .iter()
+            .any(|entry| entry == &self.id))
     }
 
     pub fn remove_machine_record(&self) -> Result<(), Error> {
@@ -170,11 +184,27 @@ impl VaultSigner {
     /// Runs a vault command that isn't about signing, and returns what it printed. A vault that
     /// doesn't answer must not hold this computer's login for good.
     fn run(&self, args: &[&str], limit: Duration) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.run_interruptibly(args, limit, None)
+    }
+
+    fn run_interruptibly(
+        &self,
+        args: &[&str],
+        limit: Duration,
+        interrupted: Option<&AtomicBool>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut command = self.command()?;
         command.args(args);
         let limit = test_limit().unwrap_or(limit);
         let reply =
-            run_vault_command(command, None, limit, self.deadline).map_err(|_| Error::Vault)?;
+            run_vault_command_interruptibly(command, None, limit, self.deadline, interrupted)
+                .map_err(|error| match error {
+                    RunError::Interrupted => Error::VaultProcess(error),
+                    _ => Error::Vault,
+                })?;
+        if interrupted.is_some() && crate::terminal_echo::was_interrupted(reply.status) {
+            return Err(Error::VaultProcess(RunError::Interrupted));
+        }
         if reply.vault_password_locked() {
             return Err(Error::VaultLocked);
         }
@@ -269,26 +299,39 @@ impl VaultSigner {
         self.public_key()
     }
 
+    pub(crate) fn sign_device_approval_interruptibly(
+        &self,
+        payload: &[u8],
+        interrupted: &AtomicBool,
+    ) -> Result<Signature, Error> {
+        self.sign_with_limit(payload, PERSON_ANSWERS, true, Some(interrupted))
+    }
+
     fn sign_with_limit(
         &self,
         payload: &[u8],
         limit: Duration,
         approval: bool,
+        interrupted: Option<&AtomicBool>,
     ) -> Result<Signature, Error> {
         let mut command = self.command()?;
         command.args(["sign", "--id", &self.id, "--payload-file", "-"]);
-        let reply =
-            run_sign_command(command, payload, limit, self.deadline).map_err(
-                |error| match error {
-                    RunError::Timeout | RunError::OutputLimit(_) => Error::VaultProcess(error),
-                    _ => Error::Vault,
-                },
-            )?;
+        let reply = run_sign_command(command, payload, limit, self.deadline, interrupted).map_err(
+            |error| match error {
+                RunError::Timeout | RunError::OutputLimit(_) | RunError::Interrupted => {
+                    Error::VaultProcess(error)
+                }
+                _ => Error::Vault,
+            },
+        )?;
         if reply.vault_password_locked() {
             return Err(Error::VaultLocked);
         }
         if !reply.status.success() {
             if approval {
+                if crate::terminal_echo::was_interrupted(reply.status) {
+                    return Err(Error::VaultProcess(RunError::Interrupted));
+                }
                 match reply.status.code() {
                     Some(7) => return Err(Error::ApprovalVerificationDeclined),
                     Some(8) => return Err(Error::ApprovalVerificationUnavailable),
@@ -296,7 +339,15 @@ impl VaultSigner {
                 }
             }
             // Only a vault that lists its keys without this one proves that it is gone.
-            let gone = machine_key_number(&self.id).is_ok() && matches!(self.present(), Ok(false));
+            let gone = if machine_key_number(&self.id).is_ok() {
+                match self.present_interruptibly(interrupted) {
+                    Ok(present) => !present,
+                    Err(error @ Error::VaultProcess(RunError::Interrupted)) => return Err(error),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
             return Err(if gone {
                 Error::VaultKeyGone
             } else {
@@ -324,13 +375,14 @@ fn run_sign_command(
     payload: &[u8],
     limit: Duration,
     deadline: Option<std::time::Instant>,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<crate::helper_io::CheckedReply, RunError> {
     #[cfg(test)]
     let command = match TEST_SIGN_RUNNER.with(|runner| runner.borrow_mut().take()) {
         Some(runner) => return runner(command, payload, limit),
         None => command,
     };
-    run_vault_command(command, Some(payload), limit, deadline)
+    run_vault_command_interruptibly(command, Some(payload), limit, deadline, interrupted)
 }
 
 /// Tests of a vault that never answers don't wait for minutes.
@@ -360,11 +412,11 @@ impl MachineSigner for VaultSigner {
     }
 
     fn sign(&self, payload: &[u8]) -> Result<Signature, Error> {
-        self.sign_with_limit(payload, Duration::from_secs(30), false)
+        self.sign_with_limit(payload, Duration::from_secs(30), false, None)
     }
 
     fn sign_device_approval(&self, payload: &[u8]) -> Result<Signature, Error> {
-        self.sign_with_limit(payload, PERSON_ANSWERS, true)
+        self.sign_with_limit(payload, PERSON_ANSWERS, true, None)
     }
 }
 

@@ -75,6 +75,13 @@ ck account human-token [--method github|google|email|apple|passkey]
   Devices, because the account takes a pair only from a computer that it doesn't have yet.
 - `--resume`, only with `--pair`, goes on with a request this computer already made and never
   starts a sign-in. Without one it refuses with `nothing_to_resume`.
+- While a request for the account key alone waits, human `login` (including a resumed wait)
+  and `status` show `ck callosum devices approve join <enrollment-id>` on its own line before
+  the automatic-activation time, but only if plain `ck callosum join status` reports `active`
+  and names the same account. That command lets the person verify on this computer; `ck account`
+  never runs the approval. If the bounded status read fails or cannot confirm the same account,
+  the wait text is unchanged. Pairs waiting for both halves, ended or approved requests, and
+  JSON output do not get the hint.
 - `--signed-in`, only with `--pair --json` and never with `--account`, is for an app that has
   just signed the person in. It reads `{account, account_jwt, signin_context}` as one line of
   JSON from stdin (at most 16 KiB, within 10 seconds) and adds the account's first computer
@@ -106,6 +113,15 @@ Human-token and account-link authentication drivers (not machine enrollment):
 4. Passkey: `/v1/login/passkey/prepare` returns a CLI-held handle and fragment URL; the page runs the fixed mode and displays only the code.
 
 Browser-open failure is non-terminal. Every server-returned browser URL is origin- and path-pinned before display or launch: GitHub and Google device pages, Apple's authorization endpoint, or the account service's own passkey page with the exact prepared-handle fragment. Production requires HTTPS; only the account-service base URL may use HTTP on loopback during tests.
+
+### Approving a computer
+
+`ck account devices approve <enrollment-id>` asks for the code on the joining computer. It
+checks a fresh challenge against the request it showed before asking the Credential Vault to
+verify the person and sign. Ctrl-C during verification ends and reaps the vault helper and
+prints `Nothing was approved.` to stderr. Once submission of the signed approval has started,
+Ctrl-C instead reports that the result is unconfirmed. Both exits use the platform's usual
+interrupted-process status.
 
 ### Removing a computer
 

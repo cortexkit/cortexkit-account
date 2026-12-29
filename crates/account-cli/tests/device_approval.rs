@@ -5,8 +5,14 @@
 // The native Windows vault fixture is built only with the opt-in test seam.
 #![cfg(any(unix, all(windows, feature = "test-seam")))]
 
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/interrupt.rs"]
+mod interrupt;
 #[path = "device_approval/list.rs"]
 mod list;
+#[cfg(all(unix, feature = "test-seam"))]
+#[path = "device_approval/local_approval.rs"]
+mod local_approval;
 #[cfg(all(unix, feature = "test-seam"))]
 #[path = "device_approval/removal_cli.rs"]
 mod removal_cli;
@@ -134,7 +140,7 @@ fn fake_vault(root: &std::path::Path) -> PathBuf {
     let exe = format!("{:?}", std::env::current_exe().unwrap().to_string_lossy());
     let content = format!(
         r#"#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
+import json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 ids = pathlib.Path(__file__).with_name("vault-ids.json")
 if args == ["list", "--json"] and ids.exists():
@@ -148,6 +154,12 @@ payload = sys.stdin.buffer.read()
 with open({log:?}, "ab") as log:
     log.write(payload + b"\n")
 refusal = pathlib.Path(__file__).with_name("approval-refusal")
+wait_path = pathlib.Path(__file__).with_name("approval-vault-pid")
+if payload.startswith(b"cortexkit-machine-approve|v1|") and wait_path.exists():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    wait_path.write_text(str(os.getpid()))
+    time.sleep(20)
+    sys.exit(1)
 if payload.startswith(b"cortexkit-machine-approve|v1|") and refusal.exists():
     print("private vault diagnostic", file=sys.stderr)
     sys.exit(int(refusal.read_text()))
