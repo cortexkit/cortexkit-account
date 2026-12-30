@@ -9,6 +9,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+#[path = "removal_cli_checklist.rs"]
+mod checklist_cases;
 #[path = "removal_cli_compatibility.rs"]
 mod compatibility_cases;
 #[path = "removal_cli_decisions.rs"]
@@ -33,6 +35,8 @@ const ANOTHER_ENTRY: &str =
     "Another entry of that computer may still be there. Check with `ck callosum devices list`.";
 const FINAL: &str = "This decision is final. Your other devices are still being told.";
 const BACKUP: &str = "This doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.";
+const CHECKLIST_UNKNOWN: &str = "CortexKit can't tell which keys or passwords were on that computer. Change the ones you used there.";
+const CHECKLIST_HEADING: &str = "Keys and passwords to check";
 const UNCERTAIN: &str = "It is not known whether Build server was removed. Run `ck account devices list` before you try again.";
 const CODE: &str = NONCE;
 
@@ -58,6 +62,7 @@ struct Run {
     stderr: String,
     requests: Vec<Request>,
     signatures: usize,
+    checklist_calls: Vec<Vec<String>>,
 }
 
 impl Run {
@@ -165,6 +170,18 @@ fn run_cli_with_stdout(
     answers: &str,
     stdout: Stdio,
 ) -> Run {
+    run_cli_with_setup(steps, args, input, handoff, answers, stdout, |_| {})
+}
+
+fn run_cli_with_setup(
+    steps: Vec<Step>,
+    args: &[&str],
+    input: Input,
+    handoff: HandoffMode,
+    answers: &str,
+    stdout: Stdio,
+    setup: impl FnOnce(&std::path::Path),
+) -> Run {
     let server = StandIn::new(steps);
     let home = temp_state_home();
     machine_state()
@@ -172,6 +189,7 @@ fn run_cli_with_stdout(
         .unwrap();
     let vault = fake_vault(home.path());
     fs::write(home.path().join("vault-ids.json"), r#"["relay:github"]"#).unwrap();
+    setup(home.path());
     let browser_log = home.path().join("browser-log");
     let binary = env!("CARGO_BIN_EXE_ck-account");
     let mut command = if input == Input::Pty {
@@ -234,6 +252,11 @@ fn run_cli_with_stdout(
             .lines()
             .filter(|line| line.starts_with("cortexkit-machine-removal-authorize|"))
             .count(),
+        checklist_calls: fs::read_to_string(home.path().join("vault-checklist.calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
     };
     assert!(
         !browser_log.exists(),
@@ -514,8 +537,8 @@ fn drive_browser(port: u16, secret: &str, mode: HandoffMode) {
     assert!(!page.contains(secret) && !page.contains(CODE));
 }
 
-fn advice(run: &Run, name: &str) {
-    run.text(&format!("\nChange the API keys and passwords that were on {name}. Removing it from your account does not erase its copies.\n\nCortexKit cannot tell which keys and passwords it had.\n\n{BACKUP}\n"));
+fn advice(run: &Run) {
+    run.text(&format!("\n{CHECKLIST_UNKNOWN}\n\n{BACKUP}\n"));
     assert_eq!(run.stdout.matches("backup").count(), 1);
     assert_eq!(
         run.requests
@@ -527,7 +550,8 @@ fn advice(run: &Run, name: &str) {
 }
 
 fn no_advice(run: &Run) {
-    run.omits("Change the API keys and passwords");
+    run.omits(CHECKLIST_HEADING);
+    run.omits(CHECKLIST_UNKNOWN);
     run.omits("cloud backup");
     assert!(!run
         .requests
@@ -625,7 +649,7 @@ fn real_terminal_explicit_email_and_paste_use_the_renewed_bearer_and_one_signatu
     assert!(scope < link, "scope must be shown before the approval link");
     run.text("Build server is removed from your account and from Connected Devices.");
     run.text(FINAL);
-    advice(&run, TARGET);
+    advice(&run);
 }
 
 #[test]
@@ -658,7 +682,7 @@ fn loopback_display_rejects_bad_handbacks_then_finishes_or_declines_in_the_brows
             run.counts(1, [1, 1, 1, 1, 1, 0, 0]);
             run.text("Build server is removed from your account and from Connected Devices.");
             run.omits(FINAL);
-            advice(&run, TARGET);
+            advice(&run);
         }
         assert_eq!(run.signatures, usize::from(!decline));
     }

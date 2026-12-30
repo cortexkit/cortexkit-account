@@ -154,9 +154,16 @@ The account service decides whether a confirmation came too late. In the
 one-sign-in flow, if the signed decision's reply is lost, the CLI can resend the
 same signed request once. If it cannot verify the result, it asks the person to
 run `ck account devices list` before trying again. A verified decision is final
-even when other devices are still being told. Removing a computer does not erase
-its copies of keys or passwords or change the cloud backup; the removed computer
-may still be able to read that backup.
+even when other devices are still being told.
+
+After the service confirms a new removal of another computer, the CLI shows a
+checklist of keys and passwords when the Credential Vault has reported copies
+for that computer's pairing. It asks the vault about the pairing during sign-in
+and reads the reported names only after confirmation. A missing list, an older
+vault, or a failed check does not affect the removal. The list may be incomplete;
+change those keys and passwords where they come from. Removing a computer does
+not erase its copies or change the cloud backup; the removed computer may still
+be able to read that backup.
 
 ## 4. One merge per invocation
 

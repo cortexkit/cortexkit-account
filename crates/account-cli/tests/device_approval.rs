@@ -143,6 +143,28 @@ fn fake_vault(root: &std::path::Path) -> PathBuf {
 import json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 ids = pathlib.Path(__file__).with_name("vault-ids.json")
+checklist = pathlib.Path(__file__).with_name("vault-checklist.json")
+if args[0] == "secret" and checklist.exists():
+    settings = json.loads(checklist.read_text())
+    verb = args[1]
+    with checklist.with_suffix(".calls").open("a") as calls:
+        calls.write(json.dumps(args) + "\n")
+    assert sys.stdin.buffer.read() == b"", "checklist received input"
+    if verb == "copies-check":
+        log = pathlib.Path({log:?})
+        assert b"cortexkit-machine-removal-authorize|" not in log.read_bytes()
+    if verb == "copies" and "confirmed" in settings:
+        assert pathlib.Path(settings["confirmed"]).exists(), "names read before the decision"
+    result = settings[verb]
+    if result == "hang":
+        signal.alarm(12)
+        signal.pause()
+        sys.exit(1)
+    if result == "usage":
+        print("error: unknown command; Usage: ck-auth secret", file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps(result))
+    sys.exit(0)
 if args == ["list", "--json"] and ids.exists():
     credentials = [dict(id=i, state="active") for i in json.loads(ids.read_text())]
     print(json.dumps(dict(v=1, credentials=credentials)))

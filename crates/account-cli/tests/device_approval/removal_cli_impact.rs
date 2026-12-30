@@ -89,7 +89,7 @@ fn verified_shapes_print_only_their_own_scope_with_safe_names() {
                 }
                 run.omits(CHANGE);
                 run.omits_credential(&ceremony.attestation);
-                advice(&run, inside);
+                advice(&run);
             }
         }
     }
@@ -305,7 +305,7 @@ fn changed_scope_entries_and_warning_require_fresh_yes() {
             }
             if input == Input::Pipe { run.text("Run this command in a terminal to confirm."); run.omits(QUESTION); }
             else { assert_eq!(run.stdout.matches(QUESTION).count(), 1); }
-            if yes { run.text(&decision_text(after, TARGET, TARGET)); advice(&run, TARGET); }
+            if yes { run.text(&decision_text(after, TARGET, TARGET)); advice(&run); }
             else { run.text("Nothing was removed."); no_advice(&run); }
         }
     }
