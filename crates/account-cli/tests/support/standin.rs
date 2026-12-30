@@ -537,15 +537,19 @@ fn respond(stream: &mut TcpStream, status: u16, body: &str, headers: &[(String, 
 /// The sealed worker-token challenge shape (section 14, "sealed(worker_token)"). The
 /// client decodes this payload before signing, so its members are the documented set.
 pub fn token_challenge() -> Value {
+    token_challenge_for(KEY_ID)
+}
+
+pub fn token_challenge_for(key_id: &str) -> Value {
     json!({
-        "challenge": format!("{}.{}", b64url(&worker_payload()), b64url(&[2_u8; 32])),
+        "challenge": sealed_worker_challenge_for(key_id),
         "expires_at_ms": 1800000300000u64
     })
 }
 
 /// The same challenge for the token that the service for GitHub events takes.
 pub fn relay_token_challenge() -> Value {
-    let mut payload: Value = serde_json::from_slice(&worker_payload()).unwrap();
+    let mut payload: Value = serde_json::from_slice(&worker_payload(KEY_ID)).unwrap();
     payload["aud"] = json!("cortexkit-webhook-relay");
     json!({
         "challenge": format!("{}.{}", b64url(&serde_json::to_vec(&payload).unwrap()), b64url(&[2_u8; 32])),
@@ -553,13 +557,13 @@ pub fn relay_token_challenge() -> Value {
     })
 }
 
-fn worker_payload() -> Vec<u8> {
+fn worker_payload(key_id: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "v": 1,
         "kid": "test",
         "purpose": "worker_token",
         "account": ACCOUNT,
-        "key_id": KEY_ID,
+        "key_id": key_id,
         "key_seq": 1,
         "account_seq": 1,
         "aud": "cortexkit-account",
@@ -578,11 +582,19 @@ fn b64url(bytes: &[u8]) -> String {
 
 /// The sealed challenge the worker-token reply names, so a test can compare it.
 pub fn sealed_worker_challenge() -> String {
-    format!("{}.{}", b64url(&worker_payload()), b64url(&[2_u8; 32]))
+    sealed_worker_challenge_for(KEY_ID)
+}
+
+pub fn sealed_worker_challenge_for(key_id: &str) -> String {
+    format!(
+        "{}.{}",
+        b64url(&worker_payload(key_id)),
+        b64url(&[2_u8; 32])
+    )
 }
 
 pub fn relay_challenge(request_id: &str) -> Value {
-    let mut payload: Value = serde_json::from_slice(&worker_payload()).unwrap();
+    let mut payload: Value = serde_json::from_slice(&worker_payload(KEY_ID)).unwrap();
     payload.as_object_mut().unwrap().remove("aud");
     payload["purpose"] = json!("relay_credential_mint");
     payload["source"] = json!("github");

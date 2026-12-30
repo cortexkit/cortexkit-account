@@ -10,6 +10,9 @@
 mod interrupt;
 #[path = "device_approval/list.rs"]
 mod list;
+#[cfg(feature = "test-seam")]
+#[path = "device_approval/list_json.rs"]
+mod list_json;
 #[cfg(all(unix, feature = "test-seam"))]
 #[path = "device_approval/local_approval.rs"]
 mod local_approval;
@@ -340,17 +343,22 @@ fn possession(purpose: &str) -> Value {
 }
 
 fn token_steps() -> Vec<support::standin::Step> {
+    token_steps_for(KEY_ID)
+}
+
+fn token_steps_for(key_id: &'static str) -> Vec<support::standin::Step> {
     vec![
-        Step::new("POST", "/v1/machine/token/challenge", token_challenge())
-        .expect(|request| {
+        Step::new("POST", "/v1/machine/token/challenge", token_challenge_for(key_id))
+        .expect(move |request| {
             exactly(request.body(), &["key_id", "aud"]);
+            assert_eq!(request.body()["key_id"], key_id);
             assert_eq!(request.body()["aud"], "cortexkit-account");
         }),
-        Step::new("POST", "/v1/machine/token", json!({"jwt": WORKER_JWT})).expect(|request| {
+        Step::new("POST", "/v1/machine/token", json!({"jwt": WORKER_JWT})).expect(move |request| {
             exactly(request.body(), &["key_id", "aud", "challenge", "sig_hex"]);
             let expected = format!(
-                "cortexkit-device-auth|v1|account.cortexkit.io|{ACCOUNT}|{KEY_ID}|{}|cortexkit-account",
-                sealed_worker_challenge()
+                "cortexkit-device-auth|v1|account.cortexkit.io|{ACCOUNT}|{key_id}|{}|cortexkit-account",
+                sealed_worker_challenge_for(key_id)
             );
             verify(
                 expected.into_bytes(),

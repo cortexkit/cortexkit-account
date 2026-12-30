@@ -485,6 +485,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             }
             return output.finish(result);
         }
+        Some(Command::Devices {
+            command: devices_cli::Command::List { json: true, .. },
+        }) => return Ok(cortexkit_account_cli::devices_list_json::run(base_url).await?),
         Some(command) => command,
         None => return Ok(status::run(&AccountClient::new(base_url)?, false, true).await?),
     };

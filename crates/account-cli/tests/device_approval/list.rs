@@ -193,6 +193,39 @@ impl Inbox {
 
 #[cfg(feature = "test-seam")]
 #[test]
+fn text_list_reads_unqualified_machine_keys() {
+    let home = temp_state_home();
+    machine_state()
+        .save(&home.path().join("cortexkit/account/machine.json"))
+        .unwrap();
+    let server = StandIn::new(
+        Inbox {
+            computers: vec![live_key(KEY_ID, "Text list computer", None)],
+            ..Inbox::default()
+        }
+        .steps(&[]),
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["--base-url", &server.base, "devices", "list"])
+        .env(platform::STATE_ENV, home.path())
+        .env("CK_AUTH_BIN", fake_vault(home.path()))
+        .env("CK_BIN", home.path().join("absent-ck"))
+        .output()
+        .unwrap();
+    let requests = server.requests();
+    server.finish();
+    let key_reads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == "/v1/machine/keys")
+        .collect();
+    assert_eq!(key_reads.len(), 1);
+    assert_eq!(key_reads[0].query, None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Text list computer"));
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
 fn closed_devices_list_stdout_fails_only_for_a_page_that_acknowledges_notices() {
     let home = temp_state_home();
     machine_state()

@@ -14,13 +14,15 @@ use crate::{
     callosum_account::{self, Account as ConnectedAccount},
     client::{is_printable_code, AccountClient, ClientError, Pause, ReplyWithMetadata},
     device_scalar::{validate_hex32, validate_ulid},
-    devices::{self, DevicesError, Joining, Session},
+    devices::{self, DevicesError, Joining, JoiningRead, Session},
     enrollment_state,
     flow::LoginMethod,
     join_enroll,
     machine::{self, Machine},
     notice::local_time,
 };
+
+pub(crate) const SIGNED_OUT_MESSAGE: &str = "Not signed in. Run `ck account login`.";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,7 +173,7 @@ impl Report {
         }
     }
 
-    fn local(machine: &Machine) -> Self {
+    pub(crate) fn local(machine: &Machine) -> Self {
         Self {
             signed_in: true,
             account_id: (machine::ulid(&machine.account).is_ok()).then(|| machine.account.clone()),
@@ -186,7 +188,7 @@ impl Report {
         }
     }
 
-    fn exit_code(&self) -> i32 {
+    pub(crate) fn exit_code(&self) -> i32 {
         if self
             .error
             .as_ref()
@@ -206,7 +208,7 @@ impl Report {
     }
 
     /// What can be said when this computer's own files or its vault can't be read.
-    fn unread(error: &DevicesError) -> Self {
+    pub(crate) fn unread(error: &DevicesError) -> Self {
         use crate::deletion::TerminalRefusal;
         use machine::Error;
         if TerminalRefusal::from_error(error) == Some(TerminalRefusal::Deleted) {
@@ -395,6 +397,39 @@ pub(crate) async fn read_keys_for_removal(
     })
 }
 
+/// Checks a sign-in request without collecting it or opening the vault.
+pub(crate) async fn read_joining(
+    client: &AccountClient,
+    machine: &Machine,
+    read: JoiningRead,
+) -> Result<Option<Report>, DevicesError> {
+    // A request that waits is reported without the vault, which may be closed.
+    let enrollment_path = enrollment_state::path()?;
+    if let Some(pending) = enrollment_state::load(&enrollment_path)?
+        .filter(|pending| enrollment_state::belongs_to(pending, machine))
+    {
+        let joining = devices::joining(client, machine, &enrollment_path, pending, read).await;
+        return Ok(Some(joining.map_or_else(
+            |error| match error {
+                // This computer was never in that account.
+                ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
+                    Report::signed_out().failure(
+                        crate::deletion::ACCOUNT_DELETED,
+                        machine::what_ended_request(&error).to_string(),
+                        true,
+                    )
+                }
+                error => service_failure(Report::signed_out(), error),
+            },
+            Report::joining,
+        )));
+    }
+    if machine.key_id.is_none() {
+        return Ok(unanswered(machine)?.map(Report::joining));
+    }
+    Ok(None)
+}
+
 /// Reads local state and, when possible, refreshes it from the account service.
 /// Local metadata and vault failures remain ordinary errors, which `run` puts into the JSON
 /// object if one was asked for; HTTP refusals and
@@ -412,36 +447,19 @@ async fn report_with_local_approval(
         Err(machine::Error::NotEnrolled) => return Ok(Report::signed_out()),
         Err(error) => return Err(error.into()),
     };
-    // A request that waits is reported without the vault, which may be closed.
-    let enrollment_path = enrollment_state::path()?;
-    if let Some(pending) = enrollment_state::load(&enrollment_path)?
-        .filter(|pending| enrollment_state::belongs_to(pending, &machine))
-    {
-        let joining = devices::joining(
-            client,
-            &machine,
-            &enrollment_path,
-            pending,
+    if let Some(report) = read_joining(
+        client,
+        &machine,
+        JoiningRead::Status {
             show_local_approval,
-        )
-        .await;
-        return Ok(joining.map_or_else(
-            |error| match error {
-                // This computer was never in that account.
-                ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
-                    Report::signed_out().failure(
-                        crate::deletion::ACCOUNT_DELETED,
-                        machine::what_ended_request(&error).to_string(),
-                        true,
-                    )
-                }
-                error => service_failure(Report::signed_out(), error),
-            },
-            Report::joining,
-        ));
+        },
+    )
+    .await?
+    {
+        return Ok(report);
     }
     if machine.key_id.is_none() {
-        return Ok(unanswered(&machine)?.map_or_else(Report::signed_out, Report::joining));
+        return Ok(Report::signed_out());
     }
     let session = Session::load()?;
     let machine = session.machine.clone();
@@ -555,7 +573,7 @@ fn unanswered(machine: &Machine) -> Result<Option<Joining>, machine::Error> {
     }))
 }
 
-fn service_failure(local: Report, error: ClientError) -> Report {
+pub(crate) fn service_failure(local: Report, error: ClientError) -> Report {
     match error {
         ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted) => {
             Report::account_deleted()
@@ -701,7 +719,7 @@ fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
         } else if let Some(error) = &report.error {
             writeln!(output, "{}", error.message)?;
         } else {
-            writeln!(output, "Not signed in. Run `ck account login`.")?;
+            writeln!(output, "{SIGNED_OUT_MESSAGE}")?;
         }
         return Ok(());
     }

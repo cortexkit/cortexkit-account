@@ -114,6 +114,36 @@ Human-token and account-link authentication drivers (not machine enrollment):
 
 Browser-open failure is non-terminal. Every server-returned browser URL is origin- and path-pinned before display or launch: GitHub and Google device pages, Apple's authorization endpoint, or the account service's own passkey page with the exact prepared-handle fragment. Production requires HTTPS; only the account-service base URL may use HTTP on loopback during tests.
 
+### Listing computers for an app
+
+`ck account devices list --json` prints one UTF-8 JSON document and a newline to
+stdout. It does not open a browser, prompt, collect a sign-in request, acknowledge
+notices or write the account file. It may read the status of an unfinished sign-in
+or let the vault sign for a machine token. `--json` and `--all` cannot be combined.
+The text list is unchanged.
+
+The document has `v: 1`, `account` (the saved account ID, or `null`),
+`computers`, and `error`. On success `error` is `null`, and `computers` contains
+only active keys, in service order. Each computer has `key_id`, a cleaned `name`,
+`this_computer`, `added_at_ms`, and `last_used_at_ms` (`null` if unknown). Only this
+command requests `GET /v1/machine/keys?linked=1`:
+
+- A `rendezvous` link with a 64-character lowercase hex device ID yields
+  `connected: true` and `pairing_fingerprint`: the first 16 bytes of the SHA-256
+  digest of the 32 decoded key bytes, as lowercase hex.
+- An explicit `linked: null` yields `connected: false`, without a fingerprint.
+- A missing or unrecognized link yields neither field. If the service refuses the
+  query with HTTP 400 or 404, the CLI retries once without it, and all links are unknown.
+
+If the list is unavailable, `computers` is `null` and `error` has `code` and
+`message`. Operational errors use the same code, message and exit status as
+`ck account status --json`: for example, `vault_error` for a locked or unavailable
+vault, `unreachable` for a connection failure, and `machine_revoked` for a key
+the service refuses as revoked. Ordinary errors exit 1; `account_deleted` exits 5.
+Two additional codes describe states that status already reports without an error:
+`not_signed_in` means there is no usable sign-in, and `waiting_for_approval`
+reports an unfinished sign-in request with the same message as status. Both exit 0.
+
 ### Approving a computer
 
 `ck account devices approve <enrollment-id>` asks for the code on the joining computer. It

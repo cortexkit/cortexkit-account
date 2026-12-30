@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn removal_discovery_reads_unqualified_machine_keys() {
+    let mut steps = token_steps();
+    steps.push(keys_step(list_keys(TARGET)));
+    let run = run_cli(
+        steps,
+        &["Unknown computer"],
+        Input::Pipe,
+        HandoffMode::Paste,
+        "",
+    );
+    let key_reads: Vec<_> = run
+        .requests
+        .iter()
+        .filter(|request| request.path == "/v1/machine/keys")
+        .collect();
+    assert_eq!(key_reads.len(), 1);
+    assert_eq!(key_reads[0].query, None);
+    run.success(false);
+    run.text("Computer not found.");
+}
+
+#[test]
 fn one_step_offers_only_linked_methods_with_email_last() {
     let ceremony = Ceremony::new("email", HandoffMode::Paste);
     let mut steps = discovery(TARGET);

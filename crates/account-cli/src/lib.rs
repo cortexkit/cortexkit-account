@@ -9,6 +9,7 @@ mod device_list;
 pub mod device_scalar;
 pub mod device_transcript;
 pub mod devices;
+pub mod devices_list_json;
 pub mod display;
 pub mod enrollment_state;
 pub mod first_computer;
