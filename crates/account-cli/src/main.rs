@@ -1456,7 +1456,9 @@ fn browser_handoff(output: &login_output::Output, paste: bool) -> Result<Handoff
 const FIRST_TRY_UNKNOWN: &str = "It isn't known whether this computer's first try to join arrived. If it did, signing in to the same account goes on with it.";
 
 const LOST_KEY: &str = "This computer's account key isn't in the Credential Vault any more, for example after a fresh start of CortexKit or with a restored vault. This computer gets a new key, so please sign in once more.";
-const OLD_ENTRY_STAYS: &str = "Its old entry stays in your account. Look for it afterwards with `ck account devices list`, and remove it.";
+// The account can have linked the lost key with this computer's Connected Devices. Removing that
+// entry then removes the linked device, too.
+const OLD_ENTRY_STAYS: &str = "Its old entry stays in your account. Leave it there while Connected Devices is signed in on this computer, because removing it can sign that out, too. Otherwise look for it afterwards with `ck account devices list`, and remove it.";
 const OLD_REQUEST_STAYS: &str = "Its earlier request may still wait in your account. Look for it afterwards with `ck account devices list`, and cancel it.";
 const NEW_KEY: &str = "This computer gets a new key, so please sign in once more.";
 
