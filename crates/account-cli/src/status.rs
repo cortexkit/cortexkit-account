@@ -623,7 +623,14 @@ async fn report_with_local_approval(
             true,
         ));
     }
-    let keys = match read_keys(client, &jwt).await {
+    // The name that Alfonso shows needs the key's link to Connected Devices, which the service
+    // sends only if it is asked for. The JSON object doesn't have that name.
+    let keys = if show_local_approval {
+        read_linked_keys(client, &jwt).await
+    } else {
+        read_keys(client, &jwt).await
+    };
+    let keys = match keys {
         Ok(keys) => keys,
         Err(error) => return Ok(service_failure(local, error)),
     };

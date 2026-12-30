@@ -407,6 +407,7 @@ fn known_helper_reason(code: &str) -> Option<&'static str> {
         "already_waiting" => "Another request of this computer is still waiting.",
         "no_machine_key" => "The vault has no account key for this computer.",
         "ended" => "The request has ended.",
+        "account_key_unproven" => "This computer couldn't check that the answer really came from CortexKit. If you're in a company network, try again from another one.",
         "account_key_mismatch" => "This computer doesn't recognize the account's signing key. This never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
         _ => return None,
     })
@@ -732,6 +733,11 @@ mod tests {
                 "This computer has already joined an account.".into()
             )
         );
+        let (code, message) = refusal(
+            r#"{"error":{"code":"refused","message":"m","detail":{"reason":"account_key_unproven"}}}"#,
+        );
+        assert_eq!(code, "account_key_unproven");
+        assert!(message.contains("really came from CortexKit"), "{message}");
         assert_eq!(
             refusal(r#"{"error":{"code":"refused","message":"m","detail":{"reason":"mismatch"}}}"#),
             ("mismatch".into(), UNKNOWN_REASON.into())
