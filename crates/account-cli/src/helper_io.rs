@@ -38,7 +38,11 @@ pub enum RunError {
 enum Done {
     Input,
     Stdout(Zeroizing<Vec<u8>>),
-    Stderr { matched: bool, only_line: bool },
+    Stderr {
+        matched: bool,
+        only_line: bool,
+        empty: bool,
+    },
 }
 
 /// Without `input` the helper reads nothing. It never gets this program's own input: its output
@@ -58,6 +62,7 @@ pub(crate) struct CheckedReply {
     pub stdout: Zeroizing<Vec<u8>>,
     pub matched: bool,
     pub(crate) only_line: bool,
+    pub(crate) stderr_empty: bool,
 }
 
 impl CheckedReply {
@@ -169,6 +174,7 @@ pub(crate) fn run_command(
                 Ok(Done::Stderr {
                     matched,
                     only_line: matched && lines.next().is_none(),
+                    empty: n == 0,
                 })
             }
             Ok(_) => Err(RunError::OutputLimit("stderr")),
@@ -182,6 +188,7 @@ pub(crate) fn run_command(
         let mut stdout = Zeroizing::new(Vec::new());
         let mut matched = false;
         let mut only_line = false;
+        let mut stderr_empty = false;
         while pending > 0 {
             let remaining = remaining_time(deadline, interrupted)?;
             // Check for Ctrl-C even when the child still has both output pipes open.
@@ -198,9 +205,11 @@ pub(crate) fn run_command(
                         Done::Stderr {
                             matched: found,
                             only_line: single,
+                            empty,
                         } => {
                             matched = found;
                             only_line = single;
+                            stderr_empty = empty;
                         }
                     }
                     pending -= 1;
@@ -218,6 +227,7 @@ pub(crate) fn run_command(
                     stdout,
                     matched,
                     only_line,
+                    stderr_empty,
                 });
             }
             thread::sleep(remaining.min(EXIT_CHECK_INTERVAL));

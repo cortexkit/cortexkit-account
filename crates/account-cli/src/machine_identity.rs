@@ -1,5 +1,6 @@
 //! The identity from a completion challenge, and consent to enroll with that identity.
 use crate::{
+    connected_devices::{EnrollmentQuestion, SharedPermissions},
     flow::LoginMethod,
     machine::{ulid, Error},
 };
@@ -213,10 +214,12 @@ pub struct Confirmation<'a, C> {
     /// The account Connected Devices on this computer is in, if only the vault key is
     /// being added there. The sign-in must be for the same account.
     pub connected_devices_account: Option<&'a str>,
+    /// Only explicit paired logins can delegate the account question to Connected Devices.
+    pub shared_permissions: Option<&'a SharedPermissions<'a>>,
 }
 
 impl<C: Confirmer> Confirmation<'_, C> {
-    pub(crate) fn confirm(&self, identity: &Identity) -> Result<(), Error> {
+    pub(crate) async fn confirm(&self, identity: &Identity) -> Result<(), Error> {
         if self
             .expected_method
             .is_some_and(|method| method != identity.method())
@@ -251,6 +254,18 @@ impl<C: Confirmer> Confirmation<'_, C> {
         }
         // Loopback is shared by all local users: receiving the browser hand-back
         // does not prove that the computer's owner signed into the intended account.
+        // Show the sign-in identity before either question, and require an answer
+        // before signing the completion even if Connected Devices asks instead.
+        if let Some(permissions) = self.shared_permissions {
+            match permissions.enrollment_question(&identity.account).await? {
+                EnrollmentQuestion::AskHere => {}
+                EnrollmentQuestion::ConnectedDevicesAsks => {
+                    permissions.confirm_delegated(&identity.account).await?;
+                    return Ok(());
+                }
+                EnrollmentQuestion::AlreadyConfirmed => return Ok(()),
+            }
+        }
         let answer = self
             .confirmer
             .prompt("Join this computer to this account? [y/N] ")?;

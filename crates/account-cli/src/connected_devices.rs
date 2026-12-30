@@ -12,7 +12,14 @@
 //! Other failures count as unavailable for joins and as command errors for rename.
 
 use std::{
+    cell::RefCell,
     collections::{hash_map::Entry, HashMap},
+    future::Future,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -28,8 +35,9 @@ use crate::{
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
     device_scalar::{decimal_value, validate_hex32},
     helper::Helper,
-    helper_io::{run_bounded, run_checking_diagnostic, RunError},
+    helper_io::{run_bounded, run_checking_diagnostic, CheckedReply, RunError},
     machine::ulid,
+    terminal_echo,
 };
 
 #[derive(Default)]
@@ -477,6 +485,84 @@ pub struct ConnectedDevices {
     deadline: Option<std::time::Instant>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SharedPermissionsError {
+    #[error("Shared permissions were not confirmed.")]
+    Declined,
+    #[error(transparent)]
+    Step(#[from] StepError),
+}
+
+#[derive(Clone, Copy)]
+enum PermissionCheck {
+    Legacy,
+    Delegated,
+}
+
+pub(crate) enum EnrollmentQuestion {
+    AskHere,
+    ConnectedDevicesAsks,
+    AlreadyConfirmed,
+}
+
+/// Remembers the shared-permissions check for each account during a login, including retries.
+pub struct SharedPermissions<'a> {
+    join: &'a ConnectedDevices,
+    checked: RefCell<HashMap<String, PermissionCheck>>,
+}
+
+impl<'a> SharedPermissions<'a> {
+    pub fn new(join: &'a ConnectedDevices) -> Self {
+        Self {
+            join,
+            checked: RefCell::default(),
+        }
+    }
+
+    pub(crate) async fn enrollment_question(
+        &self,
+        account: &str,
+    ) -> Result<EnrollmentQuestion, SharedPermissionsError> {
+        let checked = self.checked.borrow().get(account).copied();
+        match checked {
+            Some(PermissionCheck::Delegated) => Ok(EnrollmentQuestion::AlreadyConfirmed),
+            Some(PermissionCheck::Legacy) => Ok(EnrollmentQuestion::AskHere),
+            None => self.join.enrollment_question(account).await,
+        }
+    }
+
+    pub(crate) async fn confirm_delegated(
+        &self,
+        account: &str,
+    ) -> Result<(), SharedPermissionsError> {
+        self.ask(account, false, PermissionCheck::Delegated).await
+    }
+
+    pub async fn confirm(&self, account: &str, json: bool) -> Result<(), SharedPermissionsError> {
+        if self.checked.borrow().contains_key(account) {
+            return Ok(());
+        }
+        self.ask(account, json, PermissionCheck::Legacy).await
+    }
+
+    async fn ask(
+        &self,
+        account: &str,
+        json: bool,
+        check: PermissionCheck,
+    ) -> Result<(), SharedPermissionsError> {
+        if !self
+            .join
+            .confirm_shared_permissions(account, json, check)
+            .await?
+        {
+            return Err(SharedPermissionsError::Declined);
+        }
+        self.checked.borrow_mut().insert(account.into(), check);
+        Ok(())
+    }
+}
+
 enum CallosumStep<'a> {
     Join(&'a str),
     Rename(&'a str),
@@ -587,50 +673,76 @@ impl ConnectedDevices {
         self.run(CallosumStep::Rename(name), None).map(|_| ())
     }
 
-    /// Ask before opening a join for `account`. Only a recognized parser reply enables the
-    /// foreground command: older versions get to ask the person after the join as before.
-    pub async fn confirm_shared_permissions(
+    async fn enrollment_question(
+        &self,
+        account: &str,
+    ) -> Result<EnrollmentQuestion, SharedPermissionsError> {
+        use EnrollmentQuestion::{AskHere, ConnectedDevicesAsks};
+        let Ok(mut command) = Helper::Ck.command() else {
+            return Ok(AskHere);
+        };
+        let Ok(mut interrupts) = terminal_echo::interrupts() else {
+            return Ok(AskHere);
+        };
+        command.args([
+            "callosum",
+            "use-shared-permissions",
+            "--account",
+            account,
+            "--check",
+        ]);
+        let mut foreground = terminal_echo::ForegroundInterrupt::take_over();
+        match run_shared_permissions_probe(command, self.deadline, &[], interrupts.recv()).await {
+            Err(RunError::Interrupted) => {
+                foreground.received();
+                Err(SharedPermissionsError::Declined)
+            }
+            Ok(reply) if terminal_echo::was_interrupted(reply.status) => {
+                foreground.received();
+                Err(SharedPermissionsError::Declined)
+            }
+            Ok(reply)
+                if reply.status.success()
+                    && reply.stderr_empty
+                    && matches!(
+                        reply.stdout.as_slice(),
+                        b"{\"will_ask\":true}\n"
+                            | b"{\"will_ask\":true}\r\n"
+                            | b"{\"will_ask\":true}"
+                    ) =>
+            {
+                Ok(ConnectedDevicesAsks)
+            }
+            _ => Ok(AskHere),
+        }
+    }
+
+    /// Ask before opening a join. A positive read-only check already established support;
+    /// otherwise only a recognized parser reply enables the foreground command.
+    async fn confirm_shared_permissions(
         &self,
         account: &str,
         json: bool,
+        check: PermissionCheck,
     ) -> Result<bool, StepError> {
-        use crate::terminal_echo;
-        use std::{
-            process::Stdio,
-            sync::{
-                atomic::{AtomicBool, Ordering},
-                Arc,
-            },
-        };
-
-        let mut probe = Helper::Ck.command().map_err(|_| not_located())?;
-        probe.args(["callosum", "use-shared-permissions", "--account"]);
         let mut interrupts = terminal_echo::interrupts().map_err(|_| unavailable(NOT_COMPLETED))?;
         let mut foreground = terminal_echo::ForegroundInterrupt::take_over();
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let probe_interrupted = Arc::clone(&interrupted);
-        let deadline = self.deadline;
-        let mut probing = tokio::task::spawn_blocking(move || {
-            shared_permissions_probe(probe, deadline, &probe_interrupted)
-        });
-        let probe = tokio::select! {
-            biased;
-            _ = interrupts.recv() => {
-                foreground.received();
-                interrupted.store(true, Ordering::Relaxed);
-                let _ = probing.await;
-                return Ok(false);
+        if matches!(check, PermissionCheck::Legacy) {
+            let mut probe = Helper::Ck.command().map_err(|_| not_located())?;
+            probe.args(["callosum", "use-shared-permissions", "--account"]);
+            // The parser refuses a missing account before opening a connection or a terminal.
+            const SUPPORTED: &[&str] = &["ck-callosum: --account needs an account id"];
+            match run_shared_permissions_probe(probe, self.deadline, SUPPORTED, interrupts.recv())
+                .await
+            {
+                Ok(reply) if reply.status.code() == Some(1) && reply.matched => {}
+                Ok(_) => return Ok(true),
+                Err(RunError::Interrupted) => {
+                    foreground.received();
+                    return Ok(false);
+                }
+                Err(_) => return Err(unavailable(NOT_COMPLETED)),
             }
-            result = &mut probing => result.map_err(|_| unavailable(NOT_COMPLETED))?,
-        };
-        match probe {
-            Ok(false) => return Ok(true),
-            Ok(true) => {}
-            Err(RunError::Interrupted) => {
-                foreground.received();
-                return Ok(false);
-            }
-            Err(_) => return Err(unavailable(NOT_COMPLETED)),
         }
 
         let mut command = Helper::Ck.command().map_err(|_| not_located())?;
@@ -744,22 +856,33 @@ impl ConnectedDevices {
     }
 }
 
-fn shared_permissions_probe(
-    command: std::process::Command,
-    deadline: Option<std::time::Instant>,
-    interrupted: &std::sync::atomic::AtomicBool,
-) -> Result<bool, RunError> {
-    // The argument parser refuses a missing account before opening a connection or a terminal.
-    const SUPPORTED: &[&str] = &["ck-callosum: --account needs an account id"];
-    let reply = crate::helper_io::run_command(
-        command,
-        None,
-        STEP_TIME,
-        deadline,
-        SUPPORTED,
-        Some(interrupted),
-    )?;
-    Ok(reply.status.code() == Some(1) && reply.matched)
+async fn run_shared_permissions_probe(
+    command: Command,
+    deadline: Option<Instant>,
+    diagnostics: &'static [&'static str],
+    interrupt: impl Future<Output = Option<()>>,
+) -> Result<CheckedReply, RunError> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let probe_interrupted = Arc::clone(&interrupted);
+    let mut probing = tokio::task::spawn_blocking(move || {
+        crate::helper_io::run_command(
+            command,
+            None,
+            STEP_TIME,
+            deadline,
+            diagnostics,
+            Some(&probe_interrupted),
+        )
+    });
+    tokio::select! {
+        biased;
+        _ = interrupt => {
+            interrupted.store(true, Ordering::Relaxed);
+            let _ = probing.await;
+            Err(RunError::Interrupted)
+        }
+        result = &mut probing => result.map_err(|_| RunError::Output)?,
+    }
 }
 
 const STEP_TIME: Duration = Duration::from_secs(120);

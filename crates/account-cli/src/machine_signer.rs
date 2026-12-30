@@ -482,6 +482,7 @@ mod approval_signing_tests {
                     stdout: Zeroizing::new(stdout),
                     matched: false,
                     only_line: false,
+                    stderr_empty: true,
                 })
             }));
         });

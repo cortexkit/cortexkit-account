@@ -4,7 +4,11 @@ use super::*;
 const SUPPORTED: &str = "ck-callosum: --account needs an account id\nRun 'ck callosum use-shared-permissions --help' for usage.";
 const OLD_OPTION: &str = "ck-callosum: unexpected argument \"--account\"\nRun 'ck callosum use-shared-permissions --help' for usage.";
 const OLD_COMMAND: &str = "unknown command 'use-shared-permissions'";
+const OLD_CHECK: &str = "ck-callosum: unexpected argument \"--check\"\n";
 const REFUSAL: &str = "This computer wasn't connected. Its chats, projects and saved keys stay as they are, and nothing was deleted. Run ck account login --pair to be asked again.";
+const LOCAL_QUESTION: &str = "Join this computer to this account? [y/N]";
+const WILL_ASK: &str = "{\"will_ask\":true}\n";
+const WILL_NOT_ASK: &str = "{\"will_ask\":false}\n";
 
 fn probe(stderr: &str) -> Value {
     json!({"step": "shared-permissions-probe", "usage_error": true, "stderr": stderr, "exit": 1})
@@ -23,6 +27,18 @@ pub(super) fn probe_count(replay: &PairReplay) -> usize {
         .unwrap_or_default()
         .lines()
         .count()
+}
+
+fn check_count(replay: &PairReplay) -> usize {
+    fs::read_to_string(replay.run._dir.path().join("shared-permissions-checks"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn check(account: &str, stdout: &str, stderr: &str, exit: i32) -> Value {
+    json!({"step": "shared-permissions-check", "account": account,
+        "recorded": {"stdout": stdout, "stderr": stderr, "exit": exit}})
 }
 
 #[cfg(unix)]
@@ -68,6 +84,7 @@ fn old_shared_permissions_probes_do_not_block_the_join() {
             0,
         );
         assert_eq!(probe_count(&replay), 1);
+        assert_eq!(check_count(&replay), 0);
         start_again::assert_joined(&replay);
     }
 }
@@ -114,6 +131,7 @@ fn declining_shared_permissions_withdraws_staging_and_keeps_stdout_json() {
     );
     assert_no_pair_files(&replay);
     assert_eq!(probe_count(&replay), 1);
+    assert_eq!(check_count(&replay), 0);
     replay.finish_script();
     fresh.server.finish();
 }
@@ -170,6 +188,7 @@ fn apps_sign_in_asks_before_joining_and_a_no_withdraws_staging() {
         } else {
             assert_no_pair_files(&replay);
         }
+        assert_eq!(check_count(&replay), 0);
         replay.finish_script();
         server.finish();
     }
@@ -177,16 +196,20 @@ fn apps_sign_in_asks_before_joining_and_a_no_withdraws_staging() {
 
 #[cfg(unix)]
 #[test]
-fn a_new_sign_in_for_another_account_asks_again() {
-    use std::os::fd::FromRawFd;
-    const OTHER_ACCOUNT: &str = "01MCC5RM000000000000000F77";
+fn a_retry_reuses_delegated_confirmation_only_for_the_same_account() {
+    for account in [ACCOUNT, "01MCC5RM000000000000000F77"] {
+        retry_sign_in(account);
+    }
+}
+
+#[cfg(unix)]
+fn retry_sign_in(account: &str) {
     let replay = start_again::with_two_keys(MACHINE_KEY_ID);
     let second_key = SigningKey::from_bytes(&[0x42; 32]);
     let fingerprint = machine::fingerprint(&hex(second_key.verifying_key().as_bytes())).unwrap();
     let flow = replay.replay.flow_id();
-    let code = URL_SAFE_NO_PAD.encode([30; 32]);
     let payload = json!({
-        "purpose": "machine_complete", "account": OTHER_ACCOUNT, "flow_id": flow,
+        "purpose": "machine_complete", "account": account, "flow_id": flow,
         "key_fingerprint": fingerprint, "completion_code_hash": machine::hash(&[30; 32]),
         "signed_in_as": {"method": "github", "email": null, "github_login": GITHUB_LOGIN}
     });
@@ -195,24 +218,21 @@ fn a_new_sign_in_for_another_account_asks_again() {
         URL_SAFE_NO_PAD.encode(payload.to_string()),
         URL_SAFE_NO_PAD.encode([31; 32])
     );
-    let completed = replay.replay.completed();
-    let parts: Vec<_> = completed.attestation.split('.').collect();
-    let mut claims: Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-    // The test service's second completion names the account the person just confirmed.
-    claims["account"] = json!(OTHER_ACCOUNT);
-    let attestation = format!(
-        "{}.{}.{}",
-        parts[0],
-        URL_SAFE_NO_PAD.encode(claims.to_string()),
-        parts[2]
-    );
     let mut later = start_again::refused_join(&replay, 409, "key_retired");
     later.extend([
         interactive::paste_start(&replay),
-        Step::new("POST", "/v1/machine/complete/challenge", json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 120_000})),
-        Step::new("POST", "/v1/machine/complete", json!({"enrollment_authorization": completed.authorization.as_str(), "attestation": attestation})),
+        Step::new(
+            "POST",
+            "/v1/machine/complete/challenge",
+            json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 120_000}),
+        ),
     ]);
+    if account == ACCOUNT {
+        later.push(
+            Step::new("POST", "/v1/machine/complete", Value::Null)
+                .refusal(409, "completion_expired"),
+        );
+    }
     let fresh = Fresh::build_mode(
         &replay,
         vec![],
@@ -226,22 +246,66 @@ fn a_new_sign_in_for_another_account_asks_again() {
     );
     let mut second_material = replay.material(&fresh.server.base);
     second_material["input"]["machine_key_id"] = json!(start_again::SECOND_KEY_ID);
-    let script = vec![
+    let mut script = vec![
         replay.material(&fresh.server.base),
-        supported_probe(),
+        check(ACCOUNT, WILL_ASK, "", 0),
         confirm(0),
         no_copy(),
         replay.proofs(),
         cancel(),
         second_material,
-        supported_probe(),
-        json!({"step": "shared-permissions", "account": OTHER_ACCOUNT, "exit": 1}),
-        cancel(),
     ];
-    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
-    let (mut master, mut terminal) = (-1, -1);
+    if account != ACCOUNT {
+        script.extend([
+            check(account, WILL_ASK, "", 0),
+            json!({"step": "shared-permissions", "account": account, "exit": 1}),
+        ]);
+    }
+    script.push(cancel());
+    let mut terminal = PtyLogin::start(
+        replay
+            .pair_command(&fresh.server.base, script, None)
+            .args(["--paste", "--method", "github"]),
+    );
+    for _ in 0..2 {
+        terminal.until("Paste the completion code");
+        terminal.shown.clear();
+        terminal.answer(&fresh.completion_code);
+    }
+    let (message, checks) = if account == ACCOUNT {
+        ("The completion code expired. [completion_expired]", 1)
+    } else {
+        (REFUSAL, 2)
+    };
+    terminal.until(message);
     assert_eq!(
-        unsafe {
+        wait_for_exit(&mut terminal.child).code(),
+        Some(1),
+        "{}",
+        terminal.shown
+    );
+    assert_eq!(probe_count(&replay), 0);
+    assert_eq!(check_count(&replay), checks);
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[cfg(unix)]
+struct PtyLogin {
+    child: std::process::Child,
+    master: fs::File,
+    received: mpsc::Receiver<String>,
+    shown: String,
+}
+
+#[cfg(unix)]
+impl PtyLogin {
+    fn start(command: &mut Command) -> Self {
+        use std::os::fd::FromRawFd;
+
+        let (mut master, mut terminal) = (-1, -1);
+        // A successful openpty gives the test both sides; the CLI sees the terminal on all three fds.
+        let opened = unsafe {
             libc::openpty(
                 &mut master,
                 &mut terminal,
@@ -249,59 +313,236 @@ fn a_new_sign_in_for_another_account_asks_again() {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
+        };
+        assert_eq!(opened, 0);
+        let (master, terminal) = unsafe {
+            (
+                fs::File::from_raw_fd(master),
+                fs::File::from_raw_fd(terminal),
+            )
+        };
+        let child = command
+            .stdin(terminal.try_clone().unwrap())
+            .stdout(terminal.try_clone().unwrap())
+            .stderr(terminal)
+            .spawn()
+            .unwrap();
+        let mut reader = master.try_clone().unwrap();
+        let (send, received) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = [0; 256];
+            while let Ok(n) = reader.read(&mut bytes) {
+                if n == 0
+                    || send
+                        .send(String::from_utf8_lossy(&bytes[..n]).into_owned())
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            master,
+            received,
+            shown: String::new(),
+        }
+    }
+
+    fn until(&mut self, text: &str) {
+        while !self.shown.contains(text) {
+            self.shown.push_str(
+                &self
+                    .received
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| panic!("expected {text:?}: {error}\n{}", self.shown)),
+            );
+        }
+    }
+
+    fn answer(&mut self, text: &str) {
+        writeln!(self.master, "{text}").unwrap();
+    }
+
+    fn interrupt(&self) {
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_successful_single_true_reply_replaces_the_account_question() {
+    for (stdout, stderr, exit) in [
+        (WILL_NOT_ASK, "", 0),
+        ("", OLD_CHECK, 1),
+        ("", OLD_COMMAND, 1),
+        ("not a JSON reply\n", "", 0),
+        ("{\"will_ask\":true}\nunexpected second line\n", "", 0),
+        (WILL_ASK, "unexpected diagnostic\n", 0),
+        (WILL_ASK, "unexpected failure\n", 1),
+    ] {
+        let replay = PairReplay::new();
+        let fresh = Fresh::build_mode(
+            &replay,
+            vec![],
+            false,
+            vec![],
+            ACCOUNT,
+            Asked {
+                pair: true,
+                paste: true,
+            },
+        );
+        let script = vec![
+            replay.material(&fresh.server.base),
+            check(ACCOUNT, stdout, stderr, exit),
+            cancel(),
+        ];
+        let mut terminal = PtyLogin::start(
+            replay
+                .pair_command(&fresh.server.base, script, None)
+                .args(["--paste", "--method", "github"]),
+        );
+        terminal.until("Paste the completion code");
+        terminal.answer(&fresh.completion_code);
+        terminal.until(LOCAL_QUESTION);
+        terminal.answer("no");
+        terminal.until(&machine::Error::JoinDeclined.to_string());
+        assert_eq!(wait_for_exit(&mut terminal.child).code(), Some(1));
+        assert!(
+            terminal.shown.find(GITHUB_LOGIN).unwrap()
+                < terminal.shown.find(LOCAL_QUESTION).unwrap()
+        );
+        assert!(!terminal.shown.contains("Verify it's you"));
+        assert!(!terminal.shown.contains(OLD_CHECK.trim_end()));
+        assert_eq!(check_count(&replay), 1);
+        assert_eq!(probe_count(&replay), 0);
+        assert_no_pair_files(&replay);
+        replay.finish_script();
+        fresh.server.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_login_asks_locally_without_checking_shared_permissions() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        false,
+        vec![],
+        ACCOUNT,
+        Asked {
+            pair: false,
+            paste: true,
         },
-        0
     );
-    let (mut master, terminal) = unsafe {
-        (
-            fs::File::from_raw_fd(master),
-            fs::File::from_raw_fd(terminal),
-        )
-    };
-    let mut reader = master.try_clone().unwrap();
-    let shown = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = reader.read_to_end(&mut bytes);
-        bytes
-    });
-    let mut child = replay
-        .cli(&fresh.server.base)
-        .args(["login", "--pair", "--paste", "--method", "github"])
-        .env(
-            "CK_ACCOUNT_TEST_SYSTEM_NAME",
-            s(replay.replay.computer(), "name"),
-        )
-        .env("CK_BIN", &replay.ck)
-        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
-        .stdin(terminal.try_clone().unwrap())
-        .stdout(terminal.try_clone().unwrap())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(terminal);
-    write!(master, "{code}\ny\n{code}\ny\n").unwrap();
-    let status = wait_for_exit(&mut child);
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    drop(master);
-    let shown = shown.join().unwrap();
+    let mut terminal = PtyLogin::start(
+        replay
+            .cli(&fresh.server.base)
+            .args(["login", "--no-pair", "--paste", "--method", "github"])
+            .env(
+                "CK_ACCOUNT_TEST_SYSTEM_NAME",
+                s(replay.replay.computer(), "name"),
+            ),
+    );
+    terminal.until("Paste the completion code");
+    terminal.answer(&fresh.completion_code);
+    terminal.until(LOCAL_QUESTION);
+    terminal.answer("no");
+    terminal.until(&machine::Error::JoinDeclined.to_string());
+    assert_eq!(wait_for_exit(&mut terminal.child).code(), Some(1));
+    assert_eq!(check_count(&replay), 0);
+    assert_eq!(probe_count(&replay), 0);
+    assert_no_pair_files(&replay);
+    fresh.server.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_foreground_success_is_accepted_if_the_question_is_no_longer_needed() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        true,
+        start_again::join_steps(&replay),
+        ACCOUNT,
+        Asked {
+            pair: true,
+            paste: true,
+        },
+    );
+    let mut silent = confirm(0);
+    silent["silent"] = json!(true);
+    let mut script = vec![
+        replay.material(&fresh.server.base),
+        check(ACCOUNT, WILL_ASK, "", 0),
+        silent,
+    ];
+    script.extend(join_script(&replay));
+    let mut terminal = PtyLogin::start(
+        replay
+            .pair_command(&fresh.server.base, script, None)
+            .args(["--paste", "--method", "github"]),
+    );
+    terminal.until("Paste the completion code");
+    terminal.answer(&fresh.completion_code);
     assert_eq!(
-        status.code(),
-        Some(1),
-        "{}\n{stderr}",
-        String::from_utf8_lossy(&shown)
+        wait_for_exit(&mut terminal.child).code(),
+        Some(0),
+        "{}",
+        terminal.shown
     );
-    assert!(
-        stderr.contains(REFUSAL),
-        "{}\n{stderr}",
-        String::from_utf8_lossy(&shown)
+    assert_eq!(check_count(&replay), 1);
+    assert_eq!(probe_count(&replay), 0);
+    start_again::assert_joined(&replay);
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_the_read_only_check_withdraws_staging_without_asking() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        false,
+        vec![],
+        ACCOUNT,
+        Asked {
+            pair: true,
+            paste: true,
+        },
     );
-    assert_eq!(probe_count(&replay), 2);
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut paused = check(ACCOUNT, WILL_ASK, "", 0);
+    paused["release_socket"] = json!(gate.local_addr().unwrap().to_string());
+    let script = vec![replay.material(&fresh.server.base), paused, cancel()];
+    let mut terminal = PtyLogin::start(
+        replay
+            .pair_command(&fresh.server.base, script, None)
+            .args(["--paste", "--method", "github"]),
+    );
+    terminal.until("Paste the completion code");
+    terminal.answer(&fresh.completion_code);
+    let mut socket = accept_connection(gate);
+    terminal.interrupt();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    terminal.until(REFUSAL);
+    assert_eq!(wait_for_exit(&mut terminal.child).code(), Some(1));
+    assert!(!terminal.shown.contains(LOCAL_QUESTION));
+    assert_eq!(check_count(&replay), 1);
+    assert_eq!(probe_count(&replay), 0);
+    assert_no_pair_files(&replay);
     replay.finish_script();
     fresh.server.finish();
 }
@@ -309,13 +550,21 @@ fn a_new_sign_in_for_another_account_asks_again() {
 #[cfg(unix)]
 #[test]
 fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
-    use std::os::fd::FromRawFd;
-
-    for stop in [false, true] {
-        let replay = PairReplay::new();
+    const PREVIOUS_ACCOUNT: &str = "01MCC5RM000000000000000F77";
+    for (delegated, answer, helper_exit) in [
+        (false, Some("yes"), 0),
+        (false, None, 0),
+        (true, Some("yes"), 0),
+        (true, Some("no"), 1),
+        (true, None, 0),
+        (true, Some("yes"), 2),
+    ] {
+        let stop = answer.is_none();
+        let joined = !stop && helper_exit == 0;
+        let replay = account_key::removed_from(PREVIOUS_ACCOUNT);
         let lifetime = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let cancel_gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let later = if stop {
+        let later = if !joined {
             vec![]
         } else {
             let mut steps = start_again::join_steps(&replay);
@@ -332,8 +581,8 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
         };
         let fresh = Fresh::build_mode(
             &replay,
-            vec![],
-            true,
+            vec![account_key::key_is_revoked()],
+            !delegated || joined,
             later,
             ACCOUNT,
             Asked {
@@ -341,78 +590,49 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
                 paste: true,
             },
         );
-        let mut question = confirm(0);
+        let mut question = confirm(helper_exit);
         question["terminal"] = json!(true);
+        question["answer"] = json!(answer);
         if stop {
             question["lifetime_socket"] = json!(lifetime.local_addr().unwrap().to_string());
         }
-        let mut script = vec![
-            replay.material(&fresh.server.base),
-            supported_probe(),
-            question,
-        ];
+        let probe = if delegated {
+            check(ACCOUNT, WILL_ASK, "", 0)
+        } else {
+            supported_probe()
+        };
+        let mut script = vec![replay.material(&fresh.server.base), probe, question];
         if stop {
             let mut cancel = cancel();
             cancel["release_socket"] = json!(cancel_gate.local_addr().unwrap().to_string());
             script.push(cancel);
-        } else {
+        } else if joined {
             script.extend(join_script(&replay));
+        } else {
+            script.push(cancel());
         }
 
-        let (mut master, mut terminal) = (-1, -1);
-        // A successful openpty gives the test both sides; the CLI sees the terminal on all three fds.
-        let opened = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut terminal,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(opened, 0);
-        let (mut master, terminal) = unsafe {
-            (
-                fs::File::from_raw_fd(master),
-                fs::File::from_raw_fd(terminal),
-            )
-        };
-        let mut child = replay
-            .pair_command(&fresh.server.base, script, Some(GITHUB_LOGIN))
-            .args(["--paste", "--method", "github"])
-            .stdin(terminal.try_clone().unwrap())
-            .stdout(terminal.try_clone().unwrap())
-            .stderr(terminal)
-            .spawn()
-            .unwrap();
-
-        let mut reader = master.try_clone().unwrap();
-        let (send, received) = mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = [0; 256];
-            while let Ok(n) = reader.read(&mut bytes) {
-                if n == 0
-                    || send
-                        .send(String::from_utf8_lossy(&bytes[..n]).into_owned())
-                        .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let mut shown = String::new();
-        let mut until = |text| {
-            while !shown.contains(text) {
-                shown.push_str(
-                    &received
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap_or_else(|error| panic!("expected {text:?}: {error}\n{shown}")),
-                );
-            }
-        };
-        until("Paste the completion code");
-        writeln!(master, "{}", fresh.completion_code).unwrap();
-        until("Verify it's you");
+        let mut terminal = PtyLogin::start(
+            replay
+                .pair_command(
+                    &fresh.server.base,
+                    script,
+                    (!delegated).then_some(GITHUB_LOGIN),
+                )
+                .args(["--paste", "--method", "github"]),
+        );
+        terminal.until("Paste the completion code");
+        terminal.answer(&fresh.completion_code);
+        terminal.until("Verify it's you");
+        assert_eq!(
+            fresh
+                .server
+                .requests()
+                .iter()
+                .any(|r| r.path == "/v1/machine/complete"),
+            !delegated,
+            "only a delegated question must be answered before signed completion",
+        );
         if stop {
             let mut helper = accept_connection(lifetime);
             helper
@@ -422,15 +642,12 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
             helper.read_exact(&mut pid).unwrap();
             let helper_pid = u32::from_be_bytes(pid);
             // Signal only ck account so it has to stop the Connected Devices helper and withdraw staging.
-            assert_eq!(
-                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
-                0
-            );
+            terminal.interrupt();
             let mut byte = [0];
             let closed = helper.read(&mut byte);
             if !matches!(closed, Ok(0)) {
                 // Release a helper left behind by a broken implementation before failing.
-                let _ = writeln!(master, "yes");
+                let _ = writeln!(terminal.master, "yes");
             }
             assert!(
                 matches!(closed, Ok(0)),
@@ -445,21 +662,44 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
             #[cfg(not(target_os = "linux"))]
             let _ = helper_pid;
             gate.write_all(&[1]).unwrap();
-            until(REFUSAL);
-        } else {
-            writeln!(master, "yes").unwrap();
+            terminal.until(REFUSAL);
+        } else if let Some(answer) = answer {
+            terminal.answer(answer);
+            if helper_exit == 1 {
+                terminal.until(REFUSAL);
+            } else if helper_exit == 2 {
+                terminal.until("ck callosum ended unexpectedly");
+            }
         }
+        let shown = &terminal.shown;
         assert_eq!(
-            wait_for_exit(&mut child).code(),
-            Some(i32::from(stop)),
+            wait_for_exit(&mut terminal.child).code(),
+            Some(if helper_exit == 2 {
+                4
+            } else {
+                i32::from(!joined)
+            }),
             "{shown}"
         );
-        if stop {
-            assert_no_pair_files(&replay);
-        } else {
+        let signed_in = shown
+            .find(&format!("This sign-in used GitHub as @{GITHUB_LOGIN}."))
+            .unwrap();
+        let previous = shown
+            .find(&format!(
+                "This computer was previously in account {PREVIOUS_ACCOUNT}."
+            ))
+            .unwrap();
+        let question = shown.find("Verify it's you").unwrap();
+        assert!(signed_in < previous && previous < question, "{shown}");
+        assert!(!shown.contains(LOCAL_QUESTION), "{shown}");
+        if joined {
             start_again::assert_joined(&replay);
+        } else {
+            assert!(!replay.run.paths.enrollment.exists());
+            assert!(!replay.run.registration.exists());
         }
-        assert_eq!(probe_count(&replay), 1);
+        assert_eq!(probe_count(&replay), usize::from(!delegated));
+        assert_eq!(check_count(&replay), usize::from(delegated));
         replay.finish_script();
         fresh.server.finish();
     }

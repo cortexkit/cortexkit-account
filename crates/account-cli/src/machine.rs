@@ -75,6 +75,8 @@ pub enum Error {
     EnrollmentIdentityMismatch,
     #[error("No computer was joined. If you did not expect this account, someone else may have opened the link. Run `ck account login` again.")]
     JoinDeclined,
+    #[error(transparent)]
+    SharedPermissions(#[from] crate::connected_devices::SharedPermissionsError),
     #[error("This computer was not joined, because nobody can confirm the account here. Run `ck account login` in a terminal, or add `--account` with your GitHub name, your email address or your account ID.")]
     NeedsAccount,
     #[error(
@@ -1951,7 +1953,7 @@ pub async fn complete_enrollment(
     // whose sealed identity they saw. Never fetch a replacement after confirmation.
     complete_transcript(flow, public, code, &challenge.challenge)?;
     let identity = completion_identity(&challenge.challenge)?;
-    confirmation.confirm(&identity)?;
+    confirmation.confirm(&identity).await?;
     let credentials = complete_challenged(client, signer, public, flow, code, &challenge.challenge)
         .await
         .inspect_err(|error| {

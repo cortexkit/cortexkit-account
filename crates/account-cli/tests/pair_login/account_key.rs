@@ -50,7 +50,7 @@ pub(super) fn joined_in(replay: &PairReplay, account: &str) -> Value {
 
 /// A computer that removed itself from `account`: its saved key is the one that the
 /// service has retired, and the recorded computer's key is the next one.
-fn removed_from(account: &str) -> PairReplay {
+pub(super) fn removed_from(account: &str) -> PairReplay {
     let replay = with_two_keys(SECOND_KEY_ID);
     let old = SigningKey::from_bytes(&[0x42; 32]);
     Machine {
@@ -67,7 +67,7 @@ fn removed_from(account: &str) -> PairReplay {
     replay
 }
 
-fn key_is_revoked() -> Step {
+pub(super) fn key_is_revoked() -> Step {
     Step::new("POST", "/v1/machine/token/challenge", Value::Null).refusal(401, "machine_revoked")
 }
 
@@ -292,6 +292,7 @@ async fn enrolls_with(
             previous_account: None,
             expected_method: None,
             connected_devices_account: None,
+            shared_permissions: None,
         },
         |delay| {
             waits.lock().unwrap().push(delay);

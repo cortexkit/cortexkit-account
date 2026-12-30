@@ -453,13 +453,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             | PairError::TooManyWaiting(_)
             | PairError::RefusedAgain => "service_refused",
             PairError::Machine(error) => machine_code(error),
-            PairError::Step(step) => match step {
-                StepError::Terminal(terminal) => terminal_code(*terminal),
-                StepError::Refused { .. } => "connected_devices_refused",
-                StepError::Unavailable { .. } => "connected_devices_unavailable",
-                StepError::Failed { .. } => "connected_devices_failed",
-                StepError::Invalid => "connected_devices_invalid",
-            },
+            PairError::Step(step) => step_code(step),
         },
         AppError::Machine(error) => machine_code(error),
         AppError::Client(error) => client_code(error),
@@ -474,7 +468,18 @@ fn refusal_code(error: &AppError) -> &'static str {
     }
 }
 
+fn step_code(step: &StepError) -> &'static str {
+    match step {
+        StepError::Terminal(terminal) => terminal_code(*terminal),
+        StepError::Refused { .. } => "connected_devices_refused",
+        StepError::Unavailable { .. } => "connected_devices_unavailable",
+        StepError::Failed { .. } => "connected_devices_failed",
+        StepError::Invalid => "connected_devices_invalid",
+    }
+}
+
 fn machine_code(error: &machine::Error) -> &'static str {
+    use cortexkit_account_cli::connected_devices::SharedPermissionsError;
     use machine::Error;
     match error {
         Error::NotEnrolled => "not_enrolled",
@@ -485,6 +490,8 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
+        Error::SharedPermissions(SharedPermissionsError::Declined) => "shared_permissions_declined",
+        Error::SharedPermissions(SharedPermissionsError::Step(step)) => step_code(step),
         Error::NeedsAccount => "needs_account",
         Error::AccountMismatch { .. } => "account_mismatch",
         Error::ConnectedDevicesElsewhere | Error::OtherHalfEnded => "connected_devices_refused",

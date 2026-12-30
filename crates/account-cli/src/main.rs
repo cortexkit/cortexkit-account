@@ -14,8 +14,7 @@ mod rename_cli;
 mod command_examples;
 
 use std::{
-    cell::{Cell, RefCell},
-    collections::HashSet,
+    cell::Cell,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -30,7 +29,9 @@ use cortexkit_account_cli::{
     client::{
         AccountClient, ClientError, LinkPrepare, LinkResult, Pause, ACCOUNT_ORIGIN, RELAY_ORIGIN,
     },
-    connected_devices::{ConnectedDevices, JoinSteps, StepError},
+    connected_devices::{
+        ConnectedDevices, JoinSteps, SharedPermissions, SharedPermissionsError, StepError,
+    },
     cooldown,
     deletion::{self, DeletionError, TerminalRefusal},
     devices::{Devices, Terminal},
@@ -859,7 +860,7 @@ async fn login(
         pair,
         resume,
         signed_in_now: Cell::new(false),
-        checked_shared_permissions: RefCell::default(),
+        shared_permissions: SharedPermissions::new(&join),
     };
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -1056,6 +1057,7 @@ async fn login(
             may_fall_back = answer;
         }
     }
+    let explicit_pair = pair;
     let mut pair = pair || may_fall_back;
     both_halves.pair = pair;
     // Set once Connected Devices says that it is in an account already. The run then adds
@@ -1160,9 +1162,14 @@ async fn login(
                                 previous_account: previous_account.as_deref(),
                                 expected_method: Some(method),
                                 connected_devices_account: None,
+                                shared_permissions: explicit_pair.then_some(&both_halves.shared_permissions),
                             },
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| match error {
+                            machine::Error::SharedPermissions(error) => AppError::from(error),
+                            error => error.into(),
+                        })?;
                         both_halves.confirm_shared_permissions(completed.account()).await?;
                         (start.flow_id, completed)
                     };
@@ -1261,6 +1268,7 @@ async fn login(
                             previous_account: previous_account.as_deref(),
                             expected_method: Some(method),
                             connected_devices_account: connected_devices_account.as_deref(),
+                            shared_permissions: None,
                         },
                     )
                     .await?;
@@ -1340,28 +1348,17 @@ struct BothHalves<'a> {
     resume: bool,
     /// Set once this run has signed in Connected Devices and said so.
     signed_in_now: Cell<bool>,
-    checked_shared_permissions: RefCell<HashSet<String>>,
+    shared_permissions: SharedPermissions<'a>,
 }
 
 impl BothHalves<'_> {
     /// Ask once per account before opening a request. Continuing a saved request, even one whose
     /// registration reply was lost, does not open a new request and does not ask again.
     async fn confirm_shared_permissions(&self, account: &str) -> Result<(), AppError> {
-        if self.checked_shared_permissions.borrow().contains(account) {
-            return Ok(());
-        }
-        if !self
-            .join
-            .confirm_shared_permissions(account, self.output.is_json())
+        self.shared_permissions
+            .confirm(account, self.output.is_json())
             .await
-            .map_err(pair_login::PairError::Step)?
-        {
-            return Err(login_output::Refusal::SharedPermissionsDeclined.into());
-        }
-        self.checked_shared_permissions
-            .borrow_mut()
-            .insert(account.into());
-        Ok(())
+            .map_err(AppError::from)
     }
 
     /// Without a person, a missing Connected Devices ends the run, because an app relies on
@@ -2080,6 +2077,17 @@ impl From<FirstError> for AppError {
         match error {
             FirstError::Service(error) => Self::FirstComputer(error),
             FirstError::Reply(error) => Self::Machine(error),
+        }
+    }
+}
+
+impl From<SharedPermissionsError> for AppError {
+    fn from(error: SharedPermissionsError) -> Self {
+        match error {
+            SharedPermissionsError::Declined => {
+                login_output::Refusal::SharedPermissionsDeclined.into()
+            }
+            SharedPermissionsError::Step(error) => pair_login::PairError::Step(error).into(),
         }
     }
 }

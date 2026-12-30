@@ -51,6 +51,7 @@ fn accepting() -> Confirmation<'static, Accept> {
         previous_account: None,
         expected_method: None,
         connected_devices_account: None,
+        shared_permissions: None,
     }
 }
 impl MachineSigner for TestSigner {
@@ -823,6 +824,7 @@ async fn completion_confirmation_precedes_signing_and_persistence() {
                 previous_account: Some("01K00000000000000000000090"),
                 expected_method: None,
                 connected_devices_account: None,
+                shared_permissions: None,
             };
             let start: Start =
                 serde_json::from_value(body(&observation("enrollment:start"), "reply")).unwrap();
@@ -3328,6 +3330,7 @@ async fn enroll_against(
             previous_account: None,
             expected_method: None,
             connected_devices_account: None,
+            shared_permissions: None,
         },
         move |delay| {
             recorded.lock().unwrap().push(delay);

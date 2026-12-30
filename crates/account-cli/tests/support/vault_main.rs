@@ -156,12 +156,29 @@ fn callosum(root: &Path, args: &[String]) {
             std::process::exit(1);
         }
     }
+    if args.last().is_some_and(|arg| arg == "--check") {
+        append(&root.join("shared-permissions-checks"), &argv_json(args));
+        if steps
+            .first()
+            .is_none_or(|step| step["step"] != "shared-permissions-check")
+        {
+            eprintln!("ck-callosum: unexpected argument \"--check\"");
+            std::process::exit(1);
+        }
+    }
     append(&root.join("callosum-called"), &argv_json(args));
     let step = steps.remove(0);
     let verb = step["step"].as_str().unwrap();
     let mut expected = match verb {
         "devices-list" => vec!["callosum", "devices", "list", "--json"],
         "shared-permissions-probe" => vec!["callosum", "use-shared-permissions", "--account"],
+        "shared-permissions-check" => vec![
+            "callosum",
+            "use-shared-permissions",
+            "--account",
+            step["account"].as_str().unwrap(),
+            "--check",
+        ],
         "shared-permissions" => vec![
             "callosum",
             "use-shared-permissions",
@@ -190,13 +207,15 @@ fn callosum(root: &Path, args: &[String]) {
             assert!(std::io::stdout().is_terminal());
             assert!(std::io::stderr().is_terminal());
         }
-        println!("Verify it's you");
-        std::io::stdout().flush().unwrap();
-        eprintln!("Connected Devices asks to keep its shared permissions.");
+        if step["silent"] != true {
+            println!("Verify it's you");
+            std::io::stdout().flush().unwrap();
+            eprintln!("Connected Devices asks to keep its shared permissions.");
+        }
         if step["terminal"] == true {
             let mut answer = String::new();
             std::io::stdin().lock().read_line(&mut answer).unwrap();
-            assert_eq!(answer.trim(), "yes");
+            assert_eq!(answer.trim(), step["answer"].as_str().unwrap_or("yes"));
         }
         fs::write(root.join("shared-permissions-answered"), "").unwrap();
         std::process::exit(step["exit"].as_i64().unwrap() as i32);
