@@ -65,6 +65,7 @@ fn a_waiting_request_shows_its_code_again_without_a_method() {
         replay.status("active"),
     ];
     resume(&replay, &server, script, "approved_while_waiting");
+    assert_eq!(permissions::probe_count(&replay), 0);
     server.finish();
 }
 

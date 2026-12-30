@@ -49,7 +49,7 @@ pub(crate) fn run_bounded(
     timeout: Duration,
     deadline: Option<Instant>,
 ) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), RunError> {
-    let reply = run_checking_diagnostic(command, input, timeout, deadline, None)?;
+    let reply = run_checking_diagnostic(command, input, timeout, deadline, &[])?;
     Ok((reply.status, reply.stdout))
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn run_vault_command_interruptibly(
         input,
         timeout,
         deadline,
-        Some(VAULT_LOCKED_DIAGNOSTIC),
+        &[VAULT_LOCKED_DIAGNOSTIC],
         interrupted,
     )
 }
@@ -100,17 +100,17 @@ pub(crate) fn run_checking_diagnostic(
     input: Option<&[u8]>,
     timeout: Duration,
     deadline: Option<Instant>,
-    first_line: Option<&'static str>,
+    first_lines: &'static [&'static str],
 ) -> Result<CheckedReply, RunError> {
-    run_command(command, input, timeout, deadline, first_line, None)
+    run_command(command, input, timeout, deadline, first_lines, None)
 }
 
-fn run_command(
+pub(crate) fn run_command(
     mut command: Command,
     input: Option<&[u8]>,
     timeout: Duration,
     deadline: Option<Instant>,
-    first_line: Option<&'static str>,
+    first_lines: &'static [&'static str],
     interrupted: Option<&AtomicBool>,
 ) -> Result<CheckedReply, RunError> {
     let now = Instant::now();
@@ -157,7 +157,7 @@ fn run_command(
     thread::spawn(move || {
         let mut reader = stderr.take(STDERR_LIMIT + 1);
         let mut bytes = Zeroizing::new(Vec::new());
-        let drained = if first_line.is_some() {
+        let drained = if !first_lines.is_empty() {
             reader.read_to_end(&mut bytes).map(|n| n as u64)
         } else {
             io::copy(&mut reader, &mut io::sink())
@@ -165,7 +165,7 @@ fn run_command(
         let result = match drained {
             Ok(n) if n <= STDERR_LIMIT => {
                 let mut lines = std::str::from_utf8(&bytes).unwrap_or_default().lines();
-                let matched = first_line.is_some_and(|expected| lines.next() == Some(expected));
+                let matched = lines.next().is_some_and(|line| first_lines.contains(&line));
                 Ok(Done::Stderr {
                     matched,
                     only_line: matched && lines.next().is_none(),

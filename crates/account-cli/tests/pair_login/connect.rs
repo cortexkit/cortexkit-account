@@ -215,6 +215,7 @@ fn one_more_sign_in_signs_in_connected_devices() {
         let machine = fs::read(&replay.run.paths.machine).unwrap();
         let server = account_with(sign_in(method, ACCOUNT));
         let mut script = missing(&replay);
+        script.extend([permissions::supported_probe(), permissions::confirm(0)]);
         script.push(answer("it_joins_at_once"));
         // The first method is the one that this computer joined with.
         let (exit, stdout, stderr) = run(&mut person(&replay, &server, script), "1\n");
@@ -226,6 +227,7 @@ fn one_more_sign_in_signs_in_connected_devices() {
             "{stdout}"
         );
         assert!(stdout.ends_with(FINAL_WORDS), "{stdout}");
+        assert_eq!(permissions::probe_count(&replay), 1);
         assert!(!request_file(&replay).exists());
         assert_untouched(&replay, &machine, &format!("{stdout}{stderr}"));
     }

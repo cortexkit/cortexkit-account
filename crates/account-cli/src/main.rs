@@ -15,7 +15,8 @@ mod rename_cli;
 mod command_examples;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashSet,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -165,7 +166,7 @@ enum Command {
         no_pair: bool,
         #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method", "resume"])]
         finish: bool,
-        /// With --pair, stream JSON lines without prompting or opening a browser.
+        /// With --pair, stream JSON lines without opening a browser. Connected Devices output goes to stderr.
         #[arg(long, requires = "pair")]
         json: bool,
         /// With --pair --json, for an app that has just signed the person in: read that
@@ -857,6 +858,7 @@ async fn login(
         pair,
         resume,
         signed_in_now: Cell::new(false),
+        checked_shared_permissions: RefCell::default(),
     };
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
@@ -1120,6 +1122,7 @@ async fn login(
                 // there, so Connected Devices drops the keys it staged for this attempt.
                 let signed_up = async {
                     let (flow_id, completed) = if let Some(sign_in) = &app_sign_in {
+                        both_halves.confirm_shared_permissions(sign_in.account()).await?;
                         let completed = sign_in.join(client, &public, label).await.inspect_err(|error| {
                             if let FirstError::Service(refusal) = error {
                                 cooldown::remember_refusal(&path, Some(sign_in.account()), refusal);
@@ -1157,6 +1160,7 @@ async fn login(
                             },
                         )
                         .await?;
+                        both_halves.confirm_shared_permissions(completed.account()).await?;
                         (start.flow_id, completed)
                     };
                     pair_login::register(
@@ -1333,9 +1337,30 @@ struct BothHalves<'a> {
     resume: bool,
     /// Set once this run has signed in Connected Devices and said so.
     signed_in_now: Cell<bool>,
+    checked_shared_permissions: RefCell<HashSet<String>>,
 }
 
 impl BothHalves<'_> {
+    /// Ask once per account before opening a request. Continuing a saved request, even one whose
+    /// registration reply was lost, does not open a new request and does not ask again.
+    async fn confirm_shared_permissions(&self, account: &str) -> Result<(), AppError> {
+        if self.checked_shared_permissions.borrow().contains(account) {
+            return Ok(());
+        }
+        if !self
+            .join
+            .confirm_shared_permissions(account, self.output.is_json())
+            .await
+            .map_err(pair_login::PairError::Step)?
+        {
+            return Err(login_output::Refusal::SharedPermissionsDeclined.into());
+        }
+        self.checked_shared_permissions
+            .borrow_mut()
+            .insert(account.into());
+        Ok(())
+    }
+
     /// Without a person, a missing Connected Devices ends the run, because an app relies on
     /// these answers. With one, this run signs it in. The account key is never touched.
     async fn check(&self, account: String, signer: &VaultSigner) -> Result<String, AppError> {
@@ -1393,6 +1418,8 @@ impl BothHalves<'_> {
             ..
         } = ordinary_sign_in(self.client, method, None, no_browser).await?;
         let context = signin_context.ok_or(AppError::MissingSigninContext)?;
+        join_enroll::check_sign_in_account(account, &token)?;
+        self.confirm_shared_permissions(account).await?;
         Ok(join_enroll::enroll(
             self.join, account, &token, &context, saved,
         )?)

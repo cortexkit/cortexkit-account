@@ -499,7 +499,7 @@ impl JoinSteps for ConnectedDevices {
             None,
             STEP_TIME,
             self.deadline,
-            Some("ck-callosum: unknown join step 'copy'"),
+            &["ck-callosum: unknown join step 'copy'"],
         )
         .map_err(|_| unavailable(NOT_COMPLETED))?;
         match reply.status.code() {
@@ -527,7 +527,7 @@ impl JoinSteps for ConnectedDevices {
             None,
             STEP_TIME,
             self.deadline,
-            Some("ck-callosum: unexpected argument \"--with-waiting-date\""),
+            &["ck-callosum: unexpected argument \"--with-waiting-date\""],
         )
         .map_err(|_| unavailable(NOT_COMPLETED))?;
         match reply.status.code() {
@@ -553,7 +553,7 @@ impl JoinSteps for ConnectedDevices {
             None,
             STEP_TIME,
             self.deadline,
-            Some("ck-callosum: unexpected argument \"--enrollment\""),
+            &["ck-callosum: unexpected argument \"--enrollment\""],
         )
         .map_err(|_| unavailable(NOT_COMPLETED))?;
         match reply.status.code() {
@@ -585,6 +585,92 @@ impl ConnectedDevices {
 
     pub fn rename(&self, name: &str) -> Result<(), StepError> {
         self.run(CallosumStep::Rename(name), None).map(|_| ())
+    }
+
+    /// Ask before opening a join for `account`. Only a recognized parser reply enables the
+    /// foreground command: older versions get to ask the person after the join as before.
+    pub async fn confirm_shared_permissions(
+        &self,
+        account: &str,
+        json: bool,
+    ) -> Result<bool, StepError> {
+        use crate::terminal_echo;
+        use std::{
+            process::Stdio,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            },
+        };
+
+        let mut probe = Helper::Ck.command().map_err(|_| not_located())?;
+        probe.args(["callosum", "use-shared-permissions", "--account"]);
+        let mut interrupts = terminal_echo::interrupts().map_err(|_| unavailable(NOT_COMPLETED))?;
+        let mut foreground = terminal_echo::ForegroundInterrupt::take_over();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let probe_interrupted = Arc::clone(&interrupted);
+        let deadline = self.deadline;
+        let mut probing = tokio::task::spawn_blocking(move || {
+            shared_permissions_probe(probe, deadline, &probe_interrupted)
+        });
+        let probe = tokio::select! {
+            biased;
+            _ = interrupts.recv() => {
+                foreground.received();
+                interrupted.store(true, Ordering::Relaxed);
+                let _ = probing.await;
+                return Ok(false);
+            }
+            result = &mut probing => result.map_err(|_| unavailable(NOT_COMPLETED))?,
+        };
+        match probe {
+            Ok(false) => return Ok(true),
+            Ok(true) => {}
+            Err(RunError::Interrupted) => {
+                foreground.received();
+                return Ok(false);
+            }
+            Err(_) => return Err(unavailable(NOT_COMPLETED)),
+        }
+
+        let mut command = Helper::Ck.command().map_err(|_| not_located())?;
+        command
+            .args(["callosum", "use-shared-permissions", "--account", account])
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        // The helper's words are for the person, even when stdout is a JSON stream for an app.
+        command.stdout(if json {
+            Stdio::from(std::io::stderr())
+        } else {
+            Stdio::inherit()
+        });
+        let mut child = command.spawn().map_err(|_| unavailable(NOT_COMPLETED))?;
+        let status = tokio::select! {
+            biased;
+            _ = interrupts.recv() => {
+                foreground.received();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(false);
+            }
+            status = async {
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        break Ok::<_, std::io::Error>(status);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => status.map_err(|_| unavailable(NOT_COMPLETED))?,
+        };
+        if terminal_echo::was_interrupted(status) {
+            foreground.received();
+            return Ok(false);
+        }
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(unavailable(ENDED_UNEXPECTEDLY)),
+        }
     }
 
     /// Whether this Connected Devices has `join enroll`. It is asked with an empty object, which
@@ -656,6 +742,24 @@ impl ConnectedDevices {
             (CallosumStep::Rename(_), _) => Err(StepError::Invalid),
         }
     }
+}
+
+fn shared_permissions_probe(
+    command: std::process::Command,
+    deadline: Option<std::time::Instant>,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> Result<bool, RunError> {
+    // The argument parser refuses a missing account before opening a connection or a terminal.
+    const SUPPORTED: &[&str] = &["ck-callosum: --account needs an account id"];
+    let reply = crate::helper_io::run_command(
+        command,
+        None,
+        STEP_TIME,
+        deadline,
+        SUPPORTED,
+        Some(interrupted),
+    )?;
+    Ok(reply.status.code() == Some(1) && reply.matched)
 }
 
 const STEP_TIME: Duration = Duration::from_secs(120);

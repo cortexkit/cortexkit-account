@@ -1684,6 +1684,11 @@ pub struct ConfirmedEnrollment {
 }
 
 impl ConfirmedEnrollment {
+    /// The account bound to the finished sign-in and its enrollment credentials.
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
     fn bind(
         identity: crate::machine_identity::Identity,
         credentials: Completed,

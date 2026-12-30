@@ -102,6 +102,8 @@ fn enter_or_yes_pairs_with_one_sign_in_including_email() {
             vec![
                 status_none(),
                 replay.material(&fresh.server.base),
+                permissions::supported_probe(),
+                permissions::confirm(0),
                 no_copy(),
                 replay.proofs(),
                 replay.adopt(),
@@ -117,6 +119,8 @@ fn enter_or_yes_pairs_with_one_sign_in_including_email() {
             0,
         );
         assert_eq!(stdout.matches(OFFER).count(), 1);
+        assert_eq!(stdout.matches("Verify it's you").count(), 1);
+        assert_eq!(permissions::probe_count(&replay), 1);
         assert!(stdout.find(OFFER).unwrap() < stdout.find("Open this page in a browser:").unwrap());
         assert!(!stdout.contains(HINT) && !stdout.contains(OTHER_DEVICE));
         assert!(Machine::load(&replay.run.paths.machine)

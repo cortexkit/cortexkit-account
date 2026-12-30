@@ -349,6 +349,8 @@ fn a_retired_key_is_replaced_and_the_new_one_joins_with_the_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        permissions::supported_probe(),
+        permissions::confirm(0),
         no_copy(),
         retired.proofs(),
         cancel(),
@@ -362,6 +364,7 @@ fn a_retired_key_is_replaced_and_the_new_one_joins_with_the_same_sign_in() {
     server.finish();
     assert_joined(&replay);
     assert_nothing_stored(&replay);
+    assert_eq!(permissions::probe_count(&replay), 1);
     assert_eq!(vault_keys(&replay), json!([MACHINE_KEY_ID, SECOND_KEY_ID]));
 }
 
