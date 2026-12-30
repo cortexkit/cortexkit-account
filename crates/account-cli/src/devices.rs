@@ -29,7 +29,7 @@ use crate::{
         ENROLLMENT_TOKEN_LIFETIME_MS,
     },
     client::{AccountClient, ClientError, Pause, RemovalEntry, RemovalScope, ReplyHeader},
-    connected_devices::{ConnectedDevices, JoinSteps, StepError},
+    connected_devices::{ConnectedDevices, DeviceNames, JoinSteps, StepError},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
@@ -45,7 +45,7 @@ use crate::{
     },
     pair_login, relay,
     removal_checklist::{self, Check, Checklist},
-    status::{self, AccountRead, MachineKey},
+    status::{self, AccountRead, ComputerNames, MachineKey, COMPUTER_NAME_CHARS},
     terminal_echo,
 };
 
@@ -904,13 +904,14 @@ impl Devices<'_> {
         let notices = principal.inbox(self.client).await?;
         let merges = principal.merges(self.client).await?;
         let own_key = session.machine.key_id.as_deref();
-        let keys = match status::read_keys(self.client, &principal.jwt).await {
+        let keys = match status::read_linked_keys(self.client, &principal.jwt).await {
             Ok(list) => Some(list.keys),
             Err(error @ ClientError::Terminal(_)) => return Err(error.into()),
             Err(_) => None,
         };
+        let names = DeviceNames::read(keys.iter().flatten().any(MachineKey::has_link));
         let computers = match &keys {
-            Some(keys) => computer_lines(keys, own_key, &principal.jwt),
+            Some(keys) => computer_lines(keys, own_key, &principal.jwt, &names),
             None => vec!["Could not read the computer list.".into()],
         };
         let page = device_list::page(
@@ -920,6 +921,7 @@ impl Devices<'_> {
                 merges: &merges,
                 notices: &notices,
                 keys: keys.as_deref(),
+                names: &names,
                 machine: &session.machine,
                 jwt: &principal.jwt,
                 now_ms: terminal.now_ms(),
@@ -1298,32 +1300,40 @@ impl Devices<'_> {
         };
         let keys = listed.as_ref().map_or(&[][..], |list| list.keys.as_slice());
         let worker_jwt = jwt.as_str();
+        let local = DeviceNames::read(keys.iter().any(MachineKey::has_link));
         if target == THIS_COMPUTER {
             let own = session.machine.key_id.as_deref();
             // The shortcut counts as a match for this computer, even if its listed name differs.
-            let named = distinct_ids(
-                live_keys(keys, worker_jwt)
-                    .filter(|key| own != Some(&key.key_id))
-                    .filter(|key| listed_name_matches(key, THIS_COMPUTER, worker_jwt))
-                    .map(|key| key.key_id.as_str()),
-            );
-            if !named.is_empty() {
-                let ids = own.into_iter().chain(named).collect::<Vec<_>>().join(", ");
-                return Err(DevicesError::Usage(format!(
-                    "More than one computer matches {THIS_COMPUTER}. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
-                )));
+            let candidates: Vec<_> = live_keys(keys, worker_jwt)
+                .filter(|key| {
+                    own != Some(&key.key_id)
+                        && listed_name_matches(key.names(&local), THIS_COMPUTER, worker_jwt)
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let own_row = live_keys(keys, worker_jwt).find(|key| own == Some(&key.key_id));
+                return Err(ambiguous_computers(
+                    "More than one computer matches this-computer.",
+                    own_row.into_iter().chain(candidates),
+                    own.filter(|_| own_row.is_none()),
+                    &local,
+                    worker_jwt,
+                ));
             }
             let last = is_last_computer(keys, worker_jwt);
             return self
                 .self_revoke(&session, Some(jwt), Some(last), terminal)
                 .await;
         }
-        let key = resolve_computer(target, keys, worker_jwt)?;
+        let key = resolve_computer(target, keys, worker_jwt, &local)?;
         let key_id = key.map_or(target, |key| key.key_id.as_str());
-        let name = key.and_then(|key| safe_computer_name(&key.label, &[worker_jwt]));
         if session.machine.key_id.as_deref() == Some(key_id) {
             let last = is_last_computer(keys, worker_jwt);
-            confirm_this_computer(name.as_deref().unwrap_or(target), last, terminal)?;
+            let name = key.map_or_else(
+                || target.to_owned(),
+                |key| key.names(&local).shown(&[worker_jwt]),
+            );
+            confirm_this_computer(&name, last, terminal)?;
             // The question named it already.
             return self
                 .self_revoke(&session, Some(jwt), Some(false), terminal)
@@ -1334,8 +1344,8 @@ impl Devices<'_> {
         if selected.next().is_some() {
             return Err(duplicate_removal_key());
         }
-        let label = row.map_or("", |key| key.label.as_str());
-        let name = OtherComputer::new(label, &[worker_jwt]);
+        let names = row.map_or_else(ComputerNames::default, |key| key.names(&local));
+        let name = OtherComputer::new(names, &[worker_jwt]);
         if row.is_some_and(|key| key.revoked_at_ms.is_some()) {
             name.already_removed();
             return Ok(());
@@ -1384,10 +1394,10 @@ impl Devices<'_> {
             jwt,
         };
         if let Some(key) = signed_target {
-            self.remove_with_signature(&principal, &session.signer, key, method, terminal)
+            self.remove_with_signature(&principal, &session.signer, key, &local, method, terminal)
                 .await
         } else {
-            self.remove_with_delete(&principal, key_id, label, method)
+            self.remove_with_delete(&principal, key_id, names, method)
                 .await
         }
     }
@@ -1396,7 +1406,7 @@ impl Devices<'_> {
         &self,
         principal: &Principal,
         key_id: &str,
-        label: &str,
+        names: ComputerNames<'_>,
         method: LoginMethod,
     ) -> Result<(), DevicesError> {
         let worker_jwt = principal.jwt.as_str();
@@ -1437,7 +1447,7 @@ impl Devices<'_> {
             .await;
         let start = match start {
             Err(error) if self.already_removed(&error, worker_jwt, key_id).await => {
-                OtherComputer::new(label, &[worker_jwt, &human]).already_removed();
+                OtherComputer::new(names, &[worker_jwt, &human]).already_removed();
                 return Ok(());
             }
             start => start.map_err(|error| removal_stopped(refuse(error)))?,
@@ -1460,7 +1470,7 @@ impl Devices<'_> {
         .await
         .map_err(|error| removal_stopped(error.into()))?;
         let name = OtherComputer::new(
-            label,
+            names,
             &[
                 worker_jwt,
                 &human,
@@ -1516,11 +1526,14 @@ impl Devices<'_> {
         };
         let subject = name.subject();
         match reply {
-            DeleteReply::Pending(mut removal) => {
+            DeleteReply::Pending(removal) => {
                 validate_target(&removal)?;
                 // A decision reply must not introduce a new label to the terminal.
-                removal.device_name = name.inside().to_owned();
-                show_removal(&removal, &principal.machine);
+                show_lines(
+                    &Words::for_machine(&principal.machine)
+                        .with_removal_name(name.inside())
+                        .removal(&removal),
+                );
                 removal_reportln!("The removal is pending. It has not happened yet.");
                 if account_scope {
                     removal_reportln!(
@@ -1555,6 +1568,7 @@ impl Devices<'_> {
         principal: &Principal,
         signer: &VaultSigner,
         target: &MachineKey,
+        local: &DeviceNames,
         method: LoginMethod,
         terminal: &impl Terminal,
     ) -> Result<(), DevicesError> {
@@ -1563,6 +1577,7 @@ impl Devices<'_> {
             machine::Handoff::new(self.paste).map_err(|error| removal_stopped(error.into()))?;
         let key_id = &target.key_id;
         let worker_jwt = principal.jwt.as_str();
+        let names = target.names(local);
         let started = principal
             .start_other_removal(
                 self.client,
@@ -1576,7 +1591,7 @@ impl Devices<'_> {
         let started = match started {
             Ok(started) => started,
             Err(error) => {
-                let name = OtherComputer::new(&target.label, &[worker_jwt]);
+                let name = OtherComputer::new(names, &[worker_jwt]);
                 if matches!(
                     error,
                     OtherRemovalError::Refused {
@@ -1602,7 +1617,7 @@ impl Devices<'_> {
         };
         let start = started.start_reply();
         let name = OtherComputer::new(
-            &target.label,
+            names,
             &[
                 worker_jwt,
                 &start.open_token,
@@ -1987,7 +2002,12 @@ fn is_last_computer(keys: &[MachineKey], jwt: &str) -> bool {
 }
 
 /// One line for each computer that can still use the account, this computer first.
-fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<String> {
+fn computer_lines(
+    keys: &[MachineKey],
+    own_key: Option<&str>,
+    jwt: &str,
+    local: &DeviceNames,
+) -> Vec<String> {
     let is_own = |key: &MachineKey| own_key == Some(&key.key_id);
     let mut live: Vec<_> = live_keys(keys, jwt).collect();
     live.sort_by_key(|key| !is_own(key));
@@ -1996,7 +2016,7 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
     }
     live.into_iter()
         .map(|key| {
-            let name = computer_name(&key.label, jwt);
+            let name = key.names(local).shown(&[jwt]);
             let own = if is_own(key) { " (this computer)" } else { "" };
             let added = local_time(key.created_at_ms);
             let used = key.last_used_at_ms.map_or_else(
@@ -2008,17 +2028,6 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
         .collect()
 }
 
-const COMPUTER_NAME_CHARS: usize = 64;
-
-pub(crate) fn computer_name(label: &str, jwt: &str) -> String {
-    display::label(label, COMPUTER_NAME_CHARS, &[jwt])
-}
-
-fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
-    let name = display::label(label, COMPUTER_NAME_CHARS, secrets);
-    (name != "[unavailable]").then_some(name)
-}
-
 const ANOTHER_ENTRY: &str =
     "Another entry of that computer may still be there. Check with `ck callosum devices list`.";
 const FINAL_REMOVAL: &str = "This decision is final. Your other devices are still being told.";
@@ -2026,11 +2035,15 @@ const FINAL_REMOVAL: &str = "This decision is final. Your other devices are stil
 struct OtherComputer(Option<String>);
 
 impl OtherComputer {
-    fn new(label: &str, secrets: &[&str]) -> Self {
-        Self(safe_computer_name(label, secrets).filter(|name| {
-            !name.trim().eq_ignore_ascii_case("this computer")
-                && !label.chars().any(display::unsafe_character)
-        }))
+    fn new(names: ComputerNames<'_>, secrets: &[&str]) -> Self {
+        let name = names.shown(secrets);
+        Self(
+            (name != "[unavailable]"
+                && !name.trim().eq_ignore_ascii_case("this computer")
+                && (names.connected_label(secrets).is_some()
+                    || !names.account.chars().any(display::unsafe_character)))
+            .then_some(name),
+        )
     }
 
     fn inside(&self) -> &str {
@@ -2238,14 +2251,45 @@ fn changed_entries(before: &[RemovalEntry], after: &[RemovalEntry]) -> Vec<Strin
         .collect()
 }
 
-fn listed_name_matches(key: &MachineKey, target: &str, jwt: &str) -> bool {
-    let shown = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
-    machine::nfc_name(&shown) == target
+fn matching_names<'a>(names: ComputerNames<'a>, target: &str, jwt: &str) -> [Option<&'a str>; 2] {
+    let account =
+        (machine::nfc_name(&names.account_label(&[jwt])) == target).then_some(names.account);
+    let connected = names.connected.filter(|_| {
+        names
+            .connected_label(&[jwt])
+            .is_some_and(|shown| machine::nfc_name(&shown) == target)
+    });
+    [account, connected]
 }
 
-fn distinct_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+fn listed_name_matches(names: ComputerNames<'_>, target: &str, jwt: &str) -> bool {
+    matching_names(names, target, jwt)
+        .into_iter()
+        .any(|name| name.is_some())
+}
+
+fn ambiguous_computers<'a>(
+    heading: &str,
+    candidates: impl IntoIterator<Item = &'a MachineKey>,
+    missing_own_id: Option<&str>,
+    local: &DeviceNames,
+    jwt: &str,
+) -> DevicesError {
+    let mut message =
+        format!("{heading} Nothing was removed. Use a key ID from `ck account devices list`:");
+    if let Some(id) = missing_own_id {
+        message.push_str(&format!("\n  This computer ({id})"));
+    }
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+    for key in candidates
+        .into_iter()
+        .filter(|key| seen.insert(&key.key_id))
+    {
+        let name = key.names(local).shown(&[jwt]);
+        let added = local_time(key.created_at_ms);
+        message.push_str(&format!("\n  {name} ({}) — added {added}", key.key_id));
+    }
+    DevicesError::Usage(message)
 }
 
 fn duplicate_removal_key() -> DevicesError {
@@ -2259,6 +2303,7 @@ fn resolve_computer<'a>(
     target: &str,
     keys: &'a [MachineKey],
     jwt: &str,
+    local: &DeviceNames,
 ) -> Result<Option<&'a MachineKey>, DevicesError> {
     let target = &machine::nfc_name(target);
     let mut keys = live_keys(keys, jwt);
@@ -2271,24 +2316,28 @@ fn resolve_computer<'a>(
     }
     // Hidden characters can make two listed names look identical. Count all such rows
     // before checking whether the name is complete enough to select any one of them.
-    let mut matching = keys.filter(|key| listed_name_matches(key, target, jwt));
+    let mut matching = keys.filter(|key| listed_name_matches(key.names(local), target, jwt));
     let key = matching.next().ok_or_else(unknown_computer)?;
-    let mut others = matching.map(|key| key.key_id.as_str()).peekable();
-    if others.peek().is_some() {
-        let ids = distinct_ids(std::iter::once(key.key_id.as_str()).chain(others));
-        if ids.len() == 1 {
+    if let Some(other) = matching.next() {
+        let candidates: Vec<_> = [key, other].into_iter().chain(matching).collect();
+        if candidates.iter().all(|other| other.key_id == key.key_id) {
             return Err(duplicate_removal_key());
         }
-        let ids = ids.join(", ");
-        return Err(DevicesError::Usage(format!(
-            "More than one computer has that name. Nothing was removed. Use a key ID from `ck account devices list`: {ids}."
-        )));
+        return Err(ambiguous_computers(
+            "More than one computer has that name.",
+            candidates,
+            None,
+            local,
+            jwt,
+        ));
     }
     if target == "[unavailable]"
-        || display::text(&key.label, COMPUTER_NAME_CHARS + 1)
-            .chars()
-            .count()
-            > COMPUTER_NAME_CHARS
+        || !matching_names(key.names(local), target, jwt)
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                display::text(name, COMPUTER_NAME_CHARS + 1).chars().count() <= COMPUTER_NAME_CHARS
+            })
     {
         return Err(DevicesError::Usage(
             "The list doesn't show the full name. Nothing was removed. Use the key ID from `ck account devices list`.".into(),
@@ -2626,14 +2675,18 @@ mod tests {
             created_at_ms: 0,
             last_used_at_ms: None,
             revoked_at_ms: None,
+            linked: status::Link::Unknown,
         };
+        let local = DeviceNames::default();
         let (composed, decomposed) = ("B\u{fc}ro", "Bu\u{308}ro");
         for saved in [composed, decomposed] {
             for typed in [composed, decomposed] {
                 let keys = [key(saved)];
-                assert!(resolve_computer(typed, &keys, "").unwrap().is_some());
+                assert!(resolve_computer(typed, &keys, "", &local)
+                    .unwrap()
+                    .is_some());
             }
         }
-        assert!(resolve_computer("Buro", &[key(composed)], "").is_err());
+        assert!(resolve_computer("Buro", &[key(composed)], "", &local).is_err());
     }
 }

@@ -12,7 +12,7 @@ use cortexkit_account_cli::{
 pub enum Command {
     /// Show the computers in your account, what is waiting, and what changed recently.
     #[command(
-        long_about = "Show the computers in your account, then the requests, removals and account merges that are waiting or in progress, then what changed recently.\n\nFinished removals are shown for 7 days and other finished changes for 30 days.\n\nWith --json, print one read-only report of active account computers. It never prompts, finishes a sign-in or acknowledges notices. It cannot be used with --all."
+        long_about = "Show the computers in your account, then what is waiting or in progress, then what changed recently. When known, the Connected Devices name comes first. If the account name is different, it appears in parentheses.\n\nFinished removals are shown for 7 days and other finished changes for 30 days.\n\nWith --json, print one read-only report of active account computers. The account name is `name`. When known, the Connected Devices name is `connected_name`. This report never prompts, finishes a sign-in or acknowledges notices. It cannot be used with --all."
     )]
     List {
         /// Also show finished removals and notices of any age, one line for each.
@@ -38,6 +38,8 @@ pub enum Command {
     },
     /// Remove a computer by its exact name or key ID. Removing another computer needs a fresh sign-in.
     ///
+    /// Either name from `ck account devices list` works. If more than one computer matches, use a key ID.
+    ///
     /// To remove this very computer, use `this-computer` or its key ID. A name that turns out
     /// to be this computer asks first, and without a terminal it is refused.
     /// If none of your other devices can approve a new one, `this-computer` and its key ID ask
@@ -46,7 +48,7 @@ pub enum Command {
     /// Removing this very computer takes only its account key. Connected Devices stays signed
     /// in here; to remove that, too, run `ck callosum devices remove this-computer`.
     Remove {
-        /// A name or key ID from `ck account devices list`, `this-computer`, or this computer's
+        /// Either name or the key ID from `ck account devices list`, `this-computer`, or this computer's
         /// public key.
         device: String,
         #[arg(

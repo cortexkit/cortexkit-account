@@ -147,7 +147,12 @@ fn callosum(root: &Path, args: &[String]) {
     let path = root.join("callosum-steps.json");
     let mut steps: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let step = steps.remove(0);
-    let mut expected = vec!["callosum", "join", step["step"].as_str().unwrap()];
+    let verb = step["step"].as_str().unwrap();
+    let mut expected = if verb == "devices-list" {
+        vec!["callosum", "devices", "list", "--json"]
+    } else {
+        vec!["callosum", "join", verb]
+    };
     if step["with_waiting_date"] == true {
         assert_eq!(step["step"], "status");
         expected.push("--with-waiting-date");

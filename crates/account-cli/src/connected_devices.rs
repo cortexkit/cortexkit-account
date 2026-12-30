@@ -11,7 +11,10 @@
 //! "not available right now" (not running, not ready, or the vault unavailable).
 //! Other failures count as unavailable for joins and as command errors for rename.
 
-use std::time::Duration;
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    time::{Duration, Instant},
+};
 
 use serde::{
     de::{Error as _, MapAccess, Visitor},
@@ -23,11 +26,70 @@ use zeroize::Zeroizing;
 use crate::{
     client::{is_printable_code, UNKNOWN_REASON},
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
-    device_scalar::decimal_value,
+    device_scalar::{decimal_value, validate_hex32},
     helper::Helper,
     helper_io::{run_bounded, run_checking_diagnostic, RunError},
     machine::ulid,
 };
+
+#[derive(Default)]
+pub(crate) struct DeviceNames(HashMap<String, Option<String>>);
+
+impl DeviceNames {
+    /// Ask only if the account listed a link. The local list is optional and its errors stay quiet.
+    pub(crate) fn read(has_links: bool) -> Self {
+        if !has_links {
+            return Self::default();
+        }
+        let timeout = Duration::from_secs(2);
+        let deadline = Instant::now() + timeout;
+        let read = || {
+            let mut command = Helper::Ck.command().ok()?;
+            command.args(["callosum", "devices", "list", "--json"]);
+            let (status, stdout) = run_bounded(command, None, timeout, Some(deadline)).ok()?;
+            status.success().then(|| Self::decode(&stdout)).flatten()
+        };
+        read().unwrap_or_default()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Reply {
+            devices: Vec<Device>,
+        }
+        #[derive(Deserialize)]
+        struct Device {
+            public_key: Option<String>,
+            name: Option<String>,
+        }
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return None;
+        }
+        let reply: Reply = serde_json::from_slice(bytes).ok()?;
+        let mut names = HashMap::new();
+        for Device { public_key, name } in reply.devices {
+            let Some(key) = public_key.filter(|key| validate_hex32("public_key", key).is_ok())
+            else {
+                continue;
+            };
+            match names.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(name);
+                }
+                // Never choose between conflicting rows, even if a later row repeats a name.
+                Entry::Occupied(mut slot) if slot.get() != &name => {
+                    slot.insert(None);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        Some(Self(names))
+    }
+
+    pub(crate) fn get(&self, device_id: &str) -> Option<&str> {
+        self.0.get(device_id)?.as_deref()
+    }
+}
 
 /// Why a Connected Devices step did not produce its result.
 #[derive(Debug, thiserror::Error)]

@@ -1201,7 +1201,7 @@ fn recorded_opt_in_inbox_shows_a_cancelled_deletion_once_and_both_notices_with_a
                 "/v1/machine/merges",
                 json!({"merges":[], "cursor":null}),
             ),
-            Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
+            Step::new("GET", "/v1/machine/keys?linked=1", json!({"keys":[]})),
         ]);
         let server = StandIn::new(steps);
         let out = home.run(
@@ -1284,7 +1284,7 @@ fn approval_off_inbox_shows_deletion_notices_with_opt_in_and_no_receipt() {
             "/v1/machine/merges",
             json!({"merges":[], "cursor":null}),
         ),
-        Step::new("GET", "/v1/machine/keys", json!({"keys":[]})),
+        Step::new("GET", "/v1/machine/keys?linked=1", json!({"keys":[]})),
     ]);
         let server = StandIn::new(steps);
         let args: &[&str] = if all {

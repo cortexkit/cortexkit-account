@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    connected_devices::DeviceNames,
     deletion::{CancelReason, DeletionView, State},
     device_scalar::{decimal_value, validate_ulid},
     display,
@@ -34,6 +35,7 @@ pub(crate) struct Report<'a> {
     pub notices: &'a [InboxNotice],
     /// Every account key, also the removed ones, or `None` if the list couldn't be read.
     pub keys: Option<&'a [MachineKey]>,
+    pub names: &'a DeviceNames,
     pub machine: &'a Machine,
     /// The credential of this command, which a name must never repeat on the screen.
     pub jwt: &'a str,
@@ -246,6 +248,8 @@ pub(crate) fn page<'n>(report: &Report<'n>, computers: &[String]) -> Page<'n> {
             .any(|op| matches!(op.latest, View::Deletion(_)) && !op.latest.over()),
         machine: report.machine,
         jwt: report.jwt,
+        linked_names: report.keys.map(|keys| (keys, report.names)),
+        removal_name: None,
         now_ms: report.now_ms,
     };
     let mut text = String::from("Computers in your account:\n");
@@ -474,6 +478,8 @@ fn capital(text: &str) -> String {
 pub(crate) struct Words<'a> {
     machine: &'a Machine,
     jwt: &'a str,
+    linked_names: Option<(&'a [MachineKey], &'a DeviceNames)>,
+    removal_name: Option<&'a str>,
     /// A deletion of the account is waiting, so no other line may say that none is.
     deletion_waits: bool,
     now_ms: u64,
@@ -485,9 +491,16 @@ impl<'a> Words<'a> {
         Self {
             machine,
             jwt: "",
+            linked_names: None,
+            removal_name: None,
             deletion_waits: false,
             now_ms: crate::machine::now_ms(),
         }
+    }
+
+    pub(crate) fn with_removal_name(mut self, name: &'a str) -> Self {
+        self.removal_name = Some(name);
+        self
     }
 
     pub(crate) fn removal(&self, view: &RemovalView) -> Vec<String> {
@@ -516,8 +529,27 @@ impl<'a> Words<'a> {
             "this computer".into()
         } else {
             let noun = if computer { "computer" } else { "device" };
-            format!("the {noun} {}", self.name(&view.device_name))
+            let linked = computer
+                .then(|| self.linked_removal_name(&view.target_device_id))
+                .flatten();
+            let name = match (self.removal_name, linked) {
+                (Some(name), _) => format!("\"{name}\""),
+                (_, Some(name)) => format!("\"{name}\""),
+                _ => self.name(&view.device_name),
+            };
+            format!("the {noun} {name}")
         }
+    }
+
+    fn linked_removal_name(&self, key_id: &str) -> Option<String> {
+        let (keys, local) = self.linked_names?;
+        let mut rows = keys.iter().filter(|key| key.key_id == key_id);
+        let names = rows.next()?.names(local);
+        if rows.next().is_some() {
+            return None;
+        }
+        names.connected_label(&[self.jwt])?;
+        Some(names.shown(&[self.jwt]))
     }
 
     /// Everything about something that is waiting or in progress. `with_commands` adds the

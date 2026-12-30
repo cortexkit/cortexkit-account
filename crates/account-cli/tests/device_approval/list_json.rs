@@ -2,7 +2,6 @@ use super::*;
 use cortexkit_account_cli::enrollment_state;
 use std::process::{Command, Output};
 
-const LINKED_ROUTE: &str = "/v1/machine/keys?linked=1";
 const THIS_KEY: &str = "01K00000000000000000000F02";
 const LIST: &[&str] = &["devices", "list", "--json"];
 
@@ -40,21 +39,21 @@ fn recorded() -> Value {
 }
 
 fn linked_reply(reply: Value) -> Step {
-    Step::new("GET", LINKED_ROUTE, reply).expect(|request| {
+    Step::new("GET", LINKED_KEYS_ROUTE, reply).expect(|request| {
         assert_eq!(request.bearer(), Some(WORKER_JWT));
         assert!(request.raw_body.is_empty());
     })
 }
 
 #[test]
-fn recorded_list_has_three_link_states_one_stdout_document_and_no_notice_ack() {
+fn recorded_list_has_connected_name_only_with_a_link_and_one_stdout_document() {
     let home = temp_state_home();
     let path = save_machine(home.path(), Some(THIS_KEY));
     let before = fs::read(&path).unwrap();
     let vector = recorded();
     assert_eq!(
         vector["request"],
-        json!({"method":"GET", "path":LINKED_ROUTE})
+        json!({"method":"GET", "path":LINKED_KEYS_ROUTE})
     );
     let mut steps = token_steps_for(THIS_KEY);
     steps.push(
@@ -69,7 +68,16 @@ fn recorded_list_has_three_link_states_one_stdout_document_and_no_notice_ack() {
             .raw_reply(vector["reply"]["body"].as_str().unwrap()),
     );
     let server = StandIn::new(steps);
+    let helper = callosum_list_helper(
+        home.path(),
+        json!({"reply":{"devices":[
+            {"public_key":"01".repeat(32),"name":"Be\u{1b}ech"},
+            {"public_key":"08f225fe08e94a5b1da2da4079fcd1a7647d375cc95624a6c6d65a6fc84b3243","name":"Server"},
+            {"public_key":"3d3ee11c2fbf7f6a6b1e6aa16c382631ec5f1fbfc50ca3ba5a89d366d22eeaef","name":"Laptop"},
+        ]}}),
+    );
     let output = command(home.path(), &server.base)
+        .env("CK_BIN", helper)
         .args(LIST)
         .output()
         .unwrap();
@@ -119,6 +127,7 @@ fn list_excludes_removed_keys_cleans_names_and_ignores_invalid_links() {
     for row in computers {
         assert!(row.get("connected").is_none());
         assert!(row.get("pairing_fingerprint").is_none());
+        assert!(row.get("connected_name").is_none());
     }
 }
 
@@ -160,8 +169,59 @@ fn older_service_gets_one_unqualified_retry_and_no_link_claims() {
             assert_eq!(rows.len(), 1);
             assert!(rows[0].get("connected").is_none());
             assert!(rows[0].get("pairing_fingerprint").is_none());
+            assert!(rows[0].get("connected_name").is_none());
         }
     }
+}
+
+#[test]
+fn status_text_uses_a_link_already_in_its_reply_without_changing_json() {
+    let home = temp_state_home();
+    save_machine(home.path(), Some(KEY_ID));
+    let id = "01".repeat(32);
+    let helper = callosum_list_helper(
+        home.path(),
+        json!({"reply":{"devices":[
+            {"public_key":id,"name":"Beech"},
+        ]}}),
+    );
+    let steps = || {
+        let mut steps = token_steps();
+        steps.extend([
+            account_methods_step(json!([])),
+            keys_step(json!([linked_key(
+                live_key(KEY_ID, "host-name", None),
+                &id
+            )])),
+            Step::new("GET", "/v1/machine/deletion", json!({"deletion":null})),
+        ]);
+        steps
+    };
+    let server = StandIn::new(steps());
+    let text = command(home.path(), &server.base)
+        .env("CK_BIN", &helper)
+        .arg("status")
+        .output()
+        .unwrap();
+    server.finish();
+    assert!(text.status.success(), "{text:?}");
+    assert!(String::from_utf8_lossy(&text.stdout).contains("This computer: \"Beech (host-name)\""));
+
+    let server = StandIn::new(steps());
+    let json = command(home.path(), &server.base)
+        .env("CK_BIN", &helper)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    server.finish();
+    assert_eq!(one_document(&json, 0)["computer"]["label"], "host-name");
+    assert_eq!(
+        fs::read_to_string(helper.with_file_name("callosum-called"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]

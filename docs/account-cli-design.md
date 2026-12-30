@@ -121,23 +121,37 @@ Human-token and account-link authentication drivers (not machine enrollment):
 
 Browser-open failure is non-terminal. Every server-returned browser URL is origin- and path-pinned before display or launch: GitHub and Google device pages, Apple's authorization endpoint, or the account service's own passkey page with the exact prepared-handle fragment. Production requires HTTPS; only the account-service base URL may use HTTP on loopback during tests.
 
+### Computer names
+
+Both lists and removal lookup ask for `GET /v1/machine/keys?linked=1`. On HTTP
+400 or 404 they retry once without the query. The CLI asks the local
+`ck callosum devices list --json` only when a key has a recognized link. It
+matches `linked.device_id` to `public_key`, never to a name or fingerprint.
+The helper is read-only and has a two-second limit. If it fails or cannot report
+a name, only the account name is known. Two different names for one public key
+also count as unknown. Both names are cleaned before display or comparison.
+
+The text list shows the Connected Devices name first, with the account name in
+parentheses if it differs: `Beech (host-name)`. Removal notices use the same
+names when their account key is in the list and the Connected Devices name is known.
+Text status uses the same display when its existing key reply includes the link.
+
 ### Listing computers for an app
 
 `ck account devices list --json` prints one UTF-8 JSON document and a newline to
 stdout. It does not open a browser, prompt, collect a sign-in request, acknowledge
 notices or write the account file. It may read the status of an unfinished sign-in
 or let the vault sign for a machine token. `--json` and `--all` cannot be combined.
-The text list is unchanged.
 
 The document has `v: 1`, `account` (the saved account ID, or `null`),
 `computers`, and `error`. On success `error` is `null`, and `computers` contains
-only active keys, in service order. Each computer has `key_id`, a cleaned `name`,
-`this_computer`, `added_at_ms`, and `last_used_at_ms` (`null` if unknown). Only this
-command requests `GET /v1/machine/keys?linked=1`:
+only active keys, in service order. Each computer has `key_id`, the cleaned account
+`name`, `this_computer`, `added_at_ms`, and `last_used_at_ms` (`null` if unknown).
 
 - A `rendezvous` link with a 64-character lowercase hex device ID yields
   `connected: true` and `pairing_fingerprint`: the first 16 bytes of the SHA-256
-  digest of the 32 decoded key bytes, as lowercase hex.
+  digest of the 32 decoded key bytes, as lowercase hex. `connected_name` is present
+  only if the local helper reported a usable name for that public key.
 - An explicit `linked: null` yields `connected: false`, without a fingerprint.
 - A missing or unrecognized link yields neither field. If the service refuses the
   query with HTTP 400 or 404, the CLI retries once without it, and all links are unknown.
@@ -163,8 +177,12 @@ interrupted-process status.
 ### Removing a computer
 
 `ck account devices remove <name-or-key-id>` resolves the target before asking for
-confirmation. For another computer, it checks this account once for the
-`removals-other` feature, even with `--method`.
+confirmation. Either cleaned name can match. If more than one computer matches,
+the CLI lists the candidates, their key IDs and when they were added. It removes
+nothing. Names only affect lookup and display. The selected account key still
+determines what is signed and sent. For another computer, the CLI checks the
+account once for `removals-other`, the feature that allows removal with one
+sign-in. It checks even when `--method` is set.
 
 - With the feature, the CLI shows what will be removed before opening or showing
   a sign-in link. One sign-in confirms only this removal. It can use any linked

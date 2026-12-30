@@ -203,7 +203,7 @@ fn run_cli_with_setup(
         .env(platform::STATE_ENV, home.path())
         .env("HOME", home.path())
         .env("CK_AUTH_BIN", vault)
-        .env("CK_BIN", home.path().join("absent-ck"))
+        .env("CK_BIN", callosum_list_helper_path(home.path()))
         .env("CK_ACCOUNT_TEST_BROWSER_LOG", &browser_log)
         .env_remove("CK_ACCOUNT_TEST_ASSUME_TTY")
         .env_remove("DISPLAY")
@@ -315,7 +315,7 @@ fn advertised() -> Step {
 
 fn discovery(label: &str) -> Vec<Step> {
     let mut steps = token_steps();
-    steps.extend([keys_step(list_keys(label)), advertised()]);
+    steps.extend([linked_keys_step(list_keys(label)), advertised()]);
     steps
 }
 
