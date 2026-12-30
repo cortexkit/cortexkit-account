@@ -73,7 +73,7 @@ ck account human-token [--method github|google|email|apple|passkey]
   same as `--pair`; no keeps the login plain. `--no-pair` skips the question and conflicts with
   `--pair`. If setting up an offered pair fails before the account sign-in request is sent,
   login explains why, drops any staged keys, and goes on with a plain login.
-- After a browser sign-in, a terminal `login --pair` shows who signed in and the previous account,
+- After a browser sign-in that also connects this computer, a terminal login shows who signed in and the previous account,
   if different. If Connected Devices says it will ask about keeping shared permissions, its
   question replaces the account CLI's join question. The answer is required before the CLI
   sends signed completion. Otherwise the account CLI asks its usual question. An explicit

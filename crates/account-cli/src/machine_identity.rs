@@ -214,7 +214,7 @@ pub struct Confirmation<'a, C> {
     /// The account Connected Devices on this computer is in, if only the vault key is
     /// being added there. The sign-in must be for the same account.
     pub connected_devices_account: Option<&'a str>,
-    /// Only explicit paired logins can delegate the account question to Connected Devices.
+    /// Set only when Connected Devices joins too: it can then ask the account question.
     pub shared_permissions: Option<&'a SharedPermissions<'a>>,
 }
 

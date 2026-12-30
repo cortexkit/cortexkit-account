@@ -1057,7 +1057,6 @@ async fn login(
             may_fall_back = answer;
         }
     }
-    let explicit_pair = pair;
     let mut pair = pair || may_fall_back;
     both_halves.pair = pair;
     // Set once Connected Devices says that it is in an account already. The run then adds
@@ -1162,7 +1161,7 @@ async fn login(
                                 previous_account: previous_account.as_deref(),
                                 expected_method: Some(method),
                                 connected_devices_account: None,
-                                shared_permissions: explicit_pair.then_some(&both_halves.shared_permissions),
+                                shared_permissions: Some(&both_halves.shared_permissions),
                             },
                         )
                         .await

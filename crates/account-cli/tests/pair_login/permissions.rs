@@ -730,3 +730,52 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
         fresh.server.finish();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_offered_connection_asks_for_the_account_only_once_too() {
+    let replay = PairReplay::new();
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        true,
+        start_again::join_steps(&replay),
+        ACCOUNT,
+        Asked {
+            pair: true,
+            paste: true,
+        },
+    );
+    let mut script = vec![
+        step("status", Value::Null, json!({"state": "none"})),
+        replay.material(&fresh.server.base),
+        check(ACCOUNT, WILL_ASK, "", 0),
+        confirm(0),
+    ];
+    script.extend(join_script(&replay));
+    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    let mut terminal = PtyLogin::start(
+        replay
+            .cli(&fresh.server.base)
+            .args(["login", "--paste", "--method", "github"])
+            .env(
+                "CK_ACCOUNT_TEST_SYSTEM_NAME",
+                s(replay.replay.computer(), "name"),
+            ),
+    );
+    terminal.until("Also connect this computer to your other devices? [Y/n]");
+    terminal.answer("yes");
+    terminal.until("Paste the completion code");
+    terminal.answer(&fresh.completion_code);
+    assert_eq!(
+        wait_for_exit(&mut terminal.child).code(),
+        Some(0),
+        "{}",
+        terminal.shown
+    );
+    assert_eq!(check_count(&replay), 1);
+    assert_eq!(probe_count(&replay), 0);
+    start_again::assert_joined(&replay);
+    replay.finish_script();
+    fresh.server.finish();
+}
