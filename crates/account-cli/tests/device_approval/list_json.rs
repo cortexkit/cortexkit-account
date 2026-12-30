@@ -214,7 +214,9 @@ fn status_text_uses_a_link_already_in_its_reply_without_changing_json() {
         .output()
         .unwrap();
     server.finish();
-    assert_eq!(one_document(&json, 0)["computer"]["label"], "host-name");
+    let report = one_document(&json, 0);
+    assert_eq!(report["computer"]["label"], "host-name");
+    assert!(report["computer"].get("shown_name").is_none(), "{report}");
     assert_eq!(
         fs::read_to_string(helper.with_file_name("callosum-called"))
             .unwrap()
