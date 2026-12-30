@@ -151,9 +151,9 @@ impl Inbox {
                 json!({"merges": self.merges, "cursor": null}),
             ),
             if self.computers_unreadable {
-                keys_step(json!([])).refusal(503, "approval_unavailable")
+                linked_keys_step(json!([])).refusal(503, "approval_unavailable")
             } else {
-                keys_step(json!(self.computers))
+                linked_keys_step(json!(self.computers))
             },
         ]);
         for seq in acknowledged {
@@ -192,36 +192,155 @@ impl Inbox {
 }
 
 #[cfg(feature = "test-seam")]
-#[test]
-fn text_list_reads_unqualified_machine_keys() {
-    let home = temp_state_home();
+fn run_text_list(home: &std::path::Path, server: &StandIn) -> std::process::Output {
     machine_state()
-        .save(&home.path().join("cortexkit/account/machine.json"))
+        .save(&home.join("cortexkit/account/machine.json"))
         .unwrap();
-    let server = StandIn::new(
-        Inbox {
-            computers: vec![live_key(KEY_ID, "Text list computer", None)],
-            ..Inbox::default()
-        }
-        .steps(&[]),
-    );
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
+    std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
         .args(["--base-url", &server.base, "devices", "list"])
-        .env(platform::STATE_ENV, home.path())
-        .env("CK_AUTH_BIN", fake_vault(home.path()))
-        .env("CK_BIN", home.path().join("absent-ck"))
+        .env(platform::STATE_ENV, home)
+        .env("CK_AUTH_BIN", fake_vault(home))
+        .env("CK_BIN", callosum_list_helper_path(home))
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn text_list_retries_an_old_service_without_linked_query_or_local_helper() {
+    let home = temp_state_home();
+    let mut steps = Inbox::default().steps(&[]);
+    *steps.last_mut().unwrap() = linked_keys_step(json!([])).refusal(400, "invalid_request");
+    steps.push(keys_step(json!([live_key(
+        KEY_ID,
+        "Text list computer",
+        None
+    )])));
+    let helper = callosum_list_helper(home.path(), json!({"no_reply":true}));
+    let server = StandIn::new(steps);
+    let output = run_text_list(home.path(), &server);
     let requests = server.requests();
     server.finish();
     let key_reads: Vec<_> = requests
         .iter()
         .filter(|request| request.path == "/v1/machine/keys")
         .collect();
-    assert_eq!(key_reads.len(), 1);
-    assert_eq!(key_reads[0].query, None);
+    assert_eq!(key_reads.len(), 2);
+    assert_eq!(key_reads[0].query.as_deref(), Some("linked=1"));
+    assert_eq!(key_reads[1].query, None);
+    assert!(!helper.with_file_name("callosum-called").exists());
     assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Text list computer"));
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn text_list_joins_by_public_key_and_cleans_connected_names_in_rows_and_notices() {
+    let home = temp_state_home();
+    let (own, other) = ("01".repeat(32), "02".repeat(32));
+    let now = machine::now_ms();
+    let mut leaving = removal(1, "Old notice name", "pending", now);
+    leaving["target_device_id"] = json!(OTHER_KEY_ID);
+    let inbox = Inbox {
+        computers: vec![
+            linked_key(live_key(KEY_ID, "host-name", None), &own),
+            linked_key(live_key(OTHER_KEY_ID, "host-name", None), &other),
+            live_key(ENROLLMENT_ID, "host-name-2", None),
+        ],
+        notices: vec![told(2, &leaving, now)],
+        ..Inbox::default()
+    };
+    let helper = callosum_list_helper(
+        home.path(),
+        json!({"reply":{"devices":[
+            {"public_key":other,"name":"Be\u{1b}e\nch\u{202e}"},
+            {"public_key":"03".repeat(32),"name":"host-name"},
+            {"public_key":"04".repeat(32),"name":"host-name-2"},
+            {"public_key":own,"name":"Oak"},
+        ]}}),
+    );
+    let server = StandIn::new(inbox.steps(&[2]));
+    let output = run_text_list(home.path(), &server);
+    server.finish();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let text = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(
+        text.contains(&format!("Oak (host-name) ({KEY_ID}) (this computer)")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("Beech (host-name) ({OTHER_KEY_ID})")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("host-name-2 ({ENROLLMENT_ID})")),
+        "{text}"
+    );
+    assert!(
+        text.contains("The computer \"Beech (host-name)\""),
+        "{text}"
+    );
+    assert!(!text.contains("Old notice name"), "{text}");
+    assert!(!text.contains(['\x1b', '\u{202e}']));
+    assert_eq!(
+        fs::read_to_string(helper.with_file_name("callosum-called"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "test-seam")]
+#[test]
+fn text_list_silently_keeps_account_names_when_local_names_are_unusable() {
+    let id = "01".repeat(32);
+    for step in [
+        None,
+        Some(json!({"raw_reply":"bad JSON"})),
+        Some(json!({"recorded":{"exit":1,"stdout":"bogus name","stderr":"private diagnostic"}})),
+        Some(json!({"reply":{"devices":[{"name":"Old helper without keys"}]}})),
+        Some(
+            json!({"reply":{"devices":[{"public_key":id,"name":"One"},{"public_key":id,"name":"Two"},{"public_key":id,"name":"One"}]}}),
+        ),
+        Some(json!({"no_reply":true})),
+    ] {
+        let home = temp_state_home();
+        let helper = step
+            .as_ref()
+            .map(|step| callosum_list_helper(home.path(), step.clone()));
+        let server = StandIn::new(
+            Inbox {
+                computers: vec![linked_key(live_key(KEY_ID, "Account name", None), &id)],
+                ..Inbox::default()
+            }
+            .steps(&[]),
+        );
+        let start = std::time::Instant::now();
+        let output = run_text_list(home.path(), &server);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "local helper held up the list"
+        );
+        server.finish();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(
+            text.contains(&format!("  Account name ({KEY_ID}) (this computer)")),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 6, "{text}");
+        if let Some(helper) = helper {
+            assert!(helper.with_file_name("callosum-called").exists());
+        }
+    }
 }
 
 #[cfg(feature = "test-seam")]

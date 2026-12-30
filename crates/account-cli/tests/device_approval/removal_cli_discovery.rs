@@ -1,9 +1,9 @@
 use super::*;
 
 #[test]
-fn removal_discovery_reads_unqualified_machine_keys() {
+fn removal_discovery_requests_linked_machine_keys_once() {
     let mut steps = token_steps();
-    steps.push(keys_step(list_keys(TARGET)));
+    steps.push(linked_keys_step(list_keys(TARGET)));
     let run = run_cli(
         steps,
         &["Unknown computer"],
@@ -17,9 +17,124 @@ fn removal_discovery_reads_unqualified_machine_keys() {
         .filter(|request| request.path == "/v1/machine/keys")
         .collect();
     assert_eq!(key_reads.len(), 1);
-    assert_eq!(key_reads[0].query, None);
+    assert_eq!(key_reads[0].query.as_deref(), Some("linked=1"));
     run.success(false);
     run.text("Computer not found.");
+}
+
+#[test]
+fn ambiguous_connected_names_refuse_before_sign_in_and_show_both_candidates() {
+    let another = "02".repeat(32);
+    for (input, first_account, first_connected, second_connected) in [
+        ("Beech", "Old host", "Beech", "Be\u{200b}ech"),
+        ("Beech", "Beech", "Oak", "Beech"),
+        ("this-computer", "Local computer", "Oak", "this-computer"),
+    ] {
+        let mut own = live_key(KEY_ID, first_account, None);
+        own["created_at_ms"] = json!(NOW);
+        let mut other = target_key(TARGET);
+        other["created_at_ms"] = json!(NOW + 86_400_000);
+        let mut steps = token_steps();
+        steps.push(linked_keys_step(json!([
+            linked_key(own, LINKED),
+            linked_key(other, &another),
+        ])));
+        let run = run_cli_with_setup(
+            steps,
+            &[input],
+            Input::Pipe,
+            HandoffMode::Paste,
+            "",
+            Stdio::piped(),
+            |home| {
+                callosum_list_helper(
+                    home,
+                    json!({"reply":{"devices":[
+                        {"public_key":LINKED,"name":first_connected},
+                        {"public_key":another,"name":second_connected},
+                    ]}}),
+                );
+            },
+        );
+        run.success(false);
+        run.counts(0, [0; 7]);
+        assert_eq!(run.signatures, 0);
+        assert_eq!(run.requests.len(), 3);
+        run.text("Nothing was removed.");
+        run.text(&format!(
+            "{first_connected} ({first_account}) ({KEY_ID}) — added {}",
+            cortexkit_account_cli::notice::local_time(NOW)
+        ));
+        let second_clean = second_connected.replace('\u{200b}', "");
+        run.text(&format!(
+            "{second_clean} ({TARGET}) ({OTHER_KEY_ID}) — added {}",
+            cortexkit_account_cli::notice::local_time(NOW + 86_400_000)
+        ));
+    }
+}
+
+#[test]
+fn removal_by_either_name_or_key_keeps_the_exact_signed_wire_contract() {
+    for target in ["Beech", TARGET, OTHER_KEY_ID] {
+        let ceremony = Ceremony::new("email", HandoffMode::Paste);
+        let mut steps = happy_steps(&ceremony, TARGET, PAIRED, PAIRED, "removed");
+        steps[2] = linked_keys_step(json!([
+            live_key(KEY_ID, "Other host", None),
+            linked_key(target_key(TARGET), LINKED),
+        ]));
+        let run = run_cli_with_setup(
+            steps,
+            &[target, "--method", "email"],
+            Input::Pipe,
+            ceremony.handoff,
+            &format!("{CODE}\n"),
+            Stdio::piped(),
+            |home| {
+                callosum_list_helper(
+                    home,
+                    json!({"reply":{"devices":[
+                        {"public_key":"03".repeat(32),"name":TARGET},
+                        {"public_key":LINKED,"name":"Be\u{1b}ech"},
+                    ]}}),
+                );
+            },
+        );
+        run.success(true);
+        run.counts(1, [1, 1, 1, 1, 1, 0, 0]);
+        assert_eq!(run.signatures, 1);
+        assert!(run
+            .stdout
+            .starts_with(&format!("Removing Beech ({TARGET}) ({OTHER_KEY_ID}).\n")));
+        run.text(&format!(
+            "This removes Beech ({TARGET}) from your account and from Connected Devices."
+        ));
+        run.text(&format!(
+            "Beech ({TARGET}) is removed from your account and from Connected Devices."
+        ));
+        run.omits("\x1b");
+        let request = |path| run.requests.iter().find(|r| r.path == path).unwrap();
+        let start = request(START);
+        let public = start.body()["ed25519_pubkey_hex"].as_str().unwrap();
+        assert_eq!(
+            start.raw_body,
+            format!(
+                r#"{{"ed25519_pubkey_hex":"{public}","handoff_mode":"paste","method":"email","mutation_body":{{}},"operation":"machine_revoke_other","target":{{"account":"{ACCOUNT}","key_id":"{OTHER_KEY_ID}"}}}}"#
+            )
+        );
+        assert_eq!(
+            request(CHALLENGE).raw_body,
+            format!(r#"{{"target_key_id":"{OTHER_KEY_ID}"}}"#)
+        );
+        let decision = request(DECIDE);
+        let signature = decision.body()["signature"].as_str().unwrap();
+        let target_fingerprint = fingerprint(&public_key([9; 32]));
+        let transcript = format!("cortexkit-machine-removal-authorize|v1|account.cortexkit.io|{ACCOUNT}|3|{REMOVAL_ID}|1|revoke|machine|{OTHER_KEY_ID}|1|{target_fingerprint}|machine|{KEY_ID}|9|-|{CHALLENGE_ID}|{NONCE}|1");
+        verify(transcript.into_bytes(), signature, COMPUTER_PUBLIC);
+        assert_eq!(
+            decision.raw_body,
+            format!(r#"{{"challenge_id":"{CHALLENGE_ID}","signature":"{signature}"}}"#)
+        );
+    }
 }
 
 #[test]
@@ -35,7 +150,7 @@ fn one_step_offers_only_linked_methods_with_email_last() {
 
     let mut steps = token_steps();
     steps.extend([
-        keys_step(list_keys(TARGET)),
+        linked_keys_step(list_keys(TARGET)),
         account_methods_step(json!([method_row("unknown")]))
             .header("CK-Account-Features", "removals-other"),
     ]);
@@ -82,7 +197,7 @@ fn discovery_reads_once_and_only_selects_a_flow_from_a_documented_reply() {
             (404, r#"{"error":"removal_not_found"}"#.to_owned(), None, "stop"),
         ] {
             let mut steps = token_steps();
-            steps.push(keys_step(list_keys(TARGET)));
+            steps.push(linked_keys_step(list_keys(TARGET)));
             let read = Step::new("GET", ACCOUNT_ROUTE, Value::Null).status(status).raw_reply(body)
                 .expect(|req| assert!(req.bearer() == Some(WORKER_JWT)));
             let read = if status == 429 { read.header("Retry-After", "17") } else { read };
@@ -120,7 +235,7 @@ fn discovery_reads_once_and_only_selects_a_flow_from_a_documented_reply() {
             let mut steps = token_steps();
             if disconnect {
                 steps.extend([
-                    keys_step(list_keys(TARGET)),
+                    linked_keys_step(list_keys(TARGET)),
                     Step::new("GET", ACCOUNT_ROUTE, Value::Null).disconnect(),
                 ]);
             } else {
@@ -208,9 +323,9 @@ fn selected_row_is_unique_live_well_formed_and_independent_of_the_challenge() {
     ] {
         let mut steps = token_steps();
         steps.push(if rows.is_null() {
-            keys_step(rows).refusal(503, "account_check_unavailable")
+            linked_keys_step(rows).refusal(503, "account_check_unavailable")
         } else {
-            keys_step(rows)
+            linked_keys_step(rows)
         });
         if read {
             steps.push(advertised());

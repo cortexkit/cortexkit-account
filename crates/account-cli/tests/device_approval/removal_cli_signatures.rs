@@ -135,7 +135,7 @@ fn closed_stdout_stops_both_other_flows_before_start_or_login() {
         account_methods_step(json!([method_row("passkey")])),
     ] {
         let mut steps = token_steps();
-        steps.extend([keys_step(list_keys(TARGET)), account]);
+        steps.extend([linked_keys_step(list_keys(TARGET)), account]);
         let run = run_cli(
             steps,
             &[TARGET, "--method", "passkey"],

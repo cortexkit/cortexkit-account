@@ -376,6 +376,35 @@ fn keys_step(keys: Value) -> Step {
     })
 }
 
+const LINKED_KEYS_ROUTE: &str = "/v1/machine/keys?linked=1";
+
+fn linked_keys_step(keys: Value) -> Step {
+    let mut step = keys_step(keys);
+    step.path = LINKED_KEYS_ROUTE.into();
+    step
+}
+
+#[cfg(feature = "test-seam")]
+fn callosum_list_helper_path(home: &std::path::Path) -> PathBuf {
+    platform::vault_path(&home.join("callosum-list"))
+}
+
+#[cfg(feature = "test-seam")]
+fn callosum_list_helper(home: &std::path::Path, mut step: Value) -> PathBuf {
+    let root = home.join("callosum-list");
+    fs::create_dir(&root).unwrap();
+    step["step"] = json!("devices-list");
+    step["exit"] = json!(0);
+    fs::write(root.join("callosum-steps.json"), json!([step]).to_string()).unwrap();
+    platform::native_vault(&root, json!({"mode":"pair-login"}))
+}
+
+#[cfg(feature = "test-seam")]
+fn linked_key(mut key: Value, device_id: &str) -> Value {
+    key["linked"] = json!({"roster":"rendezvous", "device_id":device_id});
+    key
+}
+
 fn account_methods_step(methods: Value) -> Step {
     Step::new(
         "GET",
@@ -707,7 +736,7 @@ async fn list_acks_every_notice_with_its_own_family_body() {
     ));
     // Notices are acknowledged only once the page with them is on the screen, and that page
     // starts with the computers.
-    steps.push(keys_step(json!([])));
+    steps.push(linked_keys_step(json!([])));
     let ack = json!({"acknowledged": true, "notice_id": NOTICE_ID, "server_seq": "7"});
     steps.push(
         Step::new(
@@ -798,6 +827,7 @@ fn devices_list_shows_held_links_even_when_the_notice_inbox_is_empty() {
             assert!(request.query.is_none());
         }),
     ]);
+    steps.push(linked_keys_step(json!([])).refusal(404, "not_found"));
     steps.push(keys_step(json!([])).refusal(404, "not_found"));
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
@@ -841,7 +871,7 @@ fn devices_list_starts_with_the_live_computers_and_sanitizes_their_names() {
     ));
     let mut revoked = live_key(ENROLLMENT_ID, "Gone computer", None);
     revoked["revoked_at_ms"] = json!(1_800_000_000_001u64);
-    steps.push(keys_step(json!([
+    steps.push(linked_keys_step(json!([
         live_key(KEY_ID, "Here", None),
         live_key(
             OTHER_KEY_ID,
@@ -926,7 +956,7 @@ fn devices_list_stops_reading_notices_at_the_first_empty_page() {
             "/v1/machine/merges",
             json!({"merges": [], "cursor": null}),
         ),
-        keys_step(json!([])),
+        linked_keys_step(json!([])),
         Step::new(
             "POST",
             format!("/v1/machine/notices/{NOTICE_ID}/ack"),
@@ -975,7 +1005,7 @@ fn devices_list_falls_back_to_legacy_notice_pages_once() {
         })).expect(|request| assert_eq!(request.bearer(), Some(WORKER_JWT))),
         Step::new("GET", "/v1/machine/notices?cursor=seq%2B7%26accept%3D%3F", json!({"notices":[], "cursor":SPECIAL_CURSOR})),
         Step::new("GET", "/v1/machine/merges", json!({"merges":[], "cursor":null})),
-        keys_step(json!([])),
+        linked_keys_step(json!([])),
         Step::new("POST", format!("/v1/machine/notices/{NOTICE_ID}/ack"), json!({
             "acknowledged":true, "notice_id":NOTICE_ID, "server_seq":"7"
         })).expect(|request| assert_eq!(request.body(), &json!({
@@ -1147,7 +1177,7 @@ async fn a_notice_whose_view_names_another_operation_is_never_acknowledged() {
         json!({"merges": [], "cursor": null}),
     ));
     // There is no acknowledgement for the rejected notice; the next request must read the keys.
-    steps.push(keys_step(json!([])));
+    steps.push(linked_keys_step(json!([])));
     let server = StandIn::new(steps);
     let client = server.client();
     devices(&server, &client)
@@ -1569,7 +1599,12 @@ fn an_exact_id_in_a_script_says_that_this_is_the_last_computer_and_asks_nothing(
                 continue;
             }
             let last = answered && gone;
-            let mut list = keys_step(json!([own(), other(gone)]));
+            let rows = json!([own(), other(gone)]);
+            let mut list = if target == "this-computer" {
+                linked_keys_step(rows)
+            } else {
+                keys_step(rows)
+            };
             if !answered {
                 list = list.refusal(503, "unavailable");
             }
@@ -1653,7 +1688,7 @@ async fn a_name_that_means_this_computer_removes_nothing_without_a_yes() {
         if !last {
             keys.push(live_key(ENROLLMENT_ID, "Work laptop", None));
         }
-        keys_step(json!(keys))
+        linked_keys_step(json!(keys))
     };
     for last in [true, false] {
         let home = StateHome::with_machine();
@@ -1701,6 +1736,7 @@ async fn a_name_that_means_this_computer_removes_nothing_without_a_yes() {
 fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
+    steps.push(linked_keys_step(json!([])).refusal(404, "not_found"));
     steps.push(keys_step(json!([])).refusal(404, "not_found"));
     steps.push(account_methods_step(json!([])).refusal(404, "not_found"));
     steps.extend(protected_removal_steps(
@@ -1729,7 +1765,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
     assert!(text.contains("`ck callosum devices remove`"), "{text}");
     assert!(!text.contains("fresh.human.jwt"));
     assert!(!text.contains("stepup.human.jwt"));
-    assert_eq!(server.requests().len(), 10);
+    assert_eq!(server.requests().len(), 11);
     server.finish();
 }
 
@@ -1737,7 +1773,7 @@ fn removing_another_device_uses_fresh_human_sign_in_and_exact_target_step_up() {
 fn removing_another_device_never_falls_back_after_a_protected_delete_refusal() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.extend([keys_step(json!([])), account_methods_step(json!([]))]);
+    steps.extend([linked_keys_step(json!([])), account_methods_step(json!([]))]);
     steps.extend(protected_removal_steps(
         message_refusal("device_approval_required"),
         403,
@@ -1856,7 +1892,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         let home = StateHome::with_machine();
         home.vault_holds(saved);
         let mut steps = token_steps();
-        steps.push(keys_step(json!([live_key(
+        steps.push(linked_keys_step(json!([live_key(
             OTHER_KEY_ID,
             "Work laptop",
             None
@@ -1910,7 +1946,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
     };
     let refused = |list_after: Step| {
         let mut steps = token_steps();
-        steps.push(keys_step(json!([live_key(
+        steps.push(linked_keys_step(json!([live_key(
             OTHER_KEY_ID,
             "Work laptop",
             None
@@ -1926,7 +1962,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
     };
     let known = {
         let mut steps = token_steps();
-        steps.push(keys_step(json!([removed(OTHER_KEY_ID)])));
+        steps.push(linked_keys_step(json!([removed(OTHER_KEY_ID)])));
         run(steps)
     };
     for output in [
@@ -1957,7 +1993,7 @@ fn removing_a_computer_that_is_gone_already_says_so() {
 fn remove_by_name_with_passkey(reply: Value, expected: &str) {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.push(keys_step(json!([live_key(
+    steps.push(linked_keys_step(json!([live_key(
         OTHER_KEY_ID,
         "Work laptop",
         None
@@ -2006,7 +2042,7 @@ fn several_account_methods() -> Step {
 fn removing_another_computer_cancelled_at_method_prompt_starts_no_step_up() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.extend([keys_step(json!([])), several_account_methods()]);
+    steps.extend([linked_keys_step(json!([])), several_account_methods()]);
     let server = StandIn::new(steps);
     let output = run_protected_removal(&server, &[OTHER_KEY_ID], "9\n\n", true);
     assert!(!output.status.success());
@@ -2039,7 +2075,7 @@ fn removing_another_computer_picks_an_account_method_without_a_terminal() {
         ),
     ] {
         let mut steps = token_steps();
-        steps.extend([keys_step(json!([])), methods]);
+        steps.extend([linked_keys_step(json!([])), methods]);
         steps.extend(protected_removal_steps(
             json!({"status": "pending", "removal": machine_removal("pending")}),
             200,
@@ -2079,7 +2115,7 @@ fn an_email_code_cannot_confirm_a_legacy_removal() {
         ),
     ] {
         let mut steps = token_steps();
-        steps.push(keys_step(json!([])));
+        steps.push(linked_keys_step(json!([])));
         steps.push(methods);
         let expected = steps.len();
         let server = StandIn::new(steps);
@@ -2103,7 +2139,7 @@ fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
         let mut steps = token_steps();
         let mut gone = live_key(ENROLLMENT_ID, "Gone computer", None);
         gone["revoked_at_ms"] = json!(1);
-        steps.push(keys_step(json!([
+        steps.push(linked_keys_step(json!([
             live_key(KEY_ID, "Work laptop", None),
             live_key(OTHER_KEY_ID, "Work laptop", None),
             gone
@@ -2114,9 +2150,15 @@ fn removing_by_name_rejects_shared_or_unknown_names_before_sign_in() {
         let text = String::from_utf8_lossy(&output.stderr);
         if target == "Work laptop" {
             assert!(
-                text.contains(&format!("{KEY_ID}, {OTHER_KEY_ID}")),
+                text.contains("More than one computer has that name."),
                 "{text}"
             );
+            for id in [KEY_ID, OTHER_KEY_ID] {
+                assert!(
+                    text.contains(&format!("Work laptop ({id}) — added ")),
+                    "{text}"
+                );
+            }
         } else {
             assert!(
                 text.contains("ck account devices list")
@@ -2174,7 +2216,7 @@ fn removing_by_name_tells_a_failed_lookup_from_an_unknown_name() {
     let challenge = |step: fn(Step) -> Step| vec![step(token_steps().remove(0))];
     let list = |step: fn(Step) -> Step| {
         let mut steps = token_steps();
-        steps.push(step(keys_step(json!([]))));
+        steps.push(step(linked_keys_step(json!([]))));
         steps
     };
     let unavailable = |step: Step| step.refusal(503, "account_check_unavailable");
@@ -2221,7 +2263,7 @@ fn a_deleted_account_ends_a_removal_before_the_method_question() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
     steps.extend([
-        keys_step(json!([])),
+        linked_keys_step(json!([])),
         account_methods_step(json!([])).refusal(403, "account_deleted"),
     ]);
     let server = StandIn::new(steps);
@@ -2254,7 +2296,7 @@ fn devices_list_ends_when_the_computer_list_says_that_the_account_is_deleted() {
             "/v1/machine/merges",
             json!({"merges": [], "cursor": null}),
         ),
-        keys_step(json!([])).refusal(403, "account_deleted"),
+        linked_keys_step(json!([])).refusal(403, "account_deleted"),
     ]);
     let server = StandIn::new(steps);
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
@@ -3377,6 +3419,12 @@ async fn reply_self_removal_is_bound_before_signing() {
             keys.push(live_key(OTHER_KEY_ID, KEY_ID, None));
         }
         steps.push(keys_step(json!(keys)));
+        if matches!(
+            mismatch,
+            "matching-name" | "matching-scrubbed-name" | "matching-word"
+        ) {
+            steps.last_mut().unwrap().path = LINKED_KEYS_ROUTE.into();
+        }
         steps.push(Step::new(
             "POST",
             "/v1/machine/removals/self/challenge",
@@ -3422,7 +3470,7 @@ async fn reply_self_removal_is_bound_before_signing() {
 async fn the_shortcut_is_ambiguous_with_another_computers_displayed_name() {
     let _home = StateHome::with_machine();
     let mut steps = token_steps();
-    steps.push(keys_step(json!([
+    steps.push(linked_keys_step(json!([
         live_key(KEY_ID, "Local computer", None),
         live_key(OTHER_KEY_ID, "this-\u{200b}computer", None),
     ])));
@@ -3458,7 +3506,7 @@ async fn removal_counts_displayed_name_collisions_and_rejects_truncated_names() 
     ] {
         let _home = StateHome::with_machine();
         let mut steps = token_steps();
-        steps.push(keys_step(json!([
+        steps.push(linked_keys_step(json!([
             live_key(KEY_ID, local, None),
             live_key(OTHER_KEY_ID, &other, None),
         ])));
@@ -3705,7 +3753,7 @@ fn reply_rejected_notices_escape_both_untrusted_fields() {
             "/v1/machine/merges",
             json!({"merges": [], "cursor": null}),
         ));
-        steps.push(keys_step(json!([])));
+        steps.push(linked_keys_step(json!([])));
         let server = StandIn::new(steps);
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ck-account"))
             .args([
@@ -4132,7 +4180,11 @@ fn a_question_that_goes_to_a_file_reads_no_answer() {
         let mut steps = Vec::new();
         if removes {
             steps = token_steps();
-            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+            steps.push(linked_keys_step(json!([live_key(
+                KEY_ID,
+                "Local computer",
+                None
+            )])));
         }
         let expected_requests = steps.len();
         let server = StandIn::new(steps);

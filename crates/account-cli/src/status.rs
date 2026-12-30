@@ -8,14 +8,16 @@ use std::io::{self, IsTerminal, Write};
 
 use cortexkit_cli_output::{errln, write_all, Report as OutputReport};
 use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::{
     callosum_account::{self, Account as ConnectedAccount},
-    client::{is_printable_code, AccountClient, ClientError, Pause, ReplyWithMetadata},
+    client::{is_printable_code, AccountClient, ClientError, Pause, RawReply, ReplyWithMetadata},
+    connected_devices::DeviceNames,
     device_scalar::{validate_hex32, validate_ulid},
     devices::{self, DevicesError, Joining, JoiningRead, Session},
-    enrollment_state,
+    display, enrollment_state,
     flow::LoginMethod,
     join_enroll,
     machine::{self, Machine},
@@ -87,11 +89,90 @@ pub struct MachineKey {
     pub created_at_ms: u64,
     pub last_used_at_ms: Option<u64>,
     pub revoked_at_ms: Option<u64>,
+    #[serde(default, deserialize_with = "decode_link", skip_serializing)]
+    pub(crate) linked: Link,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Link {
+    #[default]
+    Unknown,
+    Absent,
+    Rendezvous(String),
+}
+
+impl Link {
+    fn device_id(&self) -> Option<&str> {
+        match self {
+            Self::Rendezvous(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+fn decode_link<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Link, D::Error> {
+    // An omitted member means the service didn't report the link. Null means no link.
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(Link::Absent);
+    }
+    if value.get("roster").and_then(Value::as_str) == Some("rendezvous") {
+        if let Some(id) = value
+            .get("device_id")
+            .and_then(Value::as_str)
+            .filter(|id| validate_hex32("device_id", id).is_ok())
+        {
+            return Ok(Link::Rendezvous(id.to_owned()));
+        }
+    }
+    Ok(Link::Unknown)
+}
+
+impl MachineKey {
+    pub(crate) fn has_link(&self) -> bool {
+        self.linked.device_id().is_some()
+    }
+
+    pub(crate) fn names<'a>(&'a self, local: &'a DeviceNames) -> ComputerNames<'a> {
+        ComputerNames {
+            account: &self.label,
+            connected: self.linked.device_id().and_then(|id| local.get(id)),
+        }
+    }
+}
+
+pub(crate) const COMPUTER_NAME_CHARS: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ComputerNames<'a> {
+    pub(crate) account: &'a str,
+    pub(crate) connected: Option<&'a str>,
+}
+
+impl ComputerNames<'_> {
+    pub(crate) fn account_label(self, secrets: &[&str]) -> String {
+        display::label(self.account, COMPUTER_NAME_CHARS, secrets)
+    }
+
+    pub(crate) fn connected_label(self, secrets: &[&str]) -> Option<String> {
+        let label = display::label(self.connected?, COMPUTER_NAME_CHARS, secrets);
+        (label != "[unavailable]").then_some(label)
+    }
+
+    pub(crate) fn shown(self, secrets: &[&str]) -> String {
+        let account = self.account_label(secrets);
+        match self.connected_label(secrets) {
+            Some(connected) if connected != account => format!("{connected} ({account})"),
+            _ => account,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Computer {
     pub label: String,
+    #[serde(skip)]
+    shown_name: Option<String>,
     pub key_id: Option<String>,
     pub created_at_ms: Option<u64>,
     pub last_used_at_ms: Option<u64>,
@@ -102,6 +183,7 @@ impl Computer {
     fn local(machine: &Machine) -> Self {
         Self {
             label: crate::display::label(&machine.label, 64, &[]),
+            shown_name: None,
             key_id: machine
                 .key_id
                 .as_ref()
@@ -113,14 +195,22 @@ impl Computer {
         }
     }
 
-    fn live(key: &MachineKey, jwt: &str) -> Self {
+    fn live(key: &MachineKey, jwt: &str, show_connected_name: bool) -> Self {
+        let names =
+            DeviceNames::read(show_connected_name && key.has_link() && key.revoked_at_ms.is_none());
+        let names = key.names(&names);
         Self {
-            label: crate::display::label(&key.label, 64, &[jwt]),
+            label: names.account_label(&[jwt]),
+            shown_name: names.connected_label(&[jwt]).map(|_| names.shown(&[jwt])),
             key_id: Some(key.key_id.clone()),
             created_at_ms: Some(key.created_at_ms),
             last_used_at_ms: key.last_used_at_ms,
             revoked: key.revoked_at_ms.is_some(),
         }
+    }
+
+    fn shown_name(&self) -> &str {
+        self.shown_name.as_deref().unwrap_or(&self.label)
     }
 }
 
@@ -344,6 +434,53 @@ pub(crate) async fn read_keys(client: &AccountClient, jwt: &str) -> Result<KeyLi
         .await
 }
 
+pub(crate) async fn read_linked_keys(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<KeyList, ClientError> {
+    read_linked_key_reply(client, jwt)
+        .await
+        .map(|(list, _)| list)
+}
+
+async fn read_linked_key_reply(
+    client: &AccountClient,
+    jwt: &str,
+) -> Result<(KeyList, RawReply), ClientError> {
+    let reply = client
+        .machine_raw(
+            Method::GET,
+            "/v1/machine/keys?linked=1",
+            None,
+            Some(jwt),
+            None,
+        )
+        .await?;
+    // Older services may reject the query. Only then retry without it.
+    let legacy = matches!(
+        reply.status,
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    );
+    let reply = if legacy {
+        client
+            .machine_raw(Method::GET, "/v1/machine/keys", None, Some(jwt), None)
+            .await?
+    } else {
+        reply
+    };
+    if !reply.status.is_success() {
+        return Err(reply.api_error());
+    }
+    let mut list: KeyList =
+        serde_json::from_slice(&reply.body).map_err(ClientError::MalformedResponse)?;
+    if legacy {
+        for key in &mut list.keys {
+            key.linked = Link::Unknown;
+        }
+    }
+    Ok((list, reply))
+}
+
 pub(crate) struct RemovalKeyList {
     pub keys: Vec<MachineKey>,
     explicit_live_rows: Vec<bool>,
@@ -371,14 +508,7 @@ pub(crate) async fn read_keys_for_removal(
     client: &AccountClient,
     jwt: &str,
 ) -> Result<RemovalKeyList, ClientError> {
-    let reply = client
-        .machine_raw(Method::GET, "/v1/machine/keys", None, Some(jwt), None)
-        .await?;
-    if !reply.status.is_success() {
-        return Err(reply.api_error());
-    }
-    let list: KeyList =
-        serde_json::from_slice(&reply.body).map_err(ClientError::MalformedResponse)?;
+    let (list, reply) = read_linked_key_reply(client, jwt).await?;
     let body = serde_json::from_slice::<serde_json::Value>(&reply.body).ok();
     let explicit_live_rows = body
         .as_ref()
@@ -506,7 +636,7 @@ async fn report_with_local_approval(
     };
 
     let mut live = local;
-    live.computer = Some(Computer::live(key, &jwt));
+    live.computer = Some(Computer::live(key, &jwt, show_local_approval));
     if key.revoked_at_ms.is_some() {
         return Ok(live.removed("machine_revoked"));
     }
@@ -739,7 +869,7 @@ fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
         return writeln!(
             output,
             "Signed in to CortexKit account {account} as \"{}\" ({}: {})",
-            computer.map_or("unknown", |computer| computer.label.as_str()),
+            computer.map_or("unknown", Computer::shown_name),
             if report.reachable {
                 "the account service answered with an error"
             } else {
@@ -769,7 +899,7 @@ fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
     }
     if let Some(computer) = computer {
         let now_ms = machine::now_ms();
-        let mut line = format!("  This computer: \"{}\"", computer.label);
+        let mut line = format!("  This computer: \"{}\"", computer.shown_name());
         if let Some(created_at_ms) = computer.created_at_ms {
             line.push_str(&format!(", added {}", format_date(created_at_ms, now_ms)));
         }

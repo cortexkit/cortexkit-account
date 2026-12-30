@@ -399,6 +399,9 @@ fn last_approver_self_removal_requires_its_own_yes_even_after_a_name_confirmatio
         let home = StateHome::with_machine();
         let challenge = self_challenge();
         let mut steps = synthetic_self_steps(&challenge, Some("true"));
+        if target != KEY_ID {
+            steps[2].path = LINKED_KEYS_ROUTE.into();
+        }
         if confirmed {
             let transcript = challenge["transcript"]
                 .as_str()
@@ -462,7 +465,12 @@ fn removing_the_last_computer_needs_one_yes_in_a_terminal() {
             let home = StateHome::with_machine();
             let challenge = self_challenge();
             let mut steps = token_steps();
-            steps.push(keys_step(json!([live_key(KEY_ID, "Local computer", None)])));
+            let rows = json!([live_key(KEY_ID, "Local computer", None)]);
+            steps.push(if target == KEY_ID {
+                keys_step(rows)
+            } else {
+                linked_keys_step(rows)
+            });
             steps.push(Step::new(
                 "POST",
                 "/v1/machine/removals/self/challenge",

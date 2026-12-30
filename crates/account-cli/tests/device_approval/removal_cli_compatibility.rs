@@ -5,7 +5,7 @@ const OLD_HINT: &str = "Connected Devices keeps its own list. Remove the compute
 fn legacy_steps(status: u16, reply: Value, scope: Option<&str>) -> Vec<Step> {
     let mut steps = token_steps();
     steps.extend([
-        keys_step(list_keys(TARGET)),
+        linked_keys_step(list_keys(TARGET)),
         account_methods_step(json!([method_row("passkey")])),
     ]);
     let mut old = protected_removal_steps(reply, status, "passkey");
@@ -109,7 +109,7 @@ fn old_flow_unbound_or_invalid_success_never_prints_a_card_or_repeats() {
 fn old_service_allows_an_unlisted_exact_id_but_not_email() {
     let mut email = token_steps();
     email.extend([
-        keys_step(list_keys(TARGET)),
+        linked_keys_step(list_keys(TARGET)),
         account_methods_step(json!([method_row("email")])),
     ]);
     let run = run_cli(
@@ -130,8 +130,8 @@ fn old_service_allows_an_unlisted_exact_id_but_not_email() {
     );
     *exact
         .iter_mut()
-        .find(|step| step.path == "/v1/machine/keys")
-        .unwrap() = keys_step(json!([]));
+        .find(|step| step.path == LINKED_KEYS_ROUTE)
+        .unwrap() = linked_keys_step(json!([]));
     exact.extend(relay_look_steps("github", Some(&[KEY_ID])));
     let run = run_cli(
         exact,
@@ -165,7 +165,11 @@ fn self_confirmation_uses_a_real_terminal_and_never_relies_on_discovery() {
         (KEY_ID, true, false, "removed", Input::Pipe, ""),
     ] {
         let mut steps = token_steps();
-        let list = keys_step(list_keys(TARGET));
+        let list = if target == KEY_ID {
+            keys_step(list_keys(TARGET))
+        } else {
+            linked_keys_step(list_keys(TARGET))
+        };
         steps.push(if listed {
             list
         } else {

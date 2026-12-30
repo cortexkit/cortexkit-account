@@ -2,17 +2,16 @@
 //! it does not reconcile requests or read the notice inbox.
 
 use cortexkit_cli_output::{errln, write_all};
-use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
 use crate::{
-    client::{AccountClient, ClientError},
-    devices::{bind_vault_signer, computer_name, is_live_key, DevicesError, JoiningRead},
+    client::AccountClient,
+    connected_devices::DeviceNames,
+    devices::{bind_vault_signer, is_live_key, DevicesError, JoiningRead},
     machine::{self, Machine},
     machine_signer::VaultSigner,
     removal_checklist::pairing_fingerprint,
-    status::{self, MachineKey, Report, ReportError},
+    status::{self, Link, MachineKey, Report, ReportError},
 };
 
 #[derive(Serialize)]
@@ -32,6 +31,8 @@ struct Computer {
     last_used_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connected_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pairing_fingerprint: Option<String>,
 }
@@ -122,96 +123,33 @@ async fn computers(base_url: &str, machine: &Machine) -> Result<Vec<Computer>, F
             machine::Error::Client(error) => refused(error),
             other => Failure::unread(other.into()),
         })?;
-    let keys = read_keys(&client, &jwt).await.map_err(refused)?;
-    Ok(keys
+    let list = status::read_linked_keys(&client, &jwt)
+        .await
+        .map_err(refused)?;
+    let names = DeviceNames::read(list.keys.iter().any(MachineKey::has_link));
+    Ok(list
+        .keys
         .into_iter()
-        .filter(|row| is_live_key(&row.key, &jwt))
-        .map(|row| row.computer(key_id, &jwt))
+        .filter(|key| is_live_key(key, &jwt))
+        .map(|key| computer(key, key_id, &jwt, &names))
         .collect())
 }
 
-#[derive(Deserialize)]
-struct LinkedKeys {
-    keys: Vec<LinkedKey>,
-}
-
-#[derive(Deserialize)]
-struct LinkedKey {
-    #[serde(flatten)]
-    key: MachineKey,
-    #[serde(default, deserialize_with = "decode_link")]
-    linked: Link,
-}
-
-impl LinkedKey {
-    fn computer(self, own_key: &str, jwt: &str) -> Computer {
-        let (connected, pairing_fingerprint) = match self.linked {
-            Link::Unknown => (None, None),
-            Link::Absent => (Some(false), None),
-            Link::Rendezvous(fingerprint) => (Some(true), Some(fingerprint)),
-        };
-        Computer {
-            this_computer: own_key == self.key.key_id,
-            name: computer_name(&self.key.label, jwt),
-            key_id: self.key.key_id,
-            added_at_ms: self.key.created_at_ms,
-            last_used_at_ms: self.key.last_used_at_ms,
-            connected,
-            pairing_fingerprint,
-        }
-    }
-}
-
-#[derive(Default)]
-enum Link {
-    #[default]
-    Unknown,
-    Absent,
-    Rendezvous(String),
-}
-
-fn decode_link<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Link, D::Error> {
-    // Serde uses the default only for an omitted member; an explicit null means no link.
-    let value = Value::deserialize(deserializer)?;
-    if value.is_null() {
-        return Ok(Link::Absent);
-    }
-    if value.get("roster").and_then(Value::as_str) == Some("rendezvous") {
-        if let Some(fingerprint) = value
-            .get("device_id")
-            .and_then(Value::as_str)
-            .and_then(pairing_fingerprint)
-        {
-            return Ok(Link::Rendezvous(fingerprint));
-        }
-    }
-    Ok(Link::Unknown)
-}
-
-async fn read_keys(client: &AccountClient, jwt: &str) -> Result<Vec<LinkedKey>, ClientError> {
-    let linked: Result<LinkedKeys, _> = client
-        .machine_request(
-            Method::GET,
-            "/v1/machine/keys?linked=1",
-            None,
-            Some(jwt),
-            None,
-        )
-        .await;
-    match linked {
-        Ok(list) => Ok(list.keys),
-        Err(ClientError::Api {
-            status: StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND,
-            ..
-        }) => Ok(status::read_keys(client, jwt)
-            .await?
-            .keys
-            .into_iter()
-            .map(|key| LinkedKey {
-                key,
-                linked: Link::Unknown,
-            })
-            .collect()),
-        Err(error) => Err(error),
+fn computer(key: MachineKey, own_key: &str, jwt: &str, local: &DeviceNames) -> Computer {
+    let (connected, pairing_fingerprint) = match &key.linked {
+        Link::Unknown => (None, None),
+        Link::Absent => (Some(false), None),
+        Link::Rendezvous(id) => (Some(true), pairing_fingerprint(id)),
+    };
+    let names = key.names(local);
+    Computer {
+        this_computer: own_key == key.key_id,
+        name: names.account_label(&[jwt]),
+        connected_name: names.connected_label(&[jwt]),
+        key_id: key.key_id,
+        added_at_ms: key.created_at_ms,
+        last_used_at_ms: key.last_used_at_ms,
+        connected,
+        pairing_fingerprint,
     }
 }
