@@ -527,7 +527,7 @@ pub(crate) async fn read_keys_for_removal(
     })
 }
 
-/// Checks a sign-in request without collecting it or opening the vault.
+/// Checks a sign-in request without collecting the account key or opening the vault.
 pub(crate) async fn read_joining(
     client: &AccountClient,
     machine: &Machine,
@@ -565,12 +565,13 @@ pub(crate) async fn read_joining(
 /// object if one was asked for; HTTP refusals and
 /// transport failures become a report because they have a defined human/JSON rendering.
 pub async fn report(client: &AccountClient) -> Result<Report, DevicesError> {
-    report_with_local_approval(client, false).await
+    report_with_options(client, false, false).await
 }
 
-async fn report_with_local_approval(
+async fn report_with_options(
     client: &AccountClient,
     show_local_approval: bool,
+    check_pair: bool,
 ) -> Result<Report, DevicesError> {
     let machine = match Machine::load(&machine::state_path()?) {
         Ok(machine) => machine,
@@ -582,6 +583,7 @@ async fn report_with_local_approval(
         &machine,
         JoiningRead::Status {
             show_local_approval,
+            check_pair,
         },
     )
     .await?
@@ -707,6 +709,7 @@ fn unanswered(machine: &Machine) -> Result<Option<Joining>, machine::Error> {
         account_id: machine.account.clone(),
         by_itself_at_ms: None,
         message,
+        refusal: None,
     }))
 }
 
@@ -767,7 +770,7 @@ pub(crate) fn service_failure(local: Report, error: ClientError) -> Report {
 /// same renderer and adds only the documented help hint.
 pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, DevicesError> {
     debug_assert!(!(json && bare));
-    let report = match report_with_local_approval(client, !json).await {
+    let report = match report_with_options(client, !json, !bare).await {
         Err(error) if json => Report::unread(&error),
         report => report?,
     };
@@ -852,7 +855,7 @@ fn connected_request_is_saved(account: &str) -> bool {
 fn print_human(output: &mut impl Write, report: &Report) -> io::Result<()> {
     if !report.signed_in {
         if let Some(joining) = &report.joining {
-            writeln!(output, "{}", joining.message)?;
+            writeln!(output, "{}", joining.message())?;
         } else if let Some(error) = &report.error {
             writeln!(output, "{}", error.message)?;
         } else {

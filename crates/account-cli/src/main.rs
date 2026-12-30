@@ -3,7 +3,6 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 
 mod deletion_cli;
 mod devices_cli;
-mod line_causes;
 mod login_output;
 mod publisher_cli;
 mod relay_cli;
@@ -38,7 +37,7 @@ use cortexkit_account_cli::{
     flow::{
         authenticate, decode_link_claims, prompt, Authenticated, Binding, FlowError, LoginMethod,
     },
-    join_enroll, login_choice,
+    join_enroll, line_causes, login_choice,
     machine::{self, EnrollmentProgress, Handoff, Machine, Start},
     machine_identity,
     machine_signer::{machine_key_number, MachineSigner, VaultSigner},
@@ -65,6 +64,8 @@ object and exit 1. A computer without an account key and without a request print
 signed_in=false and exits 0. A saved enrollment that has not finished\n\
 also exits 0 with signed_in=false and a joining object: account_id, state (waiting,\n\
 approved, cancelled or unknown), and by_itself_at_ms when automatic approval has a time.\n\
+For a waiting or approved pair request, status asks Connected Devices once. If it\n\
+refuses the join, joining also includes causes and a message with the next step.\n\
 If only deletion status is unavailable, the\n\
 account details are still shown and the command exits 0. A deletion request shows when\n\
 it can start and how to cancel, or why it was cancelled. A deleted account\n\

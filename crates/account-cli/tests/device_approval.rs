@@ -24,6 +24,9 @@ mod removal_metadata;
 #[cfg(feature = "test-seam")]
 #[path = "device_approval/signed_removal.rs"]
 mod signed_removal;
+#[cfg(feature = "test-seam")]
+#[path = "device_approval/status_joining.rs"]
+mod status_joining;
 mod support;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

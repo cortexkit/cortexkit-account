@@ -136,6 +136,24 @@ parentheses if it differs: `Beech (host-name)`. Removal notices use the same
 names when their account key is in the list and the Connected Devices name is known.
 Text status uses the same display when its existing key reply includes the link.
 
+### Checking a saved pair request
+
+For a saved pair request in `approved` or `waiting`, `ck account status` asks
+Connected Devices once where its half stands. The call has the same three-second
+limit as the optional local-approval check, and can finish the Connected Devices
+half when it has been approved. The account CLI does not collect the account key or
+save the result of this check. `devices list --json` does not ask Connected Devices
+about the request.
+
+If Connected Devices explicitly refuses the join, `status --json` adds
+`joining.causes` (one entry in the shared `cortexkit.causes/v1` form) and
+`joining.message` (the same explanation and next step as text status).
+The cause is `account_key_mismatch` (`sign_in`), `account_key_unproven`
+(`connection`), or `connected_devices_refused` (`connection`). Neither the helper's
+message nor its raw detail is included. These members do not change `joining.state`
+or the exit status, and are absent whenever the current check doesn't return a
+refusal for this request. Ended account requests keep their existing status.
+
 ### Listing computers for an app
 
 `ck account devices list --json` prints one UTF-8 JSON document and a newline to

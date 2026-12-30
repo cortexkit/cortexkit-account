@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cortexkit_causes::Group;
 use cortexkit_cli_output::{write_all, Report as OutputReport};
 use serde_json::json;
 
@@ -28,7 +29,9 @@ use crate::{
         Principal, RemovalAction, RemovalImpact, VerifiedOtherRemoval,
         ENROLLMENT_TOKEN_LIFETIME_MS,
     },
-    client::{AccountClient, ClientError, Pause, RemovalEntry, RemovalScope, ReplyHeader},
+    client::{
+        AccountClient, ClientError, Pause, RemovalEntry, RemovalScope, ReplyHeader, UNKNOWN_REASON,
+    },
     connected_devices::{ConnectedDevices, DeviceNames, JoinSteps, StepError},
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
@@ -36,8 +39,9 @@ use crate::{
     device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
     display, enrollment_state,
     flow::{self, LoginMethod},
-    join_enroll, login_choice,
+    join_enroll, line_causes, login_choice,
     machine::{self, Error as MachineError, Machine},
+    machine_cause::MachineCause,
     machine_signer::{MachineSigner, StepUpSigner, VaultSigner},
     notice::{
         by_itself_lines, local_time, platform_label, signin_label, EnrollmentView, InboxNotice,
@@ -344,6 +348,7 @@ impl Session {
             pending.clone(),
             JoiningRead::Status {
                 show_local_approval: false,
+                check_pair: false,
             },
         )
         .await;
@@ -527,15 +532,35 @@ pub struct Joining {
     pub by_itself_at_ms: Option<u64>,
     #[serde(skip)]
     pub(crate) message: String,
+    #[serde(flatten)]
+    pub(crate) refusal: Option<JoiningRefusal>,
+}
+
+impl Joining {
+    pub(crate) fn message(&self) -> &str {
+        self.refusal
+            .as_ref()
+            .map_or(&self.message, |refusal| &refusal.message)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct JoiningRefusal {
+    causes: serde_json::Value,
+    message: String,
 }
 
 pub(crate) enum JoiningRead {
-    Status { show_local_approval: bool },
+    Status {
+        show_local_approval: bool,
+        check_pair: bool,
+    },
     ReadOnly,
 }
 
-/// A view of a local request without collecting or clearing it. An expired token
-/// or a failed read cannot tell us how far the service has progressed.
+/// A view of a local request without collecting or clearing the account key. Status may
+/// let Connected Devices finish its half. An expired token or a failed read cannot tell
+/// us how far the service has progressed.
 /// A deleted account is an error, because the request can never go on.
 pub(crate) async fn joining(
     client: &AccountClient,
@@ -555,6 +580,7 @@ pub(crate) async fn joining(
         state: JoiningState::Unknown,
         account_id: machine.account.clone(),
         by_itself_at_ms: None,
+        refusal: None,
         message: if key_given_out {
             "The request of this computer couldn't be checked now. A part of it may work already. Run `ck account login --pair` to see which parts work, and to finish the rest.".into()
         } else if pair {
@@ -615,7 +641,7 @@ pub(crate) async fn joining(
             lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
-            let show_local_approval = matches!(read, JoiningRead::Status { show_local_approval: true });
+            let show_local_approval = matches!(read, JoiningRead::Status { show_local_approval: true, .. });
             let hint = (show_local_approval && !pair)
                 .then(|| local_approval_line(&view))
                 .flatten();
@@ -626,7 +652,53 @@ pub(crate) async fn joining(
             (JoiningState::Waiting, message)
         }
     };
+    if pair
+        && matches!(
+            read,
+            JoiningRead::Status {
+                check_pair: true,
+                ..
+            }
+        )
+        && matches!(report.state, JoiningState::Approved | JoiningState::Waiting)
+    {
+        report.refusal = pair_status_refusal(&view);
+    }
     Ok(report)
+}
+
+// The pair probe replaces, rather than adds to, the optional machine-only approval check.
+const JOIN_STATUS_HINT_TIME: Duration = Duration::from_secs(3);
+
+fn pair_status_refusal(view: &EnrollmentView) -> Option<JoiningRefusal> {
+    let refused = ConnectedDevices::until(Instant::now() + JOIN_STATUS_HINT_TIME)
+        .status()
+        .err()?;
+    let (request, account) = refused.names();
+    if request.is_some_and(|id| id != view.enrollment_id)
+        || account.is_some_and(|id| id != view.account)
+    {
+        return None;
+    }
+    let StepError::Refused { code, message, .. } = refused else {
+        return None;
+    };
+    // The helper decoder supplies local wording. Only these stable cause codes go to apps.
+    let fact = match code.as_str() {
+        "account_key_mismatch" => MachineCause::AccountKeyMismatch.fact(),
+        "account_key_unproven" => ("account_key_unproven", Group::CONNECTION, None),
+        _ => ("connected_devices_refused", Group::CONNECTION, None),
+    };
+    let message = match code.as_str() {
+        "account_key_mismatch" | "account_key_unproven" => message,
+        "ended" | "join_cancelled" | "device_removed" => "Connected Devices on this computer says that this join is over. Your account hasn't confirmed that, so the request stays saved here, and you don't need to start over. Run `ck account login --pair` again in a few minutes.".into(),
+        _ if message == UNKNOWN_REASON => "Connected Devices refused to add this computer. Run `ck account login --pair` to see why.".into(),
+        _ => format!("{}. Run `ck account login --pair` to see why.", message.trim_end_matches('.')),
+    };
+    Some(JoiningRefusal {
+        causes: line_causes::checked(fact)?,
+        message,
+    })
 }
 
 fn pending_message(
@@ -734,7 +806,7 @@ fn local_approval_line(enrollment: &EnrollmentView) -> Option<String> {
         return None;
     }
     validate_ulid("enrollment_id", &enrollment.enrollment_id).ok()?;
-    let status = ConnectedDevices::until(Instant::now() + Duration::from_secs(3))
+    let status = ConnectedDevices::until(Instant::now() + JOIN_STATUS_HINT_TIME)
         .status()
         .ok()?;
     (status.state == "active" && status.account.as_deref() == Some(enrollment.account.as_str()))

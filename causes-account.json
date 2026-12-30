@@ -18,6 +18,11 @@
       "about": "This computer doesn’t recognize the account’s signing key. This never happens by itself. Don’t sign in on this computer, and ask for help at cortexkit.io/support."
     },
     {
+      "code": "account_key_unproven",
+      "group": "connection",
+      "about": "This computer couldn’t check that the answer really came from CortexKit. If you’re in a company network, try again from another one."
+    },
+    {
       "code": "account_mismatch",
       "group": "sign_in",
       "about": "The sign-in doesn’t match the expected account. Check the account and sign in again."
@@ -36,6 +41,11 @@
       "code": "binding_pending",
       "group": "wait",
       "about": "The GitHub connection is still being confirmed. Try again later."
+    },
+    {
+      "code": "connected_devices_refused",
+      "group": "connection",
+      "about": "Connected Devices refused to add this computer. Run `ck account login --pair` to see why."
     },
     {
       "code": "connected_devices_unavailable",
