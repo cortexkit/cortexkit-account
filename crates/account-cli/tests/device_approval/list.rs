@@ -246,7 +246,11 @@ fn text_list_joins_by_public_key_and_cleans_connected_names_in_rows_and_notices(
         computers: vec![
             linked_key(live_key(KEY_ID, "host-name", None), &own),
             linked_key(live_key(OTHER_KEY_ID, "host-name", None), &other),
-            live_key(ENROLLMENT_ID, "host-name-2", None),
+            // Both names of this one are the same, so it's shown once.
+            linked_key(
+                live_key(ENROLLMENT_ID, "host-name-2", None),
+                &"04".repeat(32),
+            ),
         ],
         notices: vec![told(2, &leaving, now)],
         ..Inbox::default()
