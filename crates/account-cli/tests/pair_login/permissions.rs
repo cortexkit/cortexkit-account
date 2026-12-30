@@ -383,6 +383,7 @@ fn only_a_successful_single_true_reply_replaces_the_account_question() {
         ("{\"will_ask\":true}\nunexpected second line\n", "", 0),
         (WILL_ASK, "unexpected diagnostic\n", 0),
         (WILL_ASK, "unexpected failure\n", 1),
+        (WILL_ASK, "", 1),
     ] {
         let replay = PairReplay::new();
         let fresh = Fresh::build_mode(
