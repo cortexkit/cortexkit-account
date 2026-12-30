@@ -138,6 +138,11 @@
       "about": "The account service is getting too many requests. Wait a little before continuing."
     },
     {
+      "code": "shared_permissions_declined",
+      "group": "sign_in",
+      "about": "This computer wasn't connected because keeping its chats, projects, saved keys and permissions wasn't confirmed. Start a new sign-in to try again."
+    },
+    {
       "code": "signin_context_required",
       "group": "sign_in",
       "about": "This sign-in is too old or can’t add a computer. Sign in again."

@@ -20,6 +20,8 @@ mod halves;
 mod interactive;
 #[path = "offer.rs"]
 mod offer;
+#[path = "permissions.rs"]
+mod permissions;
 #[path = "resume.rs"]
 mod resume;
 #[path = "signed_in.rs"]

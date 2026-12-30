@@ -1,7 +1,13 @@
 //! Hides what a person types at a prompt for a code. The terminal keeps its mode after this
 //! program ends, so its echo has to come back whichever way the prompt ends.
 
-use std::{io, sync::Mutex};
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 #[cfg(unix)]
 type Mode = (libc::c_int, libc::termios);
@@ -11,6 +17,36 @@ type Mode = (usize, u32);
 
 /// The terminal's own mode while a prompt hides its input.
 static HIDDEN: Mutex<Option<Mode>> = Mutex::new(None);
+static FOREGROUND_OWNS_INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+/// A foreground question handles Ctrl-C itself so that it can withdraw the staged join.
+pub(crate) struct ForegroundInterrupt {
+    received: bool,
+}
+
+impl ForegroundInterrupt {
+    pub(crate) fn take_over() -> Self {
+        FOREGROUND_OWNS_INTERRUPT.store(true, Ordering::SeqCst);
+        // Tokio's signal handler persists after the foreground listener is dropped.
+        // Keep the normal Ctrl-C behavior for the rest of the login, even without a pasted code.
+        restore_on_interrupt();
+        Self { received: false }
+    }
+
+    pub(crate) fn received(&mut self) {
+        self.received = true;
+    }
+}
+
+impl Drop for ForegroundInterrupt {
+    fn drop(&mut self) {
+        // After Ctrl-C, the normal handler may still see that same signal. Don't let it end
+        // the command before the foreground question's refusal finishes withdrawing the join.
+        if !self.received {
+            FOREGROUND_OWNS_INTERRUPT.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 pub(crate) struct Guard;
 
@@ -70,8 +106,8 @@ fn set_mode((terminal, mode): &Mode) {
     unsafe { libc::tcsetattr(*terminal, libc::TCSANOW, mode) };
 }
 
-/// Ctrl-C ends a program without running its destructors. From the first hidden prompt on,
-/// a task gives the echo back before the program ends the way it would have.
+/// Ctrl-C ends a program without running its destructors. Once a prompt listens for the signal,
+/// a task restores the echo if needed and ends the program the way the signal normally would.
 fn restore_on_interrupt() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -80,10 +116,13 @@ fn restore_on_interrupt() {
             return;
         };
         tokio::spawn(async move {
-            interrupts.recv().await;
-            restore();
-            println!();
-            end_by_interrupt();
+            while interrupts.recv().await.is_some() {
+                if !FOREGROUND_OWNS_INTERRUPT.load(Ordering::SeqCst) {
+                    restore();
+                    println!();
+                    end_by_interrupt();
+                }
+            }
         });
     });
 }

@@ -251,6 +251,18 @@ pub fn is_supported(join: &ConnectedDevices) -> Result<bool, PairError> {
     join.knows_enroll().map_err(step)
 }
 
+/// Checks the ordinary sign-in against the computer's account before asking to connect it.
+pub fn check_sign_in_account(account: &str, token: &str) -> Result<(), PairError> {
+    let signed_in = token_account(token)?;
+    if signed_in != account {
+        return Err(PairError::OtherAccountSignedIn {
+            signed_in,
+            computer: account.into(),
+        });
+    }
+    Ok(())
+}
+
 /// Hands the sign-in to Connected Devices, if it is for the account that this computer's key is
 /// in. Connected Devices doesn't know that account, so nobody else checks this. Returns the
 /// request if another device has to approve it, and nothing if Connected Devices has joined.
@@ -261,13 +273,7 @@ pub fn enroll(
     signin_context: &str,
     path: &Path,
 ) -> Result<Option<Request>, PairError> {
-    let signed_in = token_account(token)?;
-    if signed_in != account {
-        return Err(PairError::OtherAccountSignedIn {
-            signed_in,
-            computer: account.into(),
-        });
-    }
+    check_sign_in_account(account, token)?;
     let refused = match join.enroll(token, signin_context) {
         Ok(Enrollment::Active { account: named }) => {
             return same_account(&named, account).map(|()| None);

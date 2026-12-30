@@ -112,8 +112,8 @@ Without a terminal nothing is asked, and GitHub is the default.
 
 If this is a new sign-in and Connected Devices is available and not signed in, a terminal login
 offers to connect this computer to your other devices with the same sign-in. Press Enter or answer
-yes to do both. Answer no or use --no-pair to sign in without connecting, or use --pair to connect
-without the question. --pair and --no-pair cannot be used together. If the offered pairing can't
+yes to do both. Answer no or use --no-pair to sign in without connecting, or use --pair to skip
+the offer and connect. --pair and --no-pair cannot be used together. If the offered pairing can't
 start, login explains why and continues without connecting.
 
 --methods prints one JSON line with the computer and confirmation methods supported by this
@@ -127,7 +127,7 @@ key stays as it is. If another device has to approve that, its code is shown her
 the same command goes on with the request.
 
 Notes for --pair --json:
-One flushed JSON object per stdout line. No terminal prompts or browser launch.
+One flushed JSON object per stdout line. Account does not prompt or open the browser.
 Open the link yourself and compare the phrase shown by the sign-in page before confirming.
 Sign-in returns via the local redirect; --paste is refused. A new sign-in needs a matching --account:
 without it, refused has the code needs_account before any link. An earlier request goes on without it.
@@ -139,6 +139,10 @@ of these questions.
 
 A new pair sign-in can take up to a minute longer if Connected Devices is still starting. No event
 marks the wait, which happens before the link or use of the app's sign-in.
+
+After sign-in and before opening a join request, Connected Devices may ask whether to keep this
+computer's data and permissions. Its output goes to stderr. If it can't get a yes, refused has the
+code shared_permissions_declined and no join starts.
 
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
@@ -164,7 +168,7 @@ enrollment_cancelled, invalid_machine_response, invalid_identity, join_declined,
 account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, join_ended,
  state_error, io_error, pair_mismatch, pair_reply_lost, pair_reply_unconfirmed, account_full,
  unproven_account, enrollment_busy, resume_pair, connected_devices_refused,
-connected_devices_unavailable, connected_devices_failed, connected_devices_invalid,
+connected_devices_unavailable, connected_devices_failed, connected_devices_invalid, shared_permissions_declined,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
 malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.
 
@@ -396,6 +400,8 @@ pub enum Refusal {
     MissingEnrollmentToken,
     #[error("This computer has no request to go on with. Run `ck account login` to sign in.")]
     NothingToResume,
+    #[error("This computer wasn't connected. Its chats, projects and saved keys stay as they are, and nothing was deleted. Run ck account login --pair to be asked again.")]
+    SharedPermissionsDeclined,
     /// The request was cancelled before this computer ever waited for it, and this computer has
     /// a new key since. The account makes only the old key wait after a cancellation.
     #[error("This computer's request has ended without a yes. Run `ck account login` to start a new request.")]
@@ -414,6 +420,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             Refusal::InvalidMachineName => "invalid_machine_name",
             Refusal::MissingEnrollmentToken => "missing_enrollment_token",
             Refusal::NothingToResume => "nothing_to_resume",
+            Refusal::SharedPermissionsDeclined => "shared_permissions_declined",
             Refusal::CancelledBeforeItWaited => "enrollment_cancelled",
         },
         AppError::Pair(pair) => match pair {
@@ -553,6 +560,9 @@ fn refusal_cause(error: &AppError) -> Option<line_causes::Fact> {
             Refusal::MissingMachineName => ("missing_machine_name", G::INPUT, Some(S::NO)),
             Refusal::InvalidMachineName => ("invalid_machine_name", G::INPUT, Some(S::NO)),
             Refusal::NothingToResume => ("nothing_to_resume", G::NOT_FOUND, None),
+            Refusal::SharedPermissionsDeclined => {
+                ("shared_permissions_declined", G::SIGN_IN, Some(S::NO))
+            }
             Refusal::CancelledBeforeItWaited => ("enrollment_cancelled", G::SIGN_IN, Some(S::YES)),
             _ => return None,
         },

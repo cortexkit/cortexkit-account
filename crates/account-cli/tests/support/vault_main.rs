@@ -9,7 +9,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{BufRead, IsTerminal, Read, Write},
     path::Path,
 };
 
@@ -143,15 +143,32 @@ fn main() {
 }
 
 fn callosum(root: &Path, args: &[String]) {
-    append(&root.join("callosum-called"), &argv_json(args));
     let path = root.join("callosum-steps.json");
     let mut steps: Vec<Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    if args == ["callosum", "use-shared-permissions", "--account"] {
+        append(&root.join("shared-permissions-probes"), &argv_json(args));
+        if steps
+            .first()
+            .is_none_or(|step| step["step"] != "shared-permissions-probe")
+        {
+            // Fixtures without a shared-permissions probe step simulate an older CLI rejecting it.
+            eprintln!("ck-callosum: unexpected argument \"--account\"");
+            std::process::exit(1);
+        }
+    }
+    append(&root.join("callosum-called"), &argv_json(args));
     let step = steps.remove(0);
     let verb = step["step"].as_str().unwrap();
-    let mut expected = if verb == "devices-list" {
-        vec!["callosum", "devices", "list", "--json"]
-    } else {
-        vec!["callosum", "join", verb]
+    let mut expected = match verb {
+        "devices-list" => vec!["callosum", "devices", "list", "--json"],
+        "shared-permissions-probe" => vec!["callosum", "use-shared-permissions", "--account"],
+        "shared-permissions" => vec![
+            "callosum",
+            "use-shared-permissions",
+            "--account",
+            step["account"].as_str().unwrap(),
+        ],
+        _ => vec!["callosum", "join", verb],
     };
     if step["with_waiting_date"] == true {
         assert_eq!(step["step"], "status");
@@ -161,6 +178,24 @@ fn callosum(root: &Path, args: &[String]) {
         expected.extend(["--enrollment", request]);
     }
     assert_eq!(args, expected);
+    if verb == "shared-permissions" {
+        fs::write(path, json!(steps).to_string()).unwrap();
+        if step["terminal"] == true {
+            assert!(std::io::stdin().is_terminal());
+            assert!(std::io::stdout().is_terminal());
+            assert!(std::io::stderr().is_terminal());
+        }
+        println!("Verify it's you");
+        std::io::stdout().flush().unwrap();
+        eprintln!("Connected Devices asks to keep its shared permissions.");
+        if step["terminal"] == true {
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer).unwrap();
+            assert_eq!(answer.trim(), "yes");
+        }
+        fs::write(root.join("shared-permissions-answered"), "").unwrap();
+        std::process::exit(step["exit"].as_i64().unwrap() as i32);
+    }
     if step["usage_error"] == true {
         // Connected Devices doesn't know the step, so it doesn't read the input either.
         fs::write(path, json!(steps).to_string()).unwrap();

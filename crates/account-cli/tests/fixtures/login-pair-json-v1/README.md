@@ -11,3 +11,8 @@ person signed in. The program makes a new key. A sign-in is bound to its key, so
 example with "This computer gets a new key, so please sign in once more." In this run nobody
 finishes the second sign-in, so it ends with `refused` and `sign_in_timeout`. After a finished
 one, the usual lines follow: `code`, `waiting` for `approval`, `done`.
+
+`shared-permissions-declined.jsonl`: Connected Devices did not confirm that the computer should
+keep its data and permissions in the account. The join never starts. The test
+`declining_shared_permissions_withdraws_staging_and_keeps_stdout_json` replays this sample and
+checks that the question stays on standard error.

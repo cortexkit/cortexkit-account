@@ -1,0 +1,3 @@
+{"event":"link","url":"https://account.example.test/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"refused","code":"shared_permissions_declined","message":"This computer wasn't connected. Its chats, projects and saved keys stay as they are, and nothing was deleted. Run ck account login --pair to be asked again.","causes":[{"code":"shared_permissions_declined","group":"sign_in","started":"no"}]}
