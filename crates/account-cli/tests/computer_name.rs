@@ -174,12 +174,11 @@ impl Rig {
         };
 
         let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // The command may end before it reads anything, because the stand-in refuses the start.
+        match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.unwrap(),
+        }
         // Dropping stdin closes it, so the vault helper never waits for more input.
         let output = child.wait_with_output().unwrap();
 

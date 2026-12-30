@@ -1282,16 +1282,22 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connection_or_failed_tls_handshake_is_not_a_lost_decision() {
         for tls in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
+            // The socket keeps its port for the whole round. A port that was given back could
+            // already belong to the server of another test.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = socket.local_addr().unwrap();
+            let mut refusing = None;
             let server = if tls {
+                let listener = socket.listen(1).unwrap();
                 Some(tokio::spawn(async move {
                     let (stream, _) = listener.accept().await.unwrap();
                     // The client has started TLS, but the server closes without a handshake.
                     read_probe(&stream).await;
                 }))
             } else {
-                drop(listener);
+                // Bound, but not listening: the system refuses the connection.
+                refusing = Some(socket);
                 None
             };
             let scheme = if tls { "https" } else { "http" };
@@ -1303,6 +1309,7 @@ mod tests {
             assert!(
                 matches!(result, Err(RemovalRequestError::Request(ClientError::Transport(error))) if error.is_connect())
             );
+            drop(refusing);
             if let Some(server) = server {
                 server.await.unwrap();
             }
