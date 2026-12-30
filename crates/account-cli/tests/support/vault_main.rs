@@ -180,6 +180,11 @@ fn callosum(root: &Path, args: &[String]) {
     assert_eq!(args, expected);
     if verb == "shared-permissions" {
         fs::write(path, json!(steps).to_string()).unwrap();
+        let _lifetime = step["lifetime_socket"].as_str().map(|address| {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket.write_all(&std::process::id().to_be_bytes()).unwrap();
+            socket
+        });
         if step["terminal"] == true {
             assert!(std::io::stdin().is_terminal());
             assert!(std::io::stdout().is_terminal());
@@ -222,6 +227,11 @@ fn callosum(root: &Path, args: &[String]) {
         );
     }
     fs::write(path, json!(steps).to_string()).unwrap();
+    if let Some(address) = step["release_socket"].as_str() {
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        let mut release = [0];
+        socket.read_exact(&mut release).unwrap();
+    }
     if step["no_reply"] == true {
         // A caller with a limit stops this process before it can leave its mark.
         std::thread::park_timeout(std::time::Duration::from_secs(30));

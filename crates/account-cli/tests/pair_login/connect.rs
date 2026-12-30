@@ -277,7 +277,9 @@ fn a_sign_in_to_another_account_never_reaches_connected_devices() {
     let replay = in_the_account();
     let machine = fs::read(&replay.run.paths.machine).unwrap();
     let server = account_with(sign_in("github", OTHER_ACCOUNT));
-    let (exit, stdout, stderr) = run(&mut person(&replay, &server, missing(&replay)), "1\n");
+    let mut script = missing(&replay);
+    script.extend([permissions::supported_probe(), permissions::confirm(0)]);
+    let (exit, stdout, stderr) = run(&mut person(&replay, &server, script), "1\n");
     assert_eq!(exit, Some(1), "{stdout}\n{stderr}");
     let other = PairError::OtherAccountSignedIn {
         signed_in: OTHER_ACCOUNT.into(),
@@ -285,8 +287,13 @@ fn a_sign_in_to_another_account_never_reaches_connected_devices() {
     };
     assert_eq!(stderr, format!("ck account: {other}\n"));
     assert!(stderr.contains(OTHER_ACCOUNT) && stderr.contains(ACCOUNT));
-    // The script is empty, and another call would have been written down, too.
-    replay.finish_script();
+    assert_eq!(permissions::probe_count(&replay), 0);
+    let left: Vec<Value> =
+        serde_json::from_slice(&fs::read(replay.script_path()).unwrap()).unwrap();
+    assert_eq!(
+        left,
+        [permissions::supported_probe(), permissions::confirm(0)]
+    );
     assert_eq!(super::account_key::callosum_calls(&replay).len(), 4);
     server.finish();
     assert!(!request_file(&replay).exists());

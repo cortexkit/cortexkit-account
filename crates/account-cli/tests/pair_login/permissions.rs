@@ -25,6 +25,19 @@ pub(super) fn probe_count(replay: &PairReplay) -> usize {
         .count()
 }
 
+#[cfg(unix)]
+fn accept_connection(listener: std::net::TcpListener) -> TcpStream {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(listener.accept());
+    });
+    receive
+        .recv_timeout(Duration::from_secs(10))
+        .expect("helper did not connect")
+        .unwrap()
+        .0
+}
+
 fn join_script(replay: &PairReplay) -> Vec<Value> {
     vec![
         no_copy(),
@@ -103,6 +116,63 @@ fn declining_shared_permissions_withdraws_staging_and_keeps_stdout_json() {
     assert_eq!(probe_count(&replay), 1);
     replay.finish_script();
     fresh.server.finish();
+}
+
+#[test]
+fn apps_sign_in_asks_before_joining_and_a_no_withdraws_staging() {
+    for accept in [false, true] {
+        let mut replay = PairReplay::new();
+        replay.app_input = Some(app_line(ACCOUNT, ACCOUNT));
+        replay.view_method = Some("email");
+        replay.active = true;
+        let mut steps = vec![];
+        if accept {
+            let answered = replay.run._dir.path().join("shared-permissions-answered");
+            let mut first = replay.first_step();
+            let check = std::mem::replace(&mut first.check, Box::new(|_| {}));
+            first.check = Box::new(move |request| {
+                check(request);
+                assert!(answered.is_file(), "join started before the answer");
+            });
+            steps.push(first);
+            steps.extend(start_again::join_steps(&replay));
+        }
+        let server = StandIn::new(steps);
+        let mut script = vec![
+            replay.material(&server.base),
+            supported_probe(),
+            confirm(i32::from(!accept)),
+        ];
+        if accept {
+            script.extend([
+                no_copy(),
+                replay.proofs(),
+                replay.adopt(),
+                replay.status("active"),
+            ]);
+        } else {
+            script.push(cancel());
+        }
+        let mut stream = replay.stream(replay.command(&server.base, script, None));
+        let expected = if accept {
+            vec![done()]
+        } else {
+            vec![caused(
+                refused("shared_permissions_declined", REFUSAL),
+                "shared_permissions_declined",
+                "sign_in",
+                "no",
+            )]
+        };
+        stream.finish(expected, i32::from(!accept));
+        if accept {
+            start_again::assert_joined(&replay);
+        } else {
+            assert_no_pair_files(&replay);
+        }
+        replay.finish_script();
+        server.finish();
+    }
 }
 
 #[cfg(unix)]
@@ -243,6 +313,8 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
 
     for stop in [false, true] {
         let replay = PairReplay::new();
+        let lifetime = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel_gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let later = if stop {
             vec![]
         } else {
@@ -271,13 +343,18 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
         );
         let mut question = confirm(0);
         question["terminal"] = json!(true);
+        if stop {
+            question["lifetime_socket"] = json!(lifetime.local_addr().unwrap().to_string());
+        }
         let mut script = vec![
             replay.material(&fresh.server.base),
             supported_probe(),
             question,
         ];
         if stop {
-            script.push(cancel());
+            let mut cancel = cancel();
+            cancel["release_socket"] = json!(cancel_gate.local_addr().unwrap().to_string());
+            script.push(cancel);
         } else {
             script.extend(join_script(&replay));
         }
@@ -337,11 +414,37 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
         writeln!(master, "{}", fresh.completion_code).unwrap();
         until("Verify it's you");
         if stop {
+            let mut helper = accept_connection(lifetime);
+            helper
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut pid = [0; 4];
+            helper.read_exact(&mut pid).unwrap();
+            let helper_pid = u32::from_be_bytes(pid);
             // Signal only ck account so it has to stop the Connected Devices helper and withdraw staging.
             assert_eq!(
                 unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
                 0
             );
+            let mut byte = [0];
+            let closed = helper.read(&mut byte);
+            if !matches!(closed, Ok(0)) {
+                // Release a helper left behind by a broken implementation before failing.
+                let _ = writeln!(master, "yes");
+            }
+            assert!(
+                matches!(closed, Ok(0)),
+                "question process still holds its socket: {closed:?}"
+            );
+            let mut gate = accept_connection(cancel_gate);
+            #[cfg(target_os = "linux")]
+            assert!(
+                !std::path::Path::new(&format!("/proc/{helper_pid}")).exists(),
+                "the question process was not reaped before cancellation"
+            );
+            #[cfg(not(target_os = "linux"))]
+            let _ = helper_pid;
+            gate.write_all(&[1]).unwrap();
             until(REFUSAL);
         } else {
             writeln!(master, "yes").unwrap();
