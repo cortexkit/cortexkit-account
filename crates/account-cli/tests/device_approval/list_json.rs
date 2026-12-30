@@ -174,15 +174,6 @@ fn older_service_gets_one_unqualified_retry_and_no_link_claims() {
     }
 }
 
-/// The query of each request for the account's computers.
-fn asked_for_links(server: &StandIn) -> Vec<Option<String>> {
-    let requests = server.requests();
-    let lists = requests
-        .iter()
-        .filter(|request| request.path == "/v1/machine/keys");
-    lists.map(|request| request.query.clone()).collect()
-}
-
 #[test]
 fn status_text_asks_for_the_link_and_shows_the_name_without_changing_json() {
     let home = temp_state_home();
@@ -206,24 +197,22 @@ fn status_text_asks_for_the_link_and_shows_the_name_without_changing_json() {
         ]);
         steps
     };
-    let server = StandIn::new(steps());
+    let server = StandIn::new(asking_for_links(steps(), false));
     let text = command(home.path(), &server.base)
         .env("CK_BIN", &helper)
         .arg("status")
         .output()
         .unwrap();
-    assert_eq!(asked_for_links(&server), [Some("linked=1".into())]);
     server.finish();
     assert!(text.status.success(), "{text:?}");
     assert!(String::from_utf8_lossy(&text.stdout).contains("This computer: \"Beech (host-name)\""));
 
-    let server = StandIn::new(steps());
+    let server = StandIn::new(asking_for_links(steps(), true));
     let json = command(home.path(), &server.base)
         .env("CK_BIN", &helper)
         .args(["status", "--json"])
         .output()
         .unwrap();
-    assert_eq!(asked_for_links(&server), [None]);
     server.finish();
     let report = one_document(&json, 0);
     assert_eq!(report["computer"]["label"], "host-name");

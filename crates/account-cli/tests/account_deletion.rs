@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use support::{
     deletion_vectors::{account as sample, ACCOUNT, CATALOG},
     platform,
-    standin::{StandIn, Step},
+    standin::{asking_for_links, StandIn, Step},
 };
 
 // Names the account of the enrolled test computer (`support::ACCOUNT`).
@@ -1065,7 +1065,7 @@ fn status_shows_pending_and_both_cancellation_reasons_in_text_and_json() {
                 assert!(r.header("CK-Step-Up").is_none());
                 assert!(r.raw_body.is_empty());
             }));
-            let server = StandIn::new(steps);
+            let server = StandIn::new(asking_for_links(steps, json));
             let args = if json {
                 &["status", "--json"][..]
             } else {
@@ -1096,7 +1096,7 @@ fn status_shows_no_deletion_of_another_account() {
     for json in [false, true] {
         let mut steps = status_steps();
         steps.push(sample("computer-read-pending").step());
-        let server = StandIn::new(steps);
+        let server = StandIn::new(asking_for_links(steps, json));
         let args = if json {
             &["status", "--json"][..]
         } else {

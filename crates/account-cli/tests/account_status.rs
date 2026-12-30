@@ -21,7 +21,7 @@ use std::{
 };
 use support::{
     platform,
-    standin::{StandIn, Step},
+    standin::{asking_for_links, StandIn, Step},
 };
 
 const ACCOUNT: &str = support::ACCOUNT;
@@ -277,7 +277,7 @@ fn terminal_status_makes_one_read_only_connected_devices_account_check() {
                 .unwrap();
             fs::read(&saved_path).unwrap()
         });
-        let remote = StandIn::new(live_steps(json!([]), None, None));
+        let remote = StandIn::new(asking_for_links(live_steps(json!([]), None, None), false));
         let (listener, info, path) = local_bus(&home);
         let bus = thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -605,7 +605,10 @@ fn status_signed_in_with_multiple_methods_human_and_json() {
             {"kind":"apple","label":"vector-status@privaterelay.appleid.com"},
             {"kind":"passkey","label":"2 passkeys"}
         ]);
-        let server = StandIn::new(live_steps(methods.clone(), Some(last_used_at_ms), None));
+        let server = StandIn::new(asking_for_links(
+            live_steps(methods.clone(), Some(last_used_at_ms), None),
+            json_output,
+        ));
         let args = if json_output {
             vec!["status", "--json"]
         } else {
@@ -660,7 +663,7 @@ fn status_accepts_new_members_and_prints_safe_future_method_names() {
         steps[2].reply["extra"] = json!(true);
         steps[3].reply["extra"] = json!(true);
         steps[3].reply["keys"][0]["extra"] = json!(true);
-        let server = StandIn::new(steps);
+        let server = StandIn::new(asking_for_links(steps, args.contains(&"--json")));
         let output = home.run(Some(&server.base), args);
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
@@ -694,7 +697,10 @@ fn status_generic_labels_and_yesterday_human_and_json() {
             {"kind":"github","label":"GitHub account"},
             {"kind":"passkey","label":"Passkey"}
         ]);
-        let server = StandIn::new(live_steps(methods.clone(), Some(last_used_at_ms), None));
+        let server = StandIn::new(asking_for_links(
+            live_steps(methods.clone(), Some(last_used_at_ms), None),
+            json_output,
+        ));
         let args = if json_output {
             vec!["status", "--json"]
         } else {
@@ -1099,13 +1105,19 @@ fn status_that_cannot_read_this_computer_is_an_error_and_with_json_one_object() 
 fn bare_account_is_status_plus_one_help_line() {
     let home = StateHome::new(true);
     let methods = json!([{"kind":"email","label":"person@example.com"}]);
-    let status_server = StandIn::new(live_steps(methods.clone(), Some(1_800_000_000_000), None));
+    let status_server = StandIn::new(asking_for_links(
+        live_steps(methods.clone(), Some(1_800_000_000_000), None),
+        false,
+    ));
     let status = home.run(Some(&status_server.base), &["status"]);
     status_server.finish();
     assert_eq!(status.status.code(), Some(0), "{status:?}");
     let status_text = String::from_utf8(status.stdout).unwrap();
 
-    let bare_server = StandIn::new(live_steps(methods, Some(1_800_000_000_000), None));
+    let bare_server = StandIn::new(asking_for_links(
+        live_steps(methods, Some(1_800_000_000_000), None),
+        false,
+    ));
     let bare = home.run(Some(&bare_server.base), &[]);
     bare_server.finish();
     assert_eq!(bare.status.code(), Some(0), "{bare:?}");
@@ -1125,7 +1137,7 @@ fn status_keeps_live_account_when_deletion_route_is_missing() {
         let mut steps = live_steps(methods.clone(), Some(last_used), None);
         let deletion = steps.pop().unwrap().refusal(404, "not_found");
         steps.push(deletion);
-        let server = StandIn::new(steps);
+        let server = StandIn::new(asking_for_links(steps, args.contains(&"--json")));
         let output = home.run(Some(&server.base), args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");

@@ -283,6 +283,16 @@ impl Step {
     }
 }
 
+/// The status report for a person asks how the keys are linked, too. Its JSON object doesn't.
+pub fn asking_for_links(mut steps: Vec<Step>, json_output: bool) -> Vec<Step> {
+    for step in &mut steps {
+        if !json_output && step.path == "/v1/machine/keys" {
+            step.path.push_str("?linked=1");
+        }
+    }
+    steps
+}
+
 /// Refusal bodies are exactly `{"error":"<code>"}`, plus `retry_after_s` only for
 /// retryable 429/503 replies.
 pub fn message_refusal(code: &str) -> Value {
