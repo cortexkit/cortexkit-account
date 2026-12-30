@@ -303,6 +303,9 @@ fn text_list_silently_keeps_account_names_when_local_names_are_unusable() {
         None,
         Some(json!({"raw_reply":"bad JSON"})),
         Some(json!({"recorded":{"exit":1,"stdout":"bogus name","stderr":"private diagnostic"}})),
+        // A list that the helper itself calls failed.
+        Some(json!({"recorded":{"exit":1,"stdout":
+            json!({"devices":[{"public_key":id,"name":"Failed"}]}).to_string(),"stderr":""}})),
         Some(json!({"reply":{"devices":[{"name":"Old helper without keys"}]}})),
         Some(
             json!({"reply":{"devices":[{"public_key":id,"name":"One"},{"public_key":id,"name":"Two"},{"public_key":id,"name":"One"}]}}),
