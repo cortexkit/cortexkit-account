@@ -593,6 +593,8 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
         let mut question = confirm(helper_exit);
         question["terminal"] = json!(true);
         question["answer"] = json!(answer);
+        let shows_password_prompt = stop || helper_exit == 1;
+        question["password_prompt"] = json!(shows_password_prompt);
         if stop {
             question["lifetime_socket"] = json!(lifetime.local_addr().unwrap().to_string());
         }
@@ -633,6 +635,9 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
             !delegated,
             "only a delegated question must be answered before signed completion",
         );
+        if shows_password_prompt {
+            terminal.until("Password: ");
+        }
         if stop {
             let mut helper = accept_connection(lifetime);
             helper
@@ -641,8 +646,17 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
             let mut pid = [0; 4];
             helper.read_exact(&mut pid).unwrap();
             let helper_pid = u32::from_be_bytes(pid);
-            // Signal only ck account so it has to stop the Connected Devices helper and withdraw staging.
-            terminal.interrupt();
+            if delegated {
+                // Connected Devices can receive Ctrl-C first; ck account still has to discard
+                // the staged pairing keys.
+                assert_eq!(
+                    unsafe { libc::kill(helper_pid as libc::pid_t, libc::SIGINT) },
+                    0
+                );
+            } else {
+                // Signal only ck account so it has to stop the Connected Devices helper itself.
+                terminal.interrupt();
+            }
             let mut byte = [0];
             let closed = helper.read(&mut byte);
             if !matches!(closed, Ok(0)) {
@@ -659,14 +673,26 @@ fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
                 !std::path::Path::new(&format!("/proc/{helper_pid}")).exists(),
                 "the question process was not reaped before cancellation"
             );
-            #[cfg(not(target_os = "linux"))]
-            let _ = helper_pid;
             gate.write_all(&[1]).unwrap();
             terminal.until(REFUSAL);
+            assert!(
+                terminal
+                    .shown
+                    .contains(&format!("Password: \r\nck account: {REFUSAL}")),
+                "{}",
+                terminal.shown
+            );
         } else if let Some(answer) = answer {
             terminal.answer(answer);
             if helper_exit == 1 {
                 terminal.until(REFUSAL);
+                assert!(
+                    terminal
+                        .shown
+                        .contains(&format!("Password: no\r\nck account: {REFUSAL}")),
+                    "{}",
+                    terminal.shown
+                );
             } else if helper_exit == 2 {
                 terminal.until("ck callosum ended unexpectedly");
             }

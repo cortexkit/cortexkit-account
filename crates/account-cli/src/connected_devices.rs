@@ -15,6 +15,7 @@ use std::{
     cell::RefCell,
     collections::{hash_map::Entry, HashMap},
     future::Future,
+    io::{IsTerminal, Write},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -760,10 +761,9 @@ impl ConnectedDevices {
         let status = tokio::select! {
             biased;
             _ = interrupts.recv() => {
-                foreground.received();
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(false);
+                None
             }
             status = async {
                 loop {
@@ -772,12 +772,19 @@ impl ConnectedDevices {
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-            } => status.map_err(|_| unavailable(NOT_COMPLETED))?,
+            } => Some(status.map_err(|_| unavailable(NOT_COMPLETED))?),
         };
-        if terminal_echo::was_interrupted(status) {
+        let Some(status) = status.filter(|status| !terminal_echo::was_interrupted(*status)) else {
             foreground.received();
+            // A password prompt can leave the cursor on its line when interrupted.
+            if !json {
+                let mut stderr = std::io::stderr().lock();
+                if stderr.is_terminal() {
+                    let _ = writeln!(stderr);
+                }
+            }
             return Ok(false);
-        }
+        };
         match status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),

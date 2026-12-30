@@ -213,6 +213,10 @@ fn callosum(root: &Path, args: &[String]) {
             eprintln!("Connected Devices asks to keep its shared permissions.");
         }
         if step["terminal"] == true {
+            if step["password_prompt"] == true {
+                eprint!("Password: ");
+                std::io::stderr().flush().unwrap();
+            }
             let mut answer = String::new();
             std::io::stdin().lock().read_line(&mut answer).unwrap();
             assert_eq!(answer.trim(), step["answer"].as_str().unwrap_or("yes"));
