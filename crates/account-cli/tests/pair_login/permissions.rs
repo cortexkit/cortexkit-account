@@ -107,6 +107,137 @@ fn declining_shared_permissions_withdraws_staging_and_keeps_stdout_json() {
 
 #[cfg(unix)]
 #[test]
+fn a_new_sign_in_for_another_account_asks_again() {
+    use std::os::fd::FromRawFd;
+    const OTHER_ACCOUNT: &str = "01MCC5RM000000000000000F77";
+    let replay = start_again::with_two_keys(MACHINE_KEY_ID);
+    let second_key = SigningKey::from_bytes(&[0x42; 32]);
+    let fingerprint = machine::fingerprint(&hex(second_key.verifying_key().as_bytes())).unwrap();
+    let flow = replay.replay.flow_id();
+    let code = URL_SAFE_NO_PAD.encode([30; 32]);
+    let payload = json!({
+        "purpose": "machine_complete", "account": OTHER_ACCOUNT, "flow_id": flow,
+        "key_fingerprint": fingerprint, "completion_code_hash": machine::hash(&[30; 32]),
+        "signed_in_as": {"method": "github", "email": null, "github_login": GITHUB_LOGIN}
+    });
+    let challenge = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(payload.to_string()),
+        URL_SAFE_NO_PAD.encode([31; 32])
+    );
+    let completed = replay.replay.completed();
+    let parts: Vec<_> = completed.attestation.split('.').collect();
+    let mut claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+    // The test service's second completion names the account the person just confirmed.
+    claims["account"] = json!(OTHER_ACCOUNT);
+    let attestation = format!(
+        "{}.{}.{}",
+        parts[0],
+        URL_SAFE_NO_PAD.encode(claims.to_string()),
+        parts[2]
+    );
+    let mut later = start_again::refused_join(&replay, 409, "key_retired");
+    later.extend([
+        interactive::paste_start(&replay),
+        Step::new("POST", "/v1/machine/complete/challenge", json!({"challenge": challenge, "expires_at_ms": machine::now_ms() + 120_000})),
+        Step::new("POST", "/v1/machine/complete", json!({"enrollment_authorization": completed.authorization.as_str(), "attestation": attestation})),
+    ]);
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        true,
+        later,
+        ACCOUNT,
+        Asked {
+            pair: true,
+            paste: true,
+        },
+    );
+    let mut second_material = replay.material(&fresh.server.base);
+    second_material["input"]["machine_key_id"] = json!(start_again::SECOND_KEY_ID);
+    let script = vec![
+        replay.material(&fresh.server.base),
+        supported_probe(),
+        confirm(0),
+        no_copy(),
+        replay.proofs(),
+        cancel(),
+        second_material,
+        supported_probe(),
+        json!({"step": "shared-permissions", "account": OTHER_ACCOUNT, "exit": 1}),
+        cancel(),
+    ];
+    fs::write(replay.script_path(), json!(script).to_string()).unwrap();
+    let (mut master, mut terminal) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let (mut master, terminal) = unsafe {
+        (
+            fs::File::from_raw_fd(master),
+            fs::File::from_raw_fd(terminal),
+        )
+    };
+    let mut reader = master.try_clone().unwrap();
+    let shown = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut child = replay
+        .cli(&fresh.server.base)
+        .args(["login", "--pair", "--paste", "--method", "github"])
+        .env(
+            "CK_ACCOUNT_TEST_SYSTEM_NAME",
+            s(replay.replay.computer(), "name"),
+        )
+        .env("CK_BIN", &replay.ck)
+        .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+        .stdin(terminal.try_clone().unwrap())
+        .stdout(terminal.try_clone().unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(terminal);
+    write!(master, "{code}\ny\n{code}\ny\n").unwrap();
+    let status = wait_for_exit(&mut child);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    drop(master);
+    let shown = shown.join().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&shown)
+    );
+    assert!(
+        stderr.contains(REFUSAL),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&shown)
+    );
+    assert_eq!(probe_count(&replay), 2);
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn the_question_uses_the_terminal_before_the_join_and_ctrl_c_declines() {
     use std::os::fd::FromRawFd;
 

@@ -1288,6 +1288,8 @@ fn binary_replays_old_key_key_retired_then_new_key_with_same_sign_in() {
     let server = StandIn::new(steps);
     let mut script = vec![
         retired.material(&server.base),
+        permissions::supported_probe(),
+        json!({"step": "shared-permissions", "account": account, "exit": 0}),
         no_copy(),
         retired.proofs(),
         cancel(),
@@ -1298,6 +1300,7 @@ fn binary_replays_old_key_key_retired_then_new_key_with_same_sign_in() {
         .stream(replay.command(&server.base, script, None))
         .finish(vec![done_for(&account)], 0);
     replay.finish_script();
+    assert_eq!(permissions::probe_count(&replay), 1);
     let requests = server.requests();
     server.finish();
 
