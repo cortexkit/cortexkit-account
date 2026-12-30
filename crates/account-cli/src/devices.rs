@@ -2738,6 +2738,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removal_refuses_account_names_that_look_the_same_in_the_list() {
+        let key = |id: &str, label: &str| MachineKey {
+            key_id: id.into(),
+            public_key: String::new(),
+            fingerprint: String::new(),
+            label: label.into(),
+            created_at_ms: 0,
+            last_used_at_ms: None,
+            revoked_at_ms: None,
+            linked: status::Link::Unknown,
+        };
+        let a = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
+        let b = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+        let keys = [key(a, "Workstation"), key(b, "Work\u{ad}station")];
+        let local = DeviceNames::default();
+        let error = resolve_computer("Workstation", &keys, "", &local).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("More than one computer has that name"));
+        assert!(error.to_string().contains(a));
+        assert!(error.to_string().contains(b));
+        assert!(resolve_computer(b, &keys, "", &local).unwrap().is_some());
+    }
+
+    #[test]
     fn a_computer_is_found_by_a_name_written_in_either_unicode_form() {
         let key = |label: &str| MachineKey {
             key_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ".into(),

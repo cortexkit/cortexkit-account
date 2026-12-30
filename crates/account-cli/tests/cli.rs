@@ -618,6 +618,43 @@ fn token_and_link_outputs_are_checked_before_the_first_request() {
 }
 
 #[test]
+#[cfg(unix)]
+fn shared_output_folder_is_refused_before_token_or_link_requests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = human_token_temp();
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    for args in [
+        &[
+            "human-token",
+            "--method",
+            "email",
+            "--email",
+            "person@example.com",
+        ][..],
+        &["link", "--primary", "github", "--secondary", "google"][..],
+    ] {
+        let server = StandIn::new(vec![]);
+        let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+            .args(["--base-url", &server.base, "--no-browser"])
+            .args(args)
+            .arg("--output")
+            .arg(shared.join("written"))
+            .env("CK_ACCOUNT_TEST_ASSUME_TTY", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(&shared.display().to_string()), "{stderr}");
+        assert!(server.requests().is_empty(), "{args:?} sent a request");
+        server.finish();
+    }
+}
+
+#[test]
 fn browser_sign_in_retries_only_the_poll_after_disconnect_busy_and_unavailable() {
     let poll = |reply| {
         Step::new("POST", "/v1/login/poll", reply).expect(|request| {
@@ -634,6 +671,7 @@ fn browser_sign_in_retries_only_the_poll_after_disconnect_busy_and_unavailable()
         poll(Value::Null)
             .refusal(429, "rate_limited")
             .header("Retry-After", "1"),
+        poll(Value::Null).status(502).raw_reply("Bad Gateway"),
         poll(Value::Null).refusal(503, "authentication_unavailable"),
         poll(json!({"status":"complete", "account_jwt":HUMAN_JWT})),
     ]);

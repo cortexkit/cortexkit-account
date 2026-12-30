@@ -361,6 +361,33 @@ fn explicit_paste_prints_the_link_without_opening_a_browser() {
 }
 
 #[test]
+fn an_incomplete_completion_code_can_be_pasted_again() {
+    let ceremony = ceremony("google");
+    let server = Server::new(ceremony.steps.clone());
+    let home = Home::new();
+    let part = &ceremony.code[..ceremony.code.len() - 1];
+    let run = home.login(
+        &server.base,
+        &[
+            "--no-browser",
+            "login",
+            "--paste",
+            "--method",
+            "google",
+            "--account",
+            ceremony.account,
+        ],
+        true,
+        &format!("{part}\n{}\n", ceremony.code),
+    );
+    run.succeeded();
+    server.finish();
+    assert!(run.has("Paste the full completion code"));
+    assert!(!run.has(part));
+    ceremony.check_enrolled(&home);
+}
+
+#[test]
 fn a_blank_completion_code_stops_login_before_submitting_any_code() {
     let stopped = "Sign-in stopped. No completion code was sent.";
     for (input, retries) in [("\n", 0), ("  \t\r\n", 0), ("", 0), ("bad\n", 1)] {

@@ -1,5 +1,7 @@
 #[path = "support/platform.rs"]
 mod platform;
+#[path = "support/standin.rs"]
+mod standin;
 
 use std::{fs, process::Command};
 
@@ -58,6 +60,49 @@ fn outputs_in_different_folders_are_refused_before_authentication() {
     assert!(stderr.contains(&output.display().to_string()), "{stderr}");
     assert!(stderr.contains(&context.display().to_string()), "{stderr}");
     assert!(!output.exists() && !context.exists());
+}
+
+#[test]
+fn a_named_rate_limit_wait_is_the_only_wait_in_human_token_output() {
+    let replies: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/account-login-v1/replies.json")).unwrap();
+    let limited = replies
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "start-ip-rate-limited")
+        .unwrap();
+    let server = standin::StandIn::new(vec![standin::Step::new(
+        "POST",
+        "/v1/login/start",
+        serde_json::Value::Null,
+    )
+    .status(429)
+    .raw_reply(limited["body"].as_str().unwrap())
+    .header(
+        "Retry-After",
+        limited["headers"]["retry-after"].as_str().unwrap(),
+    )]);
+    let dir = platform::tempdir();
+    let result = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args([
+            "--base-url",
+            &server.base,
+            "--no-browser",
+            "human-token",
+            "--method",
+            "github",
+            "--output",
+        ])
+        .arg(dir.path().join("written"))
+        .output()
+        .unwrap();
+    server.finish();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert_eq!(stderr.matches("wait 900 seconds").count(), 1, "{stderr}");
+    assert!(!stderr.contains("Try again later"), "{stderr}");
+    assert!(!stderr.contains("in a few minutes"), "{stderr}");
 }
 
 #[test]

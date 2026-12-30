@@ -134,6 +134,44 @@ async fn refused_credential_is_replaced_without_reading_a_service_ended_request_
 }
 
 #[test]
+fn a_plain_connect_resumes_an_add_repositories_attempt_interrupted_by_unauthorized() {
+    let mut connected = attempt("connected");
+    connected["installations"] = json!([
+        {"installation_id": 124, "account_login": "added-org", "repository_count": 4}
+    ]);
+    let mut h = Harness::new(vec![
+        step("GET", "/status", 200, status(&[ID], true, true)),
+        start(),
+        step("GET", "/connect/attempt_1", 401, json!({"error": "unauthorized"})),
+        step("GET", "/status", 200, status(&[ID], true, true)),
+        step("GET", "/connect/attempt_1", 200, connected),
+    ]);
+    let state_home = cli_state_home(&h, true);
+    h.record(ID);
+    h.vault(true, true, false);
+    write_journal(&state_home.join("cortexkit/account"), &h.state());
+
+    let first = run_command(connect_command(
+        &h,
+        &state_home,
+        "github",
+        &["--add-repositories", "--json"],
+    ));
+    assert_eq!(first.code, Some(1), "{first:?}");
+    assert!(!cli_relay_journal(&state_home)["sources"]["github"]["attempt"].is_null());
+
+    let retry = run_command(connect_command(&h, &state_home, "github", &["--json"]));
+    let mut installations = one_installation();
+    installations.as_array_mut().unwrap().push(json!({
+        "installation_id": 124, "account_login": "added-org", "repository_count": 4
+    }));
+    assert_eq!(retry.code, Some(0), "{retry:?}");
+    assert_eq!(retry.lines, [resumed_event(), waiting_event(), done_event("connected", installations, 7)]);
+    assert!(cli_relay_journal(&state_home)["sources"]["github"]["attempt"].is_null());
+    h.finish();
+}
+
+#[test]
 fn plain_connect_resumes_adding_repositories_on_a_working_connection() {
     let mut connected = attempt("connected");
     connected["installations"] = json!([

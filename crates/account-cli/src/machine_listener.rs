@@ -87,13 +87,24 @@ impl Loopback {
         timeout: Duration,
         accept_decline: bool,
     ) -> Result<Callback, Error> {
+        self.wait_with_accept(flow, timeout, accept_decline, TcpListener::accept)
+            .await
+    }
+
+    async fn wait_with_accept(
+        self,
+        flow: &str,
+        timeout: Duration,
+        accept_decline: bool,
+        mut accept: impl FnMut(&TcpListener) -> io::Result<(TcpStream, std::net::SocketAddr)>,
+    ) -> Result<Callback, Error> {
         ulid(flow)?;
         let timeout = timeout.min(Duration::from_secs(900));
         let deadline = Instant::now().checked_add(timeout).ok_or(Error::Timeout)?;
         let mut completion: Option<Callback> = None;
         let mut clean_deadline = deadline;
         while Instant::now() < clean_deadline {
-            match self.listener.accept() {
+            match accept(&self.listener) {
                 Ok((mut stream, peer)) => {
                     if !peer.ip().is_loopback() {
                         continue;
@@ -127,7 +138,15 @@ impl Loopback {
                         clean_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 Err(e) => return Err(e.into()),
@@ -300,6 +319,37 @@ fn respond(stream: &mut TcpStream, status: &str, extra: &str, body: &str) -> io:
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test]
+    async fn transient_accept_errors_do_not_end_the_handoff() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            let listener = Loopback::bind().unwrap();
+            let mut attempts = 0;
+            let result = listener
+                .wait_with_accept(
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    Duration::from_secs(1),
+                    false,
+                    |_| {
+                        attempts += 1;
+                        Err(io::Error::from(if attempts == 1 {
+                            kind
+                        } else {
+                            io::ErrorKind::PermissionDenied
+                        }))
+                    },
+                )
+                .await;
+            assert_eq!(attempts, 2, "{kind:?} stopped the listener");
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+    }
 
     #[test]
     fn a_browser_socket_reset_does_not_end_the_handoff() {
