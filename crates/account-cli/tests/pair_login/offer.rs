@@ -153,6 +153,25 @@ fn answering_no_signs_in_without_staging_or_repeating_the_hint() {
 }
 
 #[test]
+fn end_of_input_at_the_offer_signs_in_plain_and_keeps_the_hint() {
+    let replay = PairReplay::new();
+    let fresh = plain(&replay, false);
+    let mut command = command(&replay, &fresh.server.base, vec![status_none()], true);
+    command.arg("--no-browser");
+    let mut stream = Stream::start(&mut command);
+    drop(stream.child.stdin.take());
+    let mut stdout = connect::shown_until(&stream, "Waiting for you to approve");
+    fresh.return_code();
+    assert_eq!(wait_for_exit(&mut stream.child).code(), Some(0), "{stdout}");
+    stdout.extend(stream.lines.iter());
+    assert_eq!(stdout.matches(OFFER).count(), 1);
+    assert!(stdout.lines().last().unwrap().starts_with(HINT), "{stdout}");
+    calls(&replay, &["status"]);
+    replay.finish_script();
+    fresh.server.finish();
+}
+
+#[test]
 fn piped_input_and_no_pair_skip_even_the_status_probe() {
     for (terminal, opted_out) in [(false, false), (true, true)] {
         let replay = PairReplay::new();
@@ -254,6 +273,33 @@ fn a_plain_login_resumes_a_saved_pair_without_an_offer_or_a_browser() {
 }
 
 #[test]
+fn a_plain_login_does_not_offer_pairing_after_dropping_an_earlier_request() {
+    let replay = PairReplay::new();
+    let server = StandIn::new(vec![
+        start_again::repeat().refusal(401, "auth_failed"),
+        Step::new("POST", "/v1/machine/enroll/start", Value::Null)
+            .expect(|request| assert!(request.body().get("pair").is_none()))
+            .refusal(503, "authentication_unavailable"),
+    ]);
+    start_again::save_lost_request(
+        &replay,
+        &server.base,
+        start_again::after_the_challenge_expired(),
+    );
+    let mut script = drops_keys();
+    // An extra Connected Devices status probe would say pairing is available.
+    script.push(status_none());
+    let mut command = command(&replay, &server.base, script, true);
+    command.arg("--paste");
+    let stdout = with_input(command, "no\n", 1);
+    assert!(stdout.contains("Starting a new sign-in."), "{stdout}");
+    assert!(!stdout.contains(OFFER), "{stdout}");
+    assert!(!replay.run.registration.exists());
+    calls(&replay, &["status", "cancel"]);
+    server.finish();
+}
+
+#[test]
 fn json_pair_login_never_asks_even_at_a_terminal() {
     let mut replay = PairReplay::new();
     replay.active = true;
@@ -328,6 +374,63 @@ fn a_refusal_after_a_paired_start_does_not_start_a_plain_sign_in() {
     assert_eq!(server.requests().len(), 1);
     replay.finish_script();
     server.finish();
+}
+
+#[test]
+fn a_staging_failure_on_the_retry_does_not_start_a_plain_sign_in() {
+    let replay = start_again::with_two_keys(MACHINE_KEY_ID);
+    let fresh = Fresh::build_mode(
+        &replay,
+        vec![],
+        true,
+        start_again::refused_join(&replay, 409, "key_retired"),
+        ACCOUNT,
+        Asked {
+            pair: true,
+            paste: true,
+        },
+    );
+    let mut command = command(
+        &replay,
+        &fresh.server.base,
+        vec![
+            status_none(),
+            replay.material(&fresh.server.base),
+            no_copy(),
+            replay.proofs(),
+            cancel(),
+            join_error(
+                "material",
+                json!({"machine_key_id": start_again::SECOND_KEY_ID}),
+                3,
+                "device_removed",
+                "could not stage keys",
+            ),
+        ],
+        true,
+    );
+    command.arg("--paste");
+    let stdout = with_input(command, &format!("yes\n{}\n", fresh.completion_code), 3);
+    assert_eq!(stdout.matches(OFFER).count(), 1);
+    assert!(
+        !stdout.contains("Continuing without Connected Devices"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fresh
+            .server
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/machine/enroll/start")
+            .count(),
+        1
+    );
+    calls(
+        &replay,
+        &["status", "material", "copy", "proofs", "cancel", "material"],
+    );
+    replay.finish_script();
+    fresh.server.finish();
 }
 
 #[test]
