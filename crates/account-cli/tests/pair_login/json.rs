@@ -2214,7 +2214,7 @@ fn a_vault_that_does_not_answer_ends_the_login() {
         }
         let server = StandIn::new(vec![]);
         let mut command = replay.command(&server.base, vec![], Some(ACCOUNT));
-        command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
+        command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "10000");
         Stream::start(&mut command).finish(
             vec![refused("vault_error", &machine::Error::Vault.to_string())],
             1,

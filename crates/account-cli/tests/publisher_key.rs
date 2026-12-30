@@ -148,7 +148,9 @@ impl Vault {
             .args(args);
         let config = fs::read_to_string(root.join("native-vault.json")).unwrap();
         if config.contains("no_reply") {
-            command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "2000");
+            // The calls that do answer have to stay below this, also on a slow Mac that checks
+            // a new program at its first start.
+            command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "10000");
         }
         let output = if let Some(input) = input {
             let mut child = command
