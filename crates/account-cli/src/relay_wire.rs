@@ -386,6 +386,7 @@ pub(crate) fn refusal_text(reason: &str) -> (&'static str, &'static str) {
         "credential_configuration" => ("credential_configuration", "The webhook relay is not configured correctly. Please contact support."),
         "attempt_not_found" => ("attempt_not_found", "The GitHub connection attempt was not found."),
         "expired" => ("expired", "The GitHub authorization expired."),
+        "declined" => ("declined", "You cancelled the connection in the browser."),
         "installation_not_authorized" => ("installation_not_authorized", "Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it."),
         _ => ("relay_refused", "The webhook relay could not complete this operation."),
     }
@@ -626,6 +627,10 @@ mod tests {
                 "installation_not_authorized",
                 "Your GitHub account can't manage this GitHub organization. Ask one of its owners to connect it."
             )
+        );
+        assert_eq!(
+            refusal_text("declined"),
+            ("declined", "You cancelled the connection in the browser.")
         );
         assert_eq!(
             refusal_text("access_denied"),

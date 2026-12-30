@@ -319,13 +319,13 @@ receive their events any more (disconnect does not uninstall GitHub Apps). All p
 
 ### `connect --json` refusal codes
 
-All 37 codes (also listed in the `src/relay_connect_output.rs` module comment and
+All 38 codes (also listed in the `src/relay_connect_output.rs` module comment and
 `relay connect --help`, pinned by tests): `account_deleted`,
 `account_deletion_pending`, `account_inactive`, `account_login_required`,
 `account_status_unavailable`, `account_unavailable`,
 `add_repositories_unsupported`, `attempt_not_found`, `auth_unavailable`,
 `binding_pending`, `busy`, `cleanup_unconfirmed`, `consent_unavailable`,
-`credential_configuration`, `credential_limit`, `credential_unconfirmed`,
+`credential_configuration`, `credential_limit`, `credential_unconfirmed`, `declined`,
 `exchange_disabled`, `expired`, `github_not_linked`, `github_unavailable`,
 `helper_error`, `installation_not_authorized`, `invalid_response`,
 `machine_error`, `mint_unconfirmed`, `missing_credentials`, `relay_refused`,

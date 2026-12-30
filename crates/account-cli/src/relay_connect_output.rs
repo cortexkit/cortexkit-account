@@ -59,7 +59,7 @@
 //! account_login_required, account_status_unavailable, account_unavailable,
 //! add_repositories_unsupported, attempt_not_found, auth_unavailable, binding_pending,
 //! busy, cleanup_unconfirmed, consent_unavailable, credential_configuration,
-//! credential_limit, credential_unconfirmed, exchange_disabled, expired,
+//! credential_limit, credential_unconfirmed, declined, exchange_disabled, expired,
 //! github_not_linked, github_unavailable, helper_error, installation_not_authorized,
 //! invalid_response, machine_error, mint_unconfirmed, missing_credentials,
 //! relay_refused, relay_security_unavailable, resume_login, state_error, timed_out,
@@ -102,7 +102,7 @@ Refusal codes: account_deleted, account_deletion_pending, account_inactive,
 account_login_required, account_status_unavailable, account_unavailable,
 add_repositories_unsupported, attempt_not_found, auth_unavailable, binding_pending,
 busy, cleanup_unconfirmed, consent_unavailable, credential_configuration,
-credential_limit, credential_unconfirmed, exchange_disabled, expired,
+credential_limit, credential_unconfirmed, declined, exchange_disabled, expired,
 github_not_linked, github_unavailable, helper_error, installation_not_authorized,
 invalid_response, machine_error, mint_unconfirmed, missing_credentials,
 relay_refused, relay_security_unavailable, resume_login, state_error, timed_out,
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn refusal_codes_match_module_doc_and_help() {
-        assert_eq!(CONNECT_REFUSAL_CODES.len(), 37);
+        assert_eq!(CONNECT_REFUSAL_CODES.len(), 38);
         assert!(CONNECT_REFUSAL_CODES
             .windows(2)
             .all(|pair| pair[0] < pair[1]));

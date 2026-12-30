@@ -1956,7 +1956,7 @@ fn is_pending_reason(reason: &str) -> bool {
 
 /// Stable `refused` codes for `ck account relay connect <source> --json`, listed in
 /// `relay connect --help` and pinned by tests. Codes outside this list are never returned.
-pub const CONNECT_REFUSAL_CODES: [&str; 37] = [
+pub const CONNECT_REFUSAL_CODES: [&str; 38] = [
     "account_deleted",
     "account_deletion_pending",
     "account_inactive",
@@ -1973,6 +1973,7 @@ pub const CONNECT_REFUSAL_CODES: [&str; 37] = [
     "credential_configuration",
     "credential_limit",
     "credential_unconfirmed",
+    "declined",
     "exchange_disabled",
     "expired",
     "github_not_linked",
@@ -2012,6 +2013,7 @@ fn connect_reason_code(reason: &str) -> &'static str {
         "credential_configuration" => "credential_configuration",
         "attempt_not_found" => "attempt_not_found",
         "expired" => "expired",
+        "declined" => "declined",
         "installation_not_authorized" => "installation_not_authorized",
         "credential_unconfirmed" => "credential_unconfirmed",
         "mint_unconfirmed" => "mint_unconfirmed",
@@ -2265,7 +2267,7 @@ mod connect_refusal_code_tests {
 
     #[test]
     fn refusal_codes_cover_every_error_variant_and_nothing_outside_the_list() {
-        assert_eq!(CONNECT_REFUSAL_CODES.len(), 37);
+        assert_eq!(CONNECT_REFUSAL_CODES.len(), 38);
         assert!(CONNECT_REFUSAL_CODES
             .windows(2)
             .all(|pair| pair[0] < pair[1]));
@@ -2326,6 +2328,7 @@ mod connect_refusal_code_tests {
             "credential_configuration",
             "attempt_not_found",
             "expired",
+            "declined",
             "installation_not_authorized",
             "relay_refused",
             "credential_unconfirmed",
