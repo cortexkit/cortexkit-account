@@ -24,7 +24,7 @@ const START: &str = "/v1/machine/enroll/start";
 const KEYS: &str = "/v1/machine/keys";
 pub(super) const NEW_KEY_ID: &str = "01BX5ZZKBKACTAV9WEVGEMMVS1";
 const ONLY_ITS_KEY: &str =
-    "Connected Devices is already signed in on this computer, so only its account key is added.";
+    "Connected Devices on this computer is already in an account, so only its account key is added. Sign in to that same account. To join another one, press Ctrl-C, run `ck callosum devices remove this-computer`, then sign in here again.";
 const BACK: &str = "This computer is back in your account. Pair it again with your other computers: `ck callosum pair --computer <name>`, or on the Devices page of Alfonso.";
 pub(super) const ELSEWHERE: &str = "Connected Devices on this computer is still in another account. Sign it out first with `ck callosum devices remove this-computer`, then sign in here again.";
 const NO_ACCOUNT_NAMED: &str = "Connected Devices on this computer is already signed in, so only the account key can be missing. Run `ck account login` without --pair to add it.";

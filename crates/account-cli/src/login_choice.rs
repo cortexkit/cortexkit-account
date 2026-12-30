@@ -144,7 +144,7 @@ const LINK_STEPS: [&str; 5] = [
     "  4. The page then shows a completion code. Paste it back into this terminal.",
 ];
 
-pub const EMAIL_APPROVAL: &str = "One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
+pub const EMAIL_APPROVAL: &str = "Email works only for an account that you already have; to make one, pick another way. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 pub fn choose(
     requested: Requested,

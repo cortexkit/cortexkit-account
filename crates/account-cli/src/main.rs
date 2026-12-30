@@ -1104,7 +1104,9 @@ async fn login(
                     Err(AppError::Pair(pair_login::PairError::AlreadyJoined {
                         account: Some(account),
                     })) if !signed_in => {
-                        output.human_line(format_args!("Connected Devices is already signed in on this computer, so only its account key is added."));
+                        // Said before the browser opens: a sign-in to another account would be refused
+                        // only after the person has gone through all of it.
+                        output.human_line(format_args!("Connected Devices on this computer is already in an account, so only its account key is added. Sign in to that same account. To join another one, press Ctrl-C, run `ck callosum devices remove this-computer`, then sign in here again."));
                         connected_devices_account = Some(account);
                     }
                     Err(error) if may_fall_back => {
