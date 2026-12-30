@@ -4,7 +4,7 @@ const NOW: u64 = 1_800_000_000_000;
 const HOUR: u64 = 3_600_000;
 const OTHER_ACCOUNT: &str = "01MAMKB8F6N8PXEQ1VVQQ8JTQS";
 const START: &str = "/v1/machine/enroll/start";
-const QUESTION: &str = "An earlier request to join this computer was cancelled or declined. Your account accepts a new one in about 23 hours. Sign in anyway? [y/N]";
+const QUESTION: &str = "An earlier request to join this computer was cancelled or declined. That account accepts a new one in about 23 hours. You can sign in to another one now. Go on? [y/N]";
 
 pub(super) fn note_path(replay: &PairReplay) -> PathBuf {
     replay
@@ -182,7 +182,7 @@ fn an_expired_damaged_or_implausible_note_is_forgotten() {
         let server = StandIn::new(vec![start_step().refusal(503, "authentication_unavailable")]);
         let output = answer(login(&replay, &server, false, true).arg("--no-browser"), "");
         assert!(
-            !String::from_utf8_lossy(&output.stdout).contains("Sign in anyway?"),
+            !String::from_utf8_lossy(&output.stdout).contains("You can sign in to another one now"),
             "{output:?}"
         );
         assert!(!path.exists());
@@ -200,7 +200,7 @@ fn another_account_can_sign_in_and_only_the_matching_success_clears_the_note() {
         "",
     );
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("Sign in anyway?"),
+        !String::from_utf8_lossy(&output.stdout).contains("You can sign in to another one now"),
         "{output:?}"
     );
     assert!(note_path(&replay).exists());
@@ -248,7 +248,10 @@ fn resuming_a_waiting_pair_does_not_ask_even_with_a_live_note() {
     );
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("Sign in anyway?"), "{stdout}");
+    assert!(
+        !stdout.contains("You can sign in to another one now"),
+        "{stdout}"
+    );
     assert!(!note_path(&replay).exists());
     replay.finish_script();
     server.finish();

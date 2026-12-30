@@ -989,7 +989,7 @@ async fn login(
         use cortexkit_account_cli::client::{cooldown_end, EARLIER_REQUEST_ENDED};
         let end = cooldown_end(Some(seconds), true);
         let answer = prompt(&format!(
-            "{EARLIER_REQUEST_ENDED} Your account accepts a new one {end}. Sign in anyway? [y/N] "
+            "{EARLIER_REQUEST_ENDED} That account accepts a new one {end}. You can sign in to another one now. Go on? [y/N] "
         ))?;
         if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
             return Err(AppError::LoginNotChosen);
