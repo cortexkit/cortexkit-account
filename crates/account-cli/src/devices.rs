@@ -44,6 +44,7 @@ use crate::{
         MergeView, NoticeView, RemovalView,
     },
     pair_login, relay,
+    removal_checklist::{self, Check, Checklist},
     status::{self, AccountRead, MachineKey},
     terminal_echo,
 };
@@ -1525,7 +1526,7 @@ impl Devices<'_> {
         if !account_scope {
             removal_reportln!("{ONLY_THE_ACCOUNT}");
         }
-        self.finish_other_removal(&name, key_id).await;
+        self.finish_other_removal(key_id, None).await;
         Ok(())
     }
 
@@ -1591,6 +1592,11 @@ impl Devices<'_> {
             ],
         );
         show_removal_impact(terminal, &name, started.impact())?;
+        let fingerprint = removal_checklist::fingerprint(&started.impact().entries);
+        let check = fingerprint.clone().map(|fingerprint| {
+            let deadline = Instant::now() + removal_checklist::TIMEOUT;
+            tokio::task::spawn_blocking(move || Check::start(&fingerprint, deadline))
+        });
         let challenged = match started.challenge(signer, self.no_browser).await {
             Ok(challenged) => challenged,
             Err(error) => return name.other_error(error),
@@ -1601,21 +1607,30 @@ impl Devices<'_> {
         } else {
             OtherRemovalConfirmation::NotGiven
         };
+        let check = match check {
+            Some(check) => check.await.ok().flatten(),
+            None => None,
+        };
         let decision = match challenged.decide(signer, confirmation).await {
             Ok(decision) => decision,
             Err(error) => return name.other_error(error),
         };
         name.show_signed_decision(&decision);
-        self.finish_other_removal(&name, key_id).await;
+        // A confirmed change can replace the paired entry. A check for the original
+        // pairing can't describe the copies on the computer that was removed.
+        let checklist = check
+            .filter(|_| removal_checklist::fingerprint(&decision.entries) == fingerprint)
+            .and_then(Check::read);
+        self.finish_other_removal(key_id, checklist).await;
         Ok(())
     }
 
-    async fn finish_other_removal(&self, name: &OtherComputer, key_id: &str) {
+    async fn finish_other_removal(&self, key_id: &str, checklist: Option<Checklist>) {
+        let report = checklist.and_then(Checklist::report);
         removal_reportln!(
-            "\nChange the API keys and passwords that were on {}. Removing it from your account does not erase its copies.",
-            name.inside()
+            "\n{}",
+            report.as_deref().unwrap_or(removal_checklist::UNKNOWN)
         );
-        removal_reportln!("\nCortexKit cannot tell which keys and passwords it had.");
         removal_reportln!("\nThis doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.");
         self.tell_ended_events(key_id).await;
     }

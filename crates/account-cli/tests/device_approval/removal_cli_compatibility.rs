@@ -53,7 +53,7 @@ fn old_flow_one_delete_with_no_impact_on_the_start_and_all_scope_results() {
                 if state == "revoked" {
                     run.text("Its connection for GitHub events ends in a moment.");
                 }
-                advice(&run, TARGET);
+                advice(&run);
             }
             if state == "retiring" {
                 run.text(FINAL);
@@ -143,7 +143,7 @@ fn old_service_allows_an_unlisted_exact_id_but_not_email() {
     run.success(true);
     run.counts(1, [1, 1, 1, 0, 0, 1, 2]);
     run.text("The other computer is removed from your account.");
-    advice(&run, "the other computer");
+    advice(&run);
 }
 
 #[test]

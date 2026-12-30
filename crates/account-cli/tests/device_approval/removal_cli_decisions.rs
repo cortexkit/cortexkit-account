@@ -80,7 +80,7 @@ fn lost_response_repeats_identical_bytes_once_and_keeps_terminal_errors_separate
             );
         }
         if succeeded {
-            advice(&run, TARGET);
+            advice(&run);
         } else {
             no_advice(&run);
         }

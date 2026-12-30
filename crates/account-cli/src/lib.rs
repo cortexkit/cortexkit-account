@@ -34,6 +34,7 @@ pub mod relay;
 mod relay_secret;
 mod relay_vault;
 mod relay_wire;
+mod removal_checklist;
 pub mod secret_file;
 pub mod status;
 mod terminal_echo;

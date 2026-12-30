@@ -65,6 +65,11 @@ To confirm a removal or an unbind, choose a method from your account or give `--
 `github`, `google`, `apple` or `passkey`. An email code can't confirm them. For Connected Devices rather than account
 computers, use `ck callosum devices remove`.
 
+After you remove another computer, `ck account devices remove` lists the keys and
+passwords the Credential Vault knows that computer had, when a list is available.
+It may be incomplete. Change those keys and passwords where they come from:
+removing the computer does not erase its copies.
+
 Removing this very computer with `ck account devices remove` takes only its account key.
 Connected Devices stays signed in here until you run `ck callosum devices remove this-computer`.
 
