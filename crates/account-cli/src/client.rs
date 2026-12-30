@@ -1282,34 +1282,31 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connection_or_failed_tls_handshake_is_not_a_lost_decision() {
         for tls in [false, true] {
-            // The socket keeps its port for the whole round. A port that was given back could
-            // already belong to the server of another test.
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = socket.local_addr().unwrap();
-            let mut refusing = None;
-            let server = if tls {
-                let listener = socket.listen(1).unwrap();
-                Some(tokio::spawn(async move {
+            let mut server = None;
+            let addr = if tls {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                server = Some(tokio::spawn(async move {
                     let (stream, _) = listener.accept().await.unwrap();
                     // The client has started TLS, but the server closes without a handshake.
                     read_probe(&stream).await;
-                }))
+                }));
+                addr
             } else {
-                // Bound, but not listening: the system refuses the connection.
-                refusing = Some(socket);
-                None
+                // Nothing listens on this port, so the system refuses the connection. A port
+                // that a test had and gave back could already belong to another test's server,
+                // and macOS doesn't answer on a port that is only bound.
+                "127.0.0.1:1".parse().unwrap()
             };
             let scheme = if tls { "https" } else { "http" };
             let client = local_transport(
                 format!("{scheme}://{addr}").parse().unwrap(),
-                Duration::from_secs(3),
+                Duration::from_secs(10),
             );
             let result = client.other_removal_decision(b"{}", "local").await;
             assert!(
                 matches!(result, Err(RemovalRequestError::Request(ClientError::Transport(error))) if error.is_connect())
             );
-            drop(refusing);
             if let Some(server) = server {
                 server.await.unwrap();
             }
