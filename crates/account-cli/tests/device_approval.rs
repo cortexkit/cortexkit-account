@@ -167,7 +167,7 @@ if args[0] == "secret" and checklist.exists():
         print("error: unknown command; Usage: ck-auth secret", file=sys.stderr)
         sys.exit(2)
     print(json.dumps(result))
-    sys.exit(0)
+    sys.exit(settings.get("exit_status", {{}}).get(verb, 0))
 if args == ["list", "--json"] and ids.exists():
     credentials = [dict(id=i, state="active") for i in json.loads(ids.read_text())]
     print(json.dumps(dict(v=1, credentials=credentials)))

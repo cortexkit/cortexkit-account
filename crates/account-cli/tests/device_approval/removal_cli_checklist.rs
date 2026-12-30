@@ -215,6 +215,28 @@ fn old_vault_usage_empty_and_unreadable_replies_do_not_change_success_status() {
     }
 }
 
+#[test]
+fn failed_vault_list_read_does_not_show_the_names_it_printed() {
+    let ceremony = Ceremony::new("email", HandoffMode::Paste);
+    let mut vault = vault_replies();
+    vault["copies"] = json!({
+        "items": [{"domain":"secret", "name":"sample-build-key", "kind":"password"}],
+        "more": false,
+    });
+    vault["exit_status"] = json!({"copies": 1});
+    let run = run_with_checklist(
+        happy_steps(&ceremony, TARGET, PAIRED, PAIRED, "removed"),
+        Input::Pipe,
+        "",
+        vault,
+    );
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(run.checklist_calls, [CHECK, COPIES]);
+    run.text("Build server is removed from your account and from Connected Devices.");
+    run.omits_credential("sample-build-key");
+    advice(&run);
+}
+
 fn assert_helper_deadline(verb: &str, calls: &[[&str; 5]]) {
     let ceremony = Ceremony::new("email", HandoffMode::Paste);
     let mut vault = vault_replies();
