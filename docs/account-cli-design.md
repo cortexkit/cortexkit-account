@@ -244,8 +244,10 @@ for that computer's pairing. It asks the vault about the pairing during sign-in
 and reads the reported names only after confirmation. A missing list, an older
 vault, or a failed check does not affect the removal. The list may be incomplete;
 change those keys and passwords where they come from. Removing a computer does
-not erase its copies or change the cloud backup; the removed computer may still
-be able to read that backup.
+not erase its copies. The CLI can't see the cloud backup: Backup and Restore on the
+remaining computers shuts the removed one out by itself if its version can, so the
+CLI sends the person to the Backup page to look. Without another computer in the
+backup, nothing shuts the removed one out.
 
 ## 4. One merge per invocation
 

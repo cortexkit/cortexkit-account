@@ -1733,7 +1733,7 @@ impl Devices<'_> {
             "\n{}",
             report.as_deref().unwrap_or(removal_checklist::UNKNOWN)
         );
-        removal_reportln!("\nThis doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.");
+        removal_reportln!("\nIf you use cloud backup, your other computers normally shut the removed computer out of it within minutes. To be sure, look at the Backup page in Alfonso on one of them: if the computer is still listed there, remove it there, too. If no other computer uses the backup, the removed one keeps its access.");
         self.tell_ended_events(key_id).await;
     }
 
