@@ -12,12 +12,15 @@ use cortexkit_account_cli::{
 pub enum Command {
     /// Show the computers in your account, what is waiting, and what changed recently.
     #[command(
-        long_about = "Show the computers in your account, then the requests, removals and account merges that are waiting or in progress, then what changed recently.\n\nFinished removals are shown for 7 days and other finished changes for 30 days."
+        long_about = "Show the computers in your account, then the requests, removals and account merges that are waiting or in progress, then what changed recently.\n\nFinished removals are shown for 7 days and other finished changes for 30 days.\n\nWith --json, print one read-only report of active account computers. It never prompts, finishes a sign-in or acknowledges notices. It cannot be used with --all."
     )]
     List {
         /// Also show finished removals and notices of any age, one line for each.
         #[arg(long)]
         all: bool,
+        /// Print the active computers as a single JSON document, without prompts.
+        #[arg(long, conflicts_with = "all")]
+        json: bool,
     },
     /// Approve a waiting device. Takes the request's exact id and the 12-digit code.
     Approve {
@@ -79,7 +82,8 @@ pub async fn run(
     let terminal = LiveTerminal;
     let removing = matches!(command, Command::Remove { .. });
     let result = match command {
-        Command::List { all } => devices.list(&terminal, all).await,
+        Command::List { all, json: false } => devices.list(&terminal, all).await,
+        Command::List { json: true, .. } => unreachable!("JSON list uses its own reporter"),
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
         Command::Cancel { enrollment_id } => {
             devices

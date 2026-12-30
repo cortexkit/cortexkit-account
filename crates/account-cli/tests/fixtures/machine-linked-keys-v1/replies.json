@@ -1,0 +1,12 @@
+{
+  "format": "machine-linked-keys-v1",
+  "test_only": "All names, keys and ids are invented test material.",
+  "request": {
+    "method": "GET",
+    "path": "/v1/machine/keys?linked=1"
+  },
+  "reply": {
+    "status": 200,
+    "body": "{\"keys\":[{\"key_id\":\"01K00000000000000000000F01\",\"public_key\":\"227ba5f2c6c9109fe5c44a0696f393379607493a377f522ee27d9a7ae3227d89\",\"fingerprint\":\"f751956ac6219097e40512d99a9ac24511a1a785a31570de617b4b5164094722\",\"label\":\"Study\",\"created_at_ms\":1893456000001,\"last_used_at_ms\":null,\"revoked_at_ms\":null,\"linked\":{\"roster\":\"rendezvous\",\"device_id\":\"0101010101010101010101010101010101010101010101010101010101010101\"}},{\"key_id\":\"01K00000000000000000000F02\",\"public_key\":\"08f225fe08e94a5b1da2da4079fcd1a7647d375cc95624a6c6d65a6fc84b3243\",\"fingerprint\":\"944c82e5d7e2b0ea7666a877cdd0397c0cba6c2b76e3b774bf9e485a3ac70d0f\",\"label\":\"Server\",\"created_at_ms\":1893456000002,\"last_used_at_ms\":null,\"revoked_at_ms\":null,\"linked\":null},{\"key_id\":\"01K00000000000000000000F03\",\"public_key\":\"3d3ee11c2fbf7f6a6b1e6aa16c382631ec5f1fbfc50ca3ba5a89d366d22eeaef\",\"fingerprint\":\"a1635413bc84eb5a4c9573e8457e2cde96dad169ff7ffb1776adf8d5e509e6c6\",\"label\":\"Laptop\",\"created_at_ms\":1893456000003,\"last_used_at_ms\":null,\"revoked_at_ms\":null}]}"
+  }
+}

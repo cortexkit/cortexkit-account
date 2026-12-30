@@ -19,7 +19,11 @@ pub(crate) fn fingerprint(entries: &[RemovalEntry]) -> Option<String> {
     if keys.next().is_some() {
         return None;
     }
-    let digest = machine::fingerprint(key).ok()?;
+    pairing_fingerprint(key)
+}
+
+pub(crate) fn pairing_fingerprint(device_id: &str) -> Option<String> {
+    let digest = machine::fingerprint(device_id).ok()?;
     Some(digest[..32].to_owned())
 }
 

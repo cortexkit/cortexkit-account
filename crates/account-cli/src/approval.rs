@@ -1743,7 +1743,11 @@ impl Enrollment {
         crate::cooldown::remember_refusal(&self.state_path, Some(&self.account), error);
     }
 
-    async fn get_status(&self, client: &AccountClient) -> Result<EnrollmentStatus> {
+    async fn get_status(
+        &self,
+        client: &AccountClient,
+        remember_cooldown: bool,
+    ) -> Result<EnrollmentStatus> {
         self.state.check_origin(client)?;
         let status: EnrollmentStatus = client
             .machine_request(
@@ -1754,11 +1758,15 @@ impl Enrollment {
                 None,
             )
             .await
-            .inspect_err(|error| self.remember_refusal(error))?;
+            .inspect_err(|error| {
+                if remember_cooldown {
+                    self.remember_refusal(error);
+                }
+            })?;
         if !self.matches_view(&status.enrollment) {
             return Err(ApprovalError::Invalid);
         }
-        if status.enrollment.state == "cancelled" {
+        if remember_cooldown && status.enrollment.state == "cancelled" {
             crate::cooldown::cancelled(&self.state_path, &self.account);
         }
         Ok(status)
@@ -1767,7 +1775,15 @@ impl Enrollment {
     /// Reads the enrollment's current view. A status read is the only request that
     /// reports a cancelled request as a normal view.
     pub async fn status(&self, client: &AccountClient) -> Result<EnrollmentStatus> {
-        self.get_status(client).await
+        self.get_status(client, true).await
+    }
+
+    /// Reads the current view without remembering a cooldown on disk.
+    pub(crate) async fn status_read_only(
+        &self,
+        client: &AccountClient,
+    ) -> Result<EnrollmentStatus> {
+        self.get_status(client, false).await
     }
 
     async fn possession(

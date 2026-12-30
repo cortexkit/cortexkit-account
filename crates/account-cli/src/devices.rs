@@ -286,6 +286,18 @@ pub struct Session {
     pub pending: Option<enrollment_state::Pending>,
 }
 
+pub(crate) fn bind_vault_signer(
+    machine: &Machine,
+    signer: VaultSigner,
+) -> Result<VaultSigner, MachineError> {
+    let signer = signer.for_machine(machine.vault_key_id.as_deref())?;
+    // The vault key this command signs with must be the key this computer enrolled.
+    if !signer.is_key(&machine.public_key_hex)? {
+        return Err(MachineError::VaultKeyGone);
+    }
+    Ok(signer)
+}
+
 impl Session {
     pub fn load() -> Result<Self, DevicesError> {
         Self::load_using(VaultSigner::from_env)
@@ -301,11 +313,7 @@ impl Session {
         let state_path = machine::state_path()?;
         let enrollment_path = enrollment_state::path()?;
         let machine = Machine::load(&state_path)?;
-        let signer = signer()?.for_machine(machine.vault_key_id.as_deref())?;
-        // The vault key this command signs with must be the key this computer enrolled.
-        if !signer.is_key(&machine.public_key_hex)? {
-            return Err(MachineError::VaultKeyGone.into());
-        }
+        let signer = bind_vault_signer(&machine, signer()?)?;
         let pending = enrollment_state::load(&enrollment_path)?;
         Ok(Self {
             machine,
@@ -334,7 +342,9 @@ impl Session {
             &self.machine,
             &self.enrollment_path,
             pending.clone(),
-            false,
+            JoiningRead::Status {
+                show_local_approval: false,
+            },
         )
         .await;
         let report = match report {
@@ -519,15 +529,20 @@ pub struct Joining {
     pub(crate) message: String,
 }
 
-/// A read-only view of a local request: an expired token or a failed read cannot
-/// tell us how far the service has progressed, and does not change the local state.
+pub(crate) enum JoiningRead {
+    Status { show_local_approval: bool },
+    ReadOnly,
+}
+
+/// A view of a local request without collecting or clearing it. An expired token
+/// or a failed read cannot tell us how far the service has progressed.
 /// A deleted account is an error, because the request can never go on.
 pub(crate) async fn joining(
     client: &AccountClient,
     machine: &Machine,
     path: &std::path::Path,
     pending: enrollment_state::Pending,
-    show_local_approval: bool,
+    read: JoiningRead,
 ) -> Result<Joining, ClientError> {
     let pair = pending.pair.is_some();
     // Each half of a pair can leave the account by itself. Once the account may have given out
@@ -557,7 +572,11 @@ pub(crate) async fn joining(
         (JoiningState::Cancelled, message)
     };
     let enrollment = Enrollment::from_stored(pending, path.to_path_buf()).for_machine(machine);
-    let status = match enrollment.status(client).await {
+    let result = match read {
+        JoiningRead::Status { .. } => enrollment.status(client).await,
+        JoiningRead::ReadOnly => enrollment.status_read_only(client).await,
+    };
+    let status = match result {
         Ok(status) => status,
         Err(ApprovalError::Client(
             deleted @ ClientError::Terminal(crate::deletion::TerminalRefusal::Deleted),
@@ -596,6 +615,7 @@ pub(crate) async fn joining(
             lines.extend(timer_lines(&view, now_ms));
             lines.push(format!("Run `{finish}` to see its code."));
             lines.push("To withdraw the request, run `ck account devices cancel`.".to_owned());
+            let show_local_approval = matches!(read, JoiningRead::Status { show_local_approval: true });
             let hint = (show_local_approval && !pair)
                 .then(|| local_approval_line(&view))
                 .flatten();
@@ -1952,11 +1972,13 @@ fn live_keys<'a: 'j, 'j>(
     keys: &'a [MachineKey],
     jwt: &'j str,
 ) -> impl Iterator<Item = &'a MachineKey> + 'j {
-    keys.iter().filter(move |key| {
-        key.revoked_at_ms.is_none()
-            && validate_ulid("key_id", &key.key_id).is_ok()
-            && !display::contains_secret(&key.key_id, &[jwt])
-    })
+    keys.iter().filter(move |key| is_live_key(key, jwt))
+}
+
+pub(crate) fn is_live_key(key: &MachineKey, jwt: &str) -> bool {
+    key.revoked_at_ms.is_none()
+        && validate_ulid("key_id", &key.key_id).is_ok()
+        && !display::contains_secret(&key.key_id, &[jwt])
 }
 
 /// Whether the account has only one computer left. The callers ask about the one that they run on.
@@ -1974,7 +1996,7 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
     }
     live.into_iter()
         .map(|key| {
-            let name = display::label(&key.label, COMPUTER_NAME_CHARS, &[jwt]);
+            let name = computer_name(&key.label, jwt);
             let own = if is_own(key) { " (this computer)" } else { "" };
             let added = local_time(key.created_at_ms);
             let used = key.last_used_at_ms.map_or_else(
@@ -1987,6 +2009,10 @@ fn computer_lines(keys: &[MachineKey], own_key: Option<&str>, jwt: &str) -> Vec<
 }
 
 const COMPUTER_NAME_CHARS: usize = 64;
+
+pub(crate) fn computer_name(label: &str, jwt: &str) -> String {
+    display::label(label, COMPUTER_NAME_CHARS, &[jwt])
+}
 
 fn safe_computer_name(label: &str, secrets: &[&str]) -> Option<String> {
     let name = display::label(label, COMPUTER_NAME_CHARS, secrets);
