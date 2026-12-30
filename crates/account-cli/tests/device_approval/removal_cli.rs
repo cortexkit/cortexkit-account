@@ -36,7 +36,7 @@ const ANOTHER_ENTRY: &str =
 const FINAL: &str = "This decision is final. Your other devices are still being told.";
 const BACKUP: &str = "This doesn't change your cloud backup: the removed computer may still be able to read it. If no other computer backs up, use your recovery key on another computer to regain access.";
 const CHECKLIST_UNKNOWN: &str = "CortexKit can't tell which keys or passwords were on that computer. Change the ones you used there.";
-const CHECKLIST_HEADING: &str = "Keys and passwords to check";
+const CHECKLIST_HEADING: &str = "Keys and passwords to change";
 const UNCERTAIN: &str = "It is not known whether Build server was removed. Run `ck account devices list` before you try again.";
 const CODE: &str = NONCE;
 

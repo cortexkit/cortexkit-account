@@ -87,7 +87,7 @@ enum Domain {
 
 impl Checklist {
     pub(crate) fn report(self) -> Option<String> {
-        let mut lines = vec!["Keys and passwords to check".to_owned()];
+        let mut lines = vec!["Keys and passwords to change".to_owned()];
         let mut seen = HashSet::new();
         for item in self.items {
             // The helper output is bounded already. Keep the full names but strip terminal controls.
