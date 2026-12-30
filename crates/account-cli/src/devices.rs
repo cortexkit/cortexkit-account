@@ -1,9 +1,10 @@
 //! `ck account devices` and `ck account link cancel`: what a person reads and confirms
 //! before this computer signs an approve, cancel, removal or merge veto.
 //!
-//! This layer holds the human-facing rules. An approve needs the exact enrollment id
-//! and a retyped 12-digit code that matches the locally computed one; every card is
-//! rebuilt from a freshly fetched challenge and refused if an immutable field changed.
+//! This layer holds the human-facing rules. An approval needs the exact enrollment id
+//! and a matching 12-digit code. `devices approve` asks the person to retype it; `login --pair`
+//! takes it from this computer's saved Connected Devices request. Both refuse a fresh challenge
+//! if an immutable field changed.
 //! Removing another device uses the account's advertised removal flow. Neither
 //! flow can fall back to the other once sign-in starts.
 
@@ -36,7 +37,9 @@ use crate::{
     deletion::TerminalRefusal,
     device_list::{self, Report, Words},
     device_scalar::{validate_ulid, RETRY_SECONDS},
-    device_transcript::{ActionChallenge, MergeChallenge, RemovalChallenge},
+    device_transcript::{
+        ActionChallenge, ApprovalComparisonCode, MergeChallenge, RemovalChallenge,
+    },
     display, enrollment_state,
     flow::{self, LoginMethod},
     join_enroll, line_causes, login_choice,
@@ -188,6 +191,8 @@ pub enum DevicesError {
     State(#[from] crate::secret_file::SecretFileError),
     #[error("{0}")]
     Usage(String),
+    #[error("{OPERATION_UNCONFIRMED}")]
+    OperationUnconfirmed,
     #[error("{0}")]
     Pending(String),
     #[error("{0} Nothing was removed.")]
@@ -1044,24 +1049,14 @@ impl Devices<'_> {
         print_enrollment(view, "Approve this device?");
         confirm_code(target.code.digits().to_owned(), terminal)?;
 
-        // Sign over a freshly fetched challenge, and refuse it if any field a person
-        // was shown has changed since.
-        let challenge = principal
-            .challenge_enrollment(self.client, Action::Approve, view)
-            .await
-            .map_err(DevicesError::Approval)?;
-        check_action_challenge(
-            &challenge,
-            view,
-            Action::Approve,
-            &target.approval_fingerprint,
-        )?;
-        let approved = approve_with_interrupt(
+        let approved = approve_view(
             self.client,
             &principal,
             session.signer,
-            &challenge,
+            view,
+            &target.approval_fingerprint,
             terminal,
+            ApprovalPrompt::Device,
         )
         .await?;
         println!(
@@ -2529,18 +2524,93 @@ fn approval_refusal(code: &str) -> DevicesError {
     )
 }
 
+#[derive(Clone, Copy)]
+enum ApprovalPrompt<'a> {
+    Device,
+    ConnectedDevices(&'a ApprovalComparisonCode),
+}
+
+/// Approves this computer's own Connected Devices request, if it is still pending and
+/// this vault can ask the person before signing.
+pub(crate) async fn approve_connected_devices(
+    client: &AccountClient,
+    saved: &join_enroll::Saved,
+    terminal: &impl Terminal,
+) -> Result<bool, DevicesError> {
+    let Ok(signer) = VaultSigner::from_env() else {
+        return Ok(false);
+    };
+    if !signer.verifies_device_approvals() {
+        return Ok(false);
+    }
+    let session = Session::load_with_signer(signer)?;
+    let principal = session.principal(client).await?;
+    let enrollments = principal.enrollments(client).await?;
+    let Some(view) = enrollments.iter().find(|view| {
+        view.enrollment_id == saved.enrollment_id
+            && view.account == saved.account
+            && view.state == "pending"
+    }) else {
+        return Ok(false);
+    };
+    let target = view
+        .target()
+        .map_err(|_| DevicesError::Approval(ApprovalError::Invalid))?;
+    // Both sources use the same three groups of four digits.
+    if target.code.to_string() != saved.code {
+        return Err(DevicesError::CodeMismatch);
+    }
+    approve_view(
+        client,
+        &principal,
+        session.signer,
+        view,
+        &target.approval_fingerprint,
+        terminal,
+        ApprovalPrompt::ConnectedDevices(&target.code),
+    )
+    .await?;
+    Ok(true)
+}
+
+async fn approve_view(
+    client: &AccountClient,
+    principal: &Principal,
+    signer: VaultSigner,
+    view: &EnrollmentView,
+    fingerprint: &str,
+    terminal: &impl Terminal,
+    prompt: ApprovalPrompt<'_>,
+) -> Result<EnrollmentView, DevicesError> {
+    // Never sign a challenge for a request that changed after its code was checked.
+    let challenge = principal
+        .challenge_enrollment(client, Action::Approve, view)
+        .await
+        .map_err(DevicesError::Approval)?;
+    check_action_challenge(&challenge, view, Action::Approve, fingerprint)?;
+    approve_with_interrupt(client, principal, signer, &challenge, terminal, prompt).await
+}
+
 async fn approve_with_interrupt(
     client: &AccountClient,
     principal: &Principal,
     signer: VaultSigner,
     challenge: &ActionChallenge,
     terminal: &impl Terminal,
+    prompt: ApprovalPrompt<'_>,
 ) -> Result<EnrollmentView, DevicesError> {
     use crate::helper_io::RunError;
 
     let bytes = principal.action_bytes(Action::Approve, challenge)?;
     let mut interrupts = terminal_echo::interrupts().map_err(MachineError::Io)?;
-    terminal.show("The Credential Vault may now ask you to verify it's you.\n");
+    match prompt {
+        ApprovalPrompt::Device => {
+            terminal.show("The Credential Vault may now ask you to verify it's you.\n");
+        }
+        ApprovalPrompt::ConnectedDevices(code) => terminal.show(&format!(
+            "This computer is in your account already, so you can connect it right here.\n  Code: {code}\nThe Credential Vault now asks you to verify it's you. Its question shows the same code.\n"
+        )),
+    }
     let interrupted = Arc::new(AtomicBool::new(false));
     let child_interrupt = Arc::clone(&interrupted);
     let mut signing = tokio::task::spawn_blocking(move || {
@@ -2552,13 +2622,15 @@ async fn approve_with_interrupt(
             interrupted.store(true, Ordering::Relaxed);
             // Wait for the worker to kill and reap ck-auth before ending this process.
             let _ = signing.await;
-            approval_interrupted(false);
+            approval_interrupted(prompt, false);
         }
         result = &mut signing => result.map_err(|_| ApprovalError::Machine(MachineError::Vault))?,
     };
     let signature = match signature {
         // A terminal can deliver Ctrl-C directly to ck-auth before we see it ourselves.
-        Err(MachineError::VaultProcess(RunError::Interrupted)) => approval_interrupted(false),
+        Err(MachineError::VaultProcess(RunError::Interrupted)) => {
+            approval_interrupted(prompt, false)
+        }
         result => principal.check_approval_signature(result.map_err(ApprovalError::Machine)?)?,
     };
 
@@ -2572,16 +2644,17 @@ async fn approve_with_interrupt(
     };
     tokio::select! {
         biased;
-        _ = interrupts.recv() => approval_interrupted(submitting.get()),
+        _ = interrupts.recv() => approval_interrupted(prompt, submitting.get()),
         result = submit => result.map_err(operation_reply_error),
     }
 }
 
-fn approval_interrupted(submitting: bool) -> ! {
-    let message = if submitting {
-        OPERATION_UNCONFIRMED
-    } else {
-        "Nothing was approved."
+fn approval_interrupted(prompt: ApprovalPrompt<'_>, submitting: bool) -> ! {
+    let message = match (prompt, submitting) {
+        (ApprovalPrompt::Device, false) => "Nothing was approved.",
+        (ApprovalPrompt::Device, true) => OPERATION_UNCONFIRMED,
+        (ApprovalPrompt::ConnectedDevices(_), false) => "Nothing was allowed. The request stays open: run `ck account login --pair` again to go on.",
+        (ApprovalPrompt::ConnectedDevices(_), true) => "It isn't sure whether this was allowed. Run `ck account login --pair` again: it goes on from where things stand.",
     };
     cortexkit_cli_output::errln!("{message}");
     terminal_echo::end_by_interrupt();
@@ -2597,7 +2670,7 @@ fn operation_reply_error(error: ApprovalError) -> DevicesError {
             ClientError::MalformedResponse(_)
             | ClientError::ResponseTooLarge
             | ClientError::Transport(_),
-        ) => DevicesError::Usage(OPERATION_UNCONFIRMED.into()),
+        ) => DevicesError::OperationUnconfirmed,
         other => DevicesError::Approval(other),
     }
 }

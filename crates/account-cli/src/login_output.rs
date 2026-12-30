@@ -107,7 +107,7 @@ With a copied link, approve only if the page shows the same code as \"Your code\
 and type this terminal's short user code into the page when it asks.
 Leave either menu answer blank to stop before sign-in starts.
 At the completion code prompt, press Enter with no code to stop this sign-in.
-Finishing an earlier request, or an already enrolled computer, asks nothing.
+Finishing an earlier request, or an already enrolled computer, does not ask for a new sign-in.
 Without a terminal nothing is asked, and GitHub is the default.
 
 If this is a new sign-in and Connected Devices is available and not signed in, a terminal login
@@ -123,8 +123,10 @@ An older version gives a usage error for --methods.
 If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
 terminal for one more sign-in to the same account and then signs in Connected Devices. It offers
 the same browser choice; --paste and --no-browser print the link instead. The computer's account
-key stays as it is. If another device has to approve that, its code is shown here. After Ctrl-C,
-the same command goes on with the request.
+key stays as it is. If Connected Devices needs approval, Credential Vault 0.9.0 or later can
+ask you to verify it's you and allow the request right here, including a saved request.
+If you don't allow it here, another device can approve it, or it can join by itself.
+After Ctrl-C, the same command goes on with the request.
 
 Notes for --pair --json:
 One flushed JSON object per stdout line. Account does not prompt or open the browser.

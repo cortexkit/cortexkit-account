@@ -187,6 +187,14 @@ impl VaultSigner {
         self.run_interruptibly(args, limit, None)
     }
 
+    /// Older vaults can sign a device approval without asking the person.
+    pub(crate) fn verifies_device_approvals(&self) -> bool {
+        self.run(&["--version"], VAULT_ANSWERS)
+            .ok()
+            .and_then(|output| vault_version(&output))
+            .is_some_and(|version| version >= (0, 9, 0))
+    }
+
     fn run_interruptibly(
         &self,
         args: &[&str],
@@ -359,6 +367,32 @@ impl VaultSigner {
         }
         parse_signature(&reply.stdout, payload)
     }
+}
+
+fn vault_version(output: &[u8]) -> Option<(u32, u32, u32)> {
+    let text = std::str::from_utf8(output).ok()?.trim();
+    let mut words = text.split_ascii_whitespace();
+    if words.next()? != "ck-auth" {
+        return None;
+    }
+    let mut parts = words.next()?.split('.');
+    let mut number = || {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let version = (number()?, number()?, number()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    if let Some(commit) = words.next() {
+        if commit.strip_prefix('(')?.strip_suffix(')')?.is_empty() || words.next().is_some() {
+            return None;
+        }
+    }
+    Some(version)
 }
 
 #[cfg(test)]

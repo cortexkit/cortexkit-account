@@ -1392,12 +1392,49 @@ impl BothHalves<'_> {
             }
         };
         if let Some(request) = waiting {
-            join_enroll::wait(self.join, &account, &request, &saved, self.output).await?;
+            let waiting_for = self.approve_connected_devices(&request).await?;
+            join_enroll::wait(
+                self.join,
+                &account,
+                &request,
+                &saved,
+                self.output,
+                waiting_for,
+            )
+            .await?;
         }
         self.output
             .enrollment_progress(EnrollmentProgress::Approved { pair: true })?;
         self.signed_in_now.set(true);
         Ok(account)
+    }
+
+    async fn approve_connected_devices(
+        &self,
+        request: &join_enroll::Request,
+    ) -> Result<join_enroll::WaitFor, AppError> {
+        use cortexkit_account_cli::{approval::ApprovalError, devices::DevicesError};
+        use join_enroll::WaitFor::{Approval, Connection};
+        use machine::Error::{
+            ApprovalVerificationDeclined, ApprovalVerificationUnavailable, VaultLocked,
+        };
+
+        let (message, waiting_for) = match request.approve_here(self.client, self.output).await {
+            Ok(true) => ("Allowed. Connected Devices connects now.", Connection),
+            Ok(false) => return Ok(Approval),
+            Err(DevicesError::CodeMismatch) => ("The request that waits in your account doesn't match the one of this computer, so nothing was allowed here.", Approval),
+            Err(DevicesError::Approval(ApprovalError::Machine(ApprovalVerificationDeclined))) => ("You didn't allow it here, so the request stays open.", Approval),
+            Err(DevicesError::Approval(ApprovalError::Machine(ApprovalVerificationUnavailable))) => ("The Credential Vault can't ask you on this computer right now, so another device has to allow it.", Approval),
+            Err(DevicesError::Machine(VaultLocked) | DevicesError::Approval(ApprovalError::Machine(VaultLocked))) => return Err(VaultLocked.into()),
+            Err(DevicesError::OperationUnconfirmed) => ("The account's answer didn't arrive, so this checks by itself whether it was allowed.", Connection),
+            Err(error) => {
+                let reason = error_text(&error.into());
+                self.output.human_line(format_args!("It couldn't be allowed here: {reason}"));
+                return Ok(Approval);
+            }
+        };
+        self.output.human_line(format_args!("{message}"));
+        Ok(waiting_for)
     }
 
     /// One ordinary sign-in, whose two secrets go only to Connected Devices and are wiped when

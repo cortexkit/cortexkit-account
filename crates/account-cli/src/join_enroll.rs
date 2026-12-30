@@ -5,9 +5,9 @@
 //! `ck callosum join enroll`. The account key is only compared with that sign-in, never changed.
 //!
 //! Connected Devices keeps the request, and only `ck callosum join status` finds out that it was
-//! approved and installs the sign-in. Its answers don't repeat the code that the person compares on
-//! the other device, so this program saves the code in a file of its own. The file is a memory for
-//! the person and never a proof: whether a request waits is what `join status` says.
+//! approved and installs the sign-in. Its answers don't repeat the code, so this program saves it
+//! to match the request before local approval or to let the person compare it on another device.
+//! Whether the request waits is still what `join status` says.
 
 use std::path::{Path, PathBuf};
 
@@ -15,10 +15,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    client::refusal_diagnostic,
+    client::{refusal_diagnostic, AccountClient},
     connected_devices::{ConnectedDevices, Enrollment, JoinSteps, StepError, SERVICE_BUSY},
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
-    devices::{join_text, next_poll_seconds, Terminal, LOGIN_POLL_SECONDS},
+    devices::{
+        approve_connected_devices, join_text, next_poll_seconds, DevicesError, Terminal,
+        LOGIN_POLL_SECONDS,
+    },
     first_computer::token_account,
     machine::{self, EnrollmentProgress, Error},
     pair_login::{joined_otherwise, same_account, PairError},
@@ -191,6 +194,19 @@ impl Request {
         }
         Self { id, saved }
     }
+
+    /// Ask just once, before polling. A request without its local comparison code cannot be
+    /// approved here.
+    pub async fn approve_here(
+        &self,
+        client: &AccountClient,
+        terminal: &impl Terminal,
+    ) -> Result<bool, DevicesError> {
+        let Some(saved) = &self.saved else {
+            return Ok(false);
+        };
+        approve_connected_devices(client, saved, terminal).await
+    }
 }
 
 /// Where Connected Devices stands on a computer whose account key works.
@@ -328,27 +344,42 @@ pub fn enroll(
     }
 }
 
-/// Shows what to do on the other device, then asks Connected Devices again and again until it has
-/// joined. A stopped run loses nothing: a later one goes on with the same request.
+#[derive(Clone, Copy)]
+pub enum WaitFor {
+    /// Ask another device to approve, or wait for automatic approval.
+    Approval,
+    /// Local approval was sent. Check immediately, even if its reply was lost.
+    Connection,
+}
+
+/// Asks Connected Devices until it has joined. When still waiting for a decision, tell the person
+/// how another device can allow it. A stopped run loses nothing: a later one uses the same request.
 pub async fn wait(
     join: &impl JoinSteps,
     account: &str,
     request: &Request,
     path: &Path,
     terminal: &impl Terminal,
+    waiting_for: WaitFor,
 ) -> Result<(), PairError> {
-    terminal.show(&format!(
-        "\n{}\n\n",
-        join_text(request.saved.as_ref(), terminal.now_ms())
-    ));
+    if matches!(waiting_for, WaitFor::Approval) {
+        terminal.show(&format!(
+            "\n{}\n\n",
+            join_text(request.saved.as_ref(), terminal.now_ms())
+        ));
+    }
     let mut told_no_answer = false;
     let mut shown = request
         .saved
         .as_ref()
         .map(|saved| saved.activate_after_ms.clone());
+    let mut poll_now = matches!(waiting_for, WaitFor::Connection);
     let result = loop {
-        let seconds = next_poll_seconds(LOGIN_POLL_SECONDS, 0, 0, terminal.now_ms());
-        terminal.wait(seconds).await;
+        if !poll_now {
+            let seconds = next_poll_seconds(LOGIN_POLL_SECONDS, 0, 0, terminal.now_ms());
+            terminal.wait(seconds).await;
+        }
+        poll_now = false;
         match ask_with_date(join) {
             Ok(State::Waits { request: now, date }) => {
                 if now.is_some() && request.id.is_some() && now != request.id {

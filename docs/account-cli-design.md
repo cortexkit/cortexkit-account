@@ -83,8 +83,12 @@ ck account human-token [--method github|google|email|apple|passkey]
   it stops with exit code 3 and nothing is registered or saved.
   `crates/account-cli/tests/fixtures/login-pair-account-key-v1` holds recorded runs.
 - `--pair` on a computer that has only its account key says `done` only if Connected Devices is in
-  the same account. Otherwise it stops with exit code 3 and says how to sign in Connected
-  Devices, because the account takes a pair only from a computer that it doesn't have yet.
+  the same account. In a terminal it can sign in Connected Devices separately, without changing
+  the account key. With Credential Vault 0.9.0 or later, the computer can approve its own pending
+  Connected Devices request: the account's request must match the ID and comparison code reported
+  by Connected Devices here, and the vault asks the person before signing. If approval can't be
+  given here, the person can still wait. Only `join status` can confirm that Connected Devices has
+  joined. Without a terminal or with `--json`, login doesn't sign in or approve the missing half.
 - `--resume`, only with `--pair`, goes on with a request this computer already made and never
   starts a sign-in. Without one it refuses with `nothing_to_resume`.
 - While a request for the account key alone waits, human `login` (including a resumed wait)

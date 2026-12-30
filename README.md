@@ -62,6 +62,12 @@ Press Enter to do both, answer no to sign in only, or use `--no-pair` to skip th
 question. When login waits for the browser to send back the code, open the link on
 this computer. Add `--paste` to open it on another device instead.
 
+If this computer's account key already works but Connected Devices needs to sign
+in again, run `ck account login --pair` in a terminal. If approval is needed,
+Credential Vault 0.9.0 or later can ask you to verify it's you and connect this
+computer right away. If you don't allow it here, another device can still approve
+the request, or it can join by itself after the waiting period.
+
 For apps that drive GitHub connection, `ck account relay connect github --json`
 streams one flushed JSON object per line (`link` with `sensitive: true` for the app
 to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without opening a

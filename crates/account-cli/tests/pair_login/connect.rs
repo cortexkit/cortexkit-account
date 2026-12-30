@@ -2,6 +2,9 @@
 //! Connected Devices isn't signed in: one more sign-in finishes it. The answers of Connected
 //! Devices come from `fixtures/join-enroll-v2`; only the account in them differs.
 
+#[path = "connect_approval.rs"]
+mod approval;
+
 use super::account_key::{
     joined_in, key_works, with_the_account_key, without_a_usable_temp_folder, ELSEWHERE,
     NEW_KEY_ID, OTHER_HALF_MISSING,
@@ -1188,7 +1191,15 @@ async fn goes_on(
         panic!("the request waits");
     };
     let watched = Watched::default();
-    let result = join_enroll::wait(&join, ACCOUNT, &request, &path, &watched).await;
+    let result = join_enroll::wait(
+        &join,
+        ACCOUNT,
+        &request,
+        &path,
+        &watched,
+        join_enroll::WaitFor::Approval,
+    )
+    .await;
     assert!(join.0.borrow().is_empty(), "every answer was asked for");
     (result, watched, path.exists())
 }

@@ -77,6 +77,21 @@ fn sign(root: &Path, config: &Value, args: &[String]) {
         log.write_all(&payload).unwrap();
         log.write_all(b"\n").unwrap();
     }
+    if config["mode"] == "pair-login" && payload.starts_with(b"cortexkit-machine-approve|") {
+        append(
+            &root.join("approval-payloads"),
+            std::str::from_utf8(&payload).unwrap(),
+        );
+        if let Some(exit) = config["approval_exit"].as_i64() {
+            eprintln!(
+                "{}",
+                config["approval_stderr"]
+                    .as_str()
+                    .unwrap_or("fixture diagnostic")
+            );
+            std::process::exit(exit as i32);
+        }
+    }
     if matches!(config["mode"].as_str(), Some("machine" | "publisher")) {
         append(
             &root.join("signed-messages.jsonl"),
@@ -110,6 +125,14 @@ fn main() {
     let config: Value =
         serde_json::from_slice(&fs::read(root.join("native-vault.json")).unwrap()).unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if config["mode"] == "pair-login" && args == ["--version"] {
+        append(&root.join("vault-version-calls"), "--version");
+        if let Some(version) = config["version"].as_str() {
+            println!("{version}");
+            return;
+        }
+        std::process::exit(2);
+    }
     if matches!(config["mode"].as_str(), Some("machine" | "publisher")) {
         append(&root.join("argv.jsonl"), &argv_json(&args));
     }
@@ -195,6 +218,13 @@ fn callosum(root: &Path, args: &[String]) {
         expected.extend(["--enrollment", request]);
     }
     assert_eq!(args, expected);
+    if step["track_waits"] == true {
+        let waits = fs::read_to_string(root.join("waits")).unwrap_or_default();
+        append(
+            &root.join("wait-counts-at-status"),
+            &waits.lines().count().to_string(),
+        );
+    }
     if verb == "shared-permissions" {
         fs::write(path, json!(steps).to_string()).unwrap();
         let _lifetime = step["lifetime_socket"].as_str().map(|address| {
