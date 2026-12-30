@@ -1,11 +1,14 @@
 use super::*;
 use std::{
     io::Read,
-    net::Shutdown,
     os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::Mutex,
 };
 
-fn lose_stdout(mut peer: &UnixStream, after_link: bool) {
+/// Closes the reading end. On macOS a write to a socket whose reader was only shut down still
+/// succeeds, so the reader has to be gone before the CLI gets its reply.
+fn lose_stdout(peer: &Mutex<Option<UnixStream>>, after_link: bool) {
+    let mut peer = peer.lock().unwrap().take().unwrap();
     // At this point the CLI is waiting for the reply, so all earlier output is
     // available and it cannot race ahead to write the required text.
     peer.set_nonblocking(true).unwrap();
@@ -16,13 +19,13 @@ fn lose_stdout(mut peer: &UnixStream, after_link: bool) {
         String::from_utf8_lossy(&prefix).contains("/v1/machine/enroll?"),
         after_link
     );
-    peer.shutdown(Shutdown::Both).unwrap();
 }
 
 #[test]
 fn losing_stdout_after_discovery_or_signin_stops_before_the_next_signature() {
     for after_link in [false, true] {
         let (writer, reader) = UnixStream::pair().unwrap();
+        let reader = Mutex::new(Some(reader));
         let ceremony = Ceremony::new("email", HandoffMode::Paste);
         let warned = Impact {
             warning: true,
