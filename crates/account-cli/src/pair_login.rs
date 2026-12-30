@@ -64,6 +64,14 @@ impl Rendezvous {
 const STARTUP_WAIT: Duration = Duration::from_secs(60);
 const STARTUP_POLL_SECONDS: u64 = 3;
 
+/// A plain login can offer to pair only if Connected Devices promptly confirms that
+/// it isn't joined and has no request waiting. This doesn't stage keys.
+pub fn can_offer_pairing() -> bool {
+    use crate::join_enroll::{ask, State};
+    let join = ConnectedDevices::until(Instant::now() + Duration::from_secs(3));
+    matches!(ask(&join), Ok(State::Nothing | State::Over { .. }))
+}
+
 /// One startup wait budget and one notice per login, even if it later needs another key.
 pub struct MaterialWait<'a, T> {
     terminal: &'a T,

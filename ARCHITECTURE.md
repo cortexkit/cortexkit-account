@@ -46,7 +46,9 @@ webhook relay (`hooks.cortexkit.io`).
   passkey. In a terminal, a new sign-in first asks whether to open the browser here or show
   a link to copy to another device, then which method to use; `--paste`/`--no-browser` skip
   the first question and `--method` the second, and no new enrollment starts until both are
-  answered (checks of the computer's saved state run first).
+  answered (checks of the computer's saved state run first). For a new terminal sign-in,
+  a bounded Connected Devices status check can also lead to an offer to join it with the
+  same sign-in. `--pair` or `--no-pair` answers that question in advance.
   The browser hands a
   single-use completion code back to a listener on numeric IPv4 loopback, or the person
   pastes it (`--paste`, or the copied link, which also explains the comparison phrase and

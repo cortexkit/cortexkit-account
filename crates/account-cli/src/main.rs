@@ -140,7 +140,7 @@ enum Command {
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
         /// Print the supported computer and confirmation methods as one JSON line, without signing in.
-        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "finish", "json", "signed_in", "resume"])]
+        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "resume"])]
         methods: bool,
         /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
         /// github (default), google, apple, passkey or email.
@@ -160,6 +160,9 @@ enum Command {
         /// is added.
         #[arg(long)]
         pair: bool,
+        /// Sign in without offering to connect this computer to your other devices.
+        #[arg(long, conflicts_with = "pair")]
+        no_pair: bool,
         #[arg(long, hide = true, conflicts_with_all = ["pair", "json", "account", "method", "resume"])]
         finish: bool,
         /// With --pair, stream JSON lines without prompting or opening a browser.
@@ -453,6 +456,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             paste,
             account,
             pair,
+            no_pair,
             json,
             signed_in,
             resume,
@@ -468,6 +472,7 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 no_browser: cli.no_browser || (!json && machine::headless()),
                 expected_account: account.as_deref(),
                 pair,
+                no_pair,
                 signed_in,
                 resume,
                 output: &output,
@@ -480,7 +485,12 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             if let (Ok(account), Ok(path)) = (&result, machine::state_path()) {
                 cooldown::signed_in(&path, account);
             }
-            if result.is_ok() && !pair && !resume && login_choice::interactive(json) {
+            if result.is_ok()
+                && !pair
+                && !resume
+                && !output.was_offered_pairing()
+                && login_choice::interactive(json)
+            {
                 output.human_line(format_args!("{}", login_choice::PAIR_TIP));
             }
             return output.finish(result);
@@ -703,6 +713,7 @@ struct LoginOptions<'a> {
     no_browser: bool,
     expected_account: Option<&'a str>,
     pair: bool,
+    no_pair: bool,
     signed_in: bool,
     resume: bool,
     output: &'a login_output::Output,
@@ -717,6 +728,7 @@ async fn login(
         no_browser,
         expected_account,
         pair,
+        no_pair,
         signed_in,
         resume,
         output,
@@ -765,6 +777,7 @@ async fn login(
         pair,
     )
     .await;
+    let mut fresh_sign_in = matches!(resumed, Ok(Resumed::Nothing));
     let resumed = match resumed {
         Err(error) if vault_key_is_gone(&error) && !resume => {
             (previous_account, _) = replace_lost_key(&signer, &paths, output)?;
@@ -830,7 +843,7 @@ async fn login(
             true
         }
     };
-    let both_halves = BothHalves {
+    let mut both_halves = BothHalves {
         client,
         join: &join,
         path: &path,
@@ -845,6 +858,7 @@ async fn login(
     let existing = match Machine::load(&path) {
         Ok(mut state) => {
             signer = signer.for_machine(state.vault_key_id.as_deref())?;
+            fresh_sign_in &= state.key_id.is_none() && state.enrollment_jti.is_none();
             if state.key_id.is_none() && state.enrollment_jti.is_none() {
                 None
             } else if state.key_id.is_none() {
@@ -996,12 +1010,9 @@ async fn login(
     if expected_account.is_none() && !interactive {
         return Err(machine::Error::NeedsAccount.into());
     }
-    if interactive && !pair {
-        output.human_line(format_args!("{}", login_choice::PAIR_TIP));
-    }
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
-    // have run, but the questions come before any new key, Connected Devices step,
+    // have run, but the questions come before any new key, Connected Devices staging,
     // enrollment request or browser launch, so cancelling starts no new enrollment.
     let login_choice::SignIn {
         method,
@@ -1021,6 +1032,26 @@ async fn login(
         FlowError::SignInNotChosen => AppError::LoginNotChosen,
         error => error.into(),
     })?;
+    // The menu and --method use the same enrollment methods for both kinds of login.
+    let mut may_fall_back = false;
+    if interactive
+        && !pair
+        && !no_pair
+        && fresh_sign_in
+        && matches!(enrollment_state::load(&enrollment_path), Ok(None))
+        && matches!(
+            enrollment_state::load_registration(&registration_path),
+            Ok(None)
+        )
+        && pair_login::can_offer_pairing()
+    {
+        if let Some(answer) = login_choice::offer_pairing()? {
+            output.offered_pairing();
+            may_fall_back = answer;
+        }
+    }
+    let mut pair = pair || may_fall_back;
+    both_halves.pair = pair;
     // Set once Connected Devices says that it is in an account already. The run then adds
     // only the vault key, and only to that account.
     let mut connected_devices_account: Option<String> = None;
@@ -1035,32 +1066,53 @@ async fn login(
             let public = signer.ensure_key(|| output.vault_may_ask())?;
             let mut staged = None;
             if pair && connected_devices_account.is_none() {
-                output.vault_may_ask();
-                signer.grant_connected_devices_read()?;
-                // Stage the keys before opening the browser or sending the app's sign-in.
-                let id = signer.credential_id();
-                let sign_in = app_sign_in.as_ref();
-                let fetched = if enrollment_state::load_registration(&registration_path)?.is_some()
-                {
-                    pair_login::Staged::fetch_beside_saved(&join, id, &public, &mut material_wait, sign_in).await
-                } else {
-                    pair_login::Staged::fetch_anew(&join, id, &public, &mut material_wait, sign_in).await
-                };
+                let fetched = async {
+                    output.vault_may_ask();
+                    signer.grant_connected_devices_read()?;
+                    // Stage the keys before opening the browser or sending the app's sign-in.
+                    let id = signer.credential_id();
+                    let sign_in = app_sign_in.as_ref();
+                    let keys = if enrollment_state::load_registration(&registration_path)?.is_some() {
+                        pair_login::Staged::fetch_beside_saved(&join, id, &public, &mut material_wait, sign_in).await?
+                    } else {
+                        pair_login::Staged::fetch_anew(&join, id, &public, &mut material_wait, sign_in)
+                            .await
+                            .inspect_err(|error| {
+                                // An invalid reply can come from keys that were just staged.
+                                if may_fall_back && matches!(error, pair_login::PairError::Step(StepError::Invalid)) {
+                                    let _ = join.cancel();
+                                }
+                            })?
+                    };
+                    let rendezvous = keys.rendezvous().inspect_err(|_| {
+                        if may_fall_back {
+                            let _ = join.cancel();
+                        }
+                    })?;
+                    Ok::<_, AppError>((keys, rendezvous))
+                }.await;
                 match fetched {
                     Ok(keys) => staged = Some(keys),
                     // The app's sign-in is only for an account's first computer, so it can't
                     // add a key to the account that Connected Devices is in.
-                    Err(pair_login::PairError::AlreadyJoined {
+                    Err(AppError::Pair(pair_login::PairError::AlreadyJoined {
                         account: Some(account),
-                    }) if !signed_in => {
+                    })) if !signed_in => {
                         output.human_line(format_args!("Connected Devices is already signed in on this computer, so only its account key is added."));
                         connected_devices_account = Some(account);
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) if may_fall_back => {
+                        let reason = cortexkit_account_cli::display::text(&error_text(&error), 512);
+                        output.human_line(format_args!("{reason} Continuing without Connected Devices."));
+                        pair = false;
+                        both_halves.pair = false;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            if let Some(staged) = staged {
-                let rendezvous = staged.rendezvous()?;
+            // Once the sign-in goes to the account, even a retry with a new key stays paired.
+            may_fall_back = false;
+            if let Some((staged, rendezvous)) = staged {
                 // Until the registration may have reached the account, a failure leaves nothing
                 // there, so Connected Devices drops the keys it staged for this attempt.
                 let signed_up = async {

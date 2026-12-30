@@ -72,7 +72,7 @@ fn key_is_revoked() -> Step {
 }
 
 /// The request that registers the account key, answered with `reply`.
-fn keys_step(replay: &PairReplay, reply: Value) -> Step {
+pub(super) fn keys_step(replay: &PairReplay, reply: Value) -> Step {
     let public = s(&replay.replay.computer()["device"], "machine_ed25519_hex").to_owned();
     let label = s(replay.replay.computer(), "name").to_owned();
     let completed = replay.replay.completed();
@@ -95,7 +95,7 @@ fn keys_step(replay: &PairReplay, reply: Value) -> Step {
     })
 }
 
-fn key_added() -> Value {
+pub(super) fn key_added() -> Value {
     json!({"key_id": NEW_KEY_ID, "created_at_ms": 1_800_000_000_000_u64})
 }
 

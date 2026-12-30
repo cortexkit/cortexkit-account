@@ -206,9 +206,7 @@ fn a_copied_link_returns_by_paste_for_each_non_email_method() {
         );
         server.finish();
         run.succeeded();
-        // The pair guidance comes before the browser and method questions. The copied-link
-        // steps come before the method, and the codes come after it.
-        assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
+        // The copied-link steps come before the method, and the codes come after it.
         assert!(run.at(WHERE) < run.at(SHOW_LINK));
         assert!(run.at(SHOW_LINK) < run.at(LINK_STEPS));
         assert!(run.at(LINK_STEPS) < run.at(WHICH));
@@ -228,7 +226,7 @@ fn a_copied_link_returns_by_paste_for_each_non_email_method() {
         assert!(run.has(&format!("{PRINTED_URL}{url}")));
         assert!(run.has("Machine enrolled for account"));
         assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
-        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
+        assert_eq!(run.stdout.matches(PAIR_HINT).count(), 1);
         assert!(!run.has(&ceremony.code));
         assert_eq!(home.browser_log(), None);
         ceremony.check_enrolled(&home);
@@ -315,7 +313,7 @@ fn an_enrolled_computer_is_not_asked_again() {
 }
 
 #[test]
-fn an_explicit_method_still_gives_pair_guidance_before_and_after_sign_in() {
+fn an_explicit_method_still_gives_pair_guidance_after_sign_in_if_not_offered() {
     let ceremony = ceremony("passkey");
     let server = Server::new(ceremony.steps.clone());
     let home = Home::new();
@@ -335,9 +333,8 @@ fn an_explicit_method_still_gives_pair_guidance_before_and_after_sign_in() {
     run.succeeded();
     assert!(run.has(WHERE) && run.has(LINK_STEPS));
     assert!(!run.has(WHICH));
-    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHERE).unwrap());
     assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
-    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 1);
     ceremony.check_enrolled(&home);
 }
 
@@ -479,9 +476,8 @@ fn explicit_no_browser_alone_skips_the_open_question() {
     run.succeeded();
     assert!(!run.has(WHERE) && !run.has(PRESS_ENTER));
     assert!(run.has(WHICH));
-    assert!(run.stdout.find(PAIR_HINT).unwrap() < run.stdout.find(WHICH).unwrap());
     assert_eq!(run.stdout.lines().last(), Some(PAIR_HINT));
-    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 2);
+    assert_eq!(run.stdout.matches(PAIR_HINT).count(), 1);
     assert_eq!(home.browser_log(), None);
     ceremony.check_enrolled(&home);
 }
@@ -571,13 +567,8 @@ fn cancelling_or_ending_input_at_either_question_starts_nothing() {
         let home = Home::new();
         let run = home.login(&server.base, args, true, input);
         assert_eq!(run.status, Some(1), "{args:?} {input:?}: {}", run.stderr);
-        // Only a supported plain sign-in offers the alternative. A cancelled run never
-        // gets the reminder at the end, because no sign-in happened.
-        let offered_alternative = refusal == NOT_CHOSEN && !args.contains(&"--pair");
-        assert_eq!(
-            run.stdout.matches(PAIR_HINT).count(),
-            usize::from(offered_alternative)
-        );
+        // A cancelled run never gets the reminder at the end, because no sign-in happened.
+        assert!(!run.has(PAIR_HINT));
         assert!(
             run.stderr.contains(refusal),
             "{args:?} {input:?}: {}",

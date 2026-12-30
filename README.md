@@ -35,7 +35,7 @@ installation, after checking their ownership and permissions, and never searches
 
 | Command | What it does |
 | --- | --- |
-| `ck-account login [--pair]` | Sign in and enroll this computer. `--pair` also joins it to Connected Devices. If Connected Devices is signed in here already, `--pair` adds only the account key, to the same account. |
+| `ck-account login [--pair \| --no-pair]` | Sign in and enroll this computer. `--pair` also joins it to Connected Devices. If Connected Devices is signed in here already, `--pair` adds only the account key, to the same account. |
 | `ck-account status` | Show the signed-in account and this computer. |
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or in progress, then what changed recently. Finished removals are shown for 7 days and other finished changes for 30 days. `--all` shows everything. |
 | `ck-account devices cancel [<id>]` | Cancel the request of a device that wants to join your account, also after it was approved, as long as it isn't in yet. A device that is in already has to be removed. Without an id, withdraw the request that this computer itself waits with. |
@@ -54,6 +54,12 @@ To add this computer, choose GitHub, Google, Apple, Passkey or Email, or set
 a computer only if the account asks one of its devices for approval. The computer
 then waits for approval. If nobody answers, it gets in after 48 hours, or up to
 7 days. If the account can't add a computer by email, the browser explains why.
+
+On a new terminal sign-in, if Connected Devices is available and not signed in,
+login offers to connect this computer to your other devices with the same sign-in.
+Press Enter to do both, answer no to sign in only, or use `--no-pair` to skip the
+question. When login waits for the browser to send back the code, open the link on
+this computer. Add `--paste` to open it on another device instead.
 
 For apps that drive GitHub connection, `ck account relay connect github --json`
 streams one flushed JSON object per line (`link` with `sensitive: true` for the app

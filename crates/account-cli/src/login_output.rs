@@ -91,7 +91,7 @@ use crate::{error_text, exit_code, line_causes, retry_after_s, AppError};
 
 pub const HELP: &str = "Enroll this machine once for persistent account access. If the account that this computer was in was deleted, this clears it from this computer and signs in anew.
 
-In a terminal, a new sign-in asks two questions:
+In a terminal, a new sign-in can ask:
   1. Where to open the sign-in page:
      Open browser here: sign in on this computer. If prompted, paste the completion code here.
      Show link to copy: open the link on another device, then paste its completion code here.
@@ -102,12 +102,19 @@ The browser tells you if the account can't use email to add this computer.
 --no-browser prints the link without changing how the code returns. Both flags skip question 1.
 --method skips question 2.
 On Linux without a graphical display, the terminal skips question 1, prints the link and waits for the completion code.
+A link that uses the local redirect must open on this computer. Use --paste to open it on another device.
 With a copied link, approve only if the page shows the same code as \"Your code\" in this terminal,
 and type this terminal's short user code into the page when it asks.
 Leave either menu answer blank to stop before sign-in starts.
 At the completion code prompt, press Enter with no code to stop this sign-in.
 Finishing an earlier request, or an already enrolled computer, asks nothing.
 Without a terminal nothing is asked, and GitHub is the default.
+
+If this is a new sign-in and Connected Devices is available and not signed in, a terminal login
+offers to connect this computer to your other devices with the same sign-in. Press Enter or answer
+yes to do both. Answer no or use --no-pair to sign in without connecting, or use --pair to connect
+without the question. --pair and --no-pair cannot be used together. If the offered pairing can't
+start, login explains why and continues without connecting.
 
 --methods prints one JSON line with the computer and confirmation methods supported by this
 version. It runs offline without a vault or a saved account, and takes no other login options.
@@ -206,6 +213,7 @@ pub struct Output {
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
     announced_vault: Cell<bool>,
+    offered_pairing: Cell<bool>,
 }
 
 impl Output {
@@ -215,11 +223,20 @@ impl Output {
             showed_code: Cell::new(false),
             showed_approval_wait: Cell::new(false),
             announced_vault: Cell::new(false),
+            offered_pairing: Cell::new(false),
         }
     }
 
     pub fn is_json(&self) -> bool {
         self.json
+    }
+
+    pub fn offered_pairing(&self) {
+        self.offered_pairing.set(true);
+    }
+
+    pub fn was_offered_pairing(&self) -> bool {
+        self.offered_pairing.get()
     }
 
     pub fn human_line(&self, line: fmt::Arguments<'_>) {

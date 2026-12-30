@@ -3,7 +3,7 @@
 
 use crate::{
     client::{AccountClient, ClientError},
-    flow::{prompt, terminal_assumed, FlowError, LoginMethod},
+    flow::{prompt, prompt_optional, terminal_assumed, FlowError, LoginMethod},
     status,
 };
 
@@ -105,6 +105,18 @@ const OPEN_HERE: &str = "Open browser here";
 const SHOW_LINK: &str = "Show link to copy (sign in on another device)";
 
 pub const PAIR_TIP: &str = "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
+
+pub fn offer_pairing() -> Result<Option<bool>, FlowError> {
+    Ok(
+        prompt_optional("Also connect this computer to your other devices? [Y/n] ")?.map(
+            |answer| {
+                answer.is_empty()
+                    || answer.eq_ignore_ascii_case("y")
+                    || answer.eq_ignore_ascii_case("yes")
+            },
+        ),
+    )
+}
 
 fn browser_here(terminal: &mut impl Terminal) -> Result<bool, FlowError> {
     terminal.show("Where should the sign-in page open?");

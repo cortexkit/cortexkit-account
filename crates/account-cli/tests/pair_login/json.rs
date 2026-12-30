@@ -18,6 +18,8 @@ mod finish;
 mod halves;
 #[path = "interactive.rs"]
 mod interactive;
+#[path = "offer.rs"]
+mod offer;
 #[path = "resume.rs"]
 mod resume;
 #[path = "signed_in.rs"]

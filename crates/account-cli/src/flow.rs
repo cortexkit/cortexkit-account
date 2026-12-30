@@ -631,6 +631,12 @@ pub fn prompt(label: &str) -> Result<String, FlowError> {
     read_prompt_line(io::stdin().lock()).map(|line| line.to_string())
 }
 
+/// Like `prompt`, but distinguishes Enter from an input stream that ended without an answer.
+pub(crate) fn prompt_optional(label: &str) -> Result<Option<Zeroizing<String>>, FlowError> {
+    write_prompt(label)?;
+    read_optional_prompt_line(io::stdin().lock())
+}
+
 pub(crate) fn prompt_secret(label: &str) -> Result<Zeroizing<String>, FlowError> {
     let stdin = io::stdin();
     let echo = if stdin.is_terminal() {
@@ -654,6 +660,10 @@ fn write_prompt(label: &str) -> io::Result<()> {
 }
 
 fn read_prompt_line(input: impl BufRead) -> Result<Zeroizing<String>, FlowError> {
+    Ok(read_optional_prompt_line(input)?.unwrap_or_default())
+}
+
+fn read_optional_prompt_line(input: impl BufRead) -> Result<Option<Zeroizing<String>>, FlowError> {
     let mut bytes = Zeroizing::new(Vec::new());
     input
         .take(MAX_TERMINAL_LINE + 1)
@@ -661,8 +671,11 @@ fn read_prompt_line(input: impl BufRead) -> Result<Zeroizing<String>, FlowError>
     if bytes.len() as u64 > MAX_TERMINAL_LINE {
         return Err(FlowError::InputTooLong);
     }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
     let line = std::str::from_utf8(&bytes).map_err(|_| FlowError::InvalidInputEncoding)?;
-    Ok(Zeroizing::new(line.trim().to_string()))
+    Ok(Some(Zeroizing::new(line.trim().to_string())))
 }
 
 enum BrowserTarget {

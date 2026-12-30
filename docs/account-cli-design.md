@@ -24,7 +24,7 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ```text
 ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
-                 [--pair [--resume] [--json [--signed-in]]]
+                 [--pair [--resume] [--json [--signed-in]] | --no-pair]
 ck account login --methods
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
@@ -41,7 +41,8 @@ ck account human-token [--method github|google|email|apple|passkey]
   and waits for device approval when necessary. It does not write a human JWT or accept
   `--email`, `--register-passkey`, or `--output`. By default, the browser returns its
   single-use completion code to the CLI's numeric loopback listener; `--paste` instead
-  asks the person to paste that code. On Linux without a graphical display, terminal login
+  asks the person to paste that code. A printed loopback link must be opened on this computer;
+  use `--paste` to open it on another device. On Linux without a graphical display, terminal login
   acts as if both `--no-browser` and `--paste` were set. It prints the link without waiting
   for Enter. If the service confirms that an earlier request was cancelled, the command
   stops. Run it again to sign in after any waiting period set by the service.
@@ -50,7 +51,7 @@ ck account human-token [--method github|google|email|apple|passkey]
   an explicitly different account ID, a pending request being resumed, or a noninteractive or
   JSON login does not ask. The service still decides whether the computer can join.
 - In a terminal (stdin and stdout), a new sign-in asks two questions after the checks of
-  this computer's saved state and before any new vault key, Connected Devices step,
+  this computer's saved state and before any new vault key, Connected Devices staging step,
   enrollment request or browser launch: first "Open browser here" or
   "Show link to copy", then GitHub, Google, Apple, Passkey or Email. Email can add a computer
   only if the account asks one of its devices for approval. The CLI does not know this before
@@ -66,6 +67,12 @@ ck account human-token [--method github|google|email|apple|passkey]
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default. A new sign-in then needs
   `--account` or `--signed-in`, and without them it is refused before any link is made.
+- After the menus, terminal `login` can offer to join Connected Devices in the same sign-in.
+  It asks only for a new sign-in and if a read-only `join status` check within three seconds
+  confirms Connected Devices is not joined and no request is waiting. Enter or yes does the
+  same as `--pair`; no keeps the login plain. `--no-pair` skips the question and conflicts with
+  `--pair`. If setting up an offered pair fails before the account sign-in request is sent,
+  login explains why, drops any staged keys, and goes on with a plain login.
 - `--pair` on a computer whose Connected Devices is in an account already adds only the account
   key, if Connected Devices names its account and the person signs in to the same one. Otherwise
   it stops with exit code 3 and nothing is registered or saved.

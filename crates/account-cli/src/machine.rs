@@ -2383,8 +2383,16 @@ impl From<Error> for RemovalHandoffError {
 
 const MATCH_BROWSER_CODE: &str = "Approve in the browser only if the page shows this same code.";
 const OPEN_BROWSER_PROMPT: &str = "Press Enter to open your browser...";
+const LOOPBACK_LINK_HINT: &str =
+    "Open it on this computer. On another device, press Ctrl-C and add `--paste`.";
 const PASTE_HINT: &str = "If the page shows an error instead of a completion code, this command still waits: press Ctrl-C here to stop it, then run it again.";
 const PASTE_PROMPT: &str = "Paste the completion code from the confirmed browser page: ";
+
+struct BrowserHandoff {
+    no_browser: bool,
+    ask_before_opening: bool,
+    explain_loopback: bool,
+}
 
 impl Handoff {
     pub fn new(paste: bool) -> Result<Self, Error> {
@@ -2417,9 +2425,17 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
     ) -> Result<Zeroizing<String>, Error> {
-        self.receive_with(client, start, no_browser, true, Instant::now, |label, _| {
-            Ok(crate::flow::prompt_secret(label)?)
-        })
+        self.receive_with(
+            client,
+            start,
+            BrowserHandoff {
+                no_browser,
+                ask_before_opening: true,
+                explain_loopback: false,
+            },
+            Instant::now,
+            |label, _| Ok(crate::flow::prompt_secret(label)?),
+        )
         .await
     }
 
@@ -2439,8 +2455,11 @@ impl Handoff {
         self.receive_with(
             client,
             start,
-            no_browser,
-            ask_before_opening,
+            BrowserHandoff {
+                no_browser,
+                ask_before_opening,
+                explain_loopback: crate::login_choice::interactive(false),
+            },
             Instant::now,
             |label, deadline| {
                 read_completion_code(
@@ -2511,8 +2530,7 @@ impl Handoff {
         self,
         client: &AccountClient,
         start: &Start,
-        no_browser: bool,
-        ask_before_opening: bool,
+        browser: BrowserHandoff,
         now: impl Fn() -> Instant,
         read_code: impl FnOnce(&str, Instant) -> Result<Zeroizing<String>, Error>,
     ) -> Result<Zeroizing<String>, Error> {
@@ -2529,12 +2547,15 @@ impl Handoff {
         println!();
         println!("{MATCH_BROWSER_CODE}");
         // A question that goes to a file would take whatever the person types next.
-        if !no_browser && ask_before_opening && crate::login_choice::interactive(false) {
+        if !browser.no_browser
+            && browser.ask_before_opening
+            && crate::login_choice::interactive(false)
+        {
             crate::flow::prompt(OPEN_BROWSER_PROMPT)?;
         }
         // The person can take any time to press Enter. A page that has ended isn't opened.
         still_open(deadline, now())?;
-        let opening = if no_browser {
+        let opening = if browser.no_browser {
             crate::browser::Opening::settled(false)
         } else {
             crate::flow::start_browser(&url)
@@ -2543,7 +2564,12 @@ impl Handoff {
         if let Some(listener) = self.listener {
             let left = still_open(deadline, now())?;
             opening
-                .during(show_link, async {
+                .during(|| {
+                    show_link();
+                    if browser.explain_loopback {
+                        println!("{LOOPBACK_LINK_HINT}");
+                    }
+                }, async {
                     println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
                     Self::wait_for_redirect(listener, start, left).await
                 })
@@ -3381,6 +3407,12 @@ mod computer_name_tests {
         }
     }
 
+    const MANUAL_BROWSER: BrowserHandoff = BrowserHandoff {
+        no_browser: true,
+        ask_before_opening: false,
+        explain_loopback: false,
+    };
+
     /// The first look at the clock is when the sign-in starts, the second when the person has
     /// pressed Enter.
     #[test]
@@ -3391,8 +3423,7 @@ mod computer_name_tests {
         let result = at_once(handoff.receive_with(
             &client,
             &start,
-            true,
-            false,
+            MANUAL_BROWSER,
             || start_time + Duration::from_secs(960 * looks.replace(looks.get() + 1)),
             |_, _| panic!("nothing is pasted here"),
         ));
@@ -3433,7 +3464,7 @@ mod computer_name_tests {
                     at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
                 } else {
                     at_once(
-                        handoff.receive_with(&client, &start, true, false, now, |_, _| {
+                        handoff.receive_with(&client, &start, MANUAL_BROWSER, now, |_, _| {
                             panic!("nothing is pasted here")
                         }),
                     )
@@ -3463,8 +3494,7 @@ mod computer_name_tests {
             let result = at_once(handoff.receive_with(
                 &client,
                 &start,
-                true,
-                false,
+                MANUAL_BROWSER,
                 || start_time + passed.get(),
                 |_, _| {
                     passed.set(Duration::from_secs(minutes * 60));
