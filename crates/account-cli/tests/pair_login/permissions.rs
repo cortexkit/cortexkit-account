@@ -4,10 +4,14 @@ use super::*;
 const SUPPORTED: &str = "ck-callosum: --account needs an account id\nRun 'ck callosum use-shared-permissions --help' for usage.";
 const OLD_OPTION: &str = "ck-callosum: unexpected argument \"--account\"\nRun 'ck callosum use-shared-permissions --help' for usage.";
 const OLD_COMMAND: &str = "unknown command 'use-shared-permissions'";
+#[cfg(unix)]
 const OLD_CHECK: &str = "ck-callosum: unexpected argument \"--check\"\n";
 const REFUSAL: &str = "This computer wasn't connected. Its chats, projects and saved keys stay as they are, and nothing was deleted. Run ck account login --pair to be asked again.";
+#[cfg(unix)]
 const LOCAL_QUESTION: &str = "Join this computer to this account? [y/N]";
+#[cfg(unix)]
 const WILL_ASK: &str = "{\"will_ask\":true}\n";
+#[cfg(unix)]
 const WILL_NOT_ASK: &str = "{\"will_ask\":false}\n";
 
 fn probe(stderr: &str) -> Value {
@@ -36,6 +40,7 @@ fn check_count(replay: &PairReplay) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 fn check(account: &str, stdout: &str, stderr: &str, exit: i32) -> Value {
     json!({"step": "shared-permissions-check", "account": account,
         "recorded": {"stdout": stdout, "stderr": stderr, "exit": exit}})
