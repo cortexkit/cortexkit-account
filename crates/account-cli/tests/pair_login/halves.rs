@@ -174,6 +174,34 @@ impl Terminal for Reasons {
 }
 
 #[tokio::test]
+async fn unavailable_challenge_does_not_end_the_wait_for_connected_devices() {
+    let (replay, server, _) = waiting(|replay| {
+        let mut steps = vec![
+            Step::new("POST", "/v1/machine/token/challenge", Value::Null)
+                .refusal(503, "account_check_unavailable")
+                .header("Retry-After", "60"),
+        ];
+        steps.extend(key_works(replay));
+        steps
+    });
+    let join = replay.replay.join(false, vec!["active"]);
+    join.adopted.lock().unwrap().push(replay.handoff());
+    Machine::load(&replay.run.paths.machine)
+        .unwrap()
+        .wait_for_join(
+            &server.client(),
+            &crate::VectorSigner(replay.key()),
+            &replay.run.paths.enrollment,
+            &Reasons::default(),
+            &join,
+        )
+        .await
+        .unwrap();
+    assert!(!replay.run.paths.enrollment.exists());
+    server.finish();
+}
+
+#[tokio::test]
 async fn a_collected_key_gets_fresh_challenges_after_busy_and_lost_replies() {
     let (replay, server, _) = waiting(|replay| {
         let attempt = |nonce| {

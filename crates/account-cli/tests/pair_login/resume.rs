@@ -70,6 +70,41 @@ fn a_waiting_request_shows_its_code_again_without_a_method() {
 }
 
 #[test]
+fn a_proxy_failure_does_not_prevent_a_waiting_request_from_being_approved() {
+    let replay = PairReplay::new();
+    let mut steps = vec![
+        replay.pending_poll(),
+        replay
+            .pending_poll()
+            .status(502)
+            .raw_reply("<html>502 Bad Gateway</html>"),
+    ];
+    steps.extend(replay.collect_steps());
+    let server = StandIn::new(steps);
+    replay.store_pending(&server.base);
+    let script = vec![
+        replay.adopt(),
+        replay.status("pending"),
+        replay.status("pending"),
+        replay.status("active"),
+    ];
+    let log = replay.run._dir.path().join("waits");
+    let mut command = replay.command(&server.base, script, None);
+    command.env("CK_ACCOUNT_TEST_WAIT_LOG", &log);
+    let output = output_of(command.arg("--resume"));
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let last: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "done");
+    assert!(std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .any(|line| line == "300"));
+    replay.finish_script();
+    server.finish();
+}
+
+#[test]
 fn a_request_that_is_over_never_becomes_a_new_sign_in() {
     let replay = PairReplay::new();
     let mut view = replay.registered()["enrollment"].clone();
