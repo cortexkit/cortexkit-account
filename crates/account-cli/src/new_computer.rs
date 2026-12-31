@@ -11,15 +11,18 @@
 //! (`new_computer/saved.rs`), and a later run asks the service what became of it.
 //!
 //! A computer on another network than the device has to wait. The service then gives no credentials
-//! before the time has come, whatever the clock of this computer says. Connected Devices starts
-//! `ck account login --pair --resume` in the background afterwards.
+//! before the time has come, whatever the clock of this computer says. The credential vault runs
+//! `ck account login --finish` in the background while a run is saved, and that finishes it.
+//!
+//! Connected Devices stores the approval, too. It drops it only if it is told that the account
+//! service called the request over, so that is never said after an answer that didn't come.
 
 mod accept;
 mod clock;
 mod ending;
 mod lines;
 mod refusal;
-mod saved;
+pub(crate) mod saved;
 mod service;
 mod steps;
 
@@ -37,16 +40,16 @@ pub use refusal::Refusal;
 
 use clock::Clock;
 use lines::{write, Joined, Line};
-use saved::SavedRun;
+use saved::{Page, SavedRun};
 use service::{again_after, is_conflict, is_gone, pause, Adds, Approved, Keys};
 use steps::{Decision, Join, Start, StepFailure, Steps};
 
 use crate::{
     client::{AccountClient, ClientError},
     connected_devices::{ConnectedDevices, StepError},
-    devices::Terminal,
-    enrollment_state,
-    machine::{self, ConfirmedEnrollment, Error, Machine, Paths},
+    devices::{Joining, JoiningState, Terminal},
+    enrollment_state::{self, SignIn},
+    machine::{self, ConfirmedEnrollment, Error, JoinOutcome, Machine, Paths, Quiet},
     machine_signer::{MachineSigner, VaultSigner},
     pair_login::{self, PairError, Rendezvous, SignedIn, Staged},
 };
@@ -128,34 +131,47 @@ pub struct NewComputer<'a> {
     client: &'a AccountClient,
     paths: &'a Paths,
     registration: PathBuf,
-    saved: PathBuf,
+    page: PathBuf,
     steps: Steps,
     clock: Clock,
-    /// The requests that an end of the program has to withdraw, with the service they're at.
-    live: RefCell<Vec<(Keys, Option<String>)>>,
+    /// The requests that an end of the program has to withdraw.
+    live: RefCell<Vec<Live>>,
     /// The run is saved, so its request has to outlive the program.
     kept: Cell<bool>,
-    quiet: bool,
+    /// `--resume` writes no lines about this.
+    silent: bool,
+    /// Set if the credential vault runs this and nobody is there.
+    background: Option<&'a Quiet>,
+}
+
+/// A request that isn't over.
+struct Live {
+    keys: Keys,
+    /// The service, once it can have the request.
+    origin: Option<String>,
+    /// Connected Devices can have stored the approval of this request.
+    stored: bool,
 }
 
 impl<'a> NewComputer<'a> {
-    /// `quiet` is for the background, which writes no lines.
-    pub fn new(client: &'a AccountClient, paths: &'a Paths, quiet: bool) -> Result<Self, Error> {
+    /// `silent` is for a run that writes no lines.
+    pub fn new(client: &'a AccountClient, paths: &'a Paths, silent: bool) -> Result<Self, Error> {
         Ok(Self {
             client,
             paths,
             registration: enrollment_state::registration_path()?,
-            saved: saved::path()?,
+            page: saved::page_path()?,
             steps: Steps,
             clock: Clock::new(),
             live: RefCell::default(),
             kept: Cell::new(false),
-            quiet,
+            silent,
+            background: None,
         })
     }
 
     fn line(&self, line: &Line<'_>) -> Result<(), Refusal> {
-        if self.quiet {
+        if self.silent {
             return Ok(());
         }
         Ok(write(line)?)
@@ -192,20 +208,17 @@ impl<'a> NewComputer<'a> {
             first = false;
             match self.exchange(computer, &round).await? {
                 Exchange::Renew => on_screen = Some(round),
-                Exchange::Again { withdraw } => self.end(&round, withdraw).await,
+                Exchange::Again { withdraw } => self.end(&round, withdraw).await?,
                 Exchange::Stored(mut run) => {
                     let receipt = self.after_last_message(&run, &round.service).await?;
                     match receipt {
-                        Receipt::RanOut => {
-                            self.forget()?;
-                            self.end(&round, false).await;
-                        }
+                        Receipt::RanOut => self.over(&run).await?,
                         Receipt::Approved(approved) => {
                             return self
                                 .added(&mut run, approved, false, signer, terminal)
                                 .await;
                         }
-                        Receipt::ConnectOnly => return self.connected_only(&mut run, false),
+                        Receipt::ConnectOnly => return self.connected_only(&run, false),
                     }
                 }
             }
@@ -222,7 +235,11 @@ impl<'a> NewComputer<'a> {
     ) -> Result<Round<'s>, Refusal> {
         loop {
             let keys = Keys::new();
-            self.live.borrow_mut().push((keys.clone(), None));
+            self.live.borrow_mut().push(Live {
+                keys: keys.clone(),
+                origin: None,
+                stored: false,
+            });
             if self.steps.status(&self.clock).await?.new_needs_confirm {
                 self.line(&Line::Confirm)?;
             }
@@ -246,7 +263,9 @@ impl<'a> NewComputer<'a> {
                 started => started?,
             };
             let service = Adds::new(&started.material.rendezvous_url, &self.clock)?;
-            self.at_the_service(&keys, &started.material.rendezvous_url);
+            self.change_live(&keys.request, |live| {
+                live.origin = Some(started.material.rendezvous_url.clone());
+            });
             let sent_at = self.clock.now();
             let opened = match service.open(&keys, &started.m0, REPEATS).await {
                 Ok(opened) => opened,
@@ -254,9 +273,7 @@ impl<'a> NewComputer<'a> {
                 // for example because it slept. The page takes the old code away by itself.
                 Err(error) if !first && can_pass(&error) => {
                     self.steps.stop(&keys.request).await;
-                    self.live
-                        .borrow_mut()
-                        .retain(|(live, _)| live.request != keys.request);
+                    self.no_longer_live(&keys.request);
                     let wait = again_after(&error, 0).unwrap_or(PAUSE_WITHOUT_NETWORK);
                     self.clock.sleep(wait.max(PAUSE_WITHOUT_NETWORK)).await;
                     continue;
@@ -274,12 +291,12 @@ impl<'a> NewComputer<'a> {
             };
             if let Some(mut old) = old {
                 if self.has_a_device(&old).await {
-                    self.end(&round, true).await;
+                    self.end(&round, true).await?;
                     old.taken = true;
                     return Ok(old);
                 }
                 self.show(computer, &code, opened.expires_at_ms)?;
-                self.end(&old, true).await;
+                self.end(&old, true).await?;
             } else {
                 self.show(computer, &code, opened.expires_at_ms)?;
             }
@@ -302,12 +319,16 @@ impl<'a> NewComputer<'a> {
         })
     }
 
-    fn at_the_service(&self, keys: &Keys, origin: &str) {
-        for (live, at) in self.live.borrow_mut().iter_mut() {
-            if live.request == keys.request {
-                *at = Some(origin.to_owned());
-            }
+    fn change_live(&self, request: &str, change: impl FnOnce(&mut Live)) {
+        let mut live = self.live.borrow_mut();
+        if let Some(live) = live.iter_mut().find(|live| live.keys.request == request) {
+            change(live);
         }
+    }
+
+    fn no_longer_live(&self, request: &str) {
+        let mut live = self.live.borrow_mut();
+        live.retain(|live| live.keys.request != request);
     }
 
     async fn has_a_device(&self, round: &Round<'_>) -> bool {
@@ -316,14 +337,18 @@ impl<'a> NewComputer<'a> {
     }
 
     /// A code that is over. `withdraw` says that the service can still have the request.
-    async fn end(&self, round: &Round<'_>, withdraw: bool) {
-        if withdraw {
-            round.service.withdraw(&round.keys).await;
+    async fn end(&self, round: &Round<'_>, withdraw: bool) -> Result<(), Refusal> {
+        let request = &round.keys.request;
+        let over = !withdraw || round.service.withdraw(&round.keys).await;
+        let is_stored = |live: &Live| live.keys.request == *request && live.stored;
+        let stored = self.live.borrow().iter().any(is_stored);
+        if over && stored {
+            self.steps.end(request, &self.clock).await?;
+        } else {
+            self.steps.stop(request).await;
         }
-        self.steps.stop(&round.keys.request).await;
-        self.live
-            .borrow_mut()
-            .retain(|(keys, _)| keys.request != round.keys.request);
+        self.no_longer_live(request);
+        Ok(())
     }
 
     /// Withdraws everything that nobody can approve yet. A saved run stays.
@@ -333,11 +358,22 @@ impl<'a> NewComputer<'a> {
         }
         let live = std::mem::take(&mut *self.live.borrow_mut());
         let withdraw = async {
-            for (keys, origin) in live {
-                if let Some(service) = origin.and_then(|at| Adds::new(&at, &self.clock).ok()) {
-                    service.withdraw(&keys).await;
+            for Live {
+                keys,
+                origin,
+                stored,
+            } in live
+            {
+                let service = origin.and_then(|at| Adds::new(&at, &self.clock).ok());
+                let over = match service {
+                    Some(service) => service.withdraw(&keys).await,
+                    None => false,
+                };
+                if over && stored {
+                    let _ = self.steps.end(&keys.request, &self.clock).await;
+                } else {
+                    self.steps.stop(&keys.request).await;
                 }
-                self.steps.stop(&keys.request).await;
             }
         };
         let _ = tokio::time::timeout(GIVE_UP_TIME, withdraw).await;
@@ -396,7 +432,13 @@ impl<'a> NewComputer<'a> {
                 }
             }
         };
-        let approval = match self.steps.decision(&keys.request, &m3).await {
+        // An answer that doesn't come says nothing about what was stored.
+        self.change_live(&keys.request, |live| live.stored = true);
+        let decision = self.steps.decision(&keys.request, &m3).await;
+        if matches!(decision, Ok(Decision::Declined | Decision::UsedUp)) {
+            self.change_live(&keys.request, |live| live.stored = false);
+        }
+        let approval = match decision {
             Ok(Decision::Approved(approval)) => approval,
             Ok(Decision::Declined) => return Err(Refusal::NotAdded),
             Ok(Decision::UsedUp) | Err(_) => return again,
@@ -426,10 +468,9 @@ impl<'a> NewComputer<'a> {
             material: round.material.clone(),
             added: false,
             joining: false,
-            joined: false,
         };
         // The device approves only after the next message, so nothing is lost before this.
-        run.save(&self.saved)?;
+        self.save(&run, SignIn::Keep)?;
         self.kept.set(true);
         Ok(Exchange::Stored(Box::new(run)))
     }
@@ -551,11 +592,11 @@ impl<'a> NewComputer<'a> {
                     match (view.state.as_str(), view.add) {
                         ("approved", Some(approved)) => return Ok(Receipt::Approved(approved)),
                         ("declined", _) => {
-                            self.forget()?;
+                            self.over(run).await?;
                             return Err(Refusal::NotAdded);
                         }
                         ("ended", _) => {
-                            self.forget()?;
+                            self.over(run).await?;
                             return Err(Refusal::TakenBack);
                         }
                         _ => {}
@@ -576,17 +617,47 @@ impl<'a> NewComputer<'a> {
         }
     }
 
-    fn forget(&self) -> Result<(), Refusal> {
-        saved::forget(&self.saved)?;
+    fn save(&self, run: &SavedRun, sign_in: SignIn) -> Result<(), Refusal> {
+        Ok(enrollment_state::save_run(
+            &self.paths.enrollment,
+            run,
+            sign_in,
+        )?)
+    }
+
+    /// The account service has said that the request of a saved run is over. If Connected Devices
+    /// can't hear it now, the run stays saved, and the next one tells it again.
+    async fn over(&self, run: &SavedRun) -> Result<(), Refusal> {
+        self.steps.end(&run.request, &self.clock).await?;
+        self.no_longer_live(&run.request);
+        enrollment_state::forget_run(&self.paths.enrollment)?;
         self.kept.set(false);
+        Ok(())
+    }
+
+    /// Withdraws the request of a saved run that can't lead to anything. Without an answer of the
+    /// service the run stays saved.
+    async fn withdraw(&self, run: &SavedRun) -> Result<(), Refusal> {
+        let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
+        if service.withdraw(&run.keys()).await {
+            self.over(run).await?;
+        }
+        Ok(())
+    }
+
+    /// This computer has everything it needs. From here only the page is left.
+    fn ready(&self, run: &SavedRun) -> Result<(), Refusal> {
+        // Without this file the page only lacks the name of the device that allowed it.
+        let _ = saved::save_page(&self.page, &run.page());
+        enrollment_state::forget_run(&self.paths.enrollment)?;
+        self.no_longer_live(&run.request);
         Ok(())
     }
 
     // ---- After the approval ----
 
-    fn connected_only(&self, run: &mut SavedRun, accepted: bool) -> Result<Answer, Refusal> {
-        (run.added, run.joined) = (true, true);
-        run.save(&self.saved)?;
+    fn connected_only(&self, run: &SavedRun, accepted: bool) -> Result<Answer, Refusal> {
+        self.ready(run)?;
         self.line(&Line::Added(self.joined(run, accepted)))?;
         self.line(&Line::Done(self.joined(run, accepted)))?;
         Ok(Answer::Done)
@@ -602,16 +673,7 @@ impl<'a> NewComputer<'a> {
         signer: &VaultSigner,
         terminal: &impl Terminal,
     ) -> Result<Answer, Refusal> {
-        self.check_account(run, &approved).await?;
-        run.added = true;
-        run.account_name = approved.account_name.clone().or(run.account_name.take());
-        // The service keeps the credentials back until this computer may join. Its word counts,
-        // and not the clock here.
-        run.waits_until_ms = approved
-            .credentials
-            .is_none()
-            .then_some(approved.works_at_ms);
-        run.save(&self.saved)?;
+        self.approved(run, &approved).await?;
         self.line(&Line::Added(self.joined(run, accepted)))?;
         if approved.credentials.is_some() {
             self.join(run, Some(approved), signer, terminal).await?;
@@ -620,21 +682,43 @@ impl<'a> NewComputer<'a> {
         Ok(Answer::Done)
     }
 
+    /// Keeps what the approval says. It also ends a sign-in that waited beside it.
+    async fn approved(&self, run: &mut SavedRun, approved: &Approved) -> Result<(), Refusal> {
+        self.check_account(run, approved).await?;
+        if let Some(quiet) = self.background {
+            quiet.approved.set(true);
+        }
+        let account_name = approved.account_name.clone().or(run.account_name.clone());
+        // The service keeps the credentials back until this computer may join. Its word counts,
+        // and not the clock here.
+        let waits_until_ms = approved
+            .credentials
+            .is_none()
+            .then_some(approved.works_at_ms);
+        // The vault asks more often after each change of the file, so it changes only for news.
+        if !run.added || account_name != run.account_name || waits_until_ms != run.waits_until_ms {
+            run.added = true;
+            run.account_name = account_name;
+            run.waits_until_ms = waits_until_ms;
+            // A join that follows at once replaces the sign-in in the file. Until then it stays,
+            // because the service refuses the join if that sign-in was approved first.
+            let sign_in = if waits_until_ms.is_some() {
+                SignIn::Drop
+            } else {
+                SignIn::Keep
+            };
+            self.save(run, sign_in)?;
+        }
+        Ok(())
+    }
+
     /// The service could name another account than the device did. This computer then joins none.
     async fn check_account(&self, run: &SavedRun, approved: &Approved) -> Result<(), Refusal> {
         if approved.account == run.account {
             return Ok(());
         }
         self.withdraw(run).await?;
-        self.steps.stop(&run.request).await;
-        self.forget()?;
         Err(Refusal::AccountsDiffer)
-    }
-
-    async fn withdraw(&self, run: &SavedRun) -> Result<(), Refusal> {
-        let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
-        service.withdraw(&run.keys()).await;
-        Ok(())
     }
 
     /// Joins with the credentials of the approval and brings both halves into the account. It goes
@@ -647,21 +731,29 @@ impl<'a> NewComputer<'a> {
         terminal: &impl Terminal,
     ) -> Result<(), Refusal> {
         let join = Join {
-            inner: ConnectedDevices::default(),
+            inner: match self.background {
+                Some(quiet) => ConnectedDevices::until(quiet.deadline),
+                None => ConnectedDevices::default(),
+            },
             request: run.request.clone(),
+        };
+        // In the background the next run tries again.
+        let repeats = if self.background.is_some() {
+            0
+        } else {
+            REPEATS
         };
         let mut tries = 0;
         loop {
             match self.register(run, approved.take(), signer, &join).await {
                 Ok(()) => break,
-                Err(error) if tries < REPEATS && answer_is_missing(&error) => {
+                Err(error) if tries < repeats && answer_is_missing(&error) => {
                     self.clock.sleep(pause(tries)).await;
                     tries += 1;
                 }
                 Err(error) => {
                     if is_final(&error) {
                         self.withdraw(run).await?;
-                        self.forget()?;
                     }
                     return Err(error);
                 }
@@ -670,24 +762,34 @@ impl<'a> NewComputer<'a> {
         let mut own = Machine::load(&self.paths.machine)?;
         if enrollment_state::load(&self.paths.enrollment)?.is_some() {
             let waited = own
-                .wait_for_join(self.client, signer, &self.paths.enrollment, terminal, &join)
+                .wait_for_join_with(
+                    self.client,
+                    signer,
+                    &self.paths.enrollment,
+                    terminal,
+                    &join,
+                    self.background,
+                )
                 .await;
-            match waited {
-                Ok(()) => {}
-                Err(error) if machine::request_is_over(&error, true) || ended(&error) => {
-                    self.forget()?;
-                    return Err(Refusal::TakenBack);
+            let taken_back = match waited {
+                Ok(JoinOutcome::Finished) => false,
+                Ok(JoinOutcome::Cancelled) => true,
+                Ok(JoinOutcome::Waiting(_) | JoinOutcome::Unfinished) => {
+                    return Err(Refusal::Unfinished);
                 }
+                Err(error) if machine::request_is_over(&error, true) || ended(&error) => true,
                 Err(error) => return Err(error.into()),
+            };
+            if taken_back {
+                self.over(run).await?;
+                return Err(Refusal::TakenBack);
             }
         }
-        (run.joined, run.waits_until_ms) = (true, None);
+        run.waits_until_ms = None;
         if run.account_name.is_none() {
             run.account_name = name_with(self.client, &own, signer).await;
         }
-        // The files of the join are what counts from here, so this may fail.
-        let _ = run.save(&self.saved);
-        Ok(())
+        self.ready(run)
     }
 
     /// Brings the request to join into the account, or finds that it's there already.
@@ -746,7 +848,7 @@ impl<'a> NewComputer<'a> {
             machine_key_id: run.machine_key_id.clone(),
         };
         run.joining = true;
-        run.save(&self.saved)?;
+        self.save(run, SignIn::Keep)?;
         let before = Machine::load(&self.paths.machine).ok();
         let sent = pair_login::register(
             self.client,
@@ -796,13 +898,17 @@ impl<'a> NewComputer<'a> {
 
     // ---- A run that was saved ----
 
-    pub fn has_saved_run(&self) -> bool {
-        saved::load(&self.saved).is_some()
+    fn saved_run(&self) -> Option<SavedRun> {
+        enrollment_state::load_run(&self.paths.enrollment)
+            .ok()
+            .flatten()
     }
 
     /// The key that the saved run was approved with.
     pub fn saved_key_id(&self) -> Option<String> {
-        saved::load(&self.saved).map(|run| run.machine_key_id)
+        self.saved_run()
+            .map(|run| run.machine_key_id)
+            .or_else(|| saved::load_page(&self.page).map(|page| page.machine_key_id))
     }
 
     /// Goes on with the saved run in the foreground.
@@ -811,13 +917,13 @@ impl<'a> NewComputer<'a> {
         signer: &VaultSigner,
         terminal: &impl Terminal,
     ) -> Result<Answer, Refusal> {
-        let Some(mut run) = saved::load(&self.saved) else {
-            return Ok(Answer::StartOver);
+        let Some(mut run) = self.saved_run() else {
+            return match saved::load_page(&self.page) {
+                Some(page) => self.show_page(&page, signer).await,
+                None => Ok(Answer::StartOver),
+            };
         };
         self.kept.set(true);
-        if run.joined {
-            return self.show_joined(&mut run, signer).await;
-        }
         let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
         if self.is_registered(&run)? || (run.joining && self.has_sent(&run)?) {
             self.line(&Line::Resumed)?;
@@ -850,8 +956,7 @@ impl<'a> NewComputer<'a> {
             }
         };
         let Some(view) = view else {
-            self.forget()?;
-            self.steps.stop(&run.request).await;
+            self.over(&run).await?;
             return if run.added {
                 Err(Refusal::TakenBack)
             } else {
@@ -860,11 +965,11 @@ impl<'a> NewComputer<'a> {
         };
         match view.state.as_str() {
             "ended" => {
-                self.forget()?;
+                self.over(&run).await?;
                 return Err(Refusal::TakenBack);
             }
             "declined" => {
-                self.forget()?;
+                self.over(&run).await?;
                 return Err(Refusal::NotAdded);
             }
             _ => {}
@@ -877,10 +982,9 @@ impl<'a> NewComputer<'a> {
             Some(approved) => approved,
             None => match self.after_last_message(&run, &service).await? {
                 Receipt::Approved(approved) => approved,
-                Receipt::ConnectOnly => return self.connected_only(&mut run, accepted),
+                Receipt::ConnectOnly => return self.connected_only(&run, accepted),
                 Receipt::RanOut => {
-                    self.forget()?;
-                    self.steps.stop(&run.request).await;
+                    self.over(&run).await?;
                     return Ok(Answer::StartOver);
                 }
             },
@@ -898,13 +1002,9 @@ impl<'a> NewComputer<'a> {
     }
 
     /// Both halves are in. Until somebody accepts the account here, the page is shown again.
-    async fn show_joined(
-        &self,
-        run: &mut SavedRun,
-        signer: &VaultSigner,
-    ) -> Result<Answer, Refusal> {
+    async fn show_page(&self, page: &Page, signer: &VaultSigner) -> Result<Answer, Refusal> {
         let removed = match Machine::load(&self.paths.machine) {
-            Ok(own) if own.key_id.is_some() && own.account == run.account => {
+            Ok(own) if own.key_id.is_some() && own.account == page.account => {
                 match own
                     .exchange(self.client, signer, machine::ACCOUNT_AUD)
                     .await
@@ -919,12 +1019,20 @@ impl<'a> NewComputer<'a> {
             Err(error) => return Err(error.into()),
         };
         if removed || self.is_accepted().await {
-            self.forget()?;
+            saved::forget_page(&self.page)?;
             return Ok(Answer::StartOver);
         }
+        let joined = Joined {
+            account: &page.account,
+            account_name: page.account_name.as_deref(),
+            by: page.by.as_deref(),
+            waits_until_ms: page.waits_until_ms,
+            works_with: &page.works_with,
+            accepted: false,
+        };
         self.line(&Line::Resumed)?;
-        self.line(&Line::Added(self.joined(run, false)))?;
-        self.line(&Line::Done(self.joined(run, false)))?;
+        self.line(&Line::Added(joined))?;
+        self.line(&Line::Done(joined))?;
         Ok(Answer::Done)
     }
 
@@ -981,65 +1089,74 @@ impl<'a> NewComputer<'a> {
         self.line(&Line::Done(joined))
     }
 
-    /// Finishes the saved run without a person, once the service lets it. `None` means that there
-    /// is nothing left for it to do.
+    /// Finishes the saved run without a word, once the service lets it. `None` means that the
+    /// request ended without an approval, or that there was no run.
     pub async fn finish_quietly(
         &self,
         signer: &VaultSigner,
         terminal: &impl Terminal,
     ) -> Result<Option<String>, Refusal> {
-        let Some(mut run) = saved::load(&self.saved) else {
+        let Some(mut run) = enrollment_state::load_run(&self.paths.enrollment)? else {
             return Ok(None);
         };
         self.kept.set(true);
-        if run.joined {
-            // Only its page is still open. The caller checks the computer like any other.
-            if self.is_accepted().await {
-                self.forget()?;
-            }
-            return Ok(None);
-        }
+        let mut credentials = None;
         if !(self.is_registered(&run)? || (run.joining && self.has_sent(&run)?)) {
             let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
             let view = match service.read(&run.keys(), 4, 0).await {
                 Ok(view) => view,
-                Err(error) if is_gone(&error) => {
-                    self.forget()?;
-                    return if run.added {
-                        Err(Refusal::TakenBack)
-                    } else {
-                        Ok(None)
-                    };
-                }
+                Err(error) if is_gone(&error) => return self.gone(&run).await,
                 Err(error) => return Err(error.into()),
             };
             match (view.state.as_str(), view.add) {
                 ("ended", _) => {
-                    self.forget()?;
+                    self.over(&run).await?;
                     return Err(Refusal::TakenBack);
                 }
                 ("declined", _) => {
-                    self.forget()?;
+                    self.over(&run).await?;
                     return Err(Refusal::NotAdded);
                 }
                 (_, Some(approved)) => {
-                    self.check_account(&run, &approved).await?;
+                    self.approved(&mut run, &approved).await?;
                     if approved.credentials.is_none() {
                         return Err(Refusal::NotYet(Some(approved.works_at_ms)));
                     }
-                    run.added = true;
-                    self.join(&mut run, Some(approved), signer, terminal)
-                        .await?;
+                    credentials = Some(approved);
                 }
-                _ => return Err(Refusal::NotYet(None)),
+                _ => {
+                    // The run before this one could have ended before its last message left.
+                    match service.send_message(&run.keys(), 4, &run.m4).await {
+                        Ok(()) => {}
+                        Err(error) if is_conflict(&error) => {}
+                        Err(error) if is_gone(&error) => return self.gone(&run).await,
+                        Err(error) => return Err(error.into()),
+                    }
+                    if !run.connect_only {
+                        return Err(Refusal::NotYet(None));
+                    }
+                    self.ready(&run)?;
+                    return Ok(Some(run.account));
+                }
             }
-        } else {
-            self.join(&mut run, None, signer, terminal).await?;
+        } else if let Some(quiet) = self.background {
+            quiet.approved.set(true);
         }
+        self.join(&mut run, credentials, signer, terminal).await?;
         if self.is_accepted().await {
-            self.forget()?;
+            saved::forget_page(&self.page)?;
         }
         Ok(Some(run.account))
+    }
+
+    /// The service doesn't have the request any more.
+    async fn gone(&self, run: &SavedRun) -> Result<Option<String>, Refusal> {
+        self.over(run).await?;
+        if run.added {
+            Err(Refusal::TakenBack)
+        } else {
+            Ok(None)
+        }
     }
 
     // ---- A sign-in of this computer that waits beside the code ----
@@ -1169,10 +1286,105 @@ pub async fn name_with(
         .or_else(|| labels().next())
 }
 
+/// `ck account login --finish` for a saved run. The outer `None` means that there is none.
+pub(crate) async fn finish_in_background(
+    client: &AccountClient,
+    paths: &Paths,
+    quiet: &Quiet,
+    terminal: &impl Terminal,
+) -> Option<Result<Option<String>, Refusal>> {
+    let run = match enrollment_state::load_run(&paths.enrollment) {
+        Ok(run) => run?,
+        Err(error) => return Some(Err(error.into())),
+    };
+    let finish = async {
+        let signer = VaultSigner::from_env()?
+            .until(quiet.deadline)
+            .for_machine(Some(&run.machine_key_id))?;
+        let computer = NewComputer {
+            background: Some(quiet),
+            ..NewComputer::new(client, paths, true)?
+        };
+        computer.finish_quietly(&signer, terminal).await
+    };
+    Some(finish.await)
+}
+
+/// What `ck account status` says about a saved run. It asks the service once and changes nothing.
+/// `None` if there is no run, or if it's further than this and the ordinary answer fits.
+pub(crate) async fn joining() -> Result<Option<Joining>, Error> {
+    let paths = Paths {
+        machine: machine::state_path()?,
+        enrollment: enrollment_state::path()?,
+    };
+    let Some(run) = enrollment_state::load_run(&paths.enrollment)? else {
+        return Ok(None);
+    };
+    let registered = enrollment_state::load(&paths.enrollment)?
+        .is_some_and(|pending| pending.device_id == run.request);
+    let has_key = Machine::load(&paths.machine)
+        .is_ok_and(|own| own.key_id.is_some() && own.account == run.account);
+    if registered || has_key {
+        return Ok(None);
+    }
+    let clock = Clock::new();
+    let view = match Adds::new(&run.material.rendezvous_url, &clock) {
+        Ok(service) => service.read(&run.keys(), 4, 0).await.map_err(Some),
+        Err(_) => Err(None),
+    };
+    let waits = |until_ms: Option<u64>| {
+        (
+            JoiningState::Waiting,
+            until_ms,
+            Refusal::NotYet(until_ms).to_string(),
+        )
+    };
+    let over = |why: Refusal| (JoiningState::Cancelled, None, why.to_string());
+    let approved = || {
+        let message = "This computer was added to your account. It finishes by itself in a few minutes, or at once with `ck account login --pair --resume`.";
+        (JoiningState::Approved, None, message.to_owned())
+    };
+    let (state, by_itself_at_ms, message) = match view {
+        Ok(view) => match (view.state.as_str(), view.add) {
+            ("ended", _) => over(Refusal::TakenBack),
+            ("declined", _) => over(Refusal::NotAdded),
+            (_, Some(add)) if add.credentials.is_none() => waits(Some(add.works_at_ms)),
+            (_, Some(_)) => approved(),
+            _ => waits(None),
+        },
+        Err(Some(error)) if is_gone(&error) => over(if run.added {
+            Refusal::TakenBack
+        } else {
+            Refusal::NotAdded
+        }),
+        // What was known the last time.
+        Err(_) if run.waits_until_ms.is_some() => waits(run.waits_until_ms),
+        Err(_) if run.added => approved(),
+        Err(_) => (
+            JoiningState::Unknown,
+            None,
+            "This computer couldn't ask now whether your device has allowed it.".to_owned(),
+        ),
+    };
+    Ok(Some(Joining {
+        state,
+        account_id: run.account,
+        by_itself_at_ms,
+        message,
+        refusal: None,
+    }))
+}
+
 /// Whether somebody still has to accept the account that this computer was added to.
 pub(crate) async fn waits_for_a_person() -> bool {
-    let known = saved::path().ok().and_then(|path| saved::load(&path));
-    if !known.is_some_and(|run| run.added) {
+    let run = enrollment_state::path()
+        .and_then(|path| enrollment_state::load_run(&path))
+        .ok()
+        .flatten();
+    let page = saved::page_path()
+        .ok()
+        .and_then(|path| saved::load_page(&path));
+    if page.is_none() && !run.is_some_and(|run| run.added) {
         return false;
     }
     let status = Steps.quick_status().await;

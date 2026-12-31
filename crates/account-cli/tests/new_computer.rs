@@ -294,6 +294,71 @@ impl Setup {
         self.service.with(|service| service.earlier = Some(view));
     }
 
+    /// The run is saved, so that the next one goes on with it.
+    fn has_run(&self) -> bool {
+        let Ok(bytes) = fs::read(self.state("enrollment.json")) else {
+            return false;
+        };
+        let saved: Value = serde_json::from_slice(&bytes).unwrap();
+        saved["new_computer"]["request"].is_string()
+    }
+
+    fn keeps_nothing(&self) -> bool {
+        !self.has_run() && !self.state("new-computer.json").exists()
+    }
+
+    /// How often Connected Devices was told that the request is over.
+    fn told_the_end(&self) -> usize {
+        let steps = self.steps();
+        let ended = |call: &&Value| call["args"][0] == "new-stop" && call["input"]["ended"] == true;
+        steps.iter().filter(ended).count()
+    }
+
+    /// The one line of `login --finish`.
+    fn finish(&self) -> Value {
+        self.finish_with(&[])
+    }
+
+    fn finish_with(&self, env: &[(&str, &str)]) -> Value {
+        let mut command = self.command(&["login", "--finish"]);
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let line: Value = serde_json::from_str(&stdout).unwrap();
+        let failed = i32::from(line["state"] == "failed");
+        assert_eq!(output.status.code(), Some(failed), "{stdout}");
+        line
+    }
+
+    /// Ends the program after its last message left, before it hears of an approval.
+    fn is_interrupted(&self) {
+        self.service.with(|service| {
+            service.hangs = Some(Box::new(|route, request| {
+                route == "GET /v1/adds/:id"
+                    && request.query.as_deref().unwrap().starts_with("after=4")
+            }));
+        });
+        let asked = || {
+            self.service.with(|service| {
+                let last = |(_, request): &(String, support::standin::Request)| {
+                    let query = request.query.as_deref();
+                    query.is_some_and(|query| query.starts_with("after=4"))
+                };
+                service.seen.iter().any(last)
+            })
+        };
+        let running = self.start();
+        running.expect_all(&["add", "taken"]);
+        wait_until("the question after the last message", asked);
+        running.kill();
+        self.service.with(|service| service.hangs = None);
+        assert!(self.has_run());
+    }
+
     fn has_joined(&self) -> bool {
         Machine::load(&self.state("machine.json"))
             .is_ok_and(|own| own.key_id.as_deref() == Some(MACHINE_KEY))
@@ -585,7 +650,7 @@ fn every_recorded_run_is_what_the_program_prints() {
         .is(&["add", "taken", "added", "done"], 0);
     setup.set("over", json!(true));
     is_recorded(&setup.run(&ACCEPT), "continue-pressed-too-late");
-    assert!(!setup.state("new-computer.json").exists());
+    assert!(setup.keeps_nothing());
 
     let setup = one(from_another_network())
         .with("works_with", only_studio())
@@ -775,7 +840,8 @@ fn nobody_scans() -> Setup {
 fn nothing_is_left(setup: &Setup) {
     assert!(setup.service.with(|service| service.is_withdrawn(0)));
     assert_eq!(setup.count("new-stop"), 1);
-    assert!(!setup.state("new-computer.json").exists());
+    assert_eq!(setup.told_the_end(), 0);
+    assert!(setup.keeps_nothing());
     assert!(!setup.state("machine.json").exists());
 }
 
@@ -831,7 +897,7 @@ fn a_signal_while_the_person_is_asked_ends_the_run_at_once() {
     assert_eq!(signal(&mut running, libc::SIGTERM), Some(libc::SIGTERM));
     assert!(asked.elapsed() < Duration::from_secs(20));
     assert_eq!(setup.count("new-stop"), 1);
-    assert!(!setup.state("new-computer.json").exists());
+    assert!(setup.keeps_nothing());
 }
 
 /// The device can approve from the last message on, so the run has to be found again.
@@ -853,7 +919,8 @@ fn a_signal_after_the_last_message_keeps_the_run() {
         setup.service.count("GET /v1/adds/:id") >= 3
     });
     assert_eq!(signal(&mut running, libc::SIGTERM), Some(libc::SIGTERM));
-    platform::assert_private_file(&setup.state("new-computer.json"));
+    platform::assert_private_file(&setup.state("enrollment.json"));
+    assert!(setup.has_run());
     assert_eq!(setup.service.count("DELETE /v1/adds/:id"), 0);
     assert_eq!(setup.count("new-stop"), 0);
 }
@@ -894,10 +961,7 @@ fn a_last_message_that_never_left_is_sent_by_the_next_run() {
     wait_until("the last message", || {
         setup.service.count("POST /v1/adds/:id/messages") == 2
     });
-    assert!(
-        setup.state("new-computer.json").exists(),
-        "saved before the last message"
-    );
+    assert!(setup.has_run(), "saved before the last message");
     running.kill();
     setup.service.with(|service| service.hangs = None);
     setup.new_computer().is(&["resumed", "added", "done"], 0);
@@ -937,7 +1001,8 @@ fn a_no_or_a_withdrawal_after_the_last_message_forgets_the_run() {
         ran.is(&["add", "taken", "refused"], 3);
         assert_eq!(ran.refused()["code"], "not_added");
         assert_eq!(ran.refused()["message"], message);
-        assert!(!setup.state("new-computer.json").exists());
+        assert_eq!(setup.told_the_end(), 1);
+        assert!(setup.keeps_nothing());
         assert!(!setup.has_joined());
     }
 }
@@ -960,7 +1025,7 @@ fn an_approval_for_another_account_joins_nothing() {
         assert!(service.is_withdrawn(0));
     });
     assert_eq!(setup.service.count("POST /v1/device/pair/challenge"), 0);
-    assert!(!setup.state("new-computer.json").exists());
+    assert!(setup.keeps_nothing());
     assert!(!setup.state("machine.json").exists());
 }
 
@@ -989,7 +1054,7 @@ fn after_ten_minutes_the_background_finishes_and_not_before() {
     assert!(early.stdout.is_empty());
     assert!(!setup.has_joined());
     assert_eq!(setup.service.count("POST /v1/device/pair/challenge"), 0);
-    assert!(setup.state("new-computer.json").exists());
+    assert!(setup.has_run());
 
     setup.service.with(|service| service.time_has_come());
     let ran = setup.run(&RESUME);
@@ -1026,17 +1091,14 @@ fn a_computer_that_was_accepted_while_it_waited_is_finished_too() {
         .new_computer()
         .is(&["add", "taken", "added", "done"], 0);
     setup.run(&ACCEPT).is(&["accepted", "done"], 0);
-    assert!(
-        setup.state("new-computer.json").exists(),
-        "the background still needs it"
-    );
+    assert!(setup.has_run(), "the background still needs it");
     let again = setup.new_computer();
     again.is(&["resumed", "added", "done"], 0);
     assert_eq!(again.lines()[2]["accepted"], true);
     setup.service.with(|service| service.time_has_come());
     assert_eq!(setup.run(&RESUME).code, Some(0));
     assert!(setup.has_joined());
-    assert!(!setup.state("new-computer.json").exists());
+    assert!(setup.keeps_nothing());
     setup.set(
         "start_refusal",
         json!({"code": "already_connected", "detail": {"account_id": ACCOUNT}}),
@@ -1066,12 +1128,308 @@ fn an_approval_that_is_taken_back_in_the_ten_minutes_leaves_the_computer_outside
             assert_eq!(ran.refused()["message"], TAKEN_BACK);
         }
         assert!(!setup.has_joined());
-        assert!(!setup.state("new-computer.json").exists());
+        assert!(setup.keeps_nothing());
         // The way in is open again.
         setup
             .new_computer()
             .is(&["add", "taken", "added", "done"], 0);
     }
+}
+
+// ---- In the background: `login --finish` ----
+
+#[test]
+fn finish_waits_for_the_time_and_then_joins() {
+    let setup = Setup::new(vec![from_another_network()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    let file = setup.state("enrollment.json");
+    let saved = (
+        fs::read(&file).unwrap(),
+        fs::metadata(&file).unwrap().modified().unwrap(),
+    );
+    // The service decides, whatever the clock of this computer says.
+    for now in [WORKS_AT - 1, WORKS_AT, WORKS_AT * 2] {
+        assert_eq!(
+            setup.finish_with(&[("CK_ACCOUNT_TEST_NOW_MS", &now.to_string())]),
+            json!({"state": "waiting", "by_itself_at_ms": WORKS_AT})
+        );
+    }
+    assert!(!setup.has_joined());
+    assert_eq!(setup.service.count("POST /v1/device/pair/challenge"), 0);
+    // The vault asks more often after a change of the file, so waiting must not change it.
+    let now = (
+        fs::read(&file).unwrap(),
+        fs::metadata(&file).unwrap().modified().unwrap(),
+    );
+    assert!(saved == now);
+
+    setup.service.with(|service| service.time_has_come());
+    assert_eq!(
+        setup.finish(),
+        json!({"state": "finished", "account_id": ACCOUNT})
+    );
+    assert!(setup.has_joined());
+    assert!(!file.exists(), "the vault stops asking");
+    assert_eq!(setup.finish(), json!({"state": "none"}));
+    assert_eq!(setup.told_the_end(), 0);
+
+    // Nobody has pressed "Continue" yet, so the page comes again with all that it said.
+    let ran = setup.new_computer();
+    ran.is(&["resumed", "added", "done"], 0);
+    assert_eq!(ran.lines()[2]["by"], "iPhone");
+    assert_eq!(ran.lines()[2]["waits_until_ms"], Value::Null);
+}
+
+#[test]
+fn finish_waits_without_a_time_until_the_device_has_decided() {
+    let undecided = Plan {
+        then: Then::NeverApproves,
+        ..plan()
+    };
+    let setup = Setup::new(vec![undecided]);
+    setup.is_interrupted();
+    assert_eq!(setup.finish(), json!({"state": "waiting"}));
+    assert!(setup.has_run());
+    let sent = setup.service.bodies("POST /v1/adds/:id/messages");
+    assert_eq!(sent[1], sent[2], "the last message again, the same bytes");
+    setup
+        .service
+        .with(|service| service.change_what_follows(Then::Approves(0)));
+    assert_eq!(setup.finish()["state"], "finished");
+    assert!(setup.has_joined());
+}
+
+#[test]
+fn finish_puts_an_older_sign_in_back_if_the_new_run_ends_without_an_approval() {
+    for gone in [false, true] {
+        let undecided = Plan {
+            then: Then::NeverApproves,
+            ..plan()
+        };
+        let setup = Setup::new(vec![undecided, second()]);
+        setup.has_signed_in("pending");
+        let file = setup.state("enrollment.json");
+        let (sign_in, machine) = (
+            fs::read(&file).unwrap(),
+            fs::read(setup.state("machine.json")).unwrap(),
+        );
+        setup.is_interrupted();
+        assert_ne!(fs::read(&file).unwrap(), sign_in);
+        setup.service.with(|service| {
+            if gone {
+                service.expire();
+            } else {
+                service.change_what_follows(Then::Declines);
+            }
+        });
+        assert_eq!(setup.finish(), json!({"state": "cancelled"}));
+        assert_eq!(fs::read(&file).unwrap(), sign_in);
+        assert_eq!(fs::read(setup.state("machine.json")).unwrap(), machine);
+        assert_eq!(setup.told_the_end(), 1);
+        // The next one is about the older sign-in again.
+        assert_eq!(setup.finish()["state"], "waiting");
+        // Connected Devices takes a new code only now.
+        setup
+            .new_computer()
+            .is(&["add", "taken", "added", "done"], 0);
+    }
+}
+
+#[test]
+fn an_approval_ends_an_older_sign_in() {
+    let setup = Setup::new(vec![from_another_network()]);
+    setup.has_signed_in("pending");
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(setup.state("enrollment.json")).unwrap()).unwrap();
+    assert!(saved.get("sign_in").is_none());
+    setup.service.with(|service| service.time_has_come());
+    assert_eq!(setup.finish()["state"], "finished");
+    assert!(!setup.state("enrollment.json").exists());
+}
+
+#[test]
+fn finish_reports_an_approval_that_was_taken_back() {
+    let setup = Setup::new(vec![from_another_network(), second()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup
+        .service
+        .with(|service| service.change_what_follows(Then::TakenBack));
+    assert_eq!(setup.finish(), json!({"state": "cancelled"}));
+    assert!(setup.keeps_nothing() && !setup.has_joined());
+    assert_eq!(setup.told_the_end(), 1);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+}
+
+#[test]
+fn finish_and_a_running_code_keep_out_of_each_others_way() {
+    let setup = nobody_scans();
+    let running = setup.start();
+    running.expect("add");
+    assert_eq!(setup.finish(), json!({"state": "busy"}));
+    running.kill();
+
+    let setup = Setup::new(vec![from_another_network()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    let asked = setup.service.count("GET /v1/adds/:id");
+    setup.service.with(|service| {
+        service.hangs = Some(Box::new(|route, _| route == "GET /v1/adds/:id"));
+    });
+    let mut finish = setup
+        .command(&["login", "--finish"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the question of --finish", || {
+        setup.service.count("GET /v1/adds/:id") > asked
+    });
+    let ran = setup.new_computer();
+    finish.kill().unwrap();
+    finish.wait().unwrap();
+    ran.is(&["refused"], 1);
+    assert_eq!(ran.refused()["code"], "enrollment_busy");
+    assert!(setup.has_run());
+}
+
+#[test]
+fn finish_that_breaks_off_is_unfinished_and_the_next_one_goes_on() {
+    for route in [
+        "POST /v1/device/pair/challenge",
+        "POST /v1/machine/enrollments/:id/collect",
+    ] {
+        let setup = Setup::new(vec![from_another_network()]);
+        setup
+            .new_computer()
+            .is(&["add", "taken", "added", "done"], 0);
+        setup.service.with(|service| {
+            service.time_has_come();
+            service.lost = vec![route];
+        });
+        assert_eq!(setup.finish(), json!({"state": "unfinished"}), "{route}");
+        assert!(setup.has_run(), "{route}");
+        assert_eq!(setup.finish()["state"], "finished", "{route}");
+        assert!(setup.has_joined());
+        assert!(!setup.state("enrollment.json").exists());
+    }
+    // The same if its time is over.
+    let setup = Setup::new(vec![from_another_network()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup.service.with(|service| {
+        service.time_has_come();
+        service.hangs = Some(Box::new(|route, _| {
+            route == "POST /v1/device/pair/challenge"
+        }));
+    });
+    assert_eq!(
+        setup.finish_with(&[("CK_ACCOUNT_TEST_FINISH_TIMEOUT_MS", "3000")]),
+        json!({"state": "unfinished"})
+    );
+    setup.service.with(|service| service.hangs = None);
+    assert_eq!(setup.finish()["state"], "finished");
+}
+
+/// Connected Devices would forget an approval that still counts.
+#[test]
+fn without_an_answer_connected_devices_is_never_told_that_it_is_over() {
+    const READ: &str = "GET /v1/adds/:id";
+    let setup = Setup::new(vec![from_another_network()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup.service.with(|service| service.lost = vec![READ]);
+    assert_eq!(setup.finish(), json!({"state": "unreachable"}));
+    setup.service.with(|service| {
+        service
+            .refusals
+            .insert(READ, vec![(503, json!({})), (502, json!({}))]);
+    });
+    assert_eq!(setup.finish(), json!({"state": "unreachable"}));
+    assert_eq!(setup.run(&RESUME).code, Some(1));
+    // The same for an app that asks again and again.
+    setup.service.with(|service| service.lost = vec![READ; 5]);
+    setup.new_computer().is(&["resumed", "refused"], 1);
+    assert_eq!(setup.told_the_end(), 0);
+    assert_eq!(setup.count("new-stop"), 0);
+    assert!(setup.has_run());
+    setup.service.with(|service| service.time_has_come());
+    assert_eq!(setup.finish()["state"], "finished");
+}
+
+/// A device's "yes" can be stored although this program never got the answer of that step.
+#[test]
+fn a_used_up_code_leaves_a_stored_approval_alone() {
+    let wrong = Plan {
+        scan: Scan::Wrong,
+        ..plan()
+    };
+    let setup = Setup::new(vec![wrong, second()]);
+    setup
+        .new_computer()
+        .is(&["add", "add", "taken", "added", "done"], 0);
+    assert_eq!(setup.count("new-stop"), 1);
+    assert_eq!(setup.told_the_end(), 0);
+
+    let setup = Setup::new(vec![plan(), second()]).with("lost_approval", json!(true));
+    setup
+        .new_computer()
+        .is(&["add", "taken", "add", "taken", "added", "done"], 0);
+    assert!(setup.service.with(|service| service.is_withdrawn(0)));
+    assert_eq!(setup.told_the_end(), 1, "the service said that it's over");
+}
+
+#[test]
+fn the_status_names_the_time_of_a_waiting_computer() {
+    let setup = Setup::new(vec![from_another_network()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    let joining = || {
+        let ran = setup.run(&["status", "--json"]);
+        let status: Value = serde_json::from_str(&ran.stdout).unwrap();
+        assert_eq!(status["signed_in"], false);
+        status["joining"].clone()
+    };
+    let waiting = json!({"state": "waiting", "account_id": ACCOUNT, "by_itself_at_ms": WORKS_AT});
+    assert_eq!(joining(), waiting);
+    let text = setup.run(&["status"]).stdout;
+    assert!(
+        text.contains("works with your other computers from"),
+        "{text}"
+    );
+    assert!(!text.contains("4711") && !text.contains("code"), "{text}");
+    // Without an answer of the service, what was known before still counts.
+    setup
+        .service
+        .with(|service| service.lost = vec!["GET /v1/adds/:id"]);
+    assert_eq!(joining(), waiting);
+    setup.service.with(|service| service.time_has_come());
+    assert_eq!(
+        joining(),
+        json!({"state": "approved", "account_id": ACCOUNT})
+    );
+    setup
+        .service
+        .with(|service| service.change_what_follows(Then::TakenBack));
+    assert_eq!(
+        joining(),
+        json!({"state": "cancelled", "account_id": ACCOUNT})
+    );
+    // Only looking changes nothing.
+    assert!(setup.has_run());
+    assert_eq!(setup.told_the_end(), 0);
 }
 
 // ---- Lost answers ----
@@ -1215,7 +1573,7 @@ fn the_services_refusals_are_plain_sentences() {
         ran.is(&["add", "taken", "added", "refused"], 1);
         assert_eq!(ran.refused()["message"], expected);
         assert_eq!(ran.refused()["code"], name, "{code}");
-        assert_eq!(setup.state("new-computer.json").exists(), kept, "{code}");
+        assert_eq!(setup.has_run(), kept, "{code}");
     }
 }
 
@@ -1314,7 +1672,10 @@ fn a_waiting_sign_in_stays_until_the_new_approval_takes_its_place() {
     wait_until("the question after the last message", || {
         setup.service.count("GET /v1/adds/:id") >= 3
     });
-    assert_eq!(fs::read(setup.state("enrollment.json")).unwrap(), before);
+    let both: Value =
+        serde_json::from_slice(&fs::read(setup.state("enrollment.json")).unwrap()).unwrap();
+    let before: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(both["sign_in"], before, "it stays beside the new run");
     running.kill();
     setup.service.with(|service| service.hangs = None);
     setup.new_computer().is(&["resumed", "added", "done"], 0);

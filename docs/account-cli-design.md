@@ -163,24 +163,33 @@ or `ck setup` draws, and never prompts. `new_computer.rs` runs it; the help page
   a monotonic clock from the time of the request, unless a device has taken it. A wrong code or an
   exchange that broke off also gives a new code. Connected Devices counts them and can refuse more.
 - **The last message.** The other device approves only after this computer's last message. The run is
-  saved before that message leaves: `new-computer.json`, owner-only, beside `machine.json`. An end of
-  the program before then withdraws the request and leaves nothing. A later run sends the saved
-  message again if needed, and asks the service what became of the request. A lost reply is always
-  recovered with the same bytes.
+  saved in `enrollment.json` before that message leaves. An end of the program before then withdraws
+  the request and leaves nothing. A later run sends the saved message again if needed, and asks the
+  service what became of the request. A lost reply is always recovered with the same bytes.
+- **`enrollment.json` in two forms.** With such a run it is `{"new_computer":{…},"sign_in":{…}}`, where
+  `sign_in` is a sign-in that waits, if there is one. Otherwise it is that sign-in alone, as before.
+  Each side changes only its own part, in one step under the folder's lock. An older `ck account`
+  refuses the new form as unreadable.
+- **Connected Devices** stores the approval too, and makes no new code while it has one. Only
+  `join new-stop` with `ended: true` drops it, and only after the service called the request declined,
+  ended or gone, or confirmed that it was withdrawn. A missing answer never counts as that.
 - **The account.** The service and the approving device each name it. If they differ, nothing is
   joined.
 - **The join.** The service's approval carries what a completed sign-in gives a computer, so the
   registration, both halves and their recovery are those of `--pair`.
 - **Another network.** This computer then has to wait. The service holds the credentials back, and
-  only their absence decides that, never the clock here. The run ends with `done`; Connected Devices
-  later runs `ck account login --pair --resume` in the background, which joins. If the approval was
-  taken back, the saved run is dropped and nothing joins.
+  only their absence decides that, never the clock here. The run ends with `done`. The credential
+  vault runs `ck account login --finish` while `enrollment.json` exists: `waiting` with
+  `by_itself_at_ms` before the time, then it joins. `login --pair --resume` does the same for a
+  person. If the approval was taken back, `--finish` says `cancelled`, the run is dropped and nothing
+  joins. `ck account status` shows the wait in `joining`.
 - **Accepting.** Somebody else could have scanned the screen first. So the computer connects with
   nobody until `ck account devices accept` is run on it, after the page has named the account and the
-  device. The saved run stays until then, and `ck account status` says so in text.
-- **A waiting sign-in** of this computer doesn't stop a code and isn't withdrawn. Its saved request is
-  replaced only by the new registration, whose approval ends it at the service. If it was approved
-  first, that one is finished instead.
+  device. Until then `new-computer.json`, without any secret, keeps what that page says, and
+  `ck account status` says so in text.
+- **A waiting sign-in** of this computer doesn't stop a code and isn't withdrawn. It stays in `enrollment.json`
+  beside the run and is alone there again if the run ends without an approval. An approval ends it,
+  also at the service. If it was approved first, that one is finished instead.
 
 ### Checking a saved pair request
 

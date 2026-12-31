@@ -298,7 +298,34 @@ impl Steps {
         }
     }
 
-    /// Makes the code worthless. If that fails, the end of the request does the same.
+    /// Ends an approval that Connected Devices has stored. Only for a request that the account
+    /// service has called over, never on a guess: the approval could still count otherwise. No new
+    /// code can be made before this has worked.
+    pub(super) async fn end(&self, request: &str, clock: &Clock) -> Result<(), StepFailure> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            request: &'a str,
+            ended: bool,
+        }
+        let input = Input {
+            request,
+            ended: true,
+        };
+        let give_up = clock.now() + STARTUP_WAIT;
+        loop {
+            match self.ask("new-stop", &input, STEP_TIME, &[]).await {
+                Err(StepFailure::Step(error))
+                    if error.still_starting() && clock.now() + STARTUP_POLL <= give_up =>
+                {
+                    clock.sleep(STARTUP_POLL).await;
+                }
+                reply => return reply.map(|_| ()),
+            }
+        }
+    }
+
+    /// Makes the code worthless. If that fails, the end of the request does the same. An approval
+    /// that is stored already stays.
     pub(super) async fn stop(&self, request: &str) {
         let _ = self
             .ask("new-stop", &OfRequest { request }, STEP_TIME, &[])

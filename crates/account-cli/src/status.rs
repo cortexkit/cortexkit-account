@@ -573,6 +573,9 @@ async fn report_with_options(
     show_local_approval: bool,
     check_pair: bool,
 ) -> Result<Report, DevicesError> {
+    if let Some(joining) = crate::new_computer::joining().await? {
+        return Ok(Report::joining(joining));
+    }
     let machine = match Machine::load(&machine::state_path()?) {
         Ok(machine) => machine,
         Err(machine::Error::NotEnrolled) => return Ok(Report::signed_out()),

@@ -128,6 +128,10 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
                 fs::write(root.join("hangs"), "").unwrap();
                 std::thread::park_timeout(std::time::Duration::from_secs(60));
             }
+            // Only the end of the request at the service makes room for another one.
+            if state["stored"].is_string() && state["joined"].is_null() {
+                refuse(3, "approval_stored", Value::Null);
+            }
             if let Some(refusal) = config["start_refusal"].as_object() {
                 refuse(
                     3,
@@ -180,6 +184,12 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             }
             state["stored"] = request.clone();
             state["waits_until_ms"] = config["waits_until_ms"].clone();
+            if config["lost_approval"] == true && state["lost_approval"].is_null() {
+                // It is stored, and only the answer doesn't come.
+                state["lost_approval"] = json!(true);
+                fs::write(root.join("cd-state.json"), state.to_string()).unwrap();
+                std::process::exit(9);
+            }
             json!({"m4": own(config, "m4", &request),
                 "account": config["account"], "by": config["by"],
                 "works_with": others(config, false),
@@ -188,7 +198,8 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
         ["new-stop"] => {
             let live = state["live"].as_array_mut().unwrap();
             live.retain(|one| *one != request);
-            if state["stored"] == request && state["joined"].is_null() {
+            assert!(input["ended"].is_null() || input["ended"] == true);
+            if input["ended"] == true && state["stored"] == request {
                 state["stored"] = Value::Null;
             }
             json!({})

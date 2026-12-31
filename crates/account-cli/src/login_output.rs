@@ -234,7 +234,7 @@ nothing_to_resume, and enrollment_cancelled if it was cancelled or the account d
 (message says which). A computer that is in the account
 already prints done, if Connected Devices is in that account too.
 It also finishes a computer that was added with --new and had to wait. Before that time it changes nothing
-and ends with exit code 4.
+and ends with exit code 4. The credential vault does the same by itself.
 
 Notes for --signed-in:
 For an app that has just signed the person in. Works only with --pair --json, not with --account.

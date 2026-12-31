@@ -15,7 +15,7 @@ use super::{
 use crate::{
     client::AccountClient,
     connected_devices::StepError,
-    enrollment_state::TransitionLock,
+    enrollment_state::{self, TransitionLock},
     machine::{self, Machine},
 };
 
@@ -26,13 +26,17 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Repeating it does no harm and gives the same answer.
 pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     let (steps, clock) = (Steps, Clock::new());
-    let path = saved::path()?;
-    let run = saved::load(&path);
+    let (path, page_path) = (enrollment_state::path()?, saved::page_path()?);
+    let run = enrollment_state::load_run(&path)?;
+    let known = run
+        .as_ref()
+        .map(saved::SavedRun::page)
+        .or_else(|| saved::load_page(&page_path));
     let status = steps.status(&clock).await?;
     let own = Machine::load(&machine::state_path()?).ok();
     let joined = own.as_ref().filter(|own| own.key_id.is_some());
-    let request = match (&run, status.accepted) {
-        (Some(run), _) => Some(run.request.clone()),
+    let request = match (&known, status.accepted) {
+        (Some(known), _) => Some(known.request.clone()),
         (None, Some(_)) => status.enrollment_id.clone(),
         (None, None) => None,
     };
@@ -49,8 +53,10 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     match steps.accept(&request).await {
         Ok(()) => {}
         Err(StepFailure::Step(StepError::Refused { code, .. })) if code == "over" => {
-            if let Ok(_lock) = TransitionLock::acquire(&crate::enrollment_state::path()?) {
-                saved::forget(&path)?;
+            // Without the lock, a run in the background finds out the same now.
+            if let Ok(_lock) = TransitionLock::acquire(&path) {
+                enrollment_state::forget_run(&path)?;
+                saved::forget_page(&page_path)?;
             }
             return Err(Refusal::NotInAccount);
         }
@@ -71,21 +77,17 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
             last = now;
         }
     }
-    let account = run
+    let account = known
         .as_ref()
-        .map(|run| run.account.clone())
+        .map(|known| known.account.clone())
         .or_else(|| last.account.clone())
         .ok_or(Refusal::NotInAccount)?;
-    let name = match run.as_ref().and_then(|run| run.account_name.clone()) {
+    let name = match known.and_then(|known| known.account_name) {
         Some(name) => Some(name),
         None => known_name(client, joined).await,
     };
-    // The saved run is needed until the computer has joined. The background may be at that now.
-    if run.is_some_and(|run| run.joined) {
-        if let Ok(_lock) = TransitionLock::acquire(&crate::enrollment_state::path()?) {
-            let _ = saved::forget(&path);
-        }
-    }
+    // A saved run stays: it is needed until the computer has joined.
+    let _ = saved::forget_page(&page_path);
     done(json, &account, name.as_deref(), &last)
 }
 

@@ -48,6 +48,9 @@ pub enum Refusal {
     /// Only the background asks before the time has come.
     #[error("{}", waits_text(*.0))]
     NotYet(Option<u64>),
+    /// The time of a run in the background is over. The next one goes on.
+    #[error("This computer is in your account, but isn't ready yet. It goes on by itself.")]
+    Unfinished,
     #[error("{}", client_text(.0))]
     Service(#[source] ClientError),
     #[error("{}", step_text(.0))]
@@ -132,7 +135,7 @@ impl Refusal {
             Self::InvalidName => "invalid_machine_name",
             Self::MissingName => "missing_machine_name",
             Self::NotInAccount => "not_in_account",
-            Self::NotYet(_) => "nothing_to_resume",
+            Self::NotYet(_) | Self::Unfinished => "nothing_to_resume",
             Self::Service(error) => client_code(error),
             Self::Step(error) => match error {
                 StepError::Terminal(terminal) => terminal_code(*terminal),
@@ -179,6 +182,15 @@ impl Refusal {
         }
     }
 
+    /// Whether an answer is missing, so that the same thing can work a little later.
+    pub(crate) fn is_without_an_answer(&self) -> bool {
+        match self {
+            Self::Service(error) => super::service::is_lost(error),
+            Self::Step(StepError::Unavailable { .. }) | Self::Pair(PairError::ReplyLost) => true,
+            _ => false,
+        }
+    }
+
     pub fn retry_after_s(&self) -> Option<u64> {
         match self {
             Self::TooManyCodes(seconds) => *seconds,
@@ -219,7 +231,7 @@ impl Refusal {
             | Self::AccountsDiffer
             | Self::NotInAccount
             | Self::Step(StepError::Refused { .. }) => 3,
-            Self::NotYet(_) | Self::Step(StepError::Unavailable { .. }) => 4,
+            Self::NotYet(_) | Self::Unfinished | Self::Step(StepError::Unavailable { .. }) => 4,
             _ => 1,
         }
     }

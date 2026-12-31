@@ -315,7 +315,8 @@ impl<'a> Adds<'a> {
     }
 
     /// Ends the request. The service also forgets it by itself, so nothing waits for long here.
-    pub(super) async fn withdraw(&self, keys: &Keys) {
+    /// True means that the service said so: it ended the request, or didn't have it any more.
+    pub(super) async fn withdraw(&self, keys: &Keys) -> bool {
         let path = format!("/v1/adds/{}", keys.request);
         let bearer = Some(keys.bearer.as_str());
         for tries in 0..3 {
@@ -330,9 +331,11 @@ impl<'a> Adds<'a> {
             .await;
             match sent {
                 Err(error) if is_lost(&error) => self.clock.sleep(pause(tries)).await,
-                _ => return,
+                Ok(_) => return true,
+                Err(error) => return is_gone(&error),
             }
         }
+        false
     }
 }
 

@@ -5,6 +5,12 @@
 //! later command collects the same request instead of starting a second ceremony or
 //! picking the newest one. The token is deleted once the request is collected or a
 //! cancellation is confirmed, and it never reaches a log or a command line.
+//!
+//! The same file also keeps the run of a computer that is added with a code
+//! (`login --pair --json --new`), because the credential vault finishes in the background
+//! whatever this file holds. A sign-in that waits stays in the file beside such a run. `load`,
+//! `save` and `clear` see only the sign-in and leave the run alone; `load_run`, `save_run` and
+//! `forget_run` do the opposite. The file goes when it holds neither.
 
 use std::{
     fs,
@@ -24,6 +30,7 @@ use crate::{
     device_scalar::{validate_hex32, validate_ulid},
     device_transcript::{MachineApprovalFingerprint, PairApprovalFingerprint},
     machine::{Error, Machine},
+    new_computer::saved::SavedRun,
     secret_file::{state_json, MAX_STATE_BYTES},
 };
 
@@ -289,6 +296,73 @@ pub(crate) fn view_machine_key_id(view: &crate::notice::EnrollmentView) -> &str 
         .map_or(&view.device_id, |machine| &machine.key_id)
 }
 
+/// What the file holds.
+#[derive(Default)]
+struct Stored {
+    pending: Option<Pending>,
+    run: Option<SavedRun>,
+}
+
+/// The form of the file with a run in it. Without one it is the sign-in alone, as earlier versions
+/// wrote it.
+#[derive(Serialize)]
+struct WithRun<'a> {
+    new_computer: &'a SavedRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in: Option<&'a Pending>,
+}
+
+impl Stored {
+    /// `None` if there is nothing left to keep.
+    fn json(&self) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+        let json = match (&self.run, &self.pending) {
+            (Some(run), sign_in) => state_json(&WithRun {
+                new_computer: run,
+                sign_in: sign_in.as_ref(),
+            }),
+            (None, Some(pending)) => state_json(pending),
+            (None, None) => return Ok(None),
+        };
+        json.map(Some).map_err(|_| Error::Invalid)
+    }
+}
+
+/// The run of a computer that is added with a code, if it was saved.
+pub(crate) fn load_run(path: &Path) -> Result<Option<SavedRun>, Error> {
+    let Some(bytes) = read_owner_only(path)? else {
+        return Ok(None);
+    };
+    Ok(decode_stored(&bytes)?.run)
+}
+
+/// What becomes of a sign-in that waits in the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignIn {
+    Keep,
+    Drop,
+}
+
+/// Saves the run. Everything in the file changes at once.
+pub(crate) fn save_run(path: &Path, run: &SavedRun, sign_in: SignIn) -> Result<(), Error> {
+    change(path, |stored| Stored {
+        pending: stored.pending.filter(|_| sign_in == SignIn::Keep),
+        run: Some(run.clone()),
+    })
+    .map(|_| ())
+}
+
+/// Drops the run. A sign-in that waited beside it is alone in the file again.
+pub(crate) fn forget_run(path: &Path) -> Result<(), Error> {
+    if load_run(path)?.is_none() {
+        return Ok(());
+    }
+    change(path, |stored| Stored {
+        run: None,
+        ..stored
+    })
+    .map(|_| ())
+}
+
 pub fn path() -> Result<PathBuf, Error> {
     Ok(crate::machine::state_path()?.with_file_name("enrollment.json"))
 }
@@ -373,7 +447,9 @@ pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
         Err(error) => return Err(Error::Io(error)),
     };
     let meta = check_owner(&file)?;
-    let mut pending = read_pending(&file, meta.len())?;
+    let Some(mut pending) = read_stored(&file, meta.len())?.pending else {
+        return Ok(None);
+    };
     pending.validate()?;
     pending.loaded = Some(Arc::new(LoadedFile {
         parent,
@@ -397,8 +473,11 @@ pub fn save(path: &Path, pending: &Pending) -> Result<(), Error> {
 #[cfg(unix)]
 pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
     pending.validate()?;
-    let body = state_json(pending).map_err(|_| Error::Invalid)?;
-    let (parent, name, file) = crate::secret_file::write_secret_atomic_tracked(path, &body)?;
+    let (parent, name, file) = change(path, |stored| Stored {
+        pending: Some(pending.clone()),
+        ..stored
+    })?
+    .ok_or(Error::Invalid)?;
     let meta = file.metadata()?;
     let mut saved = pending.clone();
     saved.loaded = Some(Arc::new(LoadedFile {
@@ -409,6 +488,61 @@ pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
         ino: meta.ino(),
     }));
     Ok(saved)
+}
+
+/// Replaces what the file holds, while no other program can change it. A file that can't be read
+/// counts as empty, so that it doesn't stop every later sign-in.
+#[cfg(unix)]
+fn change(
+    path: &Path,
+    change: impl FnOnce(Stored) -> Stored,
+) -> Result<Option<(OwnedFd, std::ffi::CString, fs::File)>, Error> {
+    let (parent, name) = crate::secret_file::open_parent(path)?;
+    crate::secret_file::lock_parent(&parent)?;
+    let stored = open_leaf(&parent, &name)
+        .map_err(Error::Io)
+        .and_then(|file| {
+            let size = check_owner(&file)?.len();
+            read_stored(&file, size)
+        })
+        .unwrap_or_default();
+    let Some(body) = change(stored).json()? else {
+        match crate::secret_file::unlink_entry(&parent, &name) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => return Ok(None),
+        }
+    };
+    let file = crate::secret_file::replace_locked(&parent, &name, &body)?;
+    crate::secret_file::unlock_parent(&parent)?;
+    Ok(Some((parent, name, file)))
+}
+
+/// The same on Windows.
+#[cfg(windows)]
+fn change(
+    path: &Path,
+    change: impl FnOnce(Stored) -> Stored,
+) -> Result<Option<(crate::secret_file::Parent, PathBuf)>, Error> {
+    let parent = crate::secret_file::Parent::open(path, true)?;
+    let leaf = parent.leaf(path)?;
+    let lock = parent.lock()?;
+    let stored = crate::secret_file::open_checked(&leaf)
+        .map_err(Error::Io)
+        .and_then(|file| read_stored(&file, file.metadata()?.len()))
+        .unwrap_or_default();
+    let Some(body) = change(stored).json()? else {
+        match fs::remove_file(&leaf) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => return Ok(None),
+        }
+    };
+    crate::secret_file::replace_locked(&parent, &leaf, &body)?;
+    drop(lock);
+    Ok(Some((parent, leaf)))
 }
 
 /// Removes only the file loaded by this session. The retained directory prevents
@@ -438,7 +572,10 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
     if meta.dev() != loaded.dev || meta.ino() != loaded.ino {
         return Ok(());
     }
-    let current = read_pending(&file, meta.len())?;
+    let stored = read_stored(&file, meta.len())?;
+    let Some(current) = &stored.pending else {
+        return Ok(());
+    };
     if current.account != expected.account
         || current.device_id != expected.device_id
         || current.ed25519_pubkey_hex != expected.ed25519_pubkey_hex
@@ -448,8 +585,15 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
     {
         return Ok(());
     }
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), loaded.name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
+    let left = Stored {
+        pending: None,
+        ..stored
+    };
+    match left.json()? {
+        Some(body) => {
+            crate::secret_file::replace_locked(&parent, &loaded.name, &body)?;
+        }
+        None => crate::secret_file::unlink_entry(&parent, &loaded.name)?,
     }
     Ok(())
 }
@@ -461,7 +605,9 @@ pub fn load(path: &Path) -> Result<Option<Pending>, Error> {
         let _lock = parent.lock()?;
         let path = parent.leaf(path)?;
         let file = crate::secret_file::open_checked(&path)?;
-        let mut pending = read_pending(&file, file.metadata()?.len())?;
+        let Some(mut pending) = read_stored(&file, file.metadata()?.len())?.pending else {
+            return Ok(None);
+        };
         pending.validate()?;
         let write_id = pending
             .write_id
@@ -502,8 +648,11 @@ pub fn save_loaded(path: &Path, pending: &Pending) -> Result<Pending, Error> {
     let write_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut saved = pending.clone();
     saved.write_id = Some(write_id.clone());
-    let body = state_json(&saved).map_err(|_| Error::Invalid)?;
-    let (parent, path) = crate::secret_file::write_tracked(path, &body)?;
+    let (parent, path) = change(path, |stored| Stored {
+        pending: Some(saved.clone()),
+        ..stored
+    })?
+    .ok_or(Error::Invalid)?;
     saved.loaded = Some(Arc::new(LoadedFile {
         parent,
         path,
@@ -526,8 +675,11 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let current = read_pending(&file, file.metadata()?.len())?;
+    let stored = read_stored(&file, file.metadata()?.len())?;
     drop(file);
+    let Some(current) = &stored.pending else {
+        return Ok(());
+    };
     if current.write_id.as_deref() == Some(loaded.write_id.as_str())
         && current.account == expected.account
         && current.device_id == expected.device_id
@@ -536,7 +688,16 @@ pub fn clear(_path: &Path, expected: &Pending) -> Result<(), Error> {
         && current.service_origin == expected.service_origin
         && current.token() == expected.token()
     {
-        fs::remove_file(&loaded.path)?;
+        let left = Stored {
+            pending: None,
+            ..stored
+        };
+        match left.json()? {
+            Some(body) => {
+                crate::secret_file::replace_locked(&loaded.parent, &loaded.path, &body)?;
+            }
+            None => fs::remove_file(&loaded.path)?,
+        }
     }
     Ok(())
 }
@@ -723,8 +884,35 @@ fn read_bounded(file: impl std::io::Read, size: u64) -> Result<Zeroizing<Vec<u8>
     Ok(bytes)
 }
 
-fn read_pending(file: impl std::io::Read, size: u64) -> Result<Pending, Error> {
-    serde_json::from_slice(&read_bounded(file, size)?).map_err(|_| Error::Invalid)
+fn read_stored(file: impl std::io::Read, size: u64) -> Result<Stored, Error> {
+    decode_stored(&read_bounded(file, size)?)
+}
+
+fn decode_stored(bytes: &[u8]) -> Result<Stored, Error> {
+    #[derive(Deserialize)]
+    struct Form {
+        new_computer: Option<serde::de::IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct WithRun {
+        new_computer: SavedRun,
+        #[serde(default)]
+        sign_in: Option<Pending>,
+    }
+    let form: Form = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    if form.new_computer.is_none() {
+        let pending = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+        return Ok(Stored {
+            pending: Some(pending),
+            run: None,
+        });
+    }
+    let both: WithRun = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    both.new_computer.validate()?;
+    Ok(Stored {
+        pending: both.sign_in,
+        run: Some(both.new_computer),
+    })
 }
 
 #[cfg(windows)]
@@ -972,13 +1160,13 @@ mod tests {
         }
         let bytes = serde_json::to_vec(&large_pair()).unwrap();
         let reads = std::cell::Cell::new(0);
-        read_pending(Counting(&bytes, &reads), bytes.len() as u64).unwrap();
+        read_stored(Counting(&bytes, &reads), bytes.len() as u64).unwrap();
         // The standard library reads the content in pieces of at least 8 KiB.
         assert!(reads.get() <= 4, "{} reads", reads.get());
         let padded = [bytes.as_slice(), &vec![b' '; MAX_STATE_BYTES]].concat();
-        assert!(read_pending(padded.as_slice(), 1).is_err());
+        assert!(read_stored(padded.as_slice(), 1).is_err());
         let trailing = [bytes.as_slice(), b"{}"].concat();
-        assert!(read_pending(trailing.as_slice(), trailing.len() as u64).is_err());
+        assert!(read_stored(trailing.as_slice(), trailing.len() as u64).is_err());
     }
 
     #[test]

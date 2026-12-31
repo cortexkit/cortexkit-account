@@ -692,6 +692,11 @@ impl Service {
         }
     }
 
+    /// The ten minutes of every request are over.
+    pub fn expire(&mut self) {
+        self.now += LIFETIME_MS;
+    }
+
     /// Changes what happens after the last message, for every request there is.
     pub fn change_what_follows(&mut self, then: Then) {
         for add in self.known.values_mut() {

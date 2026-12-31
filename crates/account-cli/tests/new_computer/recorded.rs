@@ -312,7 +312,7 @@ fn is_taken_back(run: &str) {
     assert_eq!(ran.code, Some(3));
     assert_eq!(ran.stderr.trim(), format!("ck account: {TAKEN_BACK}"));
     server.finish();
-    assert!(!setup.state("new-computer.json").exists());
+    assert!(setup.keeps_nothing());
     assert!(!setup.state("machine.json").exists());
 }
 
