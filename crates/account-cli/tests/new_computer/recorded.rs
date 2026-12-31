@@ -227,8 +227,16 @@ fn with_account(setup: &mut Setup, seed: [u8; 32], name: &str, account: &Value) 
 }
 
 #[test]
-fn the_recorded_run_in_the_same_network_is_repeated() {
-    let recorded = Recorded::new("same network, approved on a computer", 0x56);
+fn the_recorded_runs_in_the_same_network_are_repeated() {
+    joins_at_once("same network, approved on a computer", 0x56);
+    joins_at_once(
+        "approved on a phone with one signature over both texts",
+        0x66,
+    );
+}
+
+fn joins_at_once(run: &str, seed: u8) {
+    let recorded = Recorded::new(run, seed);
     let approved = "the new computer reads that it is approved";
     let mut steps = recorded.exchange();
     steps.push(recorded.serve(approved, Some("after=4&wait_s=8")));
@@ -240,7 +248,12 @@ fn the_recorded_run_in_the_same_network_is_repeated() {
     let ran = recorded.run(&setup, "Juniper studio", &NEW);
     ran.is(&["add", "taken", "added", "done"], 0);
     server.finish();
-    assert_eq!(ran.lines()[0]["expires_at_ms"], 1_924_953_000_000_u64);
+    let expires: u64 = recorded.got("the new computer asks")["expires_at_ms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(ran.lines()[0]["expires_at_ms"], expires);
     assert_eq!(ran.lines()[3]["account"], add["account"]);
     assert_eq!(ran.lines()[3]["account_name"], add["account_name"]);
 }
@@ -266,8 +279,14 @@ fn the_recorded_run_from_another_network_is_repeated() {
 }
 
 #[test]
-fn the_recorded_withdrawal_leaves_the_computer_outside() {
-    let recorded = Recorded::new("taken back during the ten minutes", 0x5e);
+fn the_recorded_withdrawals_leave_the_computer_outside() {
+    is_taken_back("taken back with a phone during the ten minutes");
+    is_taken_back("taken back with a computer during the ten minutes");
+}
+
+fn is_taken_back(run: &str) {
+    // This computer never joins, so its key isn't in the recording and can be any.
+    let recorded = Recorded::new(run, 0x5e);
     // The recorded computer didn't ask between the approval and the withdrawal. The other run has
     // that answer.
     let other = Recorded::new("another network, approved on a phone", 0x5a);
