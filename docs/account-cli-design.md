@@ -201,6 +201,71 @@ prints `Nothing was approved.` to stderr. Once submission of the signed approval
 Ctrl-C instead reports that the result is unconfirmed. Both exits use the platform's usual
 interrupted-process status.
 
+### Adding a computer with its code
+
+`ck account devices add [<code>…]` takes the 12 digits that a new computer shows. Connected
+Devices does the work: the command runs `ck callosum computer-add open`, `confirm`, `decline`,
+`read` and `take-back`, with JSON on stdin and stdout, and keeps nothing itself. The code goes
+over stdin. The command needs a terminal and has no `--json`; an app asks Connected Devices
+directly. Without a code, it first checks that Connected Devices can do this, then asks for one.
+
+- The question names the new computer, its system, everything that it gets, and every computer
+  that it will work with. The list is never shortened. Names are foreign text: they lose their
+  control characters, line breaks and quotation marks and stand in quotation marks.
+- The network counts as another one unless Connected Devices clearly says it is the same. Then
+  a paragraph of its own warns, with the place that CortexKit sees, and the person has to type
+  `add`. In the same network `y` is enough.
+- `confirm` carries exactly what was shown. If something changed, Connected Devices refuses with
+  the new state, and the command asks again from the start.
+- Every other end of the question is a no and is passed on with `decline`: another answer, the
+  end of the input, Ctrl-C, or a check that failed. If the answer to `confirm` got lost, only
+  the answer to `decline` decides what the command says.
+- After the yes the command only watches. Ctrl-C then ends the watching and says that adding
+  goes on. It ends once the computer is added and doesn't wait for "Continue" there.
+- `--take-back <id>` takes a new computer back before it has joined. It asks nothing and works
+  without a terminal.
+
+New steps, members and reasons can come: an unknown step counts as in progress, and an unknown
+reason shows the message that came with it. Refusals exit 1.
+
+### Leaving the account
+
+`ck account devices leave [--json]` takes this computer out of its account. It asks the account
+service for the challenge for this computer's own removal first, so nothing is half done if the
+service can't be reached. Then it runs `ck callosum join leave`, in which Connected Devices asks
+the person once, and then it signs the removal of the account key without another question. A
+half that is out already counts as done. A challenge that ran out during the check is replaced once.
+
+If Connected Devices is out and the key isn't, the command ends with `leave_incomplete` (exit 1),
+and the next call finishes it without a question. `leaving.json` beside `machine.json` remembers
+the yes, with the account and the key ID. It is written before `join leave`, counts only for the
+same key, and is deleted after a no and at the end.
+
+If only the account key is in an account, Connected Devices has nothing to ask about. A terminal
+then asks here. With `--json` the command goes on, as `devices remove this-computer` does in a
+script, but refuses with `needs_terminal` if no other device could approve a new one afterwards.
+
+`--json` prints one JSON object per line:
+
+| `event` | Members |
+| --- | --- |
+| `confirm` | Connected Devices asks the person now. `last_approver: true` if none of the other devices can approve a new one afterwards. Missing if nothing is asked |
+| `done` | `left`: the account's id |
+| `refused` | `code`, `message`, sometimes `retry_after_s` and `causes` |
+
+| `code` | Exit | |
+| --- | --- | --- |
+| `not_confirmed` | 3 | the person said no, or nobody answered; nothing was changed |
+| `not_in_account` | 3 | neither half is in an account |
+| `already_waiting` | 3 | this computer still waits to join; `ck account devices cancel` withdraws that |
+| `leave_incomplete` | 1 | one half is out, and the same call finishes it |
+| `needs_terminal` | 1 | only the account key is left, and it is the last that can approve; a person has to confirm it in a terminal |
+| `connected_devices_unsupported` | 3 | this Connected Devices can't do it yet; run `ck upgrade` |
+| `connected_devices_refused` | 3 | it refused for another reason |
+| `connected_devices_unavailable` | 4 | it isn't ready or didn't answer |
+| `account_deleted`, `account_deletion_pending` | 5, 6 | as for every command |
+| `service_refused`, `transport_error`, `malformed_response`, `response_too_large`, `invalid_machine_response`, `vault_error`, `state_error`, `leave_failed` | 1 | the account service, the vault or a saved file |
+
 ### Removing a computer
 
 `ck account devices remove <name-or-key-id>` resolves the target before asking for
@@ -226,7 +291,7 @@ sign-in. It checks even when `--method` is set.
   only a valid account reply without the feature or the service's exact
   endpoint-not-found reply does.
 - `this-computer` and this computer's own key ID remove only its account key,
-  without a sign-in or feature check. If a name resolves to this computer, the
+  without a sign-in or feature check. `devices leave` takes out Connected Devices, too. If a name resolves to this computer, the
   CLI asks to confirm the target. Independently, if the service says that no
   device could approve a new one after removal, the CLI warns that a new device
   will have to wait and requires a yes in a terminal before signing. That question

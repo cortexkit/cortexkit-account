@@ -20,6 +20,9 @@ crates/account-cli/src/
   enrollment_state.rs     the pending enrollment (enrollment.json)
   approval.rs             device-approval routes and completion checks
   devices.rs, devices_cli.rs   `ck account devices` and `link cancel`
+  devices_add.rs, computer_add.rs   `devices add`: the flow, and what a person reads about the new computer
+  devices_leave.rs        `devices leave`: takes out the account key and Connected Devices
+  callosum_step.rs        runs one `ck callosum` step that Ctrl-C can end
   device_list.rs          the text of `devices list` and the sentence for each state
   device_scalar.rs, device_transcript.rs   device-approval grammar and signed transcripts
   notice.rs               device-approval views and the machine notice inbox

@@ -5,6 +5,7 @@ use clap::Subcommand;
 use cortexkit_account_cli::{
     client::AccountClient,
     devices::{describe, Devices, DevicesError, LiveTerminal},
+    devices_add,
     flow::LoginMethod,
 };
 
@@ -20,6 +21,27 @@ pub enum Command {
         all: bool,
         /// Print the active computers as a single JSON document, without prompts.
         #[arg(long, conflicts_with = "all")]
+        json: bool,
+    },
+    /// Add a new computer with the 12 digits that it shows.
+    #[command(
+        long_about = "Add a new computer with the 12 digits that it shows. Only in a terminal.\n\nThis shows the new computer's name, whether it's in this computer's network, and which of your computers it will work with. Nothing happens before you agree. Connected Devices then asks you once to verify it's you.\n\nA computer in another network works only after ten minutes. Until then you can take it back with --take-back."
+    )]
+    Add {
+        /// The 12 digits, with or without spaces and hyphens. Asked for if left out.
+        code: Vec<String>,
+        /// Take back a computer that you've just added. Asks nothing. Use the id that this
+        /// command showed when it added the computer.
+        #[arg(long, value_name = "ID", conflicts_with = "code")]
+        take_back: Option<String>,
+    },
+    /// Take this computer out of its account: its account key and Connected Devices.
+    #[command(
+        long_about = "Take this computer out of its account: its account key and Connected Devices, with every connection to your other computers. Connected Devices asks you once to verify it's you.\n\nSign-ins and keys that were copied to your other computers stay there. Nothing in this computer's vault is changed.\n\nIf only one of the two is in an account, that one is taken out. If something breaks off in between, run the same command again: it finishes without asking twice.\n\nWith --json, for an app: one JSON object per line, first `confirm` (with `last_approver` if none of your other devices can approve a new one afterwards), then `done` with the account in `left`, or `refused` with `code` and `message`. After `leave_incomplete`, the same call finishes it. If Connected Devices isn't in an account, there is no `confirm`, and `needs_terminal` means that a person has to confirm this in a terminal."
+    )]
+    Leave {
+        /// Print JSON lines for an app instead of text.
+        #[arg(long)]
         json: bool,
     },
     /// Approve a waiting device. Takes the request's exact id and the 12-digit code.
@@ -46,7 +68,7 @@ pub enum Command {
     /// first, too, and without a terminal they are refused.
     ///
     /// Removing this very computer takes only its account key. Connected Devices stays signed
-    /// in here; to remove that, too, run `ck callosum devices remove this-computer`.
+    /// in here. To take out both, run `ck account devices leave` instead.
     Remove {
         /// Either name or the key ID from `ck account devices list`, `this-computer`, or this computer's
         /// public key.
@@ -86,6 +108,8 @@ pub async fn run(
     let result = match command {
         Command::List { all, json: false } => devices.list(&terminal, all).await,
         Command::List { json: true, .. } => unreachable!("JSON list uses its own reporter"),
+        Command::Add { code, take_back } => devices_add::run(code, take_back).await,
+        Command::Leave { .. } => unreachable!("leaving reports its own result"),
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
         Command::Cancel { enrollment_id } => {
             devices

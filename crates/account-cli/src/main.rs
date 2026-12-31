@@ -501,6 +501,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
         Some(Command::Devices {
             command: devices_cli::Command::List { json: true, .. },
         }) => return Ok(cortexkit_account_cli::devices_list_json::run(base_url).await?),
+        Some(Command::Devices {
+            command: devices_cli::Command::Leave { json },
+        }) => return Ok(cortexkit_account_cli::devices_leave::run(base_url, json).await?),
         Some(command) => command,
         None => return Ok(status::run(&AccountClient::new(base_url)?, false, true).await?),
     };

@@ -2440,18 +2440,19 @@ fn confirm_this_computer(
     }
 }
 
+pub(crate) const LAST_APPROVER_WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
+
 fn confirm_last_approver_self_removal(terminal: &impl Terminal) -> Result<(), DevicesError> {
-    const WARNING: &str = "Once this computer has left your account, none of your devices can approve a new one. A new device then waits 48 hours after all warnings arrive, or up to 7 days.\n";
     if !terminal.interactive() {
         terminal
             .show_required_error(&format!(
-                "{WARNING}Run this command in a terminal to confirm.\n"
+                "{LAST_APPROVER_WARNING}Run this command in a terminal to confirm.\n"
             ))
             .map_err(DevicesError::Output)?;
         return Err(DevicesError::Usage("Nothing was removed.".into()));
     }
     terminal
-        .show_list(WARNING, true)
+        .show_list(LAST_APPROVER_WARNING, true)
         .map_err(DevicesError::Output)?;
     confirm_self_removal(terminal)
 }

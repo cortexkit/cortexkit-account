@@ -208,7 +208,10 @@ fn callosum(root: &Path, args: &[String]) {
             "--account",
             step["account"].as_str().unwrap(),
         ],
-        _ => vec!["callosum", "join", verb],
+        _ => match verb.strip_prefix("computer-add ") {
+            Some(step) => vec!["callosum", "computer-add", step],
+            None => vec!["callosum", "join", verb],
+        },
     };
     if step["with_waiting_date"] == true {
         assert_eq!(step["step"], "status");

@@ -39,6 +39,8 @@ installation, after checking their ownership and permissions, and never searches
 | `ck-account status` | Show the signed-in account and this computer. |
 | `ck-account devices list [--all]` | Show the computers in your account, then what is waiting or changed recently. When known, the Connected Devices name comes first: `Beech (host-name)`. `--all` also shows older changes. |
 | `ck-account devices list --json` | Print one [read-only JSON report of active computers](docs/account-cli-design.md#listing-computers-for-an-app). It includes `connected_name` when known. Cannot be combined with `--all`. |
+| `ck-account devices add [<code>]` | Add a new computer with the 12 digits that it shows. It works in a terminal, also without a screen. You see what the computer will get before you agree, and Connected Devices asks you once to verify it's you. |
+| `ck-account devices leave [--json]` | Take this computer out of its account: its account key and Connected Devices. |
 | `ck-account devices cancel [<id>]` | Cancel the request of a device that wants to join your account, also after it was approved, as long as it isn't in yet. A device that is in already has to be removed. Without an id, withdraw the request that this computer itself waits with. |
 | `ck-account devices remove <name-or-key-id> [--method <method>]` | Remove a computer by either exact name from the list. If the name matches more than one computer, use the key ID. Removing another computer needs a fresh sign-in. For this very computer, use `this-computer`. |
 | `ck-account rename <name>` | Rename this computer. |
@@ -68,6 +70,12 @@ Credential Vault 0.9.0 or later can ask you to verify it's you and connect this
 computer right away. If you don't allow it here, another device can still approve
 the request, or it can join by itself after the waiting period.
 
+A new computer can show a code of 12 digits instead. On a computer that is in your
+account, run `ck account devices add` and type them. Add only a computer that you're
+setting up yourself: if somebody sent you the code, don't. A computer in another network
+works only after ten minutes. Until then you can take it back with the command that
+`devices add` shows.
+
 For apps that drive GitHub connection, `ck account relay connect github --json`
 streams one flushed JSON object per line (`link` with `sensitive: true` for the app
 to open, `waiting`, `resumed`, `saving`, then `done` or `refused`) without opening a
@@ -84,7 +92,9 @@ It may be incomplete. Change those keys and passwords where they come from:
 removing the computer does not erase its copies.
 
 Removing this very computer with `ck account devices remove` takes only its account key.
-Connected Devices stays signed in here until you run `ck callosum devices remove this-computer`.
+Connected Devices stays signed in here. To take out both, run `ck account devices leave`: Connected
+Devices asks you once to verify it's you. Sign-ins and keys that were copied to your other computers
+stay there. If something breaks off in between, run the same command again.
 
 On networks that inspect connections, CortexKit uses the certificates your computer trusts.
 If your computer reaches the internet through a proxy, CortexKit uses it: the one in

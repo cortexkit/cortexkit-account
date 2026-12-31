@@ -8,6 +8,9 @@
 #[cfg(all(unix, feature = "test-seam"))]
 #[path = "device_approval/interrupt.rs"]
 mod interrupt;
+#[cfg(feature = "test-seam")]
+#[path = "device_approval/leave.rs"]
+mod leave;
 #[path = "device_approval/list.rs"]
 mod list;
 #[cfg(feature = "test-seam")]

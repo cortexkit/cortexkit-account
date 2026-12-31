@@ -1,7 +1,9 @@
 pub mod approval;
 mod browser;
 mod callosum_account;
+mod callosum_step;
 pub mod client;
+mod computer_add;
 pub mod connected_devices;
 pub mod cooldown;
 pub mod deletion;
@@ -9,6 +11,8 @@ mod device_list;
 pub mod device_scalar;
 pub mod device_transcript;
 pub mod devices;
+pub mod devices_add;
+pub mod devices_leave;
 pub mod devices_list_json;
 pub mod display;
 pub mod enrollment_state;
