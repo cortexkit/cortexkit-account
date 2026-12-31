@@ -214,15 +214,26 @@ exchange_disabled, invalid_platform, invalid_request, label_invalid, not_first_c
 rate_limited, sequence_exhausted, signin_context_required. A code this version doesn't
 know is service_refused, with the code in message.";
 
+const NEW_COMPUTER_POLL_SECONDS: u64 = 5;
+
 pub struct Output {
     json: bool,
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
     announced_vault: Cell<bool>,
     offered_pairing: Cell<bool>,
+    /// `--new` writes lines of its own, so nothing here tells of the join that follows.
+    new_computer: bool,
 }
 
 impl Output {
+    pub fn for_new_computer() -> Self {
+        Self {
+            new_computer: true,
+            ..Self::new(true)
+        }
+    }
+
     pub fn new(json: bool) -> Self {
         Self {
             json,
@@ -230,6 +241,7 @@ impl Output {
             showed_approval_wait: Cell::new(false),
             announced_vault: Cell::new(false),
             offered_pairing: Cell::new(false),
+            new_computer: false,
         }
     }
 
@@ -304,6 +316,9 @@ impl Output {
                 if let Some(seconds) = retry_after_s(&error) {
                     refused["retry_after_s"] = json!(seconds);
                 }
+                if let AppError::NewComputer(refusal) = &error {
+                    refusal.add_members(&mut refused);
+                }
                 line_causes::add(&mut refused, refusal_cause(&error));
                 event(refused)?;
                 Ok(exit_code(&error))
@@ -356,10 +371,19 @@ impl Terminal for Output {
     }
 
     async fn wait(&self, seconds: u64) {
+        // The join after a code is approved already, so only the last steps are waited for.
+        let seconds = if self.new_computer {
+            seconds.min(NEW_COMPUTER_POLL_SECONDS)
+        } else {
+            seconds
+        };
         LiveTerminal.wait(seconds).await;
     }
 
     fn enrollment_progress(&self, progress: EnrollmentProgress<'_>) -> Result<(), machine::Error> {
+        if self.new_computer {
+            return Ok(());
+        }
         if !self.json {
             if let EnrollmentProgress::Pending(view) = progress {
                 cortexkit_account_cli::devices::print_pending_with_local_approval(
@@ -457,6 +481,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Machine(error) => machine_code(error),
             PairError::Step(step) => step_code(step),
         },
+        AppError::NewComputer(refusal) => refusal.code(),
         AppError::Machine(error) => machine_code(error),
         AppError::Client(error) => client_code(error),
         AppError::SignInInput(InputError::OtherAccount(error)) => machine_code(error),

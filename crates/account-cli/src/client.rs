@@ -57,8 +57,28 @@ pub struct AccountClient {
     http: reqwest::Client,
 }
 
+/// A successful answer to a request that carries no account credential.
+pub(crate) struct AddReply {
+    pub(crate) body: Zeroizing<Vec<u8>>,
+    /// The other end of the connection that was used.
+    pub(crate) remote: Option<std::net::SocketAddr>,
+    /// How long the answer took by the clock of a test's service.
+    #[cfg(feature = "test-seam")]
+    pub(crate) passed: Duration,
+}
+
 impl AccountClient {
     pub fn new(base: &str) -> Result<Self, ClientError> {
+        Self::build(base, None)
+    }
+
+    /// The same service, reached only from this computer's addresses of one kind: the unspecified
+    /// address of IPv4 or of IPv6.
+    pub(crate) fn bound_to(&self, local: std::net::IpAddr) -> Result<Self, ClientError> {
+        Self::build(self.base.as_str(), Some(local))
+    }
+
+    fn build(base: &str, local: Option<std::net::IpAddr>) -> Result<Self, ClientError> {
         // URL parsing discards an empty userinfo marker, so check the raw authority too.
         let has_userinfo = base.split_once(':').is_some_and(|(_, rest)| {
             rest.trim_start_matches(['/', '\\', '\t', '\r', '\n'])
@@ -94,6 +114,7 @@ impl AccountClient {
             .timeout(REQUEST_TIMEOUT)
             .user_agent("ck-account/0.1")
             .use_preconfigured_tls(tls)
+            .local_address(local)
             .proxy(computer_proxy());
         #[cfg(feature = "test-seam")]
         let builder = if loopback_http {
@@ -218,6 +239,47 @@ impl AccountClient {
             .send()
             .await?;
         self.decode(response).await
+    }
+
+    /// One request of a computer that is added with a code. The body goes out as it is, because a
+    /// repeat has to have the same bytes. A refusal keeps the wait that it names in its body, too.
+    pub(crate) async fn add_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&[u8]>,
+        bearer: Option<&str>,
+    ) -> Result<AddReply, ClientError> {
+        let mut request = self.http.request(method, self.url(path)?);
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec());
+        }
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        let response = request.send().await?;
+        let remote = response.remote_addr();
+        #[cfg(feature = "test-seam")]
+        let passed = Duration::from_millis(
+            response
+                .headers()
+                .get("x-test-passed-ms")
+                .and_then(|ms| ms.to_str().ok()?.parse().ok())
+                .unwrap_or(0),
+        );
+        let reply = Self::raw_reply(response).await?;
+        if !reply.status.is_success() {
+            let wait = reply.retry_after.or_else(|| wait_in_body(&reply.body));
+            return Err(api_error(reply.status, &reply.body, wait));
+        }
+        Ok(AddReply {
+            body: reply.body,
+            remote,
+            #[cfg(feature = "test-seam")]
+            passed,
+        })
     }
 
     /// Sets the calling machine's label; the success status is the whole result.

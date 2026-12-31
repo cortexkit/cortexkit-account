@@ -788,7 +788,8 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         } else {
             None
         };
-        write_human(&report, bare, connected)
+        let unused = crate::new_computer::waits_for_a_person().await;
+        write_human(&report, bare, connected, unused)
     };
     if let Err(error) = delivery {
         let error = DevicesError::Output(error);
@@ -800,7 +801,12 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
     Ok(exit_code)
 }
 
-fn write_human(report: &Report, bare: bool, connected: Option<ConnectedAccount>) -> io::Result<()> {
+fn write_human(
+    report: &Report,
+    bare: bool,
+    connected: Option<ConnectedAccount>,
+    unused: bool,
+) -> io::Result<()> {
     let connected_requests_pair = matches!(connected, Some(ConnectedAccount::SignedOut));
     let connected = connected_line(connected, report);
     let mut output = OutputReport::new(io::stdout().lock());
@@ -815,6 +821,12 @@ fn write_human(report: &Report, bare: bool, connected: Option<ConnectedAccount>)
     }
     if let Some(line) = connected {
         writeln!(output, "{line}")?;
+    }
+    if unused {
+        writeln!(
+            output,
+            "This computer isn't used yet: run `ck setup join` to finish adding it."
+        )?;
     }
     if let Some(pause) = report.pause {
         writeln!(output, "{pause}")?;

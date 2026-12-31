@@ -27,11 +27,16 @@ use crate::{
     secret_file::{state_json, MAX_STATE_BYTES},
 };
 
-fn secret_text<S: serde::Serializer>(value: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn secret_text<S: serde::Serializer>(
+    value: &Zeroizing<String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
     s.serialize_str(value)
 }
 
-fn stored_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+pub(crate) fn stored_secret<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Zeroizing<String>, D::Error> {
     String::deserialize(d).map(Zeroizing::new)
 }
 

@@ -22,6 +22,15 @@ pub enum Command {
         #[arg(long, conflicts_with = "all")]
         json: bool,
     },
+    /// Say on this computer that the account it was added to with a code is the right one.
+    #[command(
+        long_about = "Say on this computer that the account it was added to with a code is the right one. Until then it works with none of your other computers. It asks nothing, and repeating it does no harm.\n\nWith --json, it prints one JSON object per line: `accepted` as soon as it counts, then `done` with `account`, `account_name`, `accepted`, `works_with` (`name` and `connected` of each computer) and `waits_until_ms`. `done` comes when every computer is connected, at the latest after 20 seconds, and at once if this computer has to wait for a time. Or it prints `refused` with `code` and `message`: `not_in_account` means that this computer isn't in the account any more."
+    )]
+    Accept {
+        /// Print one JSON object per line, for an app.
+        #[arg(long)]
+        json: bool,
+    },
     /// Approve a waiting device. Takes the request's exact id and the 12-digit code.
     Approve {
         /// The enrollment id from `ck account devices list`.
@@ -86,6 +95,7 @@ pub async fn run(
     let result = match command {
         Command::List { all, json: false } => devices.list(&terminal, all).await,
         Command::List { json: true, .. } => unreachable!("JSON list uses its own reporter"),
+        Command::Accept { .. } => unreachable!("accept reports its own errors"),
         Command::Approve { enrollment_id } => devices.approve(&enrollment_id, &terminal).await,
         Command::Cancel { enrollment_id } => {
             devices

@@ -59,6 +59,10 @@ impl Rendezvous {
         }
         Ok(Self(AccountClient::new(origin)?))
     }
+
+    pub(crate) fn into_client(self) -> AccountClient {
+        self.0
+    }
 }
 
 const STARTUP_WAIT: Duration = Duration::from_secs(60);
