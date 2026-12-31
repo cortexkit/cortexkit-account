@@ -1004,6 +1004,20 @@ fn after_ten_minutes_the_background_finishes_and_not_before() {
     assert_eq!(ran.lines()[2]["waits_until_ms"], Value::Null);
 }
 
+/// Once it has joined, `--resume` treats this computer like every other one.
+#[test]
+fn after_the_join_the_background_checks_the_account_key() {
+    let setup = Setup::new(vec![plan()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    assert_eq!(setup.run(&RESUME).code, Some(0));
+    setup.service.with(|service| service.key_of = None);
+    let removed = setup.run(&RESUME);
+    assert_eq!(removed.code, Some(1), "{}", removed.stdout);
+    assert!(removed.stderr.contains("no request to go on with"));
+}
+
 #[test]
 fn a_computer_that_was_accepted_while_it_waited_is_finished_too() {
     let mut setup =

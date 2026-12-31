@@ -6,7 +6,7 @@
 //! messages on, and after the approval joins with the credentials that the service gives, exactly as
 //! after a sign-in (`pair_login.rs`).
 //!
-//! Until the last message of this computer leaves, nothing has happened, and an end of the program
+//! Until the last message of this computer leaves, no account has changed, and an end of the program
 //! withdraws the request. From then on the device can approve, so the run is saved before
 //! (`new_computer/saved.rs`), and a later run asks the service what became of it.
 //!
@@ -99,7 +99,8 @@ struct Round<'a> {
     keys: Keys,
     service: Adds<'a>,
     material: crate::connected_devices::Material,
-    /// When the request was sent. Its time starts later, so this is never too long.
+    /// When the request was sent. The service counts its ten minutes from a little later, so a new
+    /// code that is timed by this never comes too late.
     sent_at: Duration,
     /// A device has the request already.
     taken: bool,
@@ -991,7 +992,14 @@ impl<'a> NewComputer<'a> {
             return Ok(None);
         };
         self.kept.set(true);
-        if !run.joined && !(self.is_registered(&run)? || (run.joining && self.has_sent(&run)?)) {
+        if run.joined {
+            // Only its page is still open. The caller checks the computer like any other.
+            if self.is_accepted().await {
+                self.forget()?;
+            }
+            return Ok(None);
+        }
+        if !(self.is_registered(&run)? || (run.joining && self.has_sent(&run)?)) {
             let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
             let view = match service.read(&run.keys(), 4, 0).await {
                 Ok(view) => view,
@@ -1025,7 +1033,7 @@ impl<'a> NewComputer<'a> {
                 }
                 _ => return Err(Refusal::NotYet(None)),
             }
-        } else if !run.joined {
+        } else {
             self.join(&mut run, None, signer, terminal).await?;
         }
         if self.is_accepted().await {

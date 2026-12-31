@@ -32,7 +32,7 @@ pub(super) struct Keys {
 
 impl Keys {
     pub(super) fn new() -> Self {
-        // A recorded exchange can only be repeated with the values that were drawn then.
+        // A test that repeats a recorded run of the service needs the recorded id and bearer.
         #[cfg(feature = "test-seam")]
         if let Ok(drawn) = std::env::var("CK_ACCOUNT_TEST_ADD_KEYS") {
             let (request, bearer) = drawn.split_once(' ').expect("an id and a bearer");

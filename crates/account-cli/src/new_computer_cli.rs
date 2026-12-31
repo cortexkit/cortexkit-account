@@ -24,7 +24,8 @@ pub async fn run(base_url: &str, name: Option<&str>) -> Result<i32, AppError> {
     }
 }
 
-/// The steps that a sign-in has, too, end with its errors. They get the words of this way.
+/// Some steps are shared with the sign-in and end with its errors, whose sentences tell people to
+/// sign in again. Here they get the sentences for a computer that is added with a code.
 fn in_plain_words(error: AppError) -> AppError {
     match error {
         AppError::Machine(error) => Refusal::from(error).into(),
