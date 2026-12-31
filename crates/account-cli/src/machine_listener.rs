@@ -852,6 +852,101 @@ mod tests {
         assert!(format!("code={}", *code) == result && opened.is_some());
     }
 
+    /// The time is over while a second browser already waits for its turn.
+    #[tokio::test]
+    async fn a_second_browser_in_the_queue_stops_a_sign_in_whose_time_is_over() {
+        for second_browser in [false, true] {
+            let listener = Loopback::bind().unwrap();
+            let start = Instant::now();
+            let address = OneTimeAddress::new(Url::parse(PAGE).unwrap(), start).unwrap();
+            let result = format!(
+                "/machine-enroll/complete?flow={FLOW}&secret={}&code={}",
+                listener.secret,
+                random_secret()
+            );
+            let mut targets = vec![address.path(), result];
+            if second_browser {
+                targets.push(address.path());
+            }
+            let port = listener.port;
+            let browsers: Vec<_> = targets
+                .iter()
+                .map(|target| {
+                    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    write!(
+                        stream,
+                        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                    )
+                    .unwrap();
+                    stream
+                })
+                .collect();
+            let pages = SignInPages {
+                address: Some(address),
+                signed_in: Url::parse("https://account.example/signed-in").unwrap(),
+                stopped: Url::parse("https://account.example/sign-in-stopped").unwrap(),
+            };
+            let passed = Cell::new(Duration::ZERO);
+            let mut accepted = 0;
+            let brought = listener
+                .wait_with_accept(
+                    FLOW,
+                    Duration::from_secs(900),
+                    HandBackTo::SignIn(Box::new(pages)),
+                    || start + passed.get(),
+                    |listener| {
+                        let connection = listener.accept()?;
+                        accepted += 1;
+                        if accepted == 2 {
+                            passed.set(HOLD_RESULT);
+                        }
+                        Ok(connection)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(signed_in(brought), Err(Error::SignInStopped)),
+                second_browser
+            );
+            drop(browsers);
+        }
+    }
+
+    #[test]
+    fn nobody_can_be_the_first_browser_once_the_result_is_here() {
+        let listener = Loopback::bind().unwrap();
+        let address = OneTimeAddress::new(Url::parse(PAGE).unwrap(), Instant::now()).unwrap();
+        let path = address.path();
+        let mut to = HandBackTo::SignIn(Box::new(SignInPages {
+            address: Some(address),
+            signed_in: Url::parse("https://account.example/signed-in").unwrap(),
+            stopped: Url::parse("https://account.example/sign-in-stopped").unwrap(),
+        }));
+        let result = format!(
+            "/machine-enroll/complete?flow={FLOW}&secret={}&code={}",
+            listener.secret,
+            random_secret()
+        );
+        let mut brought = Brought::Nothing;
+        // The browser lost this answer, so the listener still waits for it.
+        let next = listener.answer(FLOW, request(&result), &mut to, &mut brought, |_, _, _| {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        });
+        assert_eq!(next, Next::GoOn);
+        listener.answer(
+            FLOW,
+            request(&path),
+            &mut to,
+            &mut brought,
+            |status, extra, _| {
+                assert_eq!((status, extra), ("410 Gone", ""));
+                Ok(())
+            },
+        );
+        assert!(matches!(brought, Brought::Result { opened: None, .. }));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_result_without_the_address_has_no_proof_and_is_not_held() {
         let waiting = Waiting::new();
