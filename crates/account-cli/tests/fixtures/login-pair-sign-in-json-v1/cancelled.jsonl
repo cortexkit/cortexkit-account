@@ -1,0 +1,3 @@
+{"event":"link","url":"https://account.cortexkit.io/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","open":"http://127.0.0.1:49731/open/ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISE","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"refused","code":"sign_in_cancelled","message":"The sign-in was ended in the browser. Nothing was changed."}

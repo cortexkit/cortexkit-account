@@ -17,7 +17,7 @@ crates/account-cli/src/
   client.rs               HTTP client for the account service
   machine.rs              machine.json, enrollment, recovery, purpose-bound proofs and exchanges
   machine_identity.rs     decoding the signed-in identity and the join confirmation
-  machine_listener.rs     loopback listener for the browser's completion code
+  machine_listener.rs     loopback listener for the browser's one-time address and completion code
   machine_signer.rs       signing through the vault (ck auth sign) and in-memory step-up keys
   enrollment_state.rs     the pending enrollment (enrollment.json)
   approval.rs             device-approval routes and completion checks

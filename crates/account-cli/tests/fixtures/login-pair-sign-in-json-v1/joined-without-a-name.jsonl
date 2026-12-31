@@ -1,0 +1,6 @@
+{"event":"link","url":"https://account.cortexkit.io/v1/machine/enroll?flow_id=01Q9GD6E00SV5N5P5DH0XAH14C&open_token=HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0","open":"http://127.0.0.1:49731/open/ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISE","comparison_phrase":"0123-4567-89ab","sensitive":true}
+{"event":"waiting","for":"sign_in"}
+{"event":"signed_in","account":"01K00000000000000000000F02","account_name":null,"method":"google"}
+{"event":"code","code":"6240-0849-9931","sensitive":true}
+{"event":"waiting","for":"approval"}
+{"event":"done","account":"01K00000000000000000000F02"}

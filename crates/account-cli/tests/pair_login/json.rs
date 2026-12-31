@@ -24,6 +24,8 @@ mod offer;
 mod permissions;
 #[path = "resume.rs"]
 mod resume;
+#[path = "sign_in.rs"]
+mod sign_in;
 #[path = "signed_in.rs"]
 mod signed_in;
 #[path = "start_again.rs"]
@@ -246,6 +248,11 @@ struct PairReplay {
     run: Run,
     ck: PathBuf,
     method: &'static str,
+    /// The method that the program asks the service for, if the person then signs in with
+    /// `method` instead. The program doesn't get a `--method` for it.
+    asked_method: Option<&'static str>,
+    /// The sign-in brings no result, so the service hears nothing after its start.
+    ends_before_a_result: bool,
     /// The method the registration reply and later views name, if not `method`.
     view_method: Option<&'static str>,
     /// The registration reply is for a request that is active already.
@@ -286,6 +293,8 @@ impl PairReplay {
             run,
             ck,
             method,
+            asked_method: None,
+            ends_before_a_result: false,
             view_method: None,
             active: false,
             key_id: MACHINE_KEY_ID,
@@ -361,7 +370,7 @@ impl PairReplay {
         if let Some(expected) = expected_account {
             command.args(["--account", expected]);
         }
-        if self.method != "github" {
+        if self.asked_method.is_none() && self.method != "github" {
             command.args(["--method", self.method]);
         }
         if self.app_input.is_some() {
@@ -376,7 +385,9 @@ impl PairReplay {
             .args(["--base-url", base])
             .env(platform::STATE_ENV, self.run._dir.path())
             .env("CK_AUTH_BIN", &self.ck)
-            .env("CK_BIN", &self.ck);
+            .env("CK_BIN", &self.ck)
+            // The tests of the listener check the ten seconds with a clock that they move.
+            .env("CK_ACCOUNT_TEST_HOLD_RESULT_MS", "0");
         command
     }
 
@@ -780,15 +791,19 @@ impl Fresh {
         let redirect = Arc::new(Mutex::new(None));
         let redirect_for_start = Arc::clone(&redirect);
         let mut start_body = json!({
-            "method": replay.method, "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
+            "method": replay.asked_method.unwrap_or(replay.method), "ed25519_pubkey_hex": replay.replay.computer()["device"]["machine_ed25519_hex"],
             "label": replay.replay.computer()["name"], "replaces": null, "platform": test_platform(),
-            "pair": true, "handoff_mode": "loopback"
+            "pair": true, "handoff_mode": "loopback", "accepts_decline": true
         });
         if !pair {
             start_body.as_object_mut().unwrap().remove("pair");
         }
         if paste {
             start_body["handoff_mode"] = json!("paste");
+            start_body
+                .as_object_mut()
+                .unwrap()
+                .remove("accepts_decline");
         }
         let start_flow = flow_id.clone();
         let start_token = open_token.clone();
@@ -859,6 +874,13 @@ impl Fresh {
             );
         }
         steps.extend(later_steps);
+        if replay.ends_before_a_result {
+            let start = steps
+                .iter()
+                .position(|step| step.path == "/v1/machine/enroll/start")
+                .unwrap();
+            steps.truncate(start + 1);
+        }
         Self {
             server: StandIn::new(steps),
             redirect,
@@ -876,13 +898,25 @@ impl Fresh {
     }
 
     fn return_code(&self) {
+        let reply = self.bring(&format!("code={}", self.completion_code));
+        self.assert_redirect(&reply, "/signed-in");
+    }
+
+    /// What the browser gets when the page sends it back with `result`.
+    fn bring(&self, result: &str) -> String {
         let (port, secret) = self.redirect.lock().unwrap().take().unwrap();
         let callback = format!(
-            "/machine-enroll/complete?flow={}&secret={secret}&code={}",
-            self.flow_id, self.completion_code
+            "/machine-enroll/complete?flow={}&secret={secret}&{result}",
+            self.flow_id
         );
-        assert!(callback_get(port, &callback).starts_with("HTTP/1.1 303"));
-        assert!(callback_get(port, "/machine-enroll/done").starts_with("HTTP/1.1 200"));
+        callback_get(port, &callback)
+    }
+
+    /// The browser ends on a page of the account service.
+    fn assert_redirect(&self, reply: &str, page: &str) {
+        assert!(reply.starts_with("HTTP/1.1 303"), "{reply}");
+        let location = format!("\r\nLocation: {}{page}\r\n", self.server.base);
+        assert!(reply.contains(&location), "{reply}");
     }
 
     fn run(

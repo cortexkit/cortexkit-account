@@ -5,8 +5,9 @@
 //! - `waiting`: `for` is `sign_in` or `approval`. `approval` comes once and covers every wait
 //!   after the sign-in: also the time after the approval in which both halves are installed, and
 //!   the time in which the account service gives no answer. No event tells them apart; the run
-//!   goes on by itself. If the person cancels the sign-in in the
-//!   browser, or the page ends with an error, the run doesn't hear of it and waits until the
+//!   goes on by itself. If the person ends the sign-in in the browser, the run ends with
+//!   `sign_in_cancelled`. If the page ends with an error, or if an older account service doesn't
+//!   tell of the end, the run doesn't hear of it and waits until the
 //!   sign-in expires. Until then a second run gets `enrollment_busy`, so an app that offers
 //!   another try ends the first run before it starts the next one.
 //! - `resumed`: an earlier request was picked up. When an earlier request can never
@@ -29,8 +30,23 @@
 //!   `retry_after_s` is there if the service said how many seconds to wait before the next try.
 //!   `causes` is present when the refusal has a known cause from `--causes`.
 //!
-//! A new sign-in needs `--account` or `--signed-in`. Without them the run ends with
+//! A new sign-in needs `--account`, `--signed-in` or `--sign-in`. Without them the run ends with
 //! `needs_account` before any `link`. An earlier request goes on without them.
+//!
+//! With `--sign-in` nobody names the account before, and nobody is asked after the sign-in:
+//! - `link` has `open`, too: an address at 127.0.0.1 that leads to the sign-in page for one
+//!   browser. The app opens this one, never `url`, because other users of this computer can read
+//!   the arguments of the browser's process and could sign this computer in to their account.
+//!   `url` is for a person who wants to read or copy it.
+//! - `signed_in` follows the sign-in: `account`, `account_name` (what a person knows it by, or
+//!   null) and `method`. The app shows it.
+//! - If a second browser asks for `open`, the run ends with `sign_in_stopped`. A result is
+//!   therefore accepted 10 seconds after `link` at the earliest. If the sign-in came without
+//!   `open`, the run ends with `join_not_confirmed`. If Connected Devices is in another account
+//!   than the sign-in, it ends with `in_other_account`, which names that account in `account`;
+//!   `account_name` is null, because this program doesn't know it. In each case nothing was
+//!   registered.
+//!
 //! A new pair sign-in can take up to a minute longer if Connected Devices is still starting.
 //! No event marks this wait, which happens before the link or use of the app's sign-in.
 //!
@@ -76,7 +92,8 @@
 //! `connected_devices_failed`, `connected_devices_invalid`, `invalid_base_url`,
 //! `insecure_base_url`, `base_url_has_query_or_fragment`, `response_too_large`,
 //! `malformed_response`, `malformed_signin_context`, `service_refused`,
-//! `transport_error`, `login_failed`. With `--resume` also `nothing_to_resume`. With
+//! `transport_error`, `login_failed`, `sign_in_cancelled`. With `--sign-in` also
+//! `sign_in_stopped`, `join_not_confirmed` and `in_other_account`. With `--resume` also `nothing_to_resume`. With
 //! `--signed-in` also `invalid_sign_in_input` and
 //! the service's own codes in `first_computer::KNOWN_REFUSALS`.
 
@@ -92,9 +109,9 @@ use cortexkit_account_cli::{
     deletion::{self, TerminalRefusal},
     devices::{DevicesError, LiveTerminal, Terminal},
     first_computer::{known_refusal, InputError},
-    machine::{self, EnrollmentProgress, Handoff, Start},
+    machine::{self, EnrollmentProgress, HandBack, Handoff, Start},
     machine_cause::MachineCause,
-    machine_identity::{Confirmer, LiveConfirmer},
+    machine_identity::{Confirmer, Identity, LiveConfirmer},
     machine_signer::VAULT_MAY_ASK,
     pair_login::PairError,
 };
@@ -122,6 +139,9 @@ With a copied link, approve only if the page shows the same code as \"Your code\
 and type this terminal's short user code into the page when it asks.
 Leave either menu answer blank to stop before sign-in starts.
 At the completion code prompt, press Enter with no code to stop this sign-in.
+If this command opened the browser itself, it says who signed in and goes on. If you opened the link
+or pasted a code, or if this computer had to do with another account before, it asks first whether
+this computer joins the account.
 Finishing an earlier request, or an already enrolled computer, does not ask for a new sign-in.
 Without a terminal nothing is asked, and GitHub is the default.
 
@@ -164,9 +184,10 @@ code shared_permissions_declined and no join starts.
 Events and their fields:
   link: url, comparison_phrase, sensitive: true
   code: code, sensitive: true (enter the code on an approving device)
-  waiting: for (sign_in or approval). A sign-in that ended in the browser with an error or was cancelled
-    there is still waited for, for up to 15 minutes. End this run before you start another one, which
-    is otherwise refused with enrollment_busy. approval comes once, for every wait after the sign-in,
+  waiting: for (sign_in or approval). If the person ends the sign-in in the browser, refused follows with
+    the code sign_in_cancelled. A sign-in that ended there with an error is still waited for, for up to
+    15 minutes. End this run before you start another
+    one, which is otherwise refused with enrollment_busy. approval comes once, for every wait after the sign-in,
     also while the approved computer is installed or the account service doesn't answer.
   resumed: no additional fields. If an earlier request can't be finished, link follows instead, or
     refused with enrollment_cancelled if somebody cancelled it.
@@ -187,7 +208,8 @@ account_mismatch, vault_error, sign_in_timeout, join_refused, join_unreadable, j
  unproven_account, enrollment_busy, resume_pair, connected_devices_refused,
 connected_devices_unavailable, connected_devices_failed, connected_devices_invalid, shared_permissions_declined,
 invalid_base_url, insecure_base_url, base_url_has_query_or_fragment, response_too_large,
-malformed_response, malformed_signin_context, service_refused, transport_error, login_failed.
+malformed_response, malformed_signin_context, service_refused, transport_error, login_failed,
+sign_in_cancelled.
 
 If Connected Devices is already signed in on this computer, only the account key is added. The events
 are the same. connected_devices_refused then means that it is in another account than the sign-in, or
@@ -227,6 +249,19 @@ the pipe that is its input, ends it: a code is worthless from then on.
     too_many_codes, not_added, new_computer_unsupported, in_other_account and already_added, both with
     account and account_name, and account_mismatch if the answers name different accounts.
 
+Notes for --sign-in:
+For an app in which the person signs in with the browser. Works only with --pair --json, and needs no
+--account. Nobody is asked anything here. The events are the same, with these differences:
+  link: also open, an address at 127.0.0.1. Open this one in the browser, not url: other users of this
+    computer can see what a browser is started with, and could use url to add this computer to their
+    own account. open works for one browser. url is only for a person who wants to read or copy it.
+  signed_in: account (account identifier), account_name (what the person knows it by, or null) and
+    method. It comes after the browser part, at the earliest 10 seconds after link. Show it.
+More refusal codes: sign_in_stopped (a second browser asked for open), join_not_confirmed (the sign-in
+came without open), and in_other_account (Connected Devices here is in another account than the
+sign-in; account names it, account_name is null). Nothing was changed after any of them.
+A computer that is in an account already, or waits for approval there, behaves as without the flag.
+
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
 restart. The events are the same, but there is never a link: if no request waits, refused has the code
@@ -255,6 +290,8 @@ const NEW_COMPUTER_POLL_SECONDS: u64 = 5;
 
 pub struct Output {
     json: bool,
+    /// `--sign-in`: the app opens the one-time address, and nobody is asked for the account.
+    sign_in: bool,
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
     announced_vault: Cell<bool>,
@@ -274,6 +311,7 @@ impl Output {
     pub fn new(json: bool) -> Self {
         Self {
             json,
+            sign_in: false,
             showed_code: Cell::new(false),
             showed_approval_wait: Cell::new(false),
             announced_vault: Cell::new(false),
@@ -284,6 +322,15 @@ impl Output {
 
     pub fn is_json(&self) -> bool {
         self.json
+    }
+
+    pub fn for_sign_in(mut self, sign_in: bool) -> Self {
+        self.sign_in = sign_in;
+        self
+    }
+
+    pub fn is_for_sign_in(&self) -> bool {
+        self.sign_in
     }
 
     pub fn offered_pairing(&self) {
@@ -315,15 +362,19 @@ impl Output {
         start: &Start,
         no_browser: bool,
         ask_before_opening: bool,
-    ) -> Result<zeroize::Zeroizing<String>, machine::Error> {
+    ) -> Result<HandBack, machine::Error> {
         if !self.json {
             return handoff
                 .receive_login(client, start, no_browser, ask_before_opening)
                 .await;
         }
         handoff
-            .receive_loopback(client, start, |url, comparison_phrase| {
-                event(json!({"event": "link", "url": url.as_str(), "comparison_phrase": comparison_phrase, "sensitive": true}))?;
+            .receive_loopback(client, start, self.sign_in, |url, open, comparison_phrase| {
+                let mut link = json!({"event": "link", "url": url.as_str(), "comparison_phrase": comparison_phrase, "sensitive": true});
+                if let Some(open) = open {
+                    link["open"] = json!(open.as_str());
+                }
+                event(link)?;
                 event(json!({"event": "waiting", "for": "sign_in"}))
             })
             .await
@@ -355,6 +406,11 @@ impl Output {
                 }
                 if let AppError::NewComputer(refusal) = &error {
                     refusal.add_members(&mut refused);
+                }
+                if let AppError::Machine(machine::Error::InOtherAccount { account }) = &error {
+                    refused["account"] = json!(account);
+                    // The saved state has no name for that account.
+                    refused["account_name"] = Value::Null;
                 }
                 line_causes::add(&mut refused, refusal_cause(&error));
                 event(refused)?;
@@ -388,6 +444,15 @@ impl Confirmer for Output {
             return Err(machine::Error::NeedsAccount);
         }
         LiveConfirmer.prompt(question)
+    }
+
+    fn joins(&self, identity: &Identity) -> Result<(), machine::Error> {
+        if !self.json {
+            return LiveConfirmer.joins(identity);
+        }
+        event(
+            json!({"event": "signed_in", "account": identity.account, "account_name": identity.shown_name(), "method": identity.method().as_str()}),
+        )
     }
 }
 
@@ -554,6 +619,10 @@ fn machine_code(error: &machine::Error) -> &'static str {
         Error::Invalid => "invalid_machine_response",
         Error::InvalidIdentity | Error::EnrollmentIdentityMismatch => "invalid_identity",
         Error::JoinDeclined => "join_declined",
+        Error::SignInStopped => "sign_in_stopped",
+        Error::SignInCancelled => "sign_in_cancelled",
+        Error::JoinNotConfirmed => "join_not_confirmed",
+        Error::InOtherAccount { .. } => "in_other_account",
         Error::SharedPermissions(SharedPermissionsError::Declined) => "shared_permissions_declined",
         Error::SharedPermissions(SharedPermissionsError::Step(step)) => step_code(step),
         Error::NeedsAccount => "needs_account",

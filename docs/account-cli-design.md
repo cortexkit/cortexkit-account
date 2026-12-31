@@ -24,7 +24,7 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ```text
 ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
-                 [--pair [--resume] [--json [--signed-in]] | --no-pair]
+                 [--pair [--resume] [--json [--signed-in | --sign-in]] | --no-pair]
 ck account login --pair --json --new [--name NAME]
 ck account login --methods
 ck account human-token [--method github|google|email|apple|passkey]
@@ -68,7 +68,31 @@ ck account human-token [--method github|google|email|apple|passkey]
   completion code prompt a blank line stops the current sign-in without sending a code. Resuming a pending
   request and an already enrolled computer ask nothing. Without a terminal, and with
   `--pair --json`, nothing is asked and GitHub stays the default. A new sign-in then needs
-  `--account` or `--signed-in`, and without them it is refused before any link is made.
+  `--account`, `--signed-in` or `--sign-in`, and without them it is refused before any link is made.
+- A terminal sign-in whose browser this program opened asks nothing afterwards. It says who
+  signed in and that this computer joins that account. Other users of this computer can read the
+  arguments of the browser's process, and with the real sign-in address one of them could sign
+  this computer in to his own account. So the browser gets only `http://127.0.0.1:<port>/open/<secret>`,
+  which the loopback listener serves:
+  - The first request gets a redirect to the sign-in page and a cookie. A repeat with the cookie,
+    for example a reload, gets the same.
+  - A request with the secret but without the cookie comes from a second browser. It ends the
+    sign-in, and no result is accepted any more. A wrong secret, a HEAD request or an open
+    connection without a request changes nothing.
+  - A result is accepted 10 seconds after the address was handed out at the earliest. Until then
+    the listener goes on answering, so that a slower browser of the owner still comes second.
+
+  What is left: another user can ask for the address first and finish a sign-in while the owner's
+  browser doesn't ask for it at all, or only after those 10 seconds. The account that the
+  terminal or the app shows is then the only sign of it. `ck account status` shows it later, too.
+- The question "Join this computer to this account?" stays for a code from `--paste`, for
+  `--no-browser`, for a browser that couldn't be started (the real address is on the screen then),
+  and for a computer whose saved record names another account. That record can also name an
+  account that this computer only asked to join.
+- After a sign-in the listener sends the browser to `/signed-in` on the account service, and to
+  `/sign-in-stopped` if the person ended the sign-in in the browser. The start asks for that
+  answer with `accepts_decline: true`, which only an account service that knows this member
+  accepts. The confirmation of a removal or of a relay change keeps its own pages here.
 - After the menus, terminal `login` can offer to join Connected Devices in the same sign-in.
   It asks only for a new sign-in and if a read-only `join status` check within three seconds
   confirms Connected Devices is not joined and no request is waiting. Enter or yes does the
@@ -78,7 +102,7 @@ ck account human-token [--method github|google|email|apple|passkey]
 - After a browser sign-in that also connects this computer, a terminal login shows who signed in and the previous account,
   if different. If Connected Devices says it will ask about keeping shared permissions, its
   question replaces the account CLI's join question. The answer is required before the CLI
-  sends signed completion. Otherwise the account CLI asks its usual question. An explicit
+  sends signed completion. Otherwise the account CLI asks its usual question, if one is needed. An explicit
   `--account` already names the intended account and does not use this check.
 - `--pair` on a computer whose Connected Devices is in an account already adds only the account
   key, if Connected Devices names its account and the person signs in to the same one. Otherwise
@@ -106,6 +130,15 @@ ck account human-token [--method github|google|email|apple|passkey]
   with that sign-in. On an account that has or had a computer the run goes on in the browser
   for the same account. `ck account login --help` describes the lines and refusal codes, and
   `crates/account-cli/tests/fixtures/login-pair-signed-in-v1` holds recorded runs.
+- `--sign-in`, only with `--pair --json`, is for an app in which the person signs in with the
+  browser without naming the account before. It conflicts with `--account`, `--signed-in`,
+  `--resume`, `--paste` and `--no-pair`. The `link` line has the one-time address as `open`, and
+  the app opens that one. After the browser part, `signed_in` says who signed in, and nobody is
+  asked. A sign-in that came without `open` ends with `join_not_confirmed`. If Connected Devices
+  is in another account than the sign-in, the run ends with `in_other_account` before anything is
+  registered. A saved record of an account that this computer isn't in stops nobody. A computer
+  whose account key works gets `done` with its account at once, without a sign-in.
+  `crates/account-cli/tests/fixtures/login-pair-sign-in-json-v1` holds recorded runs.
 - `--new`, only with `--pair --json`, adds this computer with a code that another device of the
   person scans. See "Adding a computer with a code" below.
 - Machine metadata and the owner-only pending enrollment token live under

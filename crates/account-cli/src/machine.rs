@@ -6,7 +6,7 @@ use crate::{
     devices::Terminal,
     enrollment_state::Pending,
     machine_identity::{Confirmation, Confirmer, Identity},
-    machine_listener::Loopback,
+    machine_listener::{Loopback, OneTimeAddress, OpenedOnce, SignInPages},
     machine_signer::MachineSigner,
     notice::EnrollmentView,
     relay::Source,
@@ -73,6 +73,17 @@ pub enum Error {
         "The enrollment does not match the confirmed account or method; refusing to continue."
     )]
     EnrollmentIdentityMismatch,
+    /// Two browsers asked for the one-time address, so another user of this computer may have it.
+    #[error("Somebody else on this computer opened this sign-in, too, so it was stopped. Nothing was changed. Try again.")]
+    SignInStopped,
+    #[error("The sign-in was ended in the browser. Nothing was changed.")]
+    SignInCancelled,
+    /// Only for an app that opens the browser itself and asks the person nothing.
+    #[error("The sign-in page wasn't opened from the app, so this computer wasn't added. Nothing was changed. Try again, and open the page from the app.")]
+    JoinNotConfirmed,
+    /// Only for an app, in place of `ConnectedDevicesElsewhere`.
+    #[error("This computer is in another account now. Take it out of that account first.")]
+    InOtherAccount { account: String },
     #[error("No computer was joined. If you did not expect this account, someone else may have opened the link. Run `ck account login` again.")]
     JoinDeclined,
     #[error(transparent)]
@@ -1933,10 +1944,11 @@ pub async fn complete_enrollment(
     signer: &impl MachineSigner,
     public: &str,
     flow: &str,
-    code: &str,
+    hand_back: &HandBack,
     state_path: &Path,
     confirmation: &Confirmation<'_, impl Confirmer>,
 ) -> Result<ConfirmedEnrollment, Error> {
+    let code = hand_back.code.as_str();
     let body = completion_request(flow, code);
     let challenge: Challenge = post(client, "/v1/machine/complete/challenge", &body, None)
         .await
@@ -1953,7 +1965,9 @@ pub async fn complete_enrollment(
     // whose sealed identity they saw. Never fetch a replacement after confirmation.
     complete_transcript(flow, public, code, &challenge.challenge)?;
     let identity = completion_identity(&challenge.challenge)?;
-    confirmation.confirm(&identity).await?;
+    confirmation
+        .confirm(&identity, hand_back.opened_once())
+        .await?;
     let credentials = complete_challenged(client, signer, public, flow, code, &challenge.challenge)
         .await
         .inspect_err(|error| {
@@ -1975,7 +1989,7 @@ pub async fn enroll(
     public: &str,
     label: &str,
     start: &Start,
-    code: &str,
+    hand_back: &HandBack,
     paths: &Paths,
     confirmation: &Confirmation<'_, impl Confirmer>,
 ) -> Result<EnrollmentOutcome, Error> {
@@ -1985,7 +1999,7 @@ pub async fn enroll(
         public,
         label,
         start,
-        code,
+        hand_back,
         paths,
         confirmation,
         tokio::time::sleep,
@@ -2003,7 +2017,7 @@ pub async fn enroll_with_wait<W, F>(
     public: &str,
     label: &str,
     start: &Start,
-    code: &str,
+    hand_back: &HandBack,
     paths: &Paths,
     confirmation: &Confirmation<'_, impl Confirmer>,
     wait: W,
@@ -2018,7 +2032,7 @@ where
         public,
         label,
         start,
-        code,
+        hand_back,
         paths,
         confirmation,
         wait,
@@ -2033,7 +2047,7 @@ async fn enroll_waiting<W, F>(
     public: &str,
     label: &str,
     start: &Start,
-    code: &str,
+    hand_back: &HandBack,
     paths: &Paths,
     confirmation: &Confirmation<'_, impl Confirmer>,
     wait: W,
@@ -2052,7 +2066,7 @@ where
         signer,
         public,
         &start.flow_id,
-        code,
+        hand_back,
         &paths.machine,
         confirmation,
     )
@@ -2362,6 +2376,28 @@ pub struct Handoff {
     pub listener: Option<Loopback>,
 }
 
+/// The result of a sign-in, and whether it can only come from the one browser that this process
+/// gave the page to. `Confirmation` asks the person unless it can. The proof can't be made
+/// anywhere but in the listener, so no other way of a code into this program skips the question.
+pub struct HandBack {
+    code: Zeroizing<String>,
+    opened_once: Option<OpenedOnce>,
+}
+
+impl HandBack {
+    /// A code that anybody may have brought, for example a pasted one.
+    pub fn unproven(code: Zeroizing<String>) -> Self {
+        Self {
+            code,
+            opened_once: None,
+        }
+    }
+
+    pub fn opened_once(&self) -> Option<&OpenedOnce> {
+        self.opened_once.as_ref()
+    }
+}
+
 /// A code received for the accompanying validated start. Keep the two together
 /// so completion cannot accidentally use another sign-in's flow.
 pub struct RemovalHandback<'a> {
@@ -2399,6 +2435,8 @@ struct BrowserHandoff {
     no_browser: bool,
     ask_before_opening: bool,
     explain_loopback: bool,
+    /// The sign-in adds this computer to the account, and doesn't only confirm a change.
+    joins: bool,
 }
 
 impl Handoff {
@@ -2426,6 +2464,17 @@ impl Handoff {
             body["handoff_secret"] = json!(l.secret);
         }
     }
+
+    /// The fields for a sign-in that adds this computer. Its listener understands that the
+    /// person ended the sign-in in the browser. An account service that doesn't know the last
+    /// member refuses the start.
+    pub fn sign_in_fields(&self, body: &mut Value) {
+        self.fields(body);
+        if self.listener.is_some() {
+            body["accepts_decline"] = json!(true);
+        }
+    }
+
     pub async fn receive(
         self,
         client: &AccountClient,
@@ -2439,11 +2488,13 @@ impl Handoff {
                 no_browser,
                 ask_before_opening: true,
                 explain_loopback: false,
+                joins: false,
             },
             Instant::now,
             |label, _| Ok(crate::flow::prompt_secret(label)?),
         )
         .await
+        .map(|hand_back| hand_back.code)
     }
 
     /// Login treats a blank completion code as stopping this sign-in. `receive` serves the
@@ -2458,7 +2509,7 @@ impl Handoff {
         start: &Start,
         no_browser: bool,
         ask_before_opening: bool,
-    ) -> Result<Zeroizing<String>, Error> {
+    ) -> Result<HandBack, Error> {
         self.receive_with(
             client,
             start,
@@ -2466,6 +2517,7 @@ impl Handoff {
                 no_browser,
                 ask_before_opening,
                 explain_loopback: crate::login_choice::interactive(false),
+                joins: true,
             },
             Instant::now,
             |label, deadline| {
@@ -2483,8 +2535,7 @@ impl Handoff {
         .await
     }
 
-    /// Receives the answer to an attestation-only removal sign-in. Only this
-    /// hand-back accepts a browser decline as an answer.
+    /// Receives the answer to an attestation-only removal sign-in.
     pub async fn receive_removal<'a>(
         self,
         client: &AccountClient,
@@ -2540,7 +2591,7 @@ impl Handoff {
         browser: BrowserHandoff,
         now: impl Fn() -> Instant,
         read_code: impl FnOnce(&str, Instant) -> Result<Zeroizing<String>, Error>,
-    ) -> Result<Zeroizing<String>, Error> {
+    ) -> Result<HandBack, Error> {
         let url = validate_start(client, start, self.listener.is_none())?;
         let deadline = now() + longest_sign_in();
         // The approval page asks the person to confirm only if it shows the same code
@@ -2562,25 +2613,53 @@ impl Handoff {
         }
         // The person can take any time to press Enter. A page that has ended isn't opened.
         still_open(deadline, now())?;
+        // The browser gets only the one-time address of the listener as an argument.
+        let mut address = None;
         let opening = if browser.no_browser {
             crate::browser::Opening::settled(false)
         } else {
-            crate::flow::start_browser(&url)
+            let page = match &self.listener {
+                Some(listener) if browser.joins => address
+                    .insert(OneTimeAddress::new(url.clone(), now())?)
+                    .url(listener.port)?,
+                _ => url.clone(),
+            };
+            crate::flow::start_browser(&page)
         };
         let show_link = || println!("Open this page in a browser: {url}");
         if let Some(listener) = self.listener {
             let left = still_open(deadline, now())?;
-            opening
+            if !browser.joins {
+                return opening
+                    .during(show_link, async {
+                        println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
+                        listener
+                            .wait(&start.flow_id, left)
+                            .await
+                            .map(|code| HandBack::unproven(Zeroizing::new(code)))
+                    })
+                    .await;
+            }
+            // Once the real address is shown, the person can open it himself. Then nobody knows
+            // which way the result came, so it needs a question.
+            let link_shown = Cell::new(false);
+            let hand_back = opening
                 .during(|| {
+                    link_shown.set(true);
                     show_link();
                     if browser.explain_loopback {
                         println!("{LOOPBACK_LINK_HINT}");
                     }
                 }, async {
-                    println!("Waiting for you to approve in the browser. If the page says that the sign-in failed or was cancelled, this command still waits: press Ctrl-C here to stop it, then run it again.");
-                    Self::wait_for_redirect(listener, start, left).await
+                    println!("Waiting for you to approve in the browser. If the page says that the sign-in failed, this command still waits: press Ctrl-C here to stop it, then run it again.");
+                    Self::wait_for_sign_in(client, listener, start, left, address).await
                 })
-                .await
+                .await?;
+            Ok(if link_shown.get() {
+                HandBack::unproven(hand_back.code)
+            } else {
+                hand_back
+            })
         } else {
             if !opening.opened() {
                 show_link();
@@ -2589,19 +2668,21 @@ impl Handoff {
             let code = read_code(PASTE_PROMPT, deadline)?;
             raw_secret(&code)?;
             still_open(deadline, now())?;
-            Ok(code)
+            Ok(HandBack::unproven(code))
         }
     }
 
     /// Hands the validated browser URL and comparison phrase to a noninteractive
     /// caller. This path can only take the loopback redirect, never pasted input.
+    /// `show_link` also gets the one-time address if the caller opens the browser with it.
     pub async fn receive_loopback(
         self,
         client: &AccountClient,
         start: &Start,
-        show_link: impl FnOnce(&reqwest::Url, &str) -> Result<(), Error>,
-    ) -> Result<Zeroizing<String>, Error> {
-        self.receive_loopback_with(client, start, show_link, Instant::now)
+        one_time: bool,
+        show_link: impl FnOnce(&reqwest::Url, Option<&reqwest::Url>, &str) -> Result<(), Error>,
+    ) -> Result<HandBack, Error> {
+        self.receive_loopback_with(client, start, one_time, show_link, Instant::now)
             .await
     }
 
@@ -2609,27 +2690,43 @@ impl Handoff {
         self,
         client: &AccountClient,
         start: &Start,
-        show_link: impl FnOnce(&reqwest::Url, &str) -> Result<(), Error>,
+        one_time: bool,
+        show_link: impl FnOnce(&reqwest::Url, Option<&reqwest::Url>, &str) -> Result<(), Error>,
         now: impl Fn() -> Instant,
-    ) -> Result<Zeroizing<String>, Error> {
+    ) -> Result<HandBack, Error> {
         let listener = self.listener.ok_or(Error::Invalid)?;
         let url = validate_start(client, start, false)?;
         let deadline = now() + longest_sign_in();
-        show_link(&url, &start.comparison_phrase)?;
+        let mut address = one_time
+            .then(|| OneTimeAddress::new(url.clone(), now()))
+            .transpose()?;
+        let open = address
+            .as_ref()
+            .map(|address| address.url(listener.port))
+            .transpose()?;
+        show_link(&url, open.as_ref(), &start.comparison_phrase)?;
+        if let Some(address) = &mut address {
+            address.handed_out(now());
+        }
         // A reader that takes its time to accept the link uses up the time of the sign-in.
         let left = still_open(deadline, now())?;
-        Self::wait_for_redirect(listener, start, left).await
+        Self::wait_for_sign_in(client, listener, start, left, address).await
     }
 
-    async fn wait_for_redirect(
+    async fn wait_for_sign_in(
+        client: &AccountClient,
         listener: Loopback,
         start: &Start,
         limit: Duration,
-    ) -> Result<Zeroizing<String>, Error> {
-        listener
-            .wait(&start.flow_id, limit)
-            .await
-            .map(Zeroizing::new)
+        address: Option<OneTimeAddress>,
+    ) -> Result<HandBack, Error> {
+        let pages = SignInPages {
+            address,
+            signed_in: client.url("/signed-in")?,
+            stopped: client.url("/sign-in-stopped")?,
+        };
+        let (code, opened_once) = listener.wait_sign_in(&start.flow_id, limit, pages).await?;
+        Ok(HandBack { code, opened_once })
     }
 }
 
@@ -3403,7 +3500,8 @@ mod computer_name_tests {
             let result = at_once(handoff.receive_loopback_with(
                 &client,
                 &start,
-                |_, _| {
+                false,
+                |_, _, _| {
                     passed.set(Duration::from_secs(minutes * 60));
                     Ok(())
                 },
@@ -3418,6 +3516,7 @@ mod computer_name_tests {
         no_browser: true,
         ask_before_opening: false,
         explain_loopback: false,
+        joins: true,
     };
 
     /// The first look at the clock is when the sign-in starts, the second when the person has
@@ -3468,7 +3567,13 @@ mod computer_name_tests {
                     start_time + Duration::from_secs(passed)
                 };
                 let result = if json {
-                    at_once(handoff.receive_loopback_with(&client, &start, |_, _| Ok(()), now))
+                    at_once(handoff.receive_loopback_with(
+                        &client,
+                        &start,
+                        false,
+                        |_, _, _| Ok(()),
+                        now,
+                    ))
                 } else {
                     at_once(
                         handoff.receive_with(&client, &start, MANUAL_BROWSER, now, |_, _| {
@@ -3509,7 +3614,7 @@ mod computer_name_tests {
                 },
             ));
             match result.expect("nothing to wait for") {
-                Ok(code) => assert!(used && *code == secret, "{minutes} minutes"),
+                Ok(hand_back) => assert!(used && *hand_back.code == secret, "{minutes} minutes"),
                 Err(error) => assert!(!used && matches!(error, Error::Timeout), "{error}"),
             }
         }

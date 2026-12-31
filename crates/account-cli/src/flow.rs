@@ -757,7 +757,9 @@ pub(crate) fn start_browser(url: &Url) -> Opening {
                 .append(true)
                 .open(log)
                 .and_then(|mut file| writeln!(file, "{url}"))
-                .is_ok(),
+                .is_ok()
+                // A browser that got the address and still counts as not started.
+                && std::env::var_os("CK_ACCOUNT_TEST_BROWSER_FAILS").is_none(),
         );
     }
     crate::browser::open(url)
