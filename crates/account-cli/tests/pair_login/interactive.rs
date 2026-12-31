@@ -99,6 +99,8 @@ fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
     while !shown.contains("Waiting for you to approve") {
         shown.push_str(&stream.lines.recv_timeout(Duration::from_secs(10)).unwrap());
     }
+    let address = sign_in::opened_address(&browser);
+    fresh.assert_opens(&sign_in::get(&address, None));
     fresh.return_code();
     let status = wait_for_exit(&mut stream.child);
     shown.extend(stream.lines.iter());
@@ -107,8 +109,8 @@ fn opening_here_launches_the_browser_once_without_a_second_enter_prompt() {
     assert!(shown.find(WHICH).unwrap() < shown.find("  Your code: ").unwrap());
     assert!(!shown.contains(LINK_STEPS) && !shown.contains("Press Enter"));
     assert!(!shown.contains("Open this page in a browser:"));
-    let url = approval_url(&fresh.server.base, &fresh.flow_id, &fresh.open_token);
-    assert_eq!(fs::read_to_string(browser).unwrap(), format!("{url}\n"));
+    // Exactly one launch, and only with the one-time address.
+    assert_eq!(fs::read_to_string(browser).unwrap(), format!("{address}\n"));
     assert_eq!(
         Machine::load(&replay.run.paths.machine).unwrap().account,
         ACCOUNT

@@ -8,11 +8,11 @@ const OLD_COMMAND: &str = "unknown command 'use-shared-permissions'";
 const OLD_CHECK: &str = "ck-callosum: unexpected argument \"--check\"\n";
 const REFUSAL: &str = "This computer wasn't connected. Its chats, projects and saved keys stay as they are, and nothing was deleted. Run ck account login --pair to be asked again.";
 #[cfg(unix)]
-const LOCAL_QUESTION: &str = "Join this computer to this account? [y/N]";
+pub(super) const LOCAL_QUESTION: &str = "Join this computer to this account? [y/N]";
 #[cfg(unix)]
-const WILL_ASK: &str = "{\"will_ask\":true}\n";
+pub(super) const WILL_ASK: &str = "{\"will_ask\":true}\n";
 #[cfg(unix)]
-const WILL_NOT_ASK: &str = "{\"will_ask\":false}\n";
+pub(super) const WILL_NOT_ASK: &str = "{\"will_ask\":false}\n";
 
 fn probe(stderr: &str) -> Value {
     json!({"step": "shared-permissions-probe", "usage_error": true, "stderr": stderr, "exit": 1})
@@ -41,7 +41,7 @@ fn check_count(replay: &PairReplay) -> usize {
 }
 
 #[cfg(unix)]
-fn check(account: &str, stdout: &str, stderr: &str, exit: i32) -> Value {
+pub(super) fn check(account: &str, stdout: &str, stderr: &str, exit: i32) -> Value {
     json!({"step": "shared-permissions-check", "account": account,
         "recorded": {"stdout": stdout, "stderr": stderr, "exit": exit}})
 }
@@ -296,16 +296,16 @@ fn retry_sign_in(account: &str) {
 }
 
 #[cfg(unix)]
-struct PtyLogin {
-    child: std::process::Child,
+pub(super) struct PtyLogin {
+    pub(super) child: std::process::Child,
     master: fs::File,
     received: mpsc::Receiver<String>,
-    shown: String,
+    pub(super) shown: String,
 }
 
 #[cfg(unix)]
 impl PtyLogin {
-    fn start(command: &mut Command) -> Self {
+    pub(super) fn start(command: &mut Command) -> Self {
         use std::os::fd::FromRawFd;
 
         let (mut master, mut terminal) = (-1, -1);
@@ -354,7 +354,7 @@ impl PtyLogin {
         }
     }
 
-    fn until(&mut self, text: &str) {
+    pub(super) fn until(&mut self, text: &str) {
         while !self.shown.contains(text) {
             self.shown.push_str(
                 &self
@@ -365,7 +365,7 @@ impl PtyLogin {
         }
     }
 
-    fn answer(&mut self, text: &str) {
+    pub(super) fn answer(&mut self, text: &str) {
         writeln!(self.master, "{text}").unwrap();
     }
 

@@ -3,6 +3,7 @@ use crate::{
     connected_devices::{EnrollmentQuestion, SharedPermissions},
     flow::LoginMethod,
     machine::{ulid, Error},
+    machine_listener::OpenedOnce,
 };
 use serde::Deserialize;
 use std::io::{IsTerminal, Write};
@@ -37,7 +38,7 @@ fn nullable_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stri
 }
 
 impl Identity {
-    pub(crate) fn method(&self) -> LoginMethod {
+    pub fn method(&self) -> LoginMethod {
         match self.signed_in_as {
             SignedInAs::Github(_) => LoginMethod::Github,
             SignedInAs::Email(_) => LoginMethod::Email,
@@ -130,6 +131,25 @@ impl Identity {
         }
     }
 
+    /// Said in place of the question whether this computer joins the account.
+    pub fn joins_line(&self) -> String {
+        match self.shown_name() {
+            Some(name) => format!("This computer joins {name}'s account."),
+            None => format!("This computer joins account {}.", self.account),
+        }
+    }
+
+    /// What a person knows this account by, ready to be shown, if the sign-in told anything.
+    pub fn shown_name(&self) -> Option<String> {
+        match &self.signed_in_as {
+            SignedInAs::Github(login) => Some(format!("@{}", escaped(login))),
+            SignedInAs::Email(email)
+            | SignedInAs::Apple(Some(email))
+            | SignedInAs::Google(Some(email)) => Some(escaped(email)),
+            SignedInAs::Passkey | SignedInAs::Apple(None) | SignedInAs::Google(None) => None,
+        }
+    }
+
     fn account_value(&self) -> &str {
         match &self.signed_in_as {
             SignedInAs::Github(login) => login,
@@ -189,6 +209,10 @@ pub trait Confirmer {
     fn interactive(&self) -> bool;
     fn show(&self, line: &str) -> Result<(), Error>;
     fn prompt(&self, question: &str) -> Result<String, Error>;
+    /// The computer joins this account, and nobody is asked.
+    fn joins(&self, identity: &Identity) -> Result<(), Error> {
+        self.show(&identity.joins_line())
+    }
 }
 
 pub struct LiveConfirmer;
@@ -209,17 +233,34 @@ impl Confirmer for LiveConfirmer {
 pub struct Confirmation<'a, C> {
     pub confirmer: &'a C,
     pub expected_account: Option<&'a str>,
+    /// The account that this computer was in.
     pub previous_account: Option<&'a str>,
+    /// The account in this computer's saved record. It can also be one that this computer only
+    /// asked to join, so it is a reason for the question, but isn't called its former account.
+    pub recorded_account: Option<&'a str>,
     pub expected_method: Option<LoginMethod>,
     /// The account Connected Devices on this computer is in, if only the vault key is
     /// being added there. The sign-in must be for the same account.
     pub connected_devices_account: Option<&'a str>,
     /// Set only when Connected Devices joins too: it can then ask the account question.
     pub shared_permissions: Option<&'a SharedPermissions<'a>>,
+    /// An app opens the browser and shows the account, so this program asks nothing. What a
+    /// question would be needed for is refused instead.
+    pub for_app: bool,
 }
 
 impl<C: Confirmer> Confirmation<'_, C> {
-    pub(crate) async fn confirm(&self, identity: &Identity) -> Result<(), Error> {
+    /// `opened_once` is the proof that nobody but the browser of this sign-in could finish it.
+    /// Another user of this computer who takes the link signs in to his own account, and this
+    /// computer would join him. So without the proof, somebody has to say yes to the account.
+    pub(crate) async fn confirm(
+        &self,
+        identity: &Identity,
+        opened_once: Option<&OpenedOnce>,
+    ) -> Result<(), Error> {
+        if self.for_app && opened_once.is_none() {
+            return Err(Error::JoinNotConfirmed);
+        }
         if self
             .expected_method
             .is_some_and(|method| method != identity.method())
@@ -240,11 +281,20 @@ impl<C: Confirmer> Confirmation<'_, C> {
                 });
             }
         }
-        if self
+        if let Some(account) = self
             .connected_devices_account
-            .is_some_and(|account| account != identity.account)
+            .filter(|account| *account != identity.account)
         {
-            return Err(Error::ConnectedDevicesElsewhere);
+            return Err(if self.for_app {
+                Error::InOtherAccount {
+                    account: account.into(),
+                }
+            } else {
+                Error::ConnectedDevicesElsewhere
+            });
+        }
+        if self.for_app {
+            return self.confirmer.joins(identity);
         }
         if self.expected_account.is_some() {
             return Ok(());
@@ -252,8 +302,6 @@ impl<C: Confirmer> Confirmation<'_, C> {
         if !self.confirmer.interactive() {
             return Err(Error::NeedsAccount);
         }
-        // Loopback is shared by all local users: receiving the browser hand-back
-        // does not prove that the computer's owner signed into the intended account.
         // Show the sign-in identity before either question, and require an answer
         // before signing the completion even if Connected Devices asks instead.
         if let Some(permissions) = self.shared_permissions {
@@ -265,6 +313,14 @@ impl<C: Confirmer> Confirmation<'_, C> {
                 }
                 EnrollmentQuestion::AlreadyConfirmed => return Ok(()),
             }
+        }
+        // A changed account is never only told.
+        let other_account = [self.previous_account, self.recorded_account]
+            .into_iter()
+            .flatten()
+            .any(|account| account != identity.account);
+        if opened_once.is_some() && !other_account {
+            return self.confirmer.joins(identity);
         }
         let answer = self
             .confirmer

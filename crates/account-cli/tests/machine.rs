@@ -44,6 +44,9 @@ impl Confirmer for Accept {
         Ok("y".into())
     }
 }
+fn unproven(code: &str) -> HandBack {
+    HandBack::unproven(code.to_owned().into())
+}
 fn accepting() -> Confirmation<'static, Accept> {
     Confirmation {
         confirmer: &Accept,
@@ -51,6 +54,8 @@ fn accepting() -> Confirmation<'static, Accept> {
         previous_account: None,
         expected_method: None,
         connected_devices_account: None,
+        recorded_account: None,
+        for_app: false,
         shared_permissions: None,
     }
 }
@@ -705,7 +710,7 @@ async fn google_completion_matches_only_the_account_id_or_verified_email() {
             &TestSigner,
             PUBLIC,
             s(&request, "flow_id"),
-            s(&request, "completion_code"),
+            &unproven(s(&request, "completion_code")),
             &dir.path().join("machine.json"),
             &Confirmation {
                 expected_account: Some(expected),
@@ -824,6 +829,8 @@ async fn completion_confirmation_precedes_signing_and_persistence() {
                 previous_account: Some("01K00000000000000000000090"),
                 expected_method: None,
                 connected_devices_account: None,
+                recorded_account: None,
+                for_app: false,
                 shared_permissions: None,
             };
             let start: Start =
@@ -835,7 +842,7 @@ async fn completion_confirmation_precedes_signing_and_persistence() {
                 PUBLIC,
                 "Vector workstation",
                 &start,
-                s(&request, "completion_code"),
+                &unproven(s(&request, "completion_code")),
                 &paths,
                 &confirmation,
             )
@@ -1120,7 +1127,7 @@ async fn enrollment_and_recovery_use_exact_vectors_and_save_only_metadata() {
         PUBLIC,
         "Vector workstation",
         &start,
-        &code,
+        &unproven(&code),
         &Paths {
             machine: path.clone(),
             enrollment: enrollment_path.clone(),
@@ -2065,7 +2072,7 @@ async fn passkey_enrollment_stays_pending_under_enforcement_just_like_github() {
             PUBLIC,
             "Vector workstation",
             &start,
-            s(&request, "completion_code"),
+            &unproven(s(&request, "completion_code")),
             &paths,
             &accepting(),
         )
@@ -2121,7 +2128,7 @@ async fn lost_enrollment_reply_recovers_from_saved_nonsecret_tuple() {
         PUBLIC,
         "Vector workstation",
         &start,
-        s(&b, "completion_code"),
+        &unproven(s(&b, "completion_code")),
         &Paths {
             machine: dir.path().join("machine.json"),
             enrollment: enrollment_path.clone(),
@@ -2628,7 +2635,7 @@ async fn enrollment_attestation_cannot_substitute_approved_tuple() {
                 PUBLIC,
                 "Vector workstation",
                 &start,
-                s(&b, "completion_code"),
+                &unproven(s(&b, "completion_code")),
                 &Paths {
                     machine: path.clone(),
                     enrollment: dir.path().join("enrollment.json"),
@@ -2933,7 +2940,7 @@ async fn a_sign_in_whose_signature_fails_leaves_no_unfinished_computer() {
             PUBLIC,
             "Vector workstation",
             &start,
-            s(&b, "completion_code"),
+            &unproven(s(&b, "completion_code")),
             &Paths {
                 machine: path.clone(),
                 enrollment: dir.path().join("enrollment.json"),
@@ -3319,7 +3326,7 @@ async fn enroll_against(
         PUBLIC,
         "Vector workstation",
         &start,
-        &code,
+        &unproven(&code),
         &Paths {
             machine: dir.path().join("machine.json"),
             enrollment: dir.path().join("enrollment.json"),
@@ -3330,6 +3337,8 @@ async fn enroll_against(
             previous_account: None,
             expected_method: None,
             connected_devices_account: None,
+            recorded_account: None,
+            for_app: false,
             shared_permissions: None,
         },
         move |delay| {

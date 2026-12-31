@@ -143,7 +143,7 @@ enum Command {
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
         /// Print the supported computer and confirmation methods as one JSON line, without signing in.
-        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "resume"])]
+        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "sign_in", "resume"])]
         methods: bool,
         /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
         /// github (default), google, apple, passkey or email.
@@ -175,6 +175,10 @@ enum Command {
         /// sign-in from stdin and add this computer with it, if it is the account's first.
         #[arg(long, requires_all = ["pair", "json"], conflicts_with = "account")]
         signed_in: bool,
+        /// With --pair --json, for an app that opens the sign-in page itself: sign in without
+        /// naming the account before, and report who signed in. The app opens `open` from the link line.
+        #[arg(long, requires_all = ["pair", "json"], conflicts_with_all = ["account", "signed_in", "resume", "paste", "no_pair"])]
+        sign_in: bool,
         /// With --pair, only go on with a request that this computer already made, and
         /// refuse if there is none. Never starts a new sign-in.
         #[arg(long, requires = "pair", conflicts_with_all = ["method", "paste", "signed_in"])]
@@ -390,7 +394,8 @@ fn exit_code(error: &AppError) -> i32 {
             | machine::Error::JoinEnded { .. }
             | machine::Error::JoinRefused { .. }
             | machine::Error::OtherHalfEnded
-            | machine::Error::ConnectedDevicesElsewhere,
+            | machine::Error::ConnectedDevicesElsewhere
+            | machine::Error::InOtherAccount { .. },
         ) => 3,
         AppError::Pair(
             pair_login::PairError::AlreadyJoined { .. }
@@ -462,11 +467,12 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             no_pair,
             json,
             signed_in,
+            sign_in,
             resume,
             finish: false,
             methods: false,
         }) => {
-            let output = login_output::Output::new(json);
+            let output = login_output::Output::new(json).for_sign_in(sign_in);
             let options = LoginOptions {
                 method,
                 paste: paste || (json && cli.paste),
@@ -1013,10 +1019,20 @@ async fn login(
     let label = label.as_str();
     // Somebody has to say which account this computer joins: `--account` now, or a person at
     // the terminal after the sign-in. With neither, the sign-in could only be refused at its
-    // end, so it doesn't start.
-    if expected_account.is_none() && !interactive {
+    // end, so it doesn't start. With `--sign-in` the person says it by signing in on the page
+    // that only the app's browser can have.
+    let for_app = output.is_for_sign_in();
+    if expected_account.is_none() && !interactive && !for_app {
         return Err(machine::Error::NeedsAccount.into());
     }
+    // The page can let the person pick another way than the one that this run asks for by
+    // default. Only a way that the person chose here has to be the one of the result.
+    let expected_method = |chosen| (!for_app || method.is_some()).then_some(chosen);
+    let recorded_account = match Machine::load(&path) {
+        Ok(state) => Some(state.account),
+        Err(machine::Error::NotEnrolled) => None,
+        Err(error) => return Err(error.into()),
+    };
     // Only a new sign-in gets here: resuming a request and an enrolled computer have
     // already returned without asking. The checks of saved state above may already
     // have run, but the questions come before any new key, Connected Devices staging,
@@ -1143,9 +1159,9 @@ async fn login(
                             "platform": machine::build_platform(),
                             "pair": true,
                         });
-                        handoff.fields(&mut body);
+                        handoff.sign_in_fields(&mut body);
                         let start = start_enrollment(client, &body, &path, expected_account).await?;
-                        let code = output
+                        let hand_back = output
                             .receive(handoff, client, &start, no_browser, ask_before_opening)
                             .await?;
                         let completed = machine::complete_enrollment(
@@ -1153,15 +1169,17 @@ async fn login(
                             &signer,
                             &public,
                             &start.flow_id,
-                            &code,
+                            &hand_back,
                             &path,
                             &machine_identity::Confirmation {
                                 confirmer: output,
                                 expected_account,
                                 previous_account: previous_account.as_deref(),
-                                expected_method: Some(method),
+                                recorded_account: recorded_account.as_deref(),
+                                expected_method: expected_method(method),
                                 connected_devices_account: None,
                                 shared_permissions: Some(&both_halves.shared_permissions),
+                                for_app,
                             },
                         )
                         .await
@@ -1246,11 +1264,11 @@ async fn login(
                         "replaces": null,
                         "platform": machine::build_platform(),
                     });
-                    handoff.fields(&mut body);
+                    handoff.sign_in_fields(&mut body);
                     let start = start_enrollment(
                         client, &body, &path, connected_devices_account.as_deref().or(expected_account),
                     ).await?;
-                    let code = output
+                    let hand_back = output
                         .receive(handoff, client, &start, no_browser, ask_before_opening)
                         .await?;
                     let outcome = machine::enroll(
@@ -1259,15 +1277,17 @@ async fn login(
                         &public,
                         label,
                         &start,
-                        &code,
+                        &hand_back,
                         &paths,
                         &machine_identity::Confirmation {
                             confirmer: output,
                             expected_account,
                             previous_account: previous_account.as_deref(),
-                            expected_method: Some(method),
+                            recorded_account: recorded_account.as_deref(),
+                            expected_method: expected_method(method),
                             connected_devices_account: connected_devices_account.as_deref(),
                             shared_permissions: None,
+                            for_app,
                         },
                     )
                     .await?;

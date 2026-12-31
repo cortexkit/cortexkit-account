@@ -284,7 +284,7 @@ async fn enrolls_with(
         public,
         label,
         &start,
-        &fresh.completion_code,
+        &machine::HandBack::unproven(fresh.completion_code.clone().into()),
         &replay.run.paths,
         &Confirmation {
             confirmer: &shown,
@@ -292,6 +292,8 @@ async fn enrolls_with(
             previous_account: None,
             expected_method: None,
             connected_devices_account: None,
+            recorded_account: None,
+            for_app: false,
             shared_permissions: None,
         },
         |delay| {
