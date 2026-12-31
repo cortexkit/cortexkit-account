@@ -1424,7 +1424,7 @@ impl BothHalves<'_> {
             Ok(false) => return Ok(Approval),
             Err(DevicesError::CodeMismatch) => ("The request that waits in your account doesn't match the one of this computer, so nothing was allowed here.", Approval),
             Err(DevicesError::Approval(ApprovalError::Machine(ApprovalVerificationDeclined))) => ("You didn't allow it here, so the request stays open.", Approval),
-            Err(DevicesError::Approval(ApprovalError::Machine(ApprovalVerificationUnavailable))) => ("The Credential Vault can't ask you on this computer right now, so another device has to allow it.", Approval),
+            Err(DevicesError::Approval(ApprovalError::Machine(ApprovalVerificationUnavailable))) => ("The Credential Vault couldn't confirm here that it's you, so nothing was allowed. To try again, press Ctrl-C and run the command once more, or allow it on another device.", Approval),
             Err(DevicesError::Machine(VaultLocked) | DevicesError::Approval(ApprovalError::Machine(VaultLocked))) => return Err(VaultLocked.into()),
             Err(DevicesError::OperationUnconfirmed) => ("The account's answer didn't arrive, so this checks by itself whether it was allowed.", Connection),
             Err(error) => {
