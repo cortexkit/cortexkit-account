@@ -66,7 +66,7 @@ const APPROVAL_IS_LATE: Duration = Duration::from_secs(8);
 const PAUSE_WITHOUT_NETWORK: Duration = Duration::from_secs(30);
 /// How often a lost answer is asked for again before the person hears of it.
 const REPEATS: u32 = 4;
-/// How long the end of the program may take to withdraw the request.
+/// How long the end of the program, or the next code, waits until a request is withdrawn.
 const GIVE_UP_TIME: Duration = Duration::from_secs(5);
 
 /// What the code is for.
@@ -336,10 +336,16 @@ impl<'a> NewComputer<'a> {
         view.is_ok_and(|view| view.state == "taken")
     }
 
-    /// A code that is over. `withdraw` says that the service can still have the request.
+    /// A code that is over. `withdraw` says that the service can still have the request. After a
+    /// wrong code this comes before the next one is made: only the end of the request tells the
+    /// person at the other device that the digits were wrong. If it fails, the next code comes
+    /// anyway.
     async fn end(&self, round: &Round<'_>, withdraw: bool) -> Result<(), Refusal> {
         let request = &round.keys.request;
-        let over = !withdraw || round.service.withdraw(&round.keys).await;
+        let over = !withdraw
+            || tokio::time::timeout(GIVE_UP_TIME, round.service.withdraw(&round.keys))
+                .await
+                .unwrap_or(false);
         let is_stored = |live: &Live| live.keys.request == *request && live.stored;
         let stored = self.live.borrow().iter().any(is_stored);
         if over && stored {

@@ -708,6 +708,54 @@ fn a_wrong_guess_gets_a_new_code_with_new_secrets() {
     });
 }
 
+/// The person who typed the wrong digits learns it only from the end of the request.
+#[test]
+fn a_wrong_code_ends_the_old_request_before_the_new_one_is_made() {
+    const DELETE: &str = "DELETE /v1/adds/:id";
+    let wrong = || {
+        let wrong = Plan {
+            scan: Scan::Wrong,
+            ..plan()
+        };
+        Setup::new(vec![wrong, second()])
+    };
+    let new_code = &["add", "add", "taken", "added", "done"];
+    let is_in_order = |setup: &Setup| {
+        let routes = setup.service.routes();
+        let deleted = routes.iter().position(|route| route == DELETE).unwrap();
+        let asked = |route: &&String| *route == "POST /v1/adds";
+        assert_eq!(routes[..deleted].iter().filter(asked).count(), 1);
+        assert_eq!(routes[deleted..].iter().filter(asked).count(), 1);
+    };
+    let setup = wrong();
+    setup.new_computer().is(new_code, 0);
+    is_in_order(&setup);
+    assert!(setup.service.with(|service| service.is_withdrawn(0)));
+
+    // Without an answer, or if the request is gone already, the new code comes all the same.
+    for (status, code) in [(404, "add_not_found"), (503, "add_busy")] {
+        let setup = wrong();
+        setup.service.with(|service| {
+            let refusal = (status, json!({"error": code}));
+            service.refusals.insert(DELETE, vec![refusal]);
+        });
+        setup.new_computer().is(new_code, 0);
+        is_in_order(&setup);
+    }
+    let setup = wrong();
+    setup.service.with(|service| service.lost = vec![DELETE; 3]);
+    setup.new_computer().is(new_code, 0);
+    is_in_order(&setup);
+    let setup = wrong();
+    setup.service.with(|service| {
+        service.hangs = Some(Box::new(|route, _| route == DELETE));
+    });
+    let started = Instant::now();
+    setup.new_computer().is(new_code, 0);
+    is_in_order(&setup);
+    assert!(started.elapsed() < Duration::from_secs(25));
+}
+
 #[test]
 fn a_new_code_is_on_the_screen_before_the_old_one_runs_out() {
     let nobody = |plan: Plan| Plan {

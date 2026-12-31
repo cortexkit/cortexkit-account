@@ -53,7 +53,7 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     match steps.accept(&request).await {
         Ok(()) => {}
         Err(StepFailure::Step(StepError::Refused { code, .. })) if code == "over" => {
-            // Without the lock, a run in the background finds out the same now.
+            // If another run has the lock, that one finds out that the request is over.
             if let Ok(_lock) = TransitionLock::acquire(&path) {
                 enrollment_state::forget_run(&path)?;
                 saved::forget_page(&page_path)?;
