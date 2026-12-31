@@ -143,7 +143,8 @@ fn input_is_a_pipe() -> bool {
 fn output_is_closed() -> bool {
     let mut stdout = libc::pollfd {
         fd: libc::STDOUT_FILENO,
-        events: 0,
+        // macOS tells of the closed end only if something is asked for.
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: there is exactly one descriptor to look at, and no time to wait.

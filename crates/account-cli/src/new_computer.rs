@@ -544,7 +544,7 @@ impl<'a> NewComputer<'a> {
             } else {
                 late_in.as_secs().max(1)
             };
-            match service.read(&keys, 3, wait_s).await {
+            match service.read(&keys, 4, wait_s).await {
                 Ok(view) => {
                     tries = 0;
                     match (view.state.as_str(), view.add) {
@@ -726,7 +726,7 @@ impl<'a> NewComputer<'a> {
             Some(approved) => approved,
             None => {
                 let service = Adds::new(&origin, &self.clock)?;
-                match service.read(&run.keys(), 3, 0).await {
+                match service.read(&run.keys(), 4, 0).await {
                     Ok(view) => view.add.ok_or(Refusal::TakenBack)?,
                     Err(error) if is_gone(&error) => return Err(Refusal::TakenBack),
                     Err(error) => return Err(error.into()),
@@ -829,7 +829,7 @@ impl<'a> NewComputer<'a> {
         let mut resumed = false;
         let mut tries = 0;
         let view = loop {
-            match service.read(&run.keys(), 3, 0).await {
+            match service.read(&run.keys(), 4, 0).await {
                 Ok(view) => break Some(view),
                 Err(error) if is_gone(&error) => break None,
                 Err(error) => {
@@ -993,7 +993,7 @@ impl<'a> NewComputer<'a> {
         self.kept.set(true);
         if !run.joined && !(self.is_registered(&run)? || (run.joining && self.has_sent(&run)?)) {
             let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
-            let view = match service.read(&run.keys(), 3, 0).await {
+            let view = match service.read(&run.keys(), 4, 0).await {
                 Ok(view) => view,
                 Err(error) if is_gone(&error) => {
                     self.forget()?;

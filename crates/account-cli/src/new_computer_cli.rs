@@ -85,8 +85,12 @@ async fn add(
     let vault = VaultSigner::from_env()?;
     if let Some(id) = run.saved_key_id() {
         let signer = vault.for_machine(Some(&id))?;
-        if let Answer::Done = run.go_on(&signer, output).await? {
-            return Ok(());
+        match run.go_on(&signer, output).await {
+            Ok(Answer::Done) => return Ok(()),
+            Err(error) if !earlier_one_counts(run, &signer, &error).await => {
+                return Err(error.into());
+            }
+            _ => {}
         }
     }
     loop {
@@ -107,10 +111,7 @@ async fn add(
         match run.show_codes(&computer, &signer, output).await {
             Ok(Answer::Done) => return Ok(()),
             Ok(Answer::EarlierSignIn | Answer::StartOver) => {}
-            // The service refuses keys that are in the account already. If an earlier sign-in
-            // brought them there, that one is what the person wanted.
-            Err(Refusal::Pair(PairError::AlreadyOnAccount))
-                if run.earlier_sign_in(&signer).await == Earlier::Approved => {}
+            Err(error) if earlier_one_counts(run, &signer, &error).await => {}
             Err(error) => {
                 if key_is_retired(&error) {
                     let _ = use_next_key(&signer, &paths.machine, output);
@@ -131,6 +132,13 @@ async fn ready_key(signer: &VaultSigner) -> Result<String, AppError> {
         Ok::<_, machine::Error>(public)
     });
     Ok(public.await.map_err(|_| machine::Error::Vault)??)
+}
+
+/// The service refuses keys that are in the account already. If an earlier sign-in brought them
+/// there, that one is what the person wanted.
+async fn earlier_one_counts(run: &NewComputer<'_>, signer: &VaultSigner, error: &Refusal) -> bool {
+    matches!(error, Refusal::Pair(PairError::AlreadyOnAccount))
+        && run.earlier_sign_in(signer).await == Earlier::Approved
 }
 
 fn key_is_retired(error: &Refusal) -> bool {

@@ -8,6 +8,7 @@ use std::{
     net::TcpStream,
 };
 
+pub mod add_service;
 pub mod deletion_vectors;
 pub mod platform;
 pub mod standin;

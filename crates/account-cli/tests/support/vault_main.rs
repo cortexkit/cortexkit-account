@@ -4,6 +4,9 @@
 //! and payload custody as the Unix scripts; public test keys are never production keys.
 #![forbid(unsafe_code)]
 
+#[path = "new_computer_cd.rs"]
+mod new_computer_cd;
+
 use cortexkit_account_cli::machine::{hex, unhex};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
@@ -151,6 +154,10 @@ fn main() {
     match config["mode"].as_str().unwrap() {
         "machine" | "mint-metadata" | "publisher" => machine(root, &config, &args),
         "pair-login" if args.first().is_some_and(|arg| arg == "callosum") => {
+            if config["codes"].is_object() {
+                new_computer_cd::run(root, &config["codes"], &args);
+                return;
+            }
             callosum(root, &args);
         }
         "pair-login" => machine(root, &config, &args),

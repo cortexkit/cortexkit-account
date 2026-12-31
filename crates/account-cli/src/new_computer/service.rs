@@ -32,6 +32,15 @@ pub(super) struct Keys {
 
 impl Keys {
     pub(super) fn new() -> Self {
+        // A recorded exchange can only be repeated with the values that were drawn then.
+        #[cfg(feature = "test-seam")]
+        if let Ok(drawn) = std::env::var("CK_ACCOUNT_TEST_ADD_KEYS") {
+            let (request, bearer) = drawn.split_once(' ').expect("an id and a bearer");
+            return Self {
+                request: request.into(),
+                bearer: Zeroizing::new(bearer.into()),
+            };
+        }
         let mut secret = Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *secret);
         Self {
@@ -238,7 +247,10 @@ impl<'a> Adds<'a> {
             #[serde(default, deserialize_with = "crate::client::optional_secret")]
             attestation: Option<Zeroizing<String>>,
         }
-        let path = format!("/v1/adds/{}?after={after}&wait_s={wait_s}", keys.request);
+        let mut path = format!("/v1/adds/{}?after={after}", keys.request);
+        if wait_s > 0 {
+            path.push_str(&format!("&wait_s={wait_s}"));
+        }
         let (reply, _) = self
             .ask::<Reply>(Method::GET, &path, None, Some(&keys.bearer))
             .await?;

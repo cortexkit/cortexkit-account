@@ -1146,6 +1146,9 @@ fn check_authorization(
         /// computer. The service checks that rule again at the registration.
         #[serde(rename = "first")]
         _first: Option<bool>,
+        /// `add` for a computer that a device allowed after it scanned its code.
+        #[serde(rename = "kind")]
+        _kind: Option<String>,
         account: String,
         flow_id: String,
         jti: String,

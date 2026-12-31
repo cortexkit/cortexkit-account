@@ -1,0 +1,2 @@
+{"event":"add","digits":"471183025519","qr":"https://cortexkit.io/add#4711.SAMPLE10NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798746000000,"sensitive":true}
+{"code":"too_many_codes","event":"refused","message":"The codes were used up without adding this computer. Try again in 40 minutes.","retry_after_s":2400}
