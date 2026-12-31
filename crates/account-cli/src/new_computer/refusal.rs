@@ -51,6 +51,9 @@ pub enum Refusal {
     /// The time of a run in the background is over. The next one goes on.
     #[error("This computer is in your account, but isn't ready yet. It goes on by itself.")]
     Unfinished,
+    /// `devices leave` has the person's yes, but the account service hasn't heard of it.
+    #[error("This computer isn't out of your account yet, because CortexKit didn't answer. Check its internet connection, then run `ck account devices leave` again.")]
+    StillLeaving,
     #[error("{}", client_text(.0))]
     Service(#[source] ClientError),
     #[error("{}", step_text(.0))]
@@ -136,6 +139,7 @@ impl Refusal {
             Self::MissingName => "missing_machine_name",
             Self::NotInAccount => "not_in_account",
             Self::NotYet(_) | Self::Unfinished => "nothing_to_resume",
+            Self::StillLeaving => "leave_incomplete",
             Self::Service(error) => client_code(error),
             Self::Step(error) => match error {
                 StepError::Terminal(terminal) => terminal_code(*terminal),
@@ -186,7 +190,9 @@ impl Refusal {
     pub(crate) fn is_without_an_answer(&self) -> bool {
         match self {
             Self::Service(error) => super::service::is_lost(error),
-            Self::Step(StepError::Unavailable { .. }) | Self::Pair(PairError::ReplyLost) => true,
+            Self::StillLeaving
+            | Self::Step(StepError::Unavailable { .. })
+            | Self::Pair(PairError::ReplyLost) => true,
             _ => false,
         }
     }

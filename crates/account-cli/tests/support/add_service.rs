@@ -101,6 +101,8 @@ pub struct Service {
     pub refusals: HashMap<&'static str, Vec<(u16, Value)>>,
     /// The answer of these routes gets lost, once for each entry.
     pub lost: Vec<&'static str>,
+    /// A device takes the code that is on the screen while the next request is made.
+    pub scanned_at_renewal: bool,
     pub adds: Vec<(String, Value)>,
     known: HashMap<String, Add>,
     now: u64,
@@ -336,6 +338,7 @@ impl Service {
             account_name: json!("olga@example.com"),
             refusals: HashMap::new(),
             lost: Vec::new(),
+            scanned_at_renewal: false,
             adds: Vec::new(),
             known: HashMap::new(),
             now: 0,
@@ -444,6 +447,11 @@ impl Service {
         } else {
             assert!(!self.plans.is_empty(), "one code more than the test plans");
             let plan = self.plans.remove(0);
+            if self.scanned_at_renewal {
+                for add in self.known.values_mut() {
+                    add.plan.scan = Scan::Right;
+                }
+            }
             self.adds.push((id.clone(), body.clone()));
             self.known.insert(
                 id.clone(),

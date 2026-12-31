@@ -9,6 +9,9 @@
 //! Once Connected Devices is out, nothing shows any more that the person has said yes: a computer
 //! that never had it looks the same. A small file beside `machine.json` remembers that, so that a
 //! second call can finish what the first one began.
+//!
+//! A computer that was added with a code can still wait for its time, and has no account key then.
+//! Leaving withdraws its request instead (`new_computer/leaving.rs`).
 
 use std::{io, path::PathBuf};
 
@@ -16,7 +19,7 @@ use cortexkit_causes::Group;
 use cortexkit_cli_output::{errln, write_all};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{
     approval::{ApprovalError, Principal, RemovalAction},
@@ -26,11 +29,17 @@ use crate::{
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
     device_transcript::RemovalChallenge,
     devices::{describe, DevicesError, LiveTerminal, Session, Terminal, LAST_APPROVER_WARNING},
-    display, enrollment_state,
+    display,
+    enrollment_state::{self, TransitionLock},
     join_enroll::{self, State},
     line_causes::{self, Fact},
-    machine::{self, Error as MachineError, Machine},
+    login_finish::QuietTerminal,
+    machine::{self, Error as MachineError, Machine, Paths},
     machine_cause::MachineCause,
+    new_computer::{
+        leaving::{self, ScannedCode},
+        Refusal as CodeRefusal,
+    },
     secret_file::{
         default_jwt_path, read_state, state_json, with_state_file, write_secret_atomic,
         MAX_STATE_BYTES,
@@ -39,6 +48,8 @@ use crate::{
 };
 
 const UNKNOWN_STEP: &[&str] = &["ck-callosum: unknown join step 'leave'"];
+const ASKS_ONCE: &str = "Connected Devices now asks you to verify it's you, once: in its own window, or here in this terminal.\n";
+const HOW_FAR_UNKNOWN: &str = "It isn't known how far this came. Run `ck account devices leave` again: it goes on from there.";
 const NOTHING_CHANGED: &str = "Nothing was changed. This computer is still in your account.";
 
 /// Why the command ended without `done`.
@@ -87,12 +98,28 @@ impl Refused {
         Self::new("not_in_account", 3, "This computer isn't in an account.")
     }
 
-    fn not_confirmed() -> Self {
+    fn not_confirmed(unchanged: &str) -> Self {
         Self::new(
             "not_confirmed",
             3,
-            format!("It wasn't confirmed. {NOTHING_CHANGED}"),
+            format!("It wasn't confirmed. {unchanged}"),
         )
+    }
+
+    fn busy() -> Self {
+        Self {
+            cause: Some(("enrollment_busy", Group::WAIT, None)),
+            ..Self::new(
+                "enrollment_busy",
+                1,
+                "This computer is being added or signed in right now. Nothing was changed. Finish that or close it, then try again.",
+            )
+        }
+    }
+
+    /// The person has said yes, but the request of the code isn't withdrawn yet.
+    fn code_is_left() -> Self {
+        Self::new("leave_incomplete", 1, CodeRefusal::StillLeaving.to_string())
     }
 }
 
@@ -104,6 +131,24 @@ enum Stop {
 impl From<Refused> for Stop {
     fn from(refused: Refused) -> Self {
         Self::Refused(refused)
+    }
+}
+
+impl From<MachineError> for Stop {
+    fn from(error: MachineError) -> Self {
+        DevicesError::Machine(error).into()
+    }
+}
+
+/// For what goes wrong with a saved code before the person was asked.
+impl From<CodeRefusal> for Stop {
+    fn from(error: CodeRefusal) -> Self {
+        match error {
+            CodeRefusal::Machine(error) => DevicesError::Machine(error).into(),
+            CodeRefusal::Service(error) => DevicesError::Client(error).into(),
+            CodeRefusal::Unfinished => Refused::busy().into(),
+            error => Refused::new(error.code(), error.exit_code(), error.to_string()).into(),
+        }
     }
 }
 
@@ -437,6 +482,32 @@ impl Connected {
 
 /// Returns the account that this computer has left, if anything names it.
 async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Stop> {
+    let paths = Paths {
+        machine: machine::state_path()?,
+        enrollment: enrollment_state::path()?,
+    };
+    // Held from before the question. Otherwise the vault's `login --finish` could join this
+    // computer between the person's yes and the withdrawal, or hand the join to Connected Devices
+    // again after it has left. Only that run has to wait for the answer, and it's about the very
+    // computer that the person is asked about: after a no, the vault starts it again by itself.
+    let _transition = match TransitionLock::acquire(&paths.enrollment) {
+        Err(MachineError::EnrollmentBusy) => return Err(Refused::busy().into()),
+        lock => lock?,
+    };
+    let mut code = ScannedCode::load(client, &paths)?;
+    if let Some(joining) = &code {
+        if joining.is_joining()? {
+            let finished = leaving::finish_join(client, &paths, &QuietTerminal).await;
+            code = ScannedCode::load(client, &paths)?;
+            // If the run is over, the account has decided against it, and what's left is below.
+            if code.is_some() {
+                finished?;
+            }
+        }
+    }
+    if let Some(code) = code.as_mut().filter(|code| !code.is_in_account()) {
+        return withdraw_code(code, json).await;
+    }
     let key = Key::read(client).await?;
     if matches!(key, Key::Waits) {
         return Err(Refused::waits().into());
@@ -451,6 +522,7 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
         return match begun {
             // Only the answer to the first call got lost.
             Some(begun) => {
+                end_code(code.as_ref()).await?;
                 Leaving::forget();
                 Ok(Some(begun.account))
             }
@@ -464,7 +536,7 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
             before.push_str(LAST_APPROVER_WARNING);
         }
         if connected != Connected::Out {
-            before.push_str("Connected Devices now asks you to verify it's you, once: in its own window, or here in this terminal.\n");
+            before.push_str(ASKS_ONCE);
         }
         show(&before)?;
     }
@@ -484,7 +556,7 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
     let mut half_is_out = begun.is_some();
     if connected == Connected::Out {
         if begun.is_none() {
-            confirm_key_only(json, last_approver)?;
+            confirm_key_only(json, last_approver, NOTHING_CHANGED)?;
             remember(own_account.clone())?;
         }
     } else {
@@ -504,6 +576,11 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
             .await?
             .or(of_connected);
         half_is_out = true;
+    }
+    // The next `--new` starts with a code, also if the account key can't go yet.
+    leaving::forget_page()?;
+    if let Some(code) = &mut code {
+        code.leave()?;
     }
 
     if let Key::Works(key) = &key {
@@ -526,8 +603,89 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
             .into());
         }
     }
+    end_code(code.as_ref()).await?;
     Leaving::forget();
     Ok(left.or(own_account))
+}
+
+/// Ends what is saved of a code that was only for the connections of this computer.
+async fn end_code(code: Option<&ScannedCode<'_>>) -> Result<(), Stop> {
+    leaving::forget_page()?;
+    match code {
+        Some(code) => code.end().await.map_err(|_| Refused::code_is_left().into()),
+        None => Ok(()),
+    }
+}
+
+/// Leaves with a computer that was allowed with a code, or still can be, and hasn't joined yet.
+async fn withdraw_code(code: &mut ScannedCode<'_>, json: bool) -> Result<Option<String>, Stop> {
+    let account = code.account().to_owned();
+    if !code.has_a_yes() {
+        if json {
+            line(&json!({ "event": "confirm" }))?;
+        } else {
+            show(&format!(
+                "{} account {}. This takes that back.\n{ASKS_ONCE}",
+                if code.is_approved() {
+                    "This computer waits until it can be used in"
+                } else {
+                    "Another device can still let this computer into"
+                },
+                display::text(&account, 64),
+            ))?;
+        }
+        ask_about_code(code, json).await?;
+        code.leave()?;
+    }
+    if code.end().await.is_err() {
+        // `login --finish` can withdraw it before the next call, which then finds only this.
+        let machine = Machine::load(&machine::state_path()?).ok();
+        Leaving {
+            account,
+            key_id: machine.and_then(|machine| machine.key_id),
+        }
+        .save()?;
+        return Err(Refused::code_is_left().into());
+    }
+    Leaving::forget();
+    Ok(Some(account))
+}
+
+/// Returns only after a yes. Connected Devices asks and drops its approval. If it has none, nobody
+/// was asked: then a terminal is asked here, and an app goes on, because taking back its own request
+/// takes nothing away from a computer.
+async fn ask_about_code(code: &ScannedCode<'_>, json: bool) -> Result<(), Stop> {
+    let unchanged = if code.is_approved() {
+        NOTHING_CHANGED
+    } else {
+        "Nothing was changed."
+    };
+    let failure = match leave_step(json).await? {
+        Ok(_) => return Ok(()),
+        Err(failure) => failure,
+    };
+    match failure {
+        StepFailure::Refused(refusal) if refusal.reason() == "not_in_account" => {
+            confirm_key_only(json, false, unchanged)
+        }
+        StepFailure::TooOld | StepFailure::Refused(_) => {
+            Err(step_refused(&failure, unchanged).into())
+        }
+        StepFailure::Unavailable(Some(_)) => Err(Refused::unavailable().into()),
+        // Nobody knows how far it came, so look.
+        StepFailure::Interrupted | StepFailure::Unavailable(None) | StepFailure::Unreadable => {
+            let gone = code.approval_is_gone().await;
+            if matches!(failure, StepFailure::Interrupted) && !json {
+                errln!("\n{}", if gone { HOW_FAR_UNKNOWN } else { unchanged });
+                terminal_echo::end_by_interrupt();
+            }
+            if gone {
+                Ok(())
+            } else {
+                Err(Refused::unavailable().into())
+            }
+        }
+    }
 }
 
 /// One sentence about what leaves, and which account.
@@ -578,7 +736,7 @@ fn what_happens(
 
 /// Only Connected Devices can check that it's the person. Without it, a terminal is asked here,
 /// and an app goes on as a script does with `devices remove this-computer`.
-fn confirm_key_only(json: bool, last_approver: bool) -> Result<(), Stop> {
+fn confirm_key_only(json: bool, last_approver: bool, unchanged: &str) -> Result<(), Stop> {
     if json {
         return if last_approver {
             Err(Refused::new(
@@ -595,7 +753,53 @@ fn confirm_key_only(json: bool, last_approver: bool) -> Result<(), Stop> {
     if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         Ok(())
     } else {
-        Err(Refused::not_confirmed().into())
+        Err(Refused::not_confirmed(unchanged).into())
+    }
+}
+
+/// Connected Devices asks the person, and leaves after a yes.
+async fn leave_step(json: bool) -> Result<Result<Map<String, Value>, StepFailure>, DevicesError> {
+    // Afterwards Ctrl-C ends the program as usual: the next call goes on from there.
+    let mut ctrl_c = if json {
+        None
+    } else {
+        Some(CtrlC::take_over().map_err(DevicesError::Output)?)
+    };
+    Ok(callosum_step::run(
+        ["join", "leave"],
+        &json!({}),
+        PERSON_TIME,
+        UNKNOWN_STEP,
+        ctrl_c.as_mut(),
+    )
+    .await)
+}
+
+/// The sentence for a step that did nothing.
+fn step_refused(failure: &StepFailure, unchanged: &str) -> Refused {
+    let refusal = match failure {
+        StepFailure::Refused(refusal) => refusal,
+        _ => {
+            return Refused::new(
+                "connected_devices_unsupported",
+                3,
+                format!("Connected Devices on this computer can't do this yet. Run `ck upgrade`. {unchanged}"),
+            )
+        }
+    };
+    match refusal.reason() {
+        "not_confirmed" | "fed_operator_confirmation_refused" => Refused::not_confirmed(unchanged),
+        _ => Refused::new(
+            "connected_devices_refused",
+            3,
+            format!(
+                "Connected Devices didn't take this computer out. {}{unchanged}",
+                refusal
+                    .message()
+                    .map(|text| format!("{text} "))
+                    .unwrap_or_default()
+            ),
+        ),
     }
 }
 
@@ -605,21 +809,7 @@ async fn take_out_connected_devices(
     key: &Key,
     json: bool,
 ) -> Result<Option<String>, Stop> {
-    // Afterwards Ctrl-C ends the program as usual: the next call goes on from there.
-    let mut ctrl_c = if json {
-        None
-    } else {
-        Some(CtrlC::take_over().map_err(DevicesError::Output)?)
-    };
-    let step = callosum_step::run(
-        ["join", "leave"],
-        &json!({}),
-        PERSON_TIME,
-        UNKNOWN_STEP,
-        ctrl_c.as_mut(),
-    )
-    .await;
-    let failure = match step {
+    let failure = match leave_step(json).await? {
         Ok(reply) => {
             return Ok(reply
                 .get("left")
@@ -629,26 +819,15 @@ async fn take_out_connected_devices(
         }
         Err(failure) => failure,
     };
-    let refused = match failure {
-        StepFailure::TooOld => Refused::new(
-            "connected_devices_unsupported",
-            3,
-            format!("Connected Devices on this computer can't do this yet. Run `ck upgrade`. {NOTHING_CHANGED}"),
-        ),
-        StepFailure::Refused(refusal) => match refusal.reason() {
-            "not_in_account" if *connected == Connected::Waits => Refused::waits(),
-            // It left in another way since the look at it.
-            "not_in_account" => return Ok(None),
-            "not_confirmed" | "fed_operator_confirmation_refused" => Refused::not_confirmed(),
-            _ => Refused::new(
-                "connected_devices_refused",
-                3,
-                format!(
-                    "Connected Devices didn't take this computer out. {}{NOTHING_CHANGED}",
-                    refusal.message().map(|text| format!("{text} ")).unwrap_or_default()
-                ),
-            ),
-        },
+    let refused = match &failure {
+        StepFailure::Refused(refusal) if refusal.reason() == "not_in_account" => {
+            // Otherwise it left in another way since the look at it.
+            if *connected != Connected::Waits {
+                return Ok(None);
+            }
+            Refused::waits()
+        }
+        StepFailure::TooOld | StepFailure::Refused(_) => step_refused(&failure, NOTHING_CHANGED),
         StepFailure::Unavailable(Some(_)) => return Err(unfinished(key)),
         // Nobody knows how far it came, so look.
         StepFailure::Interrupted | StepFailure::Unavailable(None) | StepFailure::Unreadable => {
@@ -658,7 +837,7 @@ async fn take_out_connected_devices(
                     Leaving::forget();
                     NOTHING_CHANGED
                 } else {
-                    "It isn't known how far this came. Run `ck account devices leave` again: it goes on from there."
+                    HOW_FAR_UNKNOWN
                 };
                 errln!("\n{text}");
                 terminal_echo::end_by_interrupt();

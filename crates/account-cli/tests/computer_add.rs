@@ -456,6 +456,37 @@ fn a_changed_computer_is_asked_about_again_from_the_start() {
     assert!(run.stderr.ends_with("Not added. Nothing was changed.\n"));
 }
 
+/// What was changed about another computer is no new question about this one.
+#[test]
+fn a_changed_answer_about_another_request_is_not_shown() {
+    const ELSEWHERE: &str = "01K00000000000000000000082";
+    const AGAIN: &str = "Something changed in the meantime";
+    let answers = |request: &str| {
+        let changed = with(
+            asking(),
+            json!({"request": request, "name": "Somebody else's"}),
+        );
+        let detail = json!({"reason": "changed", "add": changed});
+        run(
+            vec![
+                open(&asking()),
+                refused("confirm", seen(), 3, REFUSED, detail),
+                decline(),
+            ],
+            &[CODE],
+            "y\nn\n",
+        )
+    };
+    let other = answers(ELSEWHERE);
+    assert!(!other.stdout.contains(AGAIN), "{}", other.stdout);
+    assert!(!other.stdout.contains("Somebody else's"));
+    assert!(other.stderr.ends_with("Not added. Nothing was changed.\n"));
+    // The same answer about this request is shown.
+    let same = answers(REQUEST);
+    assert!(same.stdout.contains(AGAIN), "{}", same.stdout);
+    assert!(same.stdout.contains("Somebody else's"));
+}
+
 #[test]
 fn a_check_that_fails_declines_and_is_not_asked_again() {
     for (exit, code, why) in [

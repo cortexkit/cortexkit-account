@@ -87,6 +87,11 @@ fn own(config: &Value, name: &str, request: &Value) -> Value {
     }
 }
 
+/// It names the others as connected although nobody has accepted the account yet.
+fn connected_early(config: &Value) -> bool {
+    config["connected_early"] == true
+}
+
 fn material(config: &Value) -> Value {
     config["material"].clone()
 }
@@ -106,7 +111,10 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             if state["stored"].is_string() {
                 let accepted = state["accepted"] == true;
                 let waits = state["waits_until_ms"].clone();
-                status["works_with"] = others(config, accepted && waits.is_null());
+                status["works_with"] = others(
+                    config,
+                    connected_early(config) || (accepted && waits.is_null()),
+                );
                 status["waits_until_ms"] = waits;
                 status["accepted"] = json!(accepted);
             }
@@ -184,6 +192,11 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             }
             state["stored"] = request.clone();
             state["waits_until_ms"] = config["waits_until_ms"].clone();
+            if config["hang_at_approval"] == true {
+                fs::write(root.join("cd-state.json"), state.to_string()).unwrap();
+                fs::write(root.join("hangs"), "").unwrap();
+                std::thread::park_timeout(std::time::Duration::from_secs(60));
+            }
             if config["lost_approval"] == true && state["lost_approval"].is_null() {
                 // It is stored, and only the answer doesn't come.
                 state["lost_approval"] = json!(true);
@@ -192,7 +205,7 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             }
             json!({"m4": own(config, "m4", &request),
                 "account": config["account"], "by": config["by"],
-                "works_with": others(config, false),
+                "works_with": others(config, connected_early(config)),
                 "waits_until_ms": config["waits_until_ms"]})
         }
         ["new-stop"] => {
@@ -203,6 +216,34 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
                 state["stored"] = Value::Null;
             }
             json!({})
+        }
+        ["leave"] => {
+            assert_eq!(*input, json!({}));
+            let reason = |reason: &str| json!({ "reason": reason });
+            match config["leave"].as_str() {
+                Some(says @ ("not_confirmed" | "not_in_account")) => {
+                    refuse(3, "join_refused", reason(says));
+                }
+                Some("not_running") => refuse(4, "not_running", Value::Null),
+                Some("lost_before") => std::process::exit(9),
+                Some("hang") => {
+                    fs::write(root.join("hangs"), "").unwrap();
+                    std::thread::park_timeout(std::time::Duration::from_secs(60));
+                }
+                _ => {}
+            }
+            if state["stored"].is_null() && state["joined"].is_null() {
+                refuse(3, "join_refused", reason("not_in_account"));
+            }
+            for member in ["stored", "joined", "waits_until_ms"] {
+                state[member] = Value::Null;
+            }
+            state["accepted"] = json!(false);
+            if config["leave"] == "lost" {
+                fs::write(root.join("cd-state.json"), state.to_string()).unwrap();
+                std::process::exit(9);
+            }
+            json!({"left": config["account"]})
         }
         ["proofs"] => {
             assert_eq!(request, state["stored"], "proofs only for the approved run");

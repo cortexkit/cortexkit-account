@@ -291,6 +291,18 @@ If only the account key is in an account, Connected Devices has nothing to ask a
 then asks here. With `--json` the command goes on, as `devices remove this-computer` does in a
 script, but refuses with `needs_terminal` if no other device could approve a new one afterwards.
 
+A computer that was allowed with a code, or still can be, and hasn't joined yet has no account key.
+After `join leave`, its request is withdrawn at the service, the approval ended in Connected Devices
+and the saved run dropped. A sign-in that waits beside it stays. The yes is saved in the run first:
+if the service doesn't answer, the command ends with `leave_incomplete`, and from then on
+`login --finish`, `--resume`, `--new` and the next `devices leave` withdraw the request instead of
+joining. If Connected Devices has no approval, nobody was asked, so a terminal asks here and `--json`
+goes on. A join that broke off after the service let the computer in is finished first, because only
+the account key can take itself out. `new-computer.json` goes in every case.
+
+The command holds the lock of the sign-in from before the question, so that no `login --finish` joins
+the computer between the yes and the withdrawal. While another command has it, it changes nothing.
+
 `--json` prints one JSON object per line:
 
 | `event` | Members |
@@ -303,8 +315,9 @@ script, but refuses with `needs_terminal` if no other device could approve a new
 | --- | --- | --- |
 | `not_confirmed` | 3 | the person said no, or nobody answered; nothing was changed |
 | `not_in_account` | 3 | neither half is in an account |
-| `already_waiting` | 3 | this computer still waits to join; `ck account devices cancel` withdraws that |
-| `leave_incomplete` | 1 | one half is out, and the same call finishes it |
+| `already_waiting` | 3 | a sign-in of this computer still waits, and there is no code; `ck account devices cancel` withdraws it |
+| `leave_incomplete` | 1 | one half is out, or the request of a code isn't withdrawn yet; the same call finishes it |
+| `enrollment_busy` | 1 | another command works on this computer's sign-in; nothing was changed |
 | `needs_terminal` | 1 | only the account key is left, and it is the last that can approve; a person has to confirm it in a terminal |
 | `connected_devices_unsupported` | 3 | this Connected Devices can't do it yet; run `ck upgrade` |
 | `connected_devices_refused` | 3 | it refused for another reason |

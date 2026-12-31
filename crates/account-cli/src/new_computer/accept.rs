@@ -28,6 +28,9 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     let (steps, clock) = (Steps, Clock::new());
     let (path, page_path) = (enrollment_state::path()?, saved::page_path()?);
     let run = enrollment_state::load_run(&path)?;
+    if run.as_ref().is_some_and(|run| run.leaving) {
+        return Err(Refusal::NotInAccount);
+    }
     let known = run
         .as_ref()
         .map(saved::SavedRun::page)

@@ -4,6 +4,10 @@
 
 #![cfg(feature = "test-seam")]
 
+#[path = "new_computer/guards.rs"]
+mod guards;
+#[path = "new_computer/leave.rs"]
+mod leave;
 #[path = "new_computer/recorded.rs"]
 mod recorded;
 mod support;

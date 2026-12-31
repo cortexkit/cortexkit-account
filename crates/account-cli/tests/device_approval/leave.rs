@@ -331,17 +331,87 @@ fn a_key_that_is_left_over_goes_with_the_next_call_without_a_question() {
     assert!(!computer.remembers());
 }
 
+/// Connected Devices never was in the account, so nothing is half done.
+#[test]
+fn a_key_that_cannot_go_alone_is_refused_in_the_words_of_the_service() {
+    let http = || {
+        let busy = removed().refusal(503, "approval_unavailable");
+        then(works(), [busy])
+    };
+    let alone = Computer::new().json(http(), &[out()]);
+    assert_eq!(alone.lines().len(), 1);
+    assert_eq!(alone.lines()[0]["code"], "service_refused");
+    let message = alone.lines()[0]["message"].as_str().unwrap().to_owned();
+    assert!(!message.contains("Connected Devices"), "{message}");
+    // After Connected Devices has left, the same refusal is about a half.
+    let half = Computer::new().json(http(), &[joined(), leaves()]);
+    assert_eq!(half.lines()[1]["code"], "leave_incomplete");
+}
+
+/// The page of a computer that was added with a code goes with it, also if only Connected Devices
+/// is out yet. A no leaves it.
+#[test]
+fn the_page_of_an_added_computer_goes_with_it() {
+    let with_page = || {
+        let computer = Computer::new();
+        fs::write(computer.state().join("new-computer.json"), "{}").unwrap();
+        computer
+    };
+    let page = |computer: &Computer| computer.state().join("new-computer.json").exists();
+    let computer = with_page();
+    computer.json(works(), &[joined(), refuses(3, "not_confirmed")]);
+    assert!(page(&computer));
+    let left = computer.json(then(works(), [removed()]), &[joined(), leaves()]);
+    assert_eq!(left.lines(), [confirm(), done()]);
+    assert!(!page(&computer));
+
+    let computer = with_page();
+    let busy = removed().refusal(503, "approval_unavailable");
+    computer.json(then(works(), [busy]), &[joined(), leaves()]);
+    assert!(!page(&computer));
+}
+
+/// A sign-in or a code that runs has the files of this computer.
+#[test]
+fn leaving_changes_nothing_while_another_command_works_on_the_sign_in() {
+    let computer = Computer::new();
+    let lock = cortexkit_account_cli::enrollment_state::TransitionLock::acquire(
+        &computer.state().join("enrollment.json"),
+    )
+    .unwrap();
+    let busy = computer.json(vec![], &[]);
+    assert_eq!(busy.lines()[0]["code"], "enrollment_busy");
+    assert_eq!((busy.lines().len(), busy.code), (1, Some(1)));
+    drop(lock);
+    let run = computer.json(then(works(), [removed()]), &[joined(), leaves()]);
+    assert_eq!(run.lines(), [confirm(), done()]);
+}
+
 /// An earlier yes was for another key, or there was none.
 #[test]
 fn an_earlier_yes_counts_only_for_its_key_and_not_after_a_no() {
-    let computer = Computer::new();
-    fs::write(
-        computer.state().join("leaving.json"),
-        json!({"account": ACCOUNT, "key_id": OTHER_KEY_ID}).to_string(),
-    )
-    .unwrap();
+    // The command has to have written the file itself: one that others could read counts as none.
+    let half_done = || {
+        let computer = Computer::new();
+        let busy = removed().refusal(503, "approval_unavailable");
+        let half = computer.json(then(works(), [busy]), &[joined(), leaves()]);
+        assert_eq!(half.lines()[1]["code"], "leave_incomplete");
+        assert!(computer.remembers());
+        computer
+    };
+    let own = half_done().text(then(works(), [removed()]), &[out()], "");
+    assert!(!own.stdout.contains(ASKS), "{}", own.stdout);
+    assert_eq!(own.code, Some(0));
+    // Only the key in the file changes, and the file stays private.
+    let computer = half_done();
+    let file = computer.state().join("leaving.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    let own_key = machine_state().key_id.unwrap();
+    assert!(saved.contains(&own_key));
+    fs::write(&file, saved.replace(&own_key, OTHER_KEY_ID)).unwrap();
     let asked = computer.text(works(), &[out()], "n\n");
     assert!(asked.stdout.ends_with(ASKS), "{}", asked.stdout);
+    assert_eq!(asked.code, Some(3));
 
     let computer = Computer::new();
     for reason in ["not_confirmed", "a_new_reason"] {

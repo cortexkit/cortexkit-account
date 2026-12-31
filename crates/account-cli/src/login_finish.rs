@@ -225,7 +225,7 @@ fn finish_time() -> Duration {
     MAX_FINISH_TIME
 }
 
-struct QuietTerminal;
+pub(crate) struct QuietTerminal;
 
 impl Terminal for QuietTerminal {
     fn prompt(&self, _: &str) -> Result<String, DevicesError> {
