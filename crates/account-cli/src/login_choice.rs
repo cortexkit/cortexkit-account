@@ -37,6 +37,8 @@ pub fn methods_json_line() -> String {
         v: u8,
         computer: Vec<&'static str>,
         confirm: Vec<&'static str>,
+        /// `ck account login --pair --json --new` exists.
+        new_computer: u8,
     }
 
     let names =
@@ -45,6 +47,7 @@ pub fn methods_json_line() -> String {
         v: 1,
         computer: names(&ENROLLMENT_METHODS),
         confirm: names(&CONFIRMATION_METHODS),
+        new_computer: 1,
     })
     .expect("a version and method names can be serialized");
     line.push('\n');

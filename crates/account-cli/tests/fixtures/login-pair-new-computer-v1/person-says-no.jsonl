@@ -1,0 +1,3 @@
+{"event":"add","digits":"471183025519","qr":"https://cortexkit.io/add#4711.SAMPLE1NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798740600000,"sensitive":true}
+{"event":"taken"}
+{"code":"not_added","event":"refused","message":"This computer wasn't added. You can try again."}

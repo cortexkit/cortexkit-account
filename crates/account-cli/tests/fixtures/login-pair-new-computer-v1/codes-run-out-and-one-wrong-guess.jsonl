@@ -1,0 +1,6 @@
+{"event":"add","digits":"471183025519","qr":"https://cortexkit.io/add#4711.SAMPLE1NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798740600000,"sensitive":true}
+{"event":"add","digits":"902214476038","qr":"https://cortexkit.io/add#9022.SAMPLE2NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798741200000,"sensitive":true}
+{"event":"add","digits":"335071964482","qr":"https://cortexkit.io/add#3350.SAMPLE3NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798741800000,"sensitive":true}
+{"event":"taken"}
+{"event":"added","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"Alfonso on mac-studio","waits_until_ms":null,"works_with":[{"name":"mac-studio","connected":false}],"accepted":false}
+{"event":"done","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"Alfonso on mac-studio","waits_until_ms":null,"works_with":[{"name":"mac-studio","connected":false}],"accepted":false}

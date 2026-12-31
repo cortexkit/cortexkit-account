@@ -264,22 +264,25 @@ pub fn check_secret_output(path: &Path) -> Result<(), SecretFileError> {
 }
 
 pub fn write_secret_atomic(path: &Path, secret: &[u8]) -> Result<(), SecretFileError> {
-    write_tracked(path, secret).map(|_| ())
-}
-
-pub(crate) fn write_tracked(
-    path: &Path,
-    secret: &[u8],
-) -> Result<(Parent, PathBuf), SecretFileError> {
     let parent = Parent::open(path, true)?;
     let destination = parent.leaf(path)?;
     let _lock = parent.lock()?;
-    refuse_destination(&destination)?;
+    replace_locked(&parent, &destination, secret)
+}
+
+/// Replaces a file in a folder that the caller has locked, so that the caller can read the old
+/// content first and nobody changes it in between.
+pub(crate) fn replace_locked(
+    parent: &Parent,
+    destination: &Path,
+    secret: &[u8],
+) -> Result<(), SecretFileError> {
+    refuse_destination(destination)?;
     let staged = StagedEntry::write(&parent.path, secret)?;
     windows_acl::verify_private_dir(&parent.path)?;
-    refuse_destination(&destination)?;
-    staged.install(&destination)?;
-    Ok((parent, destination))
+    refuse_destination(destination)?;
+    staged.install(destination)?;
+    Ok(())
 }
 
 struct StagedEntry(PathBuf);

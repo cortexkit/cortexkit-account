@@ -49,6 +49,21 @@
 //! short run in the background, or a login that waits for a person or for the approval, which has
 //! no time limit.
 //!
+//! With `--new` nobody signs in here, and the run writes the lines of `new_computer/lines.rs`:
+//! - `add`: `digits` (12), `qr` (the text of the QR code), `expires_at_ms`, `sensitive: true`, and
+//!   `connect_only: true` if this computer is in the account already, but connected with nobody.
+//!   A later `add` replaces the one before.
+//! - `confirm`: "Verify it's you" is asked in its own window before a code is shown.
+//! - `taken`: a device has the right code, so it is used up.
+//! - `waiting`: `for` is `device`, and `by` its name: it allowed this computer, but the account
+//!   service doesn't know that yet.
+//! - `resumed`: an earlier run goes on without a new code.
+//! - `added` and `done`: `account`, `account_name`, `by`, `waits_until_ms`, `works_with` (a list of
+//!   `name` and `connected`) and `accepted`. `accepted` stays false until `ck account devices
+//!   accept` was run here, and before that this computer connects with nobody.
+//! - `refused`: as above. Its own codes are in `new_computer/refusal.rs`. `in_other_account` and
+//!   `already_added` also have `account` and `account_name`.
+//!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
 //! `unsupported_method`, `missing_machine_name`, `invalid_machine_name`,
@@ -192,12 +207,34 @@ enrollment_busy means that another command works on this computer's sign-in righ
 background ends within 90 seconds. A login that waits for a person or for the approval has no time limit:
 let it finish, or end it.
 
+Notes for --new:
+Shows a code that one of your devices scans or types, such as your phone or another computer. You allow
+this computer there, and nobody signs in here. Works only with --pair --json. No browser is opened, and
+no account is named. --name sets what your devices call this computer: at most 64 bytes, without |.
+A new code comes by itself before the old one runs out, so the run can stay open. A signal, or closing
+the pipe that is its input, ends it: a code is worthless from then on.
+  add: digits, qr, expires_at_ms, sensitive: true, and connect_only: true if this computer is in the
+    account already, but connected with nobody. Show only the newest one.
+  confirm: no additional fields. \"Verify it's you\" is asked in its own window before the code.
+  taken: no additional fields. A device has the right code. Now it's allowed there.
+  waiting: for (device), by (its name). It said yes, but hasn't told the account service yet.
+  resumed: no additional fields. An earlier run goes on without a new code.
+  added, done: account, account_name (or null), by (or null), waits_until_ms (or null), works_with (a list
+    of name and connected), accepted. With waits_until_ms this computer finishes by itself then.
+    accepted is false until `ck account devices accept` was run on this computer. Before that it
+    connects with nobody.
+  refused: code, message, and retry_after_s if there is a time. More codes: not_confirmed,
+    too_many_codes, not_added, new_computer_unsupported, in_other_account and already_added, both with
+    account and account_name, and account_mismatch if the answers name different accounts.
+
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
 restart. The events are the same, but there is never a link: if no request waits, refused has the code
 nothing_to_resume, and enrollment_cancelled if it was cancelled or the account doesn't have it any more
 (message says which). A computer that is in the account
 already prints done, if Connected Devices is in that account too.
+It also finishes a computer that was added with --new and had to wait. Before that time it changes nothing
+and ends with exit code 4. The credential vault does the same by itself.
 
 Notes for --signed-in:
 For an app that has just signed the person in. Works only with --pair --json, not with --account.
@@ -214,15 +251,26 @@ exchange_disabled, invalid_platform, invalid_request, label_invalid, not_first_c
 rate_limited, sequence_exhausted, signin_context_required. A code this version doesn't
 know is service_refused, with the code in message.";
 
+const NEW_COMPUTER_POLL_SECONDS: u64 = 5;
+
 pub struct Output {
     json: bool,
     showed_code: Cell<bool>,
     showed_approval_wait: Cell<bool>,
     announced_vault: Cell<bool>,
     offered_pairing: Cell<bool>,
+    /// `--new` writes lines of its own, so nothing here tells of the join that follows.
+    new_computer: bool,
 }
 
 impl Output {
+    pub fn for_new_computer() -> Self {
+        Self {
+            new_computer: true,
+            ..Self::new(true)
+        }
+    }
+
     pub fn new(json: bool) -> Self {
         Self {
             json,
@@ -230,6 +278,7 @@ impl Output {
             showed_approval_wait: Cell::new(false),
             announced_vault: Cell::new(false),
             offered_pairing: Cell::new(false),
+            new_computer: false,
         }
     }
 
@@ -304,6 +353,9 @@ impl Output {
                 if let Some(seconds) = retry_after_s(&error) {
                     refused["retry_after_s"] = json!(seconds);
                 }
+                if let AppError::NewComputer(refusal) = &error {
+                    refusal.add_members(&mut refused);
+                }
                 line_causes::add(&mut refused, refusal_cause(&error));
                 event(refused)?;
                 Ok(exit_code(&error))
@@ -356,10 +408,19 @@ impl Terminal for Output {
     }
 
     async fn wait(&self, seconds: u64) {
+        // The join after a code is approved already, so only the last steps are waited for.
+        let seconds = if self.new_computer {
+            seconds.min(NEW_COMPUTER_POLL_SECONDS)
+        } else {
+            seconds
+        };
         LiveTerminal.wait(seconds).await;
     }
 
     fn enrollment_progress(&self, progress: EnrollmentProgress<'_>) -> Result<(), machine::Error> {
+        if self.new_computer {
+            return Ok(());
+        }
         if !self.json {
             if let EnrollmentProgress::Pending(view) = progress {
                 cortexkit_account_cli::devices::print_pending_with_local_approval(
@@ -457,6 +518,7 @@ fn refusal_code(error: &AppError) -> &'static str {
             PairError::Machine(error) => machine_code(error),
             PairError::Step(step) => step_code(step),
         },
+        AppError::NewComputer(refusal) => refusal.code(),
         AppError::Machine(error) => machine_code(error),
         AppError::Client(error) => client_code(error),
         AppError::SignInInput(InputError::OtherAccount(error)) => machine_code(error),

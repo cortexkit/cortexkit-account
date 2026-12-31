@@ -13,8 +13,10 @@ use crate::{
     devices::{DevicesError, Terminal},
     enrollment_state::{self, TransitionLock},
     join_enroll,
-    machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine, Quiet},
+    machine::{self, EnrollmentProgress, Error, JoinOutcome, Machine, Paths, Quiet},
     machine_signer::VaultSigner,
+    new_computer::{self, Refusal},
+    pair_login::PairError,
 };
 
 const MAX_FINISH_TIME: Duration = Duration::from_secs(90);
@@ -98,11 +100,22 @@ fn failure_code(error: &Error) -> &'static str {
 async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
     let path = enrollment_state::path()?;
     let _transition = TransitionLock::acquire(&path)?;
+    let paths = Paths {
+        machine: machine::state_path()?,
+        enrollment: path.clone(),
+    };
+    // A computer that was added with a code goes first. An approval of it also ends a sign-in that
+    // waits in the same file.
+    let client = AccountClient::new(base_url)?;
+    if let Some(finished) =
+        new_computer::finish_in_background(&client, &paths, quiet, &QuietTerminal).await
+    {
+        return new_computer_reply(finished, quiet);
+    }
     if enrollment_state::load(&path)?.is_none() {
         return Ok(connected_devices_request(quiet.deadline));
     }
-    let client = AccountClient::new(base_url)?;
-    let mut machine = Machine::load(&machine::state_path()?)?;
+    let mut machine = Machine::load(&paths.machine)?;
     let signer = VaultSigner::from_env()?
         .until(quiet.deadline)
         .for_machine(machine.vault_key_id.as_deref())?;
@@ -120,6 +133,39 @@ async fn finish(base_url: &str, quiet: &Quiet) -> Result<Reply, Error> {
             JoinOutcome::Unfinished => Reply::Unfinished,
         },
     )
+}
+
+fn new_computer_reply(
+    finished: Result<Option<String>, Refusal>,
+    quiet: &Quiet,
+) -> Result<Reply, Error> {
+    let incomplete = || {
+        if quiet.approved.get() {
+            Reply::Unfinished
+        } else {
+            Reply::Unreachable
+        }
+    };
+    Ok(match finished {
+        Ok(Some(account_id)) => Reply::Finished { account_id },
+        Ok(None) | Err(Refusal::TakenBack | Refusal::NotAdded) => Reply::Cancelled,
+        Err(Refusal::NotYet(by_itself_at_ms)) => Reply::Waiting { by_itself_at_ms },
+        Err(Refusal::Unfinished) => Reply::Unfinished,
+        Err(error) if error.is_without_an_answer() => incomplete(),
+        Err(Refusal::Service(error)) => return Err(error.into()),
+        Err(Refusal::Machine(error) | Refusal::Pair(PairError::Machine(error))) => {
+            return Err(error);
+        }
+        Err(Refusal::AccountsDiffer) => Reply::Failed {
+            code: "identity_mismatch",
+        },
+        Err(Refusal::Step(_)) => Reply::Failed {
+            code: "join_failed",
+        },
+        Err(_) => Reply::Failed {
+            code: "service_refused",
+        },
+    })
 }
 
 /// Asks once about a request to sign in only Connected Devices. It is saved in a file of its own,

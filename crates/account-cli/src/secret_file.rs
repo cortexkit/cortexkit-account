@@ -14,7 +14,7 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{check_secret_output, write_secret_atomic, OutputPair};
 #[cfg(windows)]
-pub(crate) use windows::{open_checked, private_lock, write_tracked, Parent};
+pub(crate) use windows::{open_checked, private_lock, replace_locked, Parent};
 
 #[cfg(unix)]
 use std::{
@@ -88,14 +88,32 @@ pub(crate) fn write_secret_atomic_tracked(
 ) -> Result<(OwnedFd, CString, File), SecretFileError> {
     let (parent, destination) = open_parent(path)?;
     lock_parent(&parent)?;
-    refuse_unsafe_destination(parent.as_raw_fd(), &destination)?;
-    let (staged, file) = StagedEntry::write(&parent, secret)?;
-    staged.install(&destination)?;
-    sync_directory(&parent).map_err(SecretFileError::DirectorySync)?;
+    let file = replace_locked(&parent, &destination, secret)?;
+    unlock_parent(&parent)?;
+    Ok((parent, destination, file))
+}
+
+/// Replaces a file in a folder that the caller has locked, so that the caller can read the old
+/// content first and nobody changes it in between.
+#[cfg(unix)]
+pub(crate) fn replace_locked(
+    parent: &OwnedFd,
+    destination: &CString,
+    secret: &[u8],
+) -> Result<File, SecretFileError> {
+    refuse_unsafe_destination(parent.as_raw_fd(), destination)?;
+    let (staged, file) = StagedEntry::write(parent, secret)?;
+    staged.install(destination)?;
+    sync_directory(parent).map_err(SecretFileError::DirectorySync)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn unlock_parent(parent: &OwnedFd) -> Result<(), SecretFileError> {
     if unsafe { libc::flock(parent.as_raw_fd(), libc::LOCK_UN) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok((parent, destination, file))
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -179,7 +197,7 @@ impl Drop for StagedEntry<'_> {
 }
 
 #[cfg(unix)]
-fn unlink_entry(parent: &OwnedFd, name: &CString) -> io::Result<()> {
+pub(crate) fn unlink_entry(parent: &OwnedFd, name: &CString) -> io::Result<()> {
     if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }

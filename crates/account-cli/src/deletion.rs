@@ -600,7 +600,7 @@ fn token_account(path: &Path) -> Option<String> {
 /// `machine`, and an account token of another account. One that can't be read names neither, so
 /// it isn't in the list: it is removed, because a request would stop every later sign-in.
 fn foreign_files(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<&'static str> {
-    use crate::enrollment_state::{load, load_registration, registration_belongs_to};
+    use crate::enrollment_state::{load, load_registration, load_run, registration_belongs_to};
     let (enrollment, registration) = ("enrollment.json", "pair-registration.json");
     let mut found = Vec::new();
     if token_account(&machine_path.with_file_name(TOKEN_FILE))
@@ -608,10 +608,15 @@ fn foreign_files(machine_path: &Path, machine: &crate::machine::Machine) -> Vec<
     {
         found.push(TOKEN_FILE);
     }
-    if let Ok(Some(saved)) = load(&machine_path.with_file_name(enrollment)) {
-        if saved.account != machine.account || saved.ed25519_pubkey_hex != machine.public_key_hex {
-            found.push(enrollment);
-        }
+    let path = machine_path.with_file_name(enrollment);
+    let sign_in = load(&path).ok().flatten().is_some_and(|saved| {
+        saved.account != machine.account || saved.ed25519_pubkey_hex != machine.public_key_hex
+    });
+    let run = load_run(&path).ok().flatten().is_some_and(|run| {
+        run.account != machine.account || run.machine_public != machine.public_key_hex
+    });
+    if sign_in || run {
+        found.push(enrollment);
     }
     if let Ok(Some(saved)) = load_registration(&machine_path.with_file_name(registration)) {
         if !registration_belongs_to(&saved, &machine.account, &machine.public_key_hex) {
@@ -668,6 +673,7 @@ pub fn remove_account_files(
         crate::join_enroll::FILE_NAME,
         "relay.json",
         "computer-name.json",
+        crate::new_computer::saved::PAGE_FILE,
         "enrollment.json",
         "machine.json",
     ]

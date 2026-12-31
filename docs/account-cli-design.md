@@ -25,6 +25,7 @@ A Node wrapper is rejected because the command must work outside a configured mi
 ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
                  [--pair [--resume] [--json [--signed-in]] | --no-pair]
+ck account login --pair --json --new [--name NAME]
 ck account login --methods
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
@@ -34,7 +35,8 @@ ck account human-token [--method github|google|email|apple|passkey]
 
 - `login --methods` prints one JSON line and exits 0. It uses no network, vault, or state files,
   and cannot be combined with any other login option. The lists are in menu order:
-  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"]}`.
+  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"],"new_computer":1}`.
+  `new_computer` says that this version has `login --pair --json --new`.
   They describe the CLI version, not the methods available on any particular account.
   An older CLI reports a usage error, which is how an app can detect that it lacks this probe.
 - `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
@@ -104,6 +106,8 @@ ck account human-token [--method github|google|email|apple|passkey]
   with that sign-in. On an account that has or had a computer the run goes on in the browser
   for the same account. `ck account login --help` describes the lines and refusal codes, and
   `crates/account-cli/tests/fixtures/login-pair-signed-in-v1` holds recorded runs.
+- `--new`, only with `--pair --json`, adds this computer with a code that another device of the
+  person scans. See "Adding a computer with a code" below.
 - Machine metadata and the owner-only pending enrollment token live under
   `$XDG_STATE_HOME/cortexkit/account/`, else `~/.local/state/cortexkit/account/`.
   Ordinary commands never silently fall back to a saved human JWT.
@@ -144,6 +148,48 @@ The text list shows the Connected Devices name first, with the account name in
 parentheses if it differs: `Beech (host-name)`. Removal notices use the same
 names when their account key is in the list and the Connected Devices name is known.
 Text status uses the same display when its existing key reply includes the link.
+
+### Adding a computer with a code
+
+`ck account login --pair --json --new` needs no sign-in and no browser. It is for a page that an app
+or `ck setup` draws, and never prompts. `new_computer.rs` runs it; the help page lists its lines, and
+`crates/account-cli/tests/fixtures/login-pair-new-computer-v1` holds recorded runs.
+
+- **Division of work.** Connected Devices holds the secrets of the exchange and runs it in the steps
+  `ck callosum join new-…`, with JSON on stdin and stdout. The account CLI draws the request's ID and
+  its bearer, talks to the account service (`/v1/adds`), and carries five opaque messages. It sees
+  only the digits and the QR text, writes them in the `add` line and wipes them.
+- **Codes.** A code lives ten minutes. A new one replaces it 15 seconds before its end, counted with
+  a monotonic clock from the time of the request, unless a device has taken it. A wrong code or an
+  exchange that broke off also gives a new code. Connected Devices counts them and can refuse more.
+- **The last message.** The other device approves only after this computer's last message. The run is
+  saved in `enrollment.json` before that message leaves. An end of the program before then withdraws
+  the request and leaves nothing. A later run sends the saved message again if needed, and asks the
+  service what became of the request. A lost reply is always recovered with the same bytes.
+- **`enrollment.json` in two forms.** With such a run it is `{"new_computer":{…},"sign_in":{…}}`, where
+  `sign_in` is a sign-in that waits, if there is one. Otherwise it is that sign-in alone, as before.
+  Each side changes only its own part, in one step under the folder's lock. An older `ck account`
+  refuses the new form as unreadable.
+- **Connected Devices** stores the approval too, and makes no new code while it has one. Only
+  `join new-stop` with `ended: true` drops it, and only after the service called the request declined,
+  ended or gone, or confirmed that it was withdrawn. A missing answer never counts as that.
+- **The account.** The service and the approving device each name it. If they differ, nothing is
+  joined.
+- **The join.** The service's approval carries what a completed sign-in gives a computer, so the
+  registration, both halves and their recovery are those of `--pair`.
+- **Another network.** This computer then has to wait. The service holds the credentials back, and
+  only their absence decides that, never the clock here. The run ends with `done`. The credential
+  vault runs `ck account login --finish` while `enrollment.json` exists: `waiting` with
+  `by_itself_at_ms` before the time, then it joins. `login --pair --resume` does the same for a
+  person. If the approval was taken back, `--finish` says `cancelled`, the run is dropped and nothing
+  joins. `ck account status` shows the wait in `joining`.
+- **Accepting.** Somebody else could have scanned the screen first. So the computer connects with
+  nobody until `ck account devices accept` is run on it, after the page has named the account and the
+  device. Until then `new-computer.json`, without any secret, keeps what that page says, and
+  `ck account status` says so in text.
+- **A waiting sign-in** of this computer doesn't stop a code and isn't withdrawn. It stays in `enrollment.json`
+  beside the run and is alone there again if the run ends without an approval. An approval ends it,
+  also at the service. If it was approved first, that one is finished instead.
 
 ### Checking a saved pair request
 

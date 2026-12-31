@@ -1,0 +1,4 @@
+{"event":"add","digits":"471183025519","qr":"https://cortexkit.io/add#4711.SAMPLE1NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798740600000,"sensitive":true}
+{"event":"taken"}
+{"event":"added","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"iPhone","waits_until_ms":null,"works_with":[],"accepted":false}
+{"event":"done","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"iPhone","waits_until_ms":null,"works_with":[],"accepted":false}

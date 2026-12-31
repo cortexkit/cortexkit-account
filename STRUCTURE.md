@@ -9,6 +9,8 @@ crates/account-cli/src/
   login_choice.rs         sign-in questions for login, device removal and relay unbind
   pair_login.rs           `login --pair`: vault key and Connected Devices keys in one request
   join_enroll.rs          `login --pair` with a working account key: signs in Connected Devices alone
+  new_computer.rs         `login --pair --json --new`: a device adds this computer by its code
+  new_computer/           its service routes, Connected Devices steps, lines, refusals and saved run
   first_computer.rs       `login --signed-in`: the account's first computer joins with an app's sign-in
   login_output.rs         the JSON lines of `login --pair --json` and the login help page
   flow.rs                 browser sign-in flows per method (GitHub, Google, email, Apple, passkey)

@@ -233,7 +233,14 @@ fn login_methods_prints_the_offline_recording_without_touching_state() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         output.stdout,
-        include_bytes!("fixtures/login-email-json-v1/methods.jsonl")
+        include_bytes!("fixtures/login-pair-new-computer-v1/methods.jsonl")
+    );
+    // An app that reads the recording from before `--new` finds the same members.
+    let before = include_str!("fixtures/login-email-json-v1/methods.jsonl").trim_end();
+    let now = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        now.trim_end(),
+        before.replace(r#""passkey"]}"#, r#""passkey"],"new_computer":1}"#)
     );
     assert!(output.stderr.is_empty());
     assert!(fs::read_dir(home.path()).unwrap().next().is_none());
@@ -251,6 +258,7 @@ fn login_methods_conflicts_with_all_login_options() {
         &["--pair", "--json"],
         &["--pair", "--json", "--signed-in"],
         &["--pair", "--resume"],
+        &["--pair", "--json", "--new"],
     ] {
         for leading in [false, true] {
             if leading && !matches!(flags[0], "--paste" | "--no-browser") {

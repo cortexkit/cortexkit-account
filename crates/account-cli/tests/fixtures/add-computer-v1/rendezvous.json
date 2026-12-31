@@ -1,0 +1,306 @@
+[
+  {
+    "name": "Request id collision",
+    "request": {
+      "path": "/v1/adds",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA7BJ4WSC7BV2P4EV96YC\",\"secret_sha256\":\"5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f\",\"m0\":\"QQ\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_conflict\"}"
+    }
+  },
+  {
+    "name": "Wrong secret",
+    "request": {
+      "path": "/v1/adds/01MB6NA7BJ4WSC7BV2P4EV96YC",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Message out of turn",
+    "request": {
+      "path": "/v1/adds/01MB6NA7BJ4WSC7BV2P4EV96YC/messages",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s",
+        "content-type": "application/json"
+      },
+      "body": "{\"n\":2,\"body\":\"TTI\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_conflict\"}"
+    }
+  },
+  {
+    "name": "New computer withdraws its waiting approval",
+    "request": {
+      "path": "/v1/adds/01MB6NA7NEMB1CSDH6HTPXGJJ7",
+      "method": "DELETE",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 204,
+      "headers": {
+        "cache-control": "no-store"
+      },
+      "body": ""
+    }
+  },
+  {
+    "name": "Request expired by alarm",
+    "request": {
+      "path": "/v1/adds/01MB6NA7Q19GH9NJCSA1WRKHQG",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Read the declined state",
+    "request": {
+      "path": "/v1/adds/01MB6NA7QMW3T8SWM0ZD6DD6JG",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA7QMW3T8SWM0ZD6DD6JG\",\"state\":\"declined\",\"expires_at_ms\":\"1798741837493\",\"messages\":[]}"
+    }
+  },
+  {
+    "name": "End a request without approval",
+    "request": {
+      "path": "/v1/adds/01MB6NA7QMW3T8SWM0ZD6DD6JG",
+      "method": "DELETE",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 204,
+      "headers": {
+        "cache-control": "no-store"
+      },
+      "body": ""
+    }
+  },
+  {
+    "name": "Cannot end an expired request",
+    "request": {
+      "path": "/v1/adds/01MB6NA7Q19GH9NJCSA1WRKHQG",
+      "method": "DELETE",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  },
+  {
+    "name": "Read the ended state",
+    "request": {
+      "path": "/v1/adds/01MB6NA7QMW3T8SWM0ZD6DD6JG",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA7QMW3T8SWM0ZD6DD6JG\",\"state\":\"ended\",\"expires_at_ms\":\"1798741837493\",\"messages\":[]}"
+    }
+  },
+  {
+    "name": "IPv6 start limit",
+    "request": {
+      "path": "/v1/adds",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "2001:db8::ffff",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA7X591KE0BJVVY99JS4N\",\"secret_sha256\":\"5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f\",\"m0\":\"TTA\"}"
+    },
+    "reply": {
+      "status": 429,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "3600"
+      },
+      "body": "{\"error\":\"rate_limited\",\"retry_after_s\":3600}"
+    }
+  },
+  {
+    "name": "Desk is at its open request cap",
+    "request": {
+      "path": "/v1/adds",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA89Z3GSEGFH9SFC6M9Z0\",\"secret_sha256\":\"5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f\",\"m0\":\"TTA\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "600"
+      },
+      "body": "{\"error\":\"add_busy\",\"retry_after_s\":600}"
+    }
+  },
+  {
+    "name": "Feature off",
+    "request": {
+      "path": "/v1/adds",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "content-type": "application/json"
+      },
+      "body": "{\"request_id\":\"01MB6NA8CW97R67FBT0RQEGDSB\",\"secret_sha256\":\"5e318f8cf9cbe249a30812b8ca132d691ded7a91991413558db5758575f5e01f\",\"m0\":\"TTA\"}"
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  },
+  {
+    "name": "First pair attempt refused",
+    "request": {
+      "path": "/v1/device/pair",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "content-type": "application/json",
+        "x-dev-enroll-secret": "test-operator-secret"
+      },
+      "body": "{\"enrollment_authorization\":\"fake-add:01K00000000000000000000016:01MB6NA8HE112TWDJ80NTY8Y3Q\",\"challenge_id\":\"01MB6NA8J8DD0Z0BFZCQBQBG18\",\"machine_sig_hex\":\"997ff063b4340730189b243fc1ae3e809cef4a3e0a9a0e6996d709fddf890d0bcd9766a90ec14c3dcf96c0701dd5a57d17effde658839c983188ed7d1834c904\",\"device_ed25519_sig_hex\":\"aaf26be098c66c7653eece194153b1f118783947a48b432b30013d1b4ff99802161572183edc758989e22627ff14cde043ce26830156706f1608dace7c667801\",\"device_x25519_proof_hex\":\"624f1e5960f18b417b93493dae7fb9a4f7a68996b4a8d83ff5e64d158eb27ba3\"}"
+    },
+    "reply": {
+      "status": 409,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"account_deletion_pending\"}"
+    }
+  },
+  {
+    "name": "Registration commits but its reply is lost",
+    "request": {
+      "path": "/v1/device/pair",
+      "method": "POST",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "content-type": "application/json",
+        "x-dev-enroll-secret": "test-operator-secret"
+      },
+      "body": "{\"enrollment_authorization\":\"fake-add:01K00000000000000000000016:01MB6NA8HE112TWDJ80NTY8Y3Q\",\"challenge_id\":\"01MB6NA8K20TEX7AZC0JPXCM79\",\"machine_sig_hex\":\"c8553030d931eca3355047cf630da828c10dd9087d0f5a1182ccdfd81b125235baebe76a7977f191443ad55c46e25cc7d0ffbe27db36e85d1144c6ae5d284d04\",\"device_ed25519_sig_hex\":\"ebdae3bb1d8d10ddf2059c6844897c39303922a107f854742e0bbbc64f838831820b5818f13763446b64096b197b66ecb7d3c347b65fd7cef005a956b6458903\",\"device_x25519_proof_hex\":\"557a5cb5c560808e45593afdb20f08f53cb1eb9fd19c98aab4d71d0ac4f6d4f6\"}"
+    },
+    "reply": {
+      "status": 503,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json",
+        "retry-after": "60"
+      },
+      "body": "{\"error\":\"approval_unavailable\",\"retry_after_s\":60}"
+    }
+  },
+  {
+    "name": "Already joined",
+    "request": {
+      "path": "/v1/adds/01MB6NA8HE112TWDJ80NTY8Y3Q",
+      "method": "GET",
+      "headers": {
+        "cf-connecting-ip": "192.0.2.10",
+        "authorization": "Bearer a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s"
+      },
+      "body": null
+    },
+    "reply": {
+      "status": 404,
+      "headers": {
+        "cache-control": "no-store",
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"add_not_found\"}"
+    }
+  }
+]

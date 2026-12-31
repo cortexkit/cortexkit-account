@@ -1,0 +1,2 @@
+{"event":"accepted"}
+{"event":"done","account":"01K00000000000000000000080","account_name":"olga@example.com","accepted":true,"works_with":[{"name":"mac-studio","connected":true},{"name":"server","connected":false}],"waits_until_ms":null}

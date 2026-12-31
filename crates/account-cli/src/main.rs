@@ -4,6 +4,7 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 mod deletion_cli;
 mod devices_cli;
 mod login_output;
+mod new_computer_cli;
 mod publisher_cli;
 mod relay_cli;
 mod relay_connect_output;
@@ -143,7 +144,7 @@ enum Command {
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
         /// Print the supported computer and confirmation methods as one JSON line, without signing in.
-        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "resume"])]
+        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "resume", "new"])]
         methods: bool,
         /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
         /// github (default), google, apple, passkey or email.
@@ -179,6 +180,13 @@ enum Command {
         /// refuse if there is none. Never starts a new sign-in.
         #[arg(long, requires = "pair", conflicts_with_all = ["method", "paste", "signed_in"])]
         resume: bool,
+        /// With --pair --json, show a code that one of your devices scans. It allows this computer,
+        /// and nobody signs in here.
+        #[arg(long, requires_all = ["pair", "json"], conflicts_with_all = ["account", "signed_in", "resume", "paste", "no_pair", "method", "finish"])]
+        new: bool,
+        /// With --new, what your other devices call this computer: at most 64 bytes, without |.
+        #[arg(long, requires = "new")]
+        name: Option<String>,
     },
     #[command(about = publisher_cli::SUMMARY, long_about = publisher_cli::HELP)]
     PublisherKey(publisher_cli::Command),
@@ -343,6 +351,9 @@ fn error_text(error: &AppError) -> String {
     if let AppError::FirstComputer(ClientError::Terminal(gone @ TerminalRefusal::Deleted)) = error {
         return PairError::AccountGone(*gone).to_string();
     }
+    if matches!(error, AppError::NewComputer(_)) {
+        return error.to_string();
+    }
     match TerminalRefusal::from_error(error) {
         Some(terminal) if !met_at_sign_in => terminal.to_string(),
         _ => error.to_string(),
@@ -355,7 +366,10 @@ fn retry_after_s(error: &AppError) -> Option<u64> {
         Some(ClientError::EnrollmentCooldown(seconds) | ClientError::RateLimited(seconds)) => {
             *seconds
         }
-        _ => Pause::from_error(error).map(|pause| pause.0),
+        _ => match error {
+            AppError::NewComputer(refusal) => refusal.retry_after_s(),
+            error => Pause::from_error(error).map(|pause| pause.0),
+        },
     }
 }
 
@@ -379,6 +393,7 @@ fn exit_code(error: &AppError) -> i32 {
     match error {
         AppError::Deletion(error) => error.exit_code(),
         AppError::ForgetRefused => deletion::EXIT_FORGET_REFUSED,
+        AppError::NewComputer(refusal) => refusal.exit_code(),
         AppError::LoginRefusal(login_output::Refusal::CancelledBeforeItWaited) => 3,
         AppError::Relay(error) if error.terminal().is_some() => {
             error.terminal().expect("terminal refusal").exit_code()
@@ -455,6 +470,19 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             return Ok(cortexkit_account_cli::login_finish::run(base_url).await);
         }
         Some(Command::Login {
+            new: true, name, ..
+        }) => {
+            if cli.paste {
+                let error = Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "the argument '--new' cannot be used with '--paste'",
+                );
+                let _ = error.print();
+                return Ok(error.exit_code());
+            }
+            return new_computer_cli::run(base_url, name.as_deref()).await;
+        }
+        Some(Command::Login {
             method,
             paste,
             account,
@@ -465,6 +493,8 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             resume,
             finish: false,
             methods: false,
+            new: false,
+            name: _,
         }) => {
             let output = login_output::Output::new(json);
             let options = LoginOptions {
@@ -504,6 +534,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
         Some(Command::Devices {
             command: devices_cli::Command::Leave { json },
         }) => return Ok(cortexkit_account_cli::devices_leave::run(base_url, json).await?),
+        Some(Command::Devices {
+            command: devices_cli::Command::Accept { json },
+        }) => return new_computer_cli::accept(base_url, json).await,
         Some(command) => command,
         None => return Ok(status::run(&AccountClient::new(base_url)?, false, true).await?),
     };
@@ -761,6 +794,11 @@ async fn login(
         enrollment: enrollment_path.clone(),
     };
     let _transition = enrollment_state::TransitionLock::acquire(&enrollment_path)?;
+    if resume {
+        if let Some(account) = new_computer_cli::finish(client, &paths, output).await? {
+            return Ok(account);
+        }
+    }
     let remaining_cooldown = cooldown::remaining(&path, expected_account);
     let mut signer = VaultSigner::from_env()?;
     let join = ConnectedDevices::default();
@@ -2074,6 +2112,8 @@ enum AppError {
     Machine(#[from] machine::Error),
     #[error(transparent)]
     Pair(#[from] pair_login::PairError),
+    #[error(transparent)]
+    NewComputer(#[from] cortexkit_account_cli::new_computer::Refusal),
     #[error(transparent)]
     PublisherKey(#[from] publisher_cli::Error),
     #[error(transparent)]

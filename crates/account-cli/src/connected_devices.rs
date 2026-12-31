@@ -151,7 +151,7 @@ impl StepError {
 }
 
 /// This computer's Connected Devices keys and what the account binds about them.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
     pub x25519_pubkey_hex: String,
@@ -674,6 +674,27 @@ impl ConnectedDevices {
         self.run(CallosumStep::Rename(name), None).map(|_| ())
     }
 
+    /// `join proofs` for a computer that was added with a code. `add` names the request that was
+    /// approved.
+    pub(crate) fn proofs_for(
+        &self,
+        request: &ProofRequest,
+        add: &str,
+    ) -> Result<Proofs, StepError> {
+        #[derive(Serialize)]
+        struct Input<'a> {
+            #[serde(flatten)]
+            proof: &'a ProofRequest,
+            request: &'a str,
+        }
+        let input = serde_json::to_vec(&Input {
+            proof: request,
+            request: add,
+        })
+        .map_err(|_| StepError::Invalid)?;
+        decode(self.run(CallosumStep::Join("proofs"), Some(&input))?)
+    }
+
     async fn enrollment_question(
         &self,
         account: &str,
@@ -892,11 +913,12 @@ async fn run_shared_permissions_probe(
     }
 }
 
-const STEP_TIME: Duration = Duration::from_secs(120);
-const NOT_COMPLETED: &str = "The Connected Devices helper could not complete its request.";
-const ENDED_UNEXPECTEDLY: &str = "ck callosum ended unexpectedly";
+pub(crate) const STEP_TIME: Duration = Duration::from_secs(120);
+pub(crate) const NOT_COMPLETED: &str =
+    "The Connected Devices helper could not complete its request.";
+pub(crate) const ENDED_UNEXPECTEDLY: &str = "ck callosum ended unexpectedly";
 
-fn unavailable(message: &str) -> StepError {
+pub(crate) fn unavailable(message: &str) -> StepError {
     StepError::Unavailable {
         code: "not_started".into(),
         message: message.into(),
@@ -904,12 +926,12 @@ fn unavailable(message: &str) -> StepError {
     }
 }
 
-fn not_located() -> StepError {
+pub(crate) fn not_located() -> StepError {
     unavailable("The Connected Devices helper could not be located.")
 }
 
 /// The error that a step printed before it ended with the exit code `exit`.
-fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
+pub(crate) fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
     let Ok(reply) = serde_json::from_slice::<ErrorReply>(stdout) else {
         return StepError::Invalid;
     };
@@ -942,7 +964,9 @@ fn error_reply(exit: i32, stdout: &[u8]) -> StepError {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: Zeroizing<Vec<u8>>) -> Result<T, StepError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(
+    bytes: Zeroizing<Vec<u8>>,
+) -> Result<T, StepError> {
     serde_json::from_slice(&bytes).map_err(|_| StepError::Invalid)
 }
 
