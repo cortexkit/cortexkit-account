@@ -499,7 +499,8 @@ async fn leave(client: &AccountClient, json: bool) -> Result<Option<String>, Sto
         if joining.is_joining()? {
             let finished = leaving::finish_join(client, &paths, &QuietTerminal).await;
             code = ScannedCode::load(client, &paths)?;
-            // If the run is over, the account has decided against it, and what's left is below.
+            // Without a saved run the join can't go on any more, and the rest of this function
+            // takes out what is there. Otherwise the next try can still finish it.
             if code.is_some() {
                 finished?;
             }

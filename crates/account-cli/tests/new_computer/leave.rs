@@ -165,7 +165,7 @@ fn a_leave_without_an_answer_is_finished_by_whoever_comes_next() {
     }
 }
 
-/// Then Connected Devices has asked nobody.
+/// Connected Devices asks nobody if it has no approval to drop.
 #[test]
 fn without_an_approval_in_connected_devices_the_question_comes_here() {
     let says = || waiting().with("leave", json!("not_in_account"));

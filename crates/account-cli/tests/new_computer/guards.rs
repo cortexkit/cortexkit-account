@@ -14,7 +14,11 @@ fn an_unconfirmed_withdrawal_of_a_saved_run_ends_nothing() {
         ..plan()
     };
     let setup = Setup::new(vec![other]);
-    setup.service.with(|service| service.lost = vec![DELETE; 3]);
+    // The service is out of order and still has the approval.
+    setup.service.with(|service| {
+        let answers = vec![(503, json!({})); 3];
+        service.refusals.insert(DELETE, answers);
+    });
     let ran = setup.new_computer();
     ran.is(&["add", "taken", "refused"], 3);
     assert_eq!(ran.refused()["code"], "account_mismatch");
@@ -24,6 +28,7 @@ fn an_unconfirmed_withdrawal_of_a_saved_run_ends_nothing() {
 
     let ran = setup.new_computer();
     ran.is(&["resumed", "refused"], 3);
+    assert_eq!(ran.refused()["code"], "account_mismatch");
     assert_eq!(setup.told_the_end(), 1);
     assert!(setup.keeps_nothing());
 }
@@ -47,7 +52,8 @@ fn an_unconfirmed_withdrawal_of_a_code_ends_nothing() {
     }
 }
 
-/// The same if the program is ended while Connected Devices stores the approval.
+/// A program that is ended while Connected Devices stores the approval leaves it there, unless the
+/// service confirms the withdrawal.
 #[cfg(unix)]
 #[test]
 fn an_unconfirmed_withdrawal_at_the_end_of_the_program_ends_nothing() {

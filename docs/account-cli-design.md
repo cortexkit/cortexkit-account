@@ -298,7 +298,7 @@ if the service doesn't answer, the command ends with `leave_incomplete`, and fro
 `login --finish`, `--resume`, `--new` and the next `devices leave` withdraw the request instead of
 joining. If Connected Devices has no approval, nobody was asked, so a terminal asks here and `--json`
 goes on. A join that broke off after the service let the computer in is finished first, because only
-the account key can take itself out. `new-computer.json` goes in every case.
+the account key can take itself out. `new-computer.json` is deleted in every case.
 
 The command holds the lock of the sign-in from before the question, so that no `login --finish` joins
 the computer between the yes and the withdrawal. While another command has it, it changes nothing.
