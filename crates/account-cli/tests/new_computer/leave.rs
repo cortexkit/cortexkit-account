@@ -136,6 +136,9 @@ fn a_leave_without_an_answer_is_finished_by_whoever_comes_next() {
             status["joining"],
             json!({"state": "cancelled", "account_id": ACCOUNT})
         );
+        let text = setup.run(&["status"]).stdout;
+        assert!(text.contains("isn't out of your account yet"), "{text}");
+        assert!(text.contains("`ck account devices leave` again"), "{text}");
         let accept = setup.run(&ACCEPT);
         assert_eq!(accept.refused()["code"], "not_in_account");
 
