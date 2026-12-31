@@ -2603,6 +2603,9 @@ async fn approve_with_interrupt(
 
     let bytes = principal.action_bytes(Action::Approve, challenge)?;
     let mut interrupts = terminal_echo::interrupts().map_err(MachineError::Io)?;
+    // Ctrl-C belongs to this question until it ends, and then has to end the program again:
+    // the sign-in may go on and wait for another device.
+    let _foreground = terminal_echo::ForegroundInterrupt::take_over();
     match prompt {
         ApprovalPrompt::Device => {
             terminal.show("The Credential Vault may now ask you to verify it's you.\n");

@@ -1707,7 +1707,7 @@ fn login_binary_enrolls_once_then_exchanges_without_another_human_login() {
         "{}",
         String::from_utf8_lossy(&second.stderr)
     );
-    assert!(String::from_utf8_lossy(&second.stdout).contains("already enrolled"));
+    assert!(String::from_utf8_lossy(&second.stdout).contains("already in your account"));
     assert!(!dir
         .path()
         .join("state/cortexkit/account/account.jwt")

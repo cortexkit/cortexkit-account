@@ -291,6 +291,25 @@ fn a_vault_that_cannot_ask_leaves_the_request_waiting() {
     vault_refuses(8, UNAVAILABLE);
 }
 
+/// The vault's question listened for Ctrl-C itself. The wait after it has to end on Ctrl-C, too.
+#[test]
+fn ctrl_c_ends_the_wait_after_the_vault_did_not_allow_it() {
+    for (exit, expected) in [(7, DECLINED), (8, UNAVAILABLE)] {
+        let replay = in_the_account();
+        vault(&replay, VERSION, Some(exit));
+        let file = saved(&replay, CODE);
+        let server = account_with(listing(target()).chain([challenge("2")]));
+        let script = vec![answer("status_while_it_waits")];
+        let stream = Stream::start(person(&replay, &server, script).args(["--method", "github"]));
+        let shown = shown_until(&stream, WITHDRAW);
+        assert!(shown.contains(expected), "{shown}");
+        interrupt(stream);
+        replay.finish_script();
+        server.finish();
+        assert!(file.exists());
+    }
+}
+
 fn straight_to_wait(replay: &PairReplay, server: StandIn) -> String {
     let script = vec![
         answer("status_while_it_waits"),

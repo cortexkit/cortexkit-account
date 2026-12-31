@@ -462,17 +462,17 @@ fn what_is_known_before_the_sign_in_asks_for_none() {
         (
             vec![answer("status_after_the_approval")],
             0,
-            "already enrolled",
+            "already in your account",
         ),
         (
             vec![answer("status_once_it_has_joined")],
             0,
-            "already enrolled",
+            "already in your account",
         ),
         (
             vec![none, joined_in(&replay, ACCOUNT)],
             0,
-            "already enrolled",
+            "already in your account",
         ),
         (
             vec![answer_for("status_once_it_has_joined", OTHER_ACCOUNT)],
@@ -544,7 +544,10 @@ pub(super) fn interrupt(mut stream: Stream) {
         // SAFETY: the child is still ours to signal, because nobody has waited for it.
         let sent = unsafe { libc::kill(stream.child.id() as libc::pid_t, libc::SIGINT) };
         assert_eq!(sent, 0);
-        assert_eq!(stream.child.wait().unwrap().signal(), Some(libc::SIGINT));
+        assert_eq!(
+            wait_for_exit(&mut stream.child).signal(),
+            Some(libc::SIGINT)
+        );
     }
     #[cfg(not(unix))]
     {

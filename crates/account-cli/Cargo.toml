@@ -1,6 +1,6 @@
 [package]
 name = "cortexkit-account-cli"
-version = "0.1.10"
+version = "0.1.9"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"

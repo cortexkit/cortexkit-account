@@ -53,7 +53,7 @@ webhook relay (`hooks.cortexkit.io`).
   single-use completion code back to a listener on numeric IPv4 loopback, or the person
   pastes it (`--paste`, or the copied link, which also explains the comparison phrase and
   terminal user code first). A computer that already holds a working machine key stops at
-  "already enrolled" without asking; one whose key was revoked enrolls a new key `<n+1>`.
+  "already in your account" without asking; one whose key was revoked enrolls a new key `<n+1>`.
 - **`login --pair` on a copied computer:** before a new pair challenge the command asks
   Connected Devices (`join copy`) which copy is signing in. Only the challenge carries
   `CK-Device-Copy`, never a saved request or a retry of the registration. An older helper

@@ -954,7 +954,7 @@ async fn login(
                 };
                 if !both_halves.signed_in_now.get() {
                     output.human_line(format_args!(
-                        "This machine is already enrolled for account {account}."
+                        "This computer is already in your account {account}."
                     ));
                 }
                 return Ok(account);

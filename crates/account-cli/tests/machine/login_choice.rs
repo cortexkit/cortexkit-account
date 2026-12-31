@@ -305,7 +305,7 @@ fn an_enrolled_computer_is_not_asked_again() {
         "2\n1\n",
     );
     second.succeeded();
-    assert!(second.has("already enrolled"));
+    assert!(second.has("already in your account"));
     assert_eq!(second.stdout.lines().last(), Some(PAIR_HINT));
     assert_eq!(second.stdout.matches(PAIR_HINT).count(), 1);
     assert!(!second.has(WHERE) && !second.has(WHICH));
