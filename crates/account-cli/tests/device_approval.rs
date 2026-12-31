@@ -1920,7 +1920,7 @@ fn removing_the_computer_that_made_the_connection_names_the_way_back() {
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8_lossy(&output.stdout);
         let (_, after) = text
-            .split_once("If no other computer uses the backup, the removed one keeps its access.\n")
+            .split_once("If no other computer uses the backup, the removed one keeps its access until you recover the backup with your recovery key on another computer.\n")
             .unwrap();
         assert_eq!(after, expected, "{text}");
     }

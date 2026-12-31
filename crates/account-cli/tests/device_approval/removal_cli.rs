@@ -34,7 +34,7 @@ const EXTRA_KEY: &str = "01J00000000000000000000009";
 const ANOTHER_ENTRY: &str =
     "Another entry of that computer may still be there. Check with `ck callosum devices list`.";
 const FINAL: &str = "This decision is final. Your other devices are still being told.";
-const BACKUP: &str = "If you use cloud backup, your other computers normally shut the removed computer out of it within minutes. To be sure, look at the Backup page in Alfonso on one of them: if the computer is still listed there, remove it there, too. If no other computer uses the backup, the removed one keeps its access.";
+const BACKUP: &str = "If you use cloud backup, your other computers normally shut the removed computer out of it within minutes. To be sure, look at the Backup page in Alfonso on one of them: if the computer is still listed there, remove it there, too. If no other computer uses the backup, the removed one keeps its access until you recover the backup with your recovery key on another computer.";
 const CHECKLIST_UNKNOWN: &str = "CortexKit can't tell which keys or passwords were on that computer. Change the ones you used there.";
 const CHECKLIST_HEADING: &str = "Keys and passwords to change";
 const UNCERTAIN: &str = "It is not known whether Build server was removed. Run `ck account devices list` before you try again.";
