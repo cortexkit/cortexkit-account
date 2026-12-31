@@ -559,6 +559,12 @@ fn every_recorded_run_is_what_the_program_prints() {
     let (_, ran) = alone(one(plan()).with("confirm", json!("yes")));
     is_recorded(&ran, "not-a-fresh-computer");
 
+    // At a stricter safety level the vault asks, too, before it makes the key.
+    let (_, ran) = alone(one(plan()).with("terminal_widening", json!("approve")));
+    is_recorded(&ran, "not-a-fresh-computer");
+    let (_, ran) = alone(one(plan()).with("terminal_widening", json!("allowed")));
+    is_recorded(&ran, "scan-same-network");
+
     let (setup, ran) = alone(one(plan()).with("confirm", json!("no")));
     is_recorded(&ran, "not-confirmed");
     assert_eq!(setup.service.count("POST /v1/adds"), 0);

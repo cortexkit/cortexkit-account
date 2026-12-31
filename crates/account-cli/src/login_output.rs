@@ -237,7 +237,8 @@ A new code comes by itself before the old one runs out, so the run can stay open
 the pipe that is its input, ends it: a code is worthless from then on.
   add: digits, qr, expires_at_ms, sensitive: true, and connect_only: true if this computer is in the
     account already, but connected with nobody. Show only the newest one.
-  confirm: no additional fields. \"Verify it's you\" is asked in its own window before the code.
+  confirm: no additional fields. \"Verify it's you\" can be asked before the code: in its own window, or in
+    this terminal on a computer without a screen. It can come twice, and also if nobody is asked after all.
   taken: no additional fields. A device has the right code. Now it's allowed there.
   waiting: for (device), by (its name). It said yes, but hasn't told the account service yet.
   resumed: no additional fields. An earlier run goes on without a new code.

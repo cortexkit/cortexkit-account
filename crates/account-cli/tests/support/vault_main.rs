@@ -419,6 +419,14 @@ fn machine(root: &Path, config: &Value, args: &[String]) {
             publisher_grant(root, config, args);
         }
         "list" => list(args, keys),
+        "status" => {
+            assert_eq!(args, ["status", "--json"]);
+            // A vault from before this member leaves it out.
+            println!(
+                "{}",
+                json!({"safety": {"terminal_widening": config["codes"]["terminal_widening"]}})
+            );
+        }
         "mint-signing-key" => {
             assert_eq!(args.len(), 4);
             assert_eq!(args[1], "--id");

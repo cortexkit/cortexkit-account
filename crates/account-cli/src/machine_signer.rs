@@ -222,6 +222,15 @@ impl VaultSigner {
         Ok(reply.stdout)
     }
 
+    /// Whether the vault asks the person before a command makes a key or a grant. A vault that
+    /// doesn't tell, or can't, counts as no: the command itself then says what is wrong.
+    pub fn asks_before_changes(&self) -> bool {
+        self.run(&["status", "--json"], VAULT_ANSWERS)
+            .ok()
+            .and_then(|status| serde_json::from_slice::<serde_json::Value>(&status).ok())
+            .is_some_and(|status| status["safety"]["terminal_widening"] == "approve")
+    }
+
     /// Every grant of the vault, as the table that `ck auth grants` prints.
     pub fn grants(&self) -> Result<String, Error> {
         let table = self.run(&["grants"], VAULT_ANSWERS)?;

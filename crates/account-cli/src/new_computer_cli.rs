@@ -100,7 +100,7 @@ async fn add(
         else {
             return Ok(());
         };
-        let machine_public = ready_key(&signer).await?;
+        let machine_public = ready_key(run, &signer).await?;
         let (connect_only, account_name) = connect_only.unzip();
         let computer = Computer {
             name: label.to_owned(),
@@ -125,8 +125,11 @@ async fn add(
 
 /// Makes the key if it's missing, and lets Connected Devices read its public half. The vault can
 /// ask the person about both, so the end of this program is noticed meanwhile.
-async fn ready_key(signer: &VaultSigner) -> Result<String, AppError> {
+async fn ready_key(run: &NewComputer<'_>, signer: &VaultSigner) -> Result<String, AppError> {
     let signer = signer.for_machine(Some(signer.credential_id()))?;
+    if signer.asks_before_changes() {
+        run.vault_may_ask()?;
+    }
     let public = tokio::task::spawn_blocking(move || {
         let public = signer.ensure_key(|| ())?;
         signer.grant_connected_devices_read()?;

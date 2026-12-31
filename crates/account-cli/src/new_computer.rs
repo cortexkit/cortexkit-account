@@ -171,6 +171,12 @@ impl<'a> NewComputer<'a> {
         })
     }
 
+    /// Said before the vault can ask the person itself, so that the page can make room for the
+    /// question. Connected Devices has its own.
+    pub fn vault_may_ask(&self) -> Result<(), Refusal> {
+        self.line(&Line::Confirm)
+    }
+
     fn line(&self, line: &Line<'_>) -> Result<(), Refusal> {
         if self.silent {
             return Ok(());
