@@ -147,7 +147,8 @@ webhook relay (`hooks.cortexkit.io`).
 - **`devices add`:** adds a new computer with the code that it shows. Connected Devices does the
   work and asks for the person's check; the command shows the question and passes the answer on.
 - **`devices leave`:** takes out both halves of this computer's sign-in: the challenge for the
-  key's removal first, then `ck callosum join leave`, which asks the person, then the key.
+  key's removal first, then `ck callosum join leave`, which asks the person, then the key. For a
+  computer that was added with a code and hasn't joined yet, it withdraws the request instead.
 - **`relay connect | status | disconnect | unbind`:** connects the GitHub webhook relay. The
   relay credential is stored in the local vault as `relay:github` (`ck auth put --replace`,
   so Plexus keeps its read grant). Each mint is journaled before it is sent, so a lost reply
@@ -165,7 +166,9 @@ webhook relay (`hooks.cortexkit.io`).
 
 On Unix, `$XDG_STATE_HOME/cortexkit/account/` (default `~/.local/state/cortexkit/account/`),
 and on Windows, `%LOCALAPPDATA%\cortexkit\account\` (XDG and HOME are ignored), hold
-`machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment),
+`machine.json` (account, key id, vault key name), `enrollment.json` (a pending enrollment,
+or the run of a computer that is added with a code), `new-computer.json` (what the page of such a
+computer says until somebody accepts the account there),
 `connected-devices-request.json` (the code of a request to sign in only Connected Devices),
 `leaving.json` (while `devices leave` has a yes but isn't finished: the account and the key id)
 and the relay's journal of minted and pending relay credentials (`relay.rs`). Each

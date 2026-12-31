@@ -20,6 +20,7 @@
 mod accept;
 mod clock;
 mod ending;
+pub(crate) mod leaving;
 mod lines;
 mod refusal;
 pub(crate) mod saved;
@@ -474,6 +475,7 @@ impl<'a> NewComputer<'a> {
             material: round.material.clone(),
             added: false,
             joining: false,
+            leaving: false,
         };
         // The device approves only after the next message, so nothing is lost before this.
         self.save(&run, SignIn::Keep)?;
@@ -649,6 +651,16 @@ impl<'a> NewComputer<'a> {
             self.over(run).await?;
         }
         Ok(())
+    }
+
+    /// Goes on with `ck account devices leave` after the person's yes.
+    async fn finish_leaving(&self, run: &SavedRun) -> Result<(), Refusal> {
+        let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
+        if !service.withdraw(&run.keys()).await {
+            return Err(Refusal::StillLeaving);
+        }
+        self.over(run).await?;
+        Ok(saved::forget_page(&self.page)?)
     }
 
     /// This computer has everything it needs. From here only the page is left.
@@ -930,6 +942,10 @@ impl<'a> NewComputer<'a> {
             };
         };
         self.kept.set(true);
+        if run.leaving {
+            self.finish_leaving(&run).await?;
+            return Ok(Answer::StartOver);
+        }
         let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
         if self.is_registered(&run)? || (run.joining && self.has_sent(&run)?) {
             self.line(&Line::Resumed)?;
@@ -1106,6 +1122,10 @@ impl<'a> NewComputer<'a> {
             return Ok(None);
         };
         self.kept.set(true);
+        if run.leaving {
+            self.finish_leaving(&run).await?;
+            return Err(Refusal::TakenBack);
+        }
         let mut credentials = None;
         if !(self.is_registered(&run)? || (run.joining && self.has_sent(&run)?)) {
             let service = Adds::new(&run.material.rendezvous_url, &self.clock)?;
@@ -1333,6 +1353,15 @@ pub(crate) async fn joining() -> Result<Option<Joining>, Error> {
     if registered || has_key {
         return Ok(None);
     }
+    if run.leaving {
+        return Ok(Some(Joining {
+            state: JoiningState::Cancelled,
+            account_id: run.account,
+            by_itself_at_ms: None,
+            message: Refusal::StillLeaving.to_string(),
+            refusal: None,
+        }));
+    }
     let clock = Clock::new();
     let view = match Adds::new(&run.material.rendezvous_url, &clock) {
         Ok(service) => service.read(&run.keys(), 4, 0).await.map_err(Some),
@@ -1390,7 +1419,7 @@ pub(crate) async fn waits_for_a_person() -> bool {
     let page = saved::page_path()
         .ok()
         .and_then(|path| saved::load_page(&path));
-    if page.is_none() && !run.is_some_and(|run| run.added) {
+    if page.is_none() && !run.is_some_and(|run| run.added && !run.leaving) {
         return false;
     }
     let status = Steps.quick_status().await;

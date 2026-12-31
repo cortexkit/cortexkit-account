@@ -58,6 +58,9 @@ pub(crate) struct SavedRun {
     /// Its request to join can have been sent.
     #[serde(default)]
     pub(super) joining: bool,
+    /// The person takes this computer out of the account again, so nobody joins it with this.
+    #[serde(default)]
+    pub(super) leaving: bool,
 }
 
 impl SavedRun {
