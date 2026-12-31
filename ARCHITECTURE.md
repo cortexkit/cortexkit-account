@@ -18,11 +18,16 @@ webhook relay (`hooks.cortexkit.io`).
   `ck auth sign` for each signature (`machine_signer.rs`). Afterwards the computer proves
   itself with signed challenges instead of a stored session. Short-lived per-ceremony keys
   (step-up) are generated in memory and never stored.
-- **A browser sign-in cannot join a computer by itself.** Before it signs the completion, the
+- **Another user of this computer cannot finish a browser sign-in with his own account
+  unasked.** He can read the arguments of the browser's process, so the browser gets only a
+  one-time address of the loopback listener (`machine_listener.rs`), and a second browser that
+  asks for it stops the sign-in. Before it signs the completion, the
   CLI decodes the signed-in identity from the service's sealed challenge (GitHub login,
-  verified email or Apple address, or the account id for a passkey), shows it, and asks
-  `Join this computer to this account? [y/N]` (`machine_identity.rs`). Without a terminal,
-  `--account` must name the same identity. The one exception is an account's first computer
+  verified email or Apple address, or the account id for a passkey) and shows it. If the result
+  came through the one-time address, the computer joins. Otherwise, and for a changed account,
+  the CLI asks `Join this computer to this account? [y/N]` (`machine_identity.rs`). What is left
+  of the risk stands in the design document. Without a terminal, `--account` must name the same
+  identity, or the app opens the one-time address (`--sign-in`). Another exception is an account's first computer
   with `--signed-in`: there the app's own sign-in is the proof, the account it names must be
   the token's, and the service refuses it once the account has or had a computer. Removing another computer and unbinding a relay
   installation refuse to sign when the sign-in's account differs from the enrolled one.

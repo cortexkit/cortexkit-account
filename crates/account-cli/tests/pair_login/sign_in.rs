@@ -11,6 +11,7 @@ const STOPPED: &str = "Somebody else on this computer opened this sign-in, too, 
 const CANCELLED: &str = "The sign-in was ended in the browser. Nothing was changed.";
 
 /// The address that the test build noted in place of opening a browser with it.
+#[cfg(unix)]
 pub(super) fn opened_address(log: &Path) -> String {
     let opened = fs::read_to_string(log).unwrap();
     let address = opened.lines().next().unwrap().to_owned();
