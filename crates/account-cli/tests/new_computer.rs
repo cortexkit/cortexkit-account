@@ -412,6 +412,13 @@ impl Running {
         assert_eq!(line["event"], event);
     }
 
+    #[track_caller]
+    fn expect_all(&self, events: &[&str]) {
+        for event in events {
+            self.expect(event);
+        }
+    }
+
     fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
@@ -547,7 +554,7 @@ fn every_recorded_run_is_what_the_program_prints() {
         }));
     });
     let running = setup.start();
-    ["add", "taken", "added"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken", "added"]);
     running.kill();
     setup.service.with(|service| service.hangs = None);
     is_recorded(&setup.new_computer(), "ended-after-added-then-called-again");
@@ -727,7 +734,7 @@ fn an_address_call_without_an_answer_holds_nothing_up() {
         service.hangs = Some(Box::new(|route, _| route.ends_with("/address")));
     });
     let running = setup.start();
-    ["add", "taken", "added", "done"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken", "added", "done"]);
 }
 
 #[test]
@@ -838,7 +845,7 @@ fn a_signal_after_the_last_message_keeps_the_run() {
         }));
     });
     let mut running = setup.start();
-    ["add", "taken"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken"]);
     wait_until("the last message", || {
         setup.service.count("POST /v1/adds/:id/messages") == 2
     });
@@ -862,7 +869,7 @@ fn a_crash_after_the_last_message_and_an_approval_meanwhile_end_in_a_joined_comp
         }));
     });
     let running = setup.start();
-    ["add", "taken"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken"]);
     wait_until("the question after the last message", || {
         setup.service.count("GET /v1/adds/:id") >= 3
     });
@@ -883,7 +890,7 @@ fn a_last_message_that_never_left_is_sent_by_the_next_run() {
         }));
     });
     let running = setup.start();
-    ["add", "taken"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken"]);
     wait_until("the last message", || {
         setup.service.count("POST /v1/adds/:id/messages") == 2
     });
@@ -1034,7 +1041,7 @@ fn an_approval_that_is_taken_back_in_the_ten_minutes_leaves_the_computer_outside
             .is(&["add", "taken", "added", "done"], 0);
         setup
             .service
-            .with(|service| service.from_now_on(Then::TakenBack));
+            .with(|service| service.change_what_follows(Then::TakenBack));
         if background {
             let ran = setup.run(&RESUME);
             assert_eq!(ran.code, Some(3));
@@ -1289,7 +1296,7 @@ fn a_waiting_sign_in_stays_until_the_new_approval_takes_its_place() {
         }));
     });
     let running = setup.start();
-    ["add", "taken"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken"]);
     wait_until("the question after the last message", || {
         setup.service.count("GET /v1/adds/:id") >= 3
     });
@@ -1326,7 +1333,7 @@ fn a_sign_in_that_was_approved_meanwhile_is_finished_instead() {
         }));
     });
     let running = setup.start();
-    ["add", "taken", "added"].map(|event| running.expect(event));
+    running.expect_all(&["add", "taken", "added"]);
     setup.service.with(|service| {
         service.hangs = None;
         service.earlier.as_mut().unwrap()["state"] = json!("active");

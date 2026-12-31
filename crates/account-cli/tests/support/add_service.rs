@@ -91,6 +91,9 @@ pub struct Add {
     registration: Option<String>,
 }
 
+/// Picks requests by their route and content.
+pub type Which = Box<dyn Fn(&str, &Request) -> bool + Send>;
+
 pub struct Service {
     pub plans: Vec<Plan>,
     pub account_name: Value,
@@ -102,7 +105,7 @@ pub struct Service {
     known: HashMap<String, Add>,
     now: u64,
     /// A request for which this says yes isn't handled and never gets an answer.
-    pub hangs: Option<Box<dyn Fn(&str, &Request) -> bool + Send>>,
+    pub hangs: Option<Which>,
     pub machine_public: String,
     pub x25519: String,
     pub ed25519: String,
@@ -690,7 +693,7 @@ impl Service {
     }
 
     /// Changes what happens after the last message, for every request there is.
-    pub fn from_now_on(&mut self, then: Then) {
+    pub fn change_what_follows(&mut self, then: Then) {
         for add in self.known.values_mut() {
             add.plan.then = then.clone();
         }

@@ -49,6 +49,21 @@
 //! short run in the background, or a login that waits for a person or for the approval, which has
 //! no time limit.
 //!
+//! With `--new` nobody signs in here, and the run writes the lines of `new_computer/lines.rs`:
+//! - `add`: `digits` (12), `qr` (the text of the QR code), `expires_at_ms`, `sensitive: true`, and
+//!   `connect_only: true` if this computer is in the account already, but connected with nobody.
+//!   A later `add` replaces the one before.
+//! - `confirm`: "Verify it's you" is asked in its own window before a code is shown.
+//! - `taken`: a device has the right code, so it is used up.
+//! - `waiting`: `for` is `device`, and `by` its name: it allowed this computer, but the account
+//!   service doesn't know that yet.
+//! - `resumed`: an earlier run goes on without a new code.
+//! - `added` and `done`: `account`, `account_name`, `by`, `waits_until_ms`, `works_with` (a list of
+//!   `name` and `connected`) and `accepted`. `accepted` stays false until `ck account devices
+//!   accept` was run here, and before that this computer connects with nobody.
+//! - `refused`: as above. Its own codes are in `new_computer/refusal.rs`. `in_other_account` and
+//!   `already_added` also have `account` and `account_name`.
+//!
 //! The last line is either `done` or `refused`. Never log either sensitive event.
 //! Refusal codes: `account_deleted`, `account_deletion_pending`, `paste_requires_input`,
 //! `unsupported_method`, `missing_machine_name`, `invalid_machine_name`,
@@ -192,12 +207,34 @@ enrollment_busy means that another command works on this computer's sign-in righ
 background ends within 90 seconds. A login that waits for a person or for the approval has no time limit:
 let it finish, or end it.
 
+Notes for --new:
+Shows a code that one of your devices scans or types, such as your phone or another computer. You allow
+this computer there, and nobody signs in here. Works only with --pair --json. No browser is opened, and
+no account is named. --name sets what your devices call this computer: at most 64 bytes, without |.
+A new code comes by itself before the old one runs out, so the run can stay open. A signal, or closing
+the pipe that is its input, ends it: a code is worthless from then on.
+  add: digits, qr, expires_at_ms, sensitive: true, and connect_only: true if this computer is in the
+    account already, but connected with nobody. Show only the newest one.
+  confirm: no additional fields. \"Verify it's you\" is asked in its own window before the code.
+  taken: no additional fields. A device has the right code. Now it's allowed there.
+  waiting: for (device), by (its name). It said yes, but hasn't told the account service yet.
+  resumed: no additional fields. An earlier run goes on without a new code.
+  added, done: account, account_name (or null), by (or null), waits_until_ms (or null), works_with (a list
+    of name and connected), accepted. With waits_until_ms this computer finishes by itself then.
+    accepted is false until `ck account devices accept` was run on this computer. Before that it
+    connects with nobody.
+  refused: code, message, and retry_after_s if there is a time. More codes: not_confirmed,
+    too_many_codes, not_added, new_computer_unsupported, in_other_account and already_added, both with
+    account and account_name, and account_mismatch if the answers name different accounts.
+
 Notes for --resume:
 Goes on with a request that this computer already made, for example to show its code again after a
 restart. The events are the same, but there is never a link: if no request waits, refused has the code
 nothing_to_resume, and enrollment_cancelled if it was cancelled or the account doesn't have it any more
 (message says which). A computer that is in the account
 already prints done, if Connected Devices is in that account too.
+It also finishes a computer that was added with --new and had to wait. Before that time it changes nothing
+and ends with exit code 4.
 
 Notes for --signed-in:
 For an app that has just signed the person in. Works only with --pair --json, not with --account.
