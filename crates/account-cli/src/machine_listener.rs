@@ -144,7 +144,7 @@ impl OneTimeAddress {
     }
 }
 
-/// What a sign-in serves besides the hand-back.
+/// The addresses that the listener sends the browser of a sign-in to.
 pub(crate) struct SignInPages {
     pub(crate) address: Option<OneTimeAddress>,
     /// The page of the account service on which the browser ends, after a finished sign-in and
