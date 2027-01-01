@@ -1,0 +1,364 @@
+[
+  {
+    "json": false,
+    "machine_requests": [
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token"
+    ],
+    "output": [
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Connect GitHub: opening GitHub authorization...\nWaiting for you to finish in your browser. Press Ctrl-C to stop.\nSaving this machine's relay credential in the vault...\nGranting Plexus read access to the relay credential...\nConnected GitHub: example-org (3 repositories)\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Already connected GitHub: example-org (3 repositories)\nTo connect another GitHub account or an organization, run `ck account relay connect github --add-repositories`.\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--rotate"
+        ],
+        "stderr": "",
+        "stdout": "Saving this machine's relay credential in the vault...\nConnected GitHub: example-org (3 repositories)\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Relay credential: recorded, present in the vault, and live\nRelay credentials (this computer): 1 live (01K71WT4QS7GK80XZ01RZ0AABB)\nRelay credentials (other computers): 0 live ()\nRelay credentials (legacy, predating machine sign-in; not removed automatically): 0 live ()\nPlexus read access: granted\nGitHub installations: 1 (3 repositories)\nPlexus status isn't available: the local bus could not be reached\nGitHub needs attention (Consumer offline)\n",
+        "verb": "status"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Disconnect GitHub: removing the connection...\nDisconnected. This computer gets no GitHub events any more, and neither do the computers that share their keys with it. The GitHub App is still installed, so GitHub goes on sending its events to CortexKit until you uninstall it in your GitHub settings.\n",
+        "verb": "disconnect"
+      }
+    ],
+    "relay_and_vault_requests": [
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "auth grants --declared",
+      "http POST /v1/relay/github/connect HTTP/1.1",
+      "http GET /v1/relay/github/connect/attempt_1 HTTP/1.1",
+      "http POST /v1/relay/github/credentials HTTP/1.1",
+      "auth put --id relay:github --kind opaque --payload-file -",
+      "auth grant --principal reserved:plexus --selector-kind exact --selector relay:github --operation read",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http POST /v1/relay/github/credentials HTTP/1.1",
+      "auth put --id relay:github --kind opaque --payload-file - --replace",
+      "http DELETE /v1/relay/github/credentials/01K71WT4QS7GK80XZ01RZ0AACC HTTP/1.1",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "http DELETE /v1/relay/github/credentials/01K71WT4QS7GK80XZ01RZ0AABB HTTP/1.1",
+      "auth grants",
+      "auth revoke-grant --principal reserved:plexus --selector-kind exact --selector relay:github --operation read",
+      "auth list --json",
+      "auth remove --id relay:github"
+    ],
+    "source": "github"
+  },
+  {
+    "json": true,
+    "machine_requests": [
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token"
+    ],
+    "output": [
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"link\",\"sensitive\":true,\"url\":\"https://github.com/login/oauth/authorize?client_id=test-app-id&redirect_uri=https%3A%2F%2Fhooks.cortexkit.io%2Fv1%2Fgithub%2Fsetup&state=one-use\"}\n{\"event\":\"waiting\",\"for\":\"github\"}\n{\"event\":\"saving\"}\n{\"event\":\"done\",\"installations\":[{\"account_login\":\"example-org\",\"installation_id\":123,\"repository_count\":3}],\"repositories\":3,\"state\":\"connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"done\",\"installations\":[{\"account_login\":\"example-org\",\"installation_id\":123,\"repository_count\":3}],\"repositories\":3,\"state\":\"already_connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--rotate",
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"saving\"}\n{\"event\":\"done\",\"installations\":[{\"account_login\":\"example-org\",\"installation_id\":123,\"repository_count\":3}],\"repositories\":3,\"state\":\"connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"ok\":true,\"outcome\":{\"consumer\":{\"connected\":false,\"connected_at\":null,\"last_close\":{\"at\":\"2026-10-08T21:00:00.000Z\",\"code\":4000,\"reason\":\"Consumer offline\"}},\"credential_live\":true,\"credential_present\":true,\"credential_recorded\":true,\"installation_count\":1,\"installations\":[{\"account_login\":\"example-org\",\"installation_id\":123,\"repository_count\":3}],\"journaled_legacy_credential_ids\":[],\"legacy_credential_ids\":[],\"live_credential_ids\":[\"01K71WT4QS7GK80XZ01RZ0AABB\"],\"message\":\"GitHub needs attention (Consumer offline)\",\"other_computers_credential_ids\":[],\"plexus\":{\"availability\":\"unavailable\",\"message\":\"Plexus status isn't available: the local bus could not be reached\",\"reason\":\"bus_unreachable\"},\"plexus_grant\":true,\"repository_count\":3,\"source\":\"github\",\"state\":\"needs_attention\",\"this_computer_credential_ids\":[\"01K71WT4QS7GK80XZ01RZ0AABB\"]},\"progress\":[{\"event\":\"message\",\"message\":\"Relay credential: recorded, present in the vault, and live\"},{\"event\":\"message\",\"message\":\"Relay credentials (this computer): 1 live (01K71WT4QS7GK80XZ01RZ0AABB)\"},{\"event\":\"message\",\"message\":\"Relay credentials (other computers): 0 live ()\"},{\"event\":\"message\",\"message\":\"Relay credentials (legacy, predating machine sign-in; not removed automatically): 0 live ()\"},{\"event\":\"message\",\"message\":\"Plexus read access: granted\"},{\"event\":\"message\",\"message\":\"GitHub installations: 1 (3 repositories)\"},{\"event\":\"message\",\"message\":\"Plexus status isn't available: the local bus could not be reached\"}]}\n",
+        "verb": "status"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"ok\":true,\"outcome\":{\"installations\":[{\"account_login\":\"example-org\",\"installation_id\":123,\"repository_count\":3}],\"message\":\"Disconnected. This computer gets no GitHub events any more, and neither do the computers that share their keys with it. The GitHub App is still installed, so GitHub goes on sending its events to CortexKit until you uninstall it in your GitHub settings.\",\"source\":\"github\",\"state\":\"not_connected\"},\"progress\":[{\"event\":\"message\",\"message\":\"Disconnect GitHub: removing the connection...\"}]}\n",
+        "verb": "disconnect"
+      }
+    ],
+    "relay_and_vault_requests": [
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "auth grants --declared",
+      "http POST /v1/relay/github/connect HTTP/1.1",
+      "http GET /v1/relay/github/connect/attempt_1 HTTP/1.1",
+      "http POST /v1/relay/github/credentials HTTP/1.1",
+      "auth put --id relay:github --kind opaque --payload-file -",
+      "auth grant --principal reserved:plexus --selector-kind exact --selector relay:github --operation read",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http POST /v1/relay/github/credentials HTTP/1.1",
+      "auth put --id relay:github --kind opaque --payload-file - --replace",
+      "http DELETE /v1/relay/github/credentials/01K71WT4QS7GK80XZ01RZ0AACC HTTP/1.1",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github/status HTTP/1.1",
+      "http DELETE /v1/relay/github/credentials/01K71WT4QS7GK80XZ01RZ0AABB HTTP/1.1",
+      "auth grants",
+      "auth revoke-grant --principal reserved:plexus --selector-kind exact --selector relay:github --operation read",
+      "auth list --json",
+      "auth remove --id relay:github"
+    ],
+    "source": "github"
+  },
+  {
+    "json": false,
+    "machine_requests": [
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token"
+    ],
+    "output": [
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Saving this machine's relay credential in the vault...\nGranting Plexus read access to the relay credential...\nConnected GitHub Apps\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Already connected GitHub Apps\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--rotate"
+        ],
+        "stderr": "",
+        "stdout": "Saving this machine's relay credential in the vault...\nConnected GitHub Apps\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Relay credential: recorded, present in the vault, and live\nRelay credentials (this computer): 1 live (01K71WT4QS7GK80XZ01RZ0AABB)\nRelay credentials (other computers): 0 live ()\nRelay credentials (legacy, predating machine sign-in; not removed automatically): 0 live ()\nPlexus read access: granted\nPlexus status isn't available: the local bus could not be reached\nGitHub Apps needs attention (Plexus is not connected)\n",
+        "verb": "status"
+      },
+      {
+        "flags": [],
+        "stderr": "",
+        "stdout": "Disconnect GitHub Apps: removing the connection...\nDisconnected GitHub Apps. This computer and the computers that share their keys with it get no events from them any more. GitHub goes on sending their events to CortexKit until you uninstall the apps there.\n",
+        "verb": "disconnect"
+      }
+    ],
+    "relay_and_vault_requests": [
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "auth grants --declared",
+      "http POST /v1/relay/github-apps/credentials HTTP/1.1",
+      "auth put --id relay:github-apps --kind opaque --payload-file -",
+      "auth grant --principal reserved:plexus --selector-kind exact --selector relay:github-apps --operation read",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http POST /v1/relay/github-apps/credentials HTTP/1.1",
+      "auth put --id relay:github-apps --kind opaque --payload-file - --replace",
+      "http DELETE /v1/relay/github-apps/credentials/01K71WT4QS7GK80XZ01RZ0AACC HTTP/1.1",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "http DELETE /v1/relay/github-apps/credentials/01K71WT4QS7GK80XZ01RZ0AABB HTTP/1.1",
+      "auth grants",
+      "auth revoke-grant --principal reserved:plexus --selector-kind exact --selector relay:github-apps --operation read",
+      "auth list --json",
+      "auth remove --id relay:github-apps"
+    ],
+    "source": "github-apps"
+  },
+  {
+    "json": true,
+    "machine_requests": [
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/relay-credential/challenge",
+      "/v1/machine/relay-credential/authorize",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token",
+      "/v1/machine/token/challenge",
+      "/v1/machine/token"
+    ],
+    "output": [
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"saving\"}\n{\"event\":\"done\",\"installations\":[],\"repositories\":0,\"state\":\"connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"done\",\"installations\":[],\"repositories\":0,\"state\":\"already_connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--rotate",
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"event\":\"saving\"}\n{\"event\":\"done\",\"installations\":[],\"repositories\":0,\"state\":\"connected\"}\n",
+        "verb": "connect"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"ok\":true,\"outcome\":{\"consumer\":{\"connected\":false,\"connected_at\":null,\"last_close\":null},\"credential_live\":true,\"credential_present\":true,\"credential_recorded\":true,\"installation_count\":0,\"installations\":[],\"journaled_legacy_credential_ids\":[],\"legacy_credential_ids\":[],\"live_credential_ids\":[\"01K71WT4QS7GK80XZ01RZ0AABB\"],\"message\":\"GitHub Apps needs attention (Plexus is not connected)\",\"other_computers_credential_ids\":[],\"plexus\":{\"availability\":\"unavailable\",\"message\":\"Plexus status isn't available: the local bus could not be reached\",\"reason\":\"bus_unreachable\"},\"plexus_grant\":true,\"repository_count\":0,\"source\":\"github-apps\",\"state\":\"needs_attention\",\"this_computer_credential_ids\":[\"01K71WT4QS7GK80XZ01RZ0AABB\"]},\"progress\":[{\"event\":\"message\",\"message\":\"Relay credential: recorded, present in the vault, and live\"},{\"event\":\"message\",\"message\":\"Relay credentials (this computer): 1 live (01K71WT4QS7GK80XZ01RZ0AABB)\"},{\"event\":\"message\",\"message\":\"Relay credentials (other computers): 0 live ()\"},{\"event\":\"message\",\"message\":\"Relay credentials (legacy, predating machine sign-in; not removed automatically): 0 live ()\"},{\"event\":\"message\",\"message\":\"Plexus read access: granted\"},{\"event\":\"message\",\"message\":\"Plexus status isn't available: the local bus could not be reached\"}]}\n",
+        "verb": "status"
+      },
+      {
+        "flags": [
+          "--json"
+        ],
+        "stderr": "",
+        "stdout": "{\"ok\":true,\"outcome\":{\"installations\":[],\"message\":\"Disconnected GitHub Apps. This computer and the computers that share their keys with it get no events from them any more. GitHub goes on sending their events to CortexKit until you uninstall the apps there.\",\"source\":\"github-apps\",\"state\":\"not_connected\"},\"progress\":[{\"event\":\"message\",\"message\":\"Disconnect GitHub Apps: removing the connection...\"}]}\n",
+        "verb": "disconnect"
+      }
+    ],
+    "relay_and_vault_requests": [
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "auth grants --declared",
+      "http POST /v1/relay/github-apps/credentials HTTP/1.1",
+      "auth put --id relay:github-apps --kind opaque --payload-file -",
+      "auth grant --principal reserved:plexus --selector-kind exact --selector relay:github-apps --operation read",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http POST /v1/relay/github-apps/credentials HTTP/1.1",
+      "auth put --id relay:github-apps --kind opaque --payload-file - --replace",
+      "http DELETE /v1/relay/github-apps/credentials/01K71WT4QS7GK80XZ01RZ0AACC HTTP/1.1",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "auth list --json",
+      "auth grants",
+      "http GET /v1/relay/github-apps/status HTTP/1.1",
+      "http DELETE /v1/relay/github-apps/credentials/01K71WT4QS7GK80XZ01RZ0AABB HTTP/1.1",
+      "auth grants",
+      "auth revoke-grant --principal reserved:plexus --selector-kind exact --selector relay:github-apps --operation read",
+      "auth list --json",
+      "auth remove --id relay:github-apps"
+    ],
+    "source": "github-apps"
+  }
+]

@@ -13,17 +13,17 @@ use cortexkit_account_cli::{
 use crate::{relay_connect_output, AppError};
 
 const STATUS_SUMMARY: &str = "Show whether events from a relay source can reach your computers";
-const STATUS_HELP: &str = "Show whether events from a relay source can reach your computers. Computers that share their keys share one connection, and one of them at a time receives the events.
+const STATUS_HELP: &str = "Show whether events from a relay source can reach your computers. The Credential Vault can make a key that stays on this computer. Older computers can still use a shared key. One computer at a time receives the events.
 
 --json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
-In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (connected also when another computer made the connection or receives the events now, and watched_by_other_computer is then true if one receives them; needs_attention means part of the connection needs attention; not_connected also when the GitHub App is still installed at GitHub). outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
+In outcome, state is connected, needs_attention or not_connected: the app uses it to tell connected from not connected (connected also when another computer made the shared connection or receives the events now, and watched_by_other_computer is then true if one receives them; needs_attention means part of the connection needs attention; not_connected also when the GitHub App is still installed at GitHub). Optional own_key and shared_key tell whether this computer has those keys; disconnected is present and true when events are switched off for the account. Run relay connect again to switch them on. outcome.installations is the array of GitHub installations reported for the account (installation_id, account_login, repository_count, and binding_gen if present); installation_count and repository_count remain the totals.";
 
 const DISCONNECT_SUMMARY: &str =
     "Disconnect a relay event source from your computers without uninstalling any GitHub Apps";
-const DISCONNECT_HELP: &str = "Disconnect a relay event source from this computer and the computers that share their keys with it, without uninstalling any GitHub Apps. GitHub goes on sending events to CortexKit until you uninstall the GitHub App in your GitHub settings.
+const DISCONNECT_HELP: &str = "Switch off a relay event source on all your computers, without uninstalling any GitHub Apps. GitHub goes on sending events to CortexKit until you uninstall the GitHub App in your GitHub settings. Run relay connect to switch it on again.
 
 --json keeps one JSON object on stdout: {ok: true, outcome, progress} on success, or {ok: false, error, message, progress} on failure with the usual nonzero exit code. error is one of the codes that relay connect --help lists.
-After a successful disconnect, outcome.state is not_connected: this computer and the computers that share their keys with it no longer receive events. outcome.installations is the GitHub installations that still exist on GitHub; none of these computers receives their events any more. Each entry has installation_id, account_login, repository_count, and binding_gen if present. outcome.old_connection is there only if this computer made a connection earlier that this account can't end: in_another_account means that it may still work in another CortexKit account, until this computer is removed there.";
+After a successful disconnect, outcome.state is not_connected. outcome.installations is the GitHub installations that still exist on GitHub; none of your computers receives their events any more. With an older relay and vault, only this computer and the computers that share their keys with it stop receiving events. If the relay can't switch the source off and this computer has newer vault software, the command exits 4 without removing any keys. Each installation has installation_id, account_login, repository_count, and binding_gen if present. outcome.old_connection is there only if this computer made a connection earlier that this account can't end: in_another_account means that it may still work in another CortexKit account, until this computer is removed there.";
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -42,7 +42,7 @@ pub enum Command {
     Connect {
         /// Event source: github or github-apps.
         source: String,
-        /// Replace this machine's credential, then revoke its previous credential.
+        /// Replace this computer's own key and any shared key it made that is still in use.
         #[arg(long)]
         rotate: bool,
         /// Open GitHub authorization even when already connected (github only).

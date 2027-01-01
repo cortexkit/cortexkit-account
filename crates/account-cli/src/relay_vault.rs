@@ -1,13 +1,63 @@
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use crate::{
     helper::Helper,
     helper_io::{run_vault_command, RunError, VAULT_LOCKED_MESSAGE},
-    relay::Error,
+    relay::{Error, Source},
     relay_secret::Secret,
 };
 
 const VAULT_FAILED: &str = "ck-auth could not complete the vault operation.";
+
+#[derive(Clone, Copy)]
+pub(crate) enum RelayKeyCommand {
+    Status,
+    Ensure,
+    Replace,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RelayKey {
+    v: u32,
+    source: String,
+    pub shared: bool,
+    #[serde(flatten)]
+    pub state: RelayKeyState,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum RelayKeyState {
+    Own { credential_id: String },
+    Off,
+    SharedOnly { reason: KeyReason },
+    None { reason: KeyReason },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KeyReason {
+    NoAccount,
+    NotDeclared,
+    NotConnected,
+    Limit,
+    Unreachable,
+    Refused,
+    Waiting,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RelayKeyState {
+    pub(crate) fn reason(&self) -> Option<KeyReason> {
+        match self {
+            Self::SharedOnly { reason } | Self::None { reason } => Some(*reason),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) struct Vault<'a> {
     pub helper: &'a Helper,
@@ -15,6 +65,54 @@ pub(crate) struct Vault<'a> {
 }
 
 impl Vault<'_> {
+    /// `None` means the command is missing, or Service Connections has not declared own keys.
+    pub(crate) fn relay_key(
+        &self,
+        source: Source,
+        command: RelayKeyCommand,
+    ) -> Result<Option<RelayKey>, Error> {
+        let verb = match command {
+            RelayKeyCommand::Status => "status",
+            RelayKeyCommand::Ensure => "ensure",
+            RelayKeyCommand::Replace => "replace",
+        };
+        let mut child = self.helper.command()?;
+        child.args(["relay-key", source.as_str(), verb, "--json"]);
+        // The helper waits up to a minute for the vault; allow time for process startup and reply.
+        let reply = run_vault_command(child, None, Duration::from_secs(65), self.deadline)
+            .map_err(|error| match error {
+                RunError::Spawn => Error::AuthUnavailable,
+                _ => vault_failure(VAULT_FAILED),
+            })?;
+        if reply.stdout.is_empty() && reply.status.code() == Some(2) {
+            return Ok(None);
+        }
+        if reply.vault_password_locked() {
+            return Err(vault_failure(VAULT_LOCKED_MESSAGE));
+        }
+        let mut lines = reply.stdout.split(|byte| *byte == b'\n');
+        let line = lines.next().unwrap_or_default();
+        if lines.next() != Some(&[][..]) || lines.next().is_some() {
+            return Err(vault_failure(VAULT_FAILED));
+        }
+        let key: RelayKey =
+            serde_json::from_slice(line).map_err(|_| vault_failure(VAULT_FAILED))?;
+        if key.v != 1 || key.source != source.as_str() {
+            return Err(vault_failure(VAULT_FAILED));
+        }
+        match (&key.state, reply.status.code()) {
+            (RelayKeyState::Own { .. } | RelayKeyState::Off, Some(0)) => Ok(Some(key)),
+            (RelayKeyState::SharedOnly { .. } | RelayKeyState::None { .. }, Some(1 | 4)) => {
+                if matches!(key.state.reason(), Some(KeyReason::NotDeclared)) {
+                    Ok(None)
+                } else {
+                    Ok(Some(key))
+                }
+            }
+            _ => Err(vault_failure(VAULT_FAILED)),
+        }
+    }
+
     pub fn command(&self, args: &[&str], secret: Option<&Secret>) -> Result<String, Error> {
         let mut command = self.helper.command()?;
         command.args(args);
@@ -76,6 +174,12 @@ impl Vault<'_> {
             None,
         )?;
         Ok(())
+    }
+}
+
+fn vault_failure(message: &str) -> Error {
+    Error::Vault {
+        message: message.into(),
     }
 }
 

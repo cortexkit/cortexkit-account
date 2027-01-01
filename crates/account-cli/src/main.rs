@@ -46,6 +46,7 @@ use cortexkit_account_cli::{
     machine_signer::{machine_key_number, MachineSigner, VaultSigner},
     pair_login,
     proof::{ProofAction, ProofError, ProofKey},
+    relay,
     secret_file::{
         check_names_file, check_secret_output, default_jwt_path, write_secret_atomic, OutputPair,
         SecretFileError,
@@ -400,6 +401,7 @@ fn exit_code(error: &AppError) -> i32 {
         AppError::ForgetRefused => deletion::EXIT_FORGET_REFUSED,
         AppError::NewComputer(refusal) => refusal.exit_code(),
         AppError::LoginRefusal(login_output::Refusal::CancelledBeforeItWaited) => 3,
+        AppError::Relay(relay::Error::DisconnectUnavailable { .. }) => 4,
         AppError::Relay(error) if error.terminal().is_some() => {
             error.terminal().expect("terminal refusal").exit_code()
         }
