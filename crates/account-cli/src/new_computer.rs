@@ -482,6 +482,7 @@ impl<'a> NewComputer<'a> {
             machine_public: computer.machine_public.clone(),
             material: round.material.clone(),
             added: false,
+            added_at_ms: None,
             joining: false,
             leaving: false,
         };
@@ -723,6 +724,7 @@ impl<'a> NewComputer<'a> {
             .then_some(approved.works_at_ms);
         // The vault asks more often after each change of the file, so it changes only for news.
         if !run.added || account_name != run.account_name || waits_until_ms != run.waits_until_ms {
+            run.added_at_ms = run.added_at_ms.or(Some(machine::now_ms()));
             run.added = true;
             run.account_name = account_name;
             run.waits_until_ms = waits_until_ms;
@@ -1468,18 +1470,31 @@ pub(crate) async fn joining() -> Result<Option<Joining>, Error> {
     }))
 }
 
+/// Which device added this computer, if it's known.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct NotUsed {
+    by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_fingerprint: Option<String>,
+    /// By the clock of this computer.
+    at_ms: Option<u64>,
+}
+
 /// Whether somebody still has to accept the account that this computer was added to.
-pub(crate) async fn waits_for_a_person() -> bool {
+pub(crate) async fn not_used() -> Option<NotUsed> {
     let run = enrollment_state::path()
         .and_then(|path| enrollment_state::load_run(&path))
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|run| run.added && !run.leaving);
     let page = saved::page_path()
         .ok()
-        .and_then(|path| saved::load_page(&path));
-    if page.is_none() && !run.is_some_and(|run| run.added && !run.leaving) {
-        return false;
-    }
-    let status = Steps.quick_status().await;
-    status.is_some_and(|status| status.accepted == Some(false))
+        .and_then(|path| saved::load_page(&path))
+        .or_else(|| run.map(|run| run.page()))?;
+    let status = Steps.quick_status().await?;
+    (status.accepted == Some(false)).then_some(NotUsed {
+        by: page.by,
+        by_fingerprint: page.by_fingerprint,
+        at_ms: page.added_at_ms,
+    })
 }

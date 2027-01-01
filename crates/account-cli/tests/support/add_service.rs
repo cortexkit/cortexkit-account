@@ -428,6 +428,12 @@ impl Service {
                 ok(json!({"account_id": self.key_of, "created_at_ms": 1,
                     "methods": [{"kind": kind, "label": label}]}))
             }
+            "GET /v1/machine/keys" => ok(json!({"keys": [{"key_id": MACHINE_KEY,
+                "public_key": self.machine_public,
+                "fingerprint": machine::hash(&machine::unhex(&self.machine_public, 32).unwrap()),
+                "label": self.name, "created_at_ms": 1_900_000_000_000_u64,
+                "last_used_at_ms": null, "revoked_at_ms": null}]})),
+            "GET /v1/machine/deletion" => ok(json!({"deletion": null})),
             other => panic!("unexpected request {other}"),
         }
     }

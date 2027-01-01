@@ -231,6 +231,9 @@ pub struct Report {
     pub error: Option<ReportError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joining: Option<Joining>,
+    /// Somebody still has to say on this computer that the account is the right one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    added_not_used: Option<crate::new_computer::NotUsed>,
     /// Only for a person; the JSON object doesn't have it.
     #[serde(skip)]
     pause: Option<Pause>,
@@ -251,6 +254,7 @@ impl Report {
             reachable: false,
             error: None,
             joining: None,
+            added_not_used: None,
             pause: None,
             key_removed: false,
         }
@@ -273,6 +277,7 @@ impl Report {
             reachable: false,
             error: None,
             joining: None,
+            added_not_used: None,
             pause: None,
             key_removed: false,
         }
@@ -773,11 +778,16 @@ pub(crate) fn service_failure(local: Report, error: ClientError) -> Report {
 /// same renderer and adds only the documented help hint.
 pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, DevicesError> {
     debug_assert!(!(json && bare));
-    let report = match report_with_options(client, !json, !bare).await {
+    let mut report = match report_with_options(client, !json, !bare).await {
         Err(error) if json => Report::unread(&error),
         report => report?,
     };
     let exit_code = report.exit_code();
+    let outside = report.key_removed
+        || matches!(&report.joining, Some(joining) if joining.state == devices::JoiningState::Cancelled);
+    if !outside {
+        report.added_not_used = crate::new_computer::not_used().await;
+    }
     let delivery = if json {
         let mut text =
             serde_json::to_string(&report).expect("status report serialization cannot fail");
@@ -791,10 +801,7 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         } else {
             None
         };
-        let outside = report.key_removed
-            || matches!(&report.joining, Some(joining) if joining.state == devices::JoiningState::Cancelled);
-        let unused = !outside && crate::new_computer::waits_for_a_person().await;
-        write_human(&report, bare, connected, unused)
+        write_human(&report, bare, connected)
     };
     if let Err(error) = delivery {
         let error = DevicesError::Output(error);
@@ -806,12 +813,7 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
     Ok(exit_code)
 }
 
-fn write_human(
-    report: &Report,
-    bare: bool,
-    connected: Option<ConnectedAccount>,
-    unused: bool,
-) -> io::Result<()> {
+fn write_human(report: &Report, bare: bool, connected: Option<ConnectedAccount>) -> io::Result<()> {
     let connected_requests_pair = matches!(connected, Some(ConnectedAccount::SignedOut));
     let connected = connected_line(connected, report);
     let mut output = OutputReport::new(io::stdout().lock());
@@ -827,7 +829,7 @@ fn write_human(
     if let Some(line) = connected {
         writeln!(output, "{line}")?;
     }
-    if unused {
+    if report.added_not_used.is_some() {
         writeln!(
             output,
             "This computer isn't used yet: run `ck setup join` to finish adding it."

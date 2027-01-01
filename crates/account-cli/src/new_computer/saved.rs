@@ -57,6 +57,8 @@ pub(crate) struct SavedRun {
     /// This computer knows that it was approved.
     #[serde(default)]
     pub(super) added: bool,
+    #[serde(default)]
+    pub(super) added_at_ms: Option<u64>,
     /// Its request to join can have been sent.
     #[serde(default)]
     pub(super) joining: bool,
@@ -92,6 +94,7 @@ impl SavedRun {
             works_with: self.works_with.clone(),
             waits_until_ms: self.waits_until_ms,
             machine_key_id: self.machine_key_id.clone(),
+            added_at_ms: self.added_at_ms,
         }
     }
 }
@@ -112,6 +115,8 @@ pub(super) struct Page {
     #[serde(default)]
     pub(super) waits_until_ms: Option<u64>,
     pub(super) machine_key_id: String,
+    #[serde(default)]
+    pub(super) added_at_ms: Option<u64>,
 }
 
 pub(crate) const PAGE_FILE: &str = "new-computer.json";

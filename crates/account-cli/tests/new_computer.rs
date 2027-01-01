@@ -1158,7 +1158,17 @@ fn two_computers_with_one_name_have_their_fingerprints() {
     let again = setup.new_computer();
     assert_eq!(again.lines()[1]["by_fingerprint"], ONE);
     assert_eq!(again.lines()[1]["works_with"][1]["fingerprint"], TWO);
+    // The same fact for an app that starts later. Only the time isn't the same in each run.
+    let status = setup.run(&["status", "--json"]).stdout;
+    let value: Value = serde_json::from_str(&status).unwrap();
+    let at = value["added_not_used"]["at_ms"].to_string();
+    assert!(at.parse::<u64>().unwrap() > 1_790_000_000_000);
+    let recorded = Path::new(FIXTURE).join("status-before-continue.jsonl");
+    let recorded = fs::read_to_string(recorded).unwrap();
+    assert_eq!(status.replace(&at, "1798740605000"), recorded);
     is_recorded(&setup.run(&ACCEPT), "continue-pressed-two-with-one-name");
+    let after = setup.run(&["status", "--json"]).stdout;
+    assert!(!after.contains("added_not_used"), "{after}");
     let people = setup.run(&["devices", "accept"]).stdout;
     assert!(
         people.contains("  home-server · 66be3652: connected\n"),
@@ -1191,6 +1201,8 @@ fn a_removed_computer_is_not_asked_to_finish_anything() {
     let status = setup.run(&["status"]).stdout;
     assert!(status.contains("was removed from account"), "{status}");
     assert!(!status.contains("ck setup join"), "{status}");
+    let status = setup.run(&["status", "--json"]).stdout;
+    assert!(!status.contains("added_not_used"), "{status}");
 
     let ran = setup.run(&ACCEPT);
     ran.is(&["refused"], 3);
@@ -1972,7 +1984,16 @@ fn the_status_says_that_nobody_pressed_continue_yet() {
         .new_computer()
         .is(&["add", "taken", "added", "done"], 0);
     assert!(setup.run(&["status"]).stdout.contains(SENTENCE));
-    assert!(!setup.run(&["status", "--json"]).stdout.contains("ck setup"));
+    let json =
+        || -> Value { serde_json::from_str(&setup.run(&["status", "--json"]).stdout).unwrap() };
+    let waiting = json();
+    let at = waiting["added_not_used"]["at_ms"].as_u64().unwrap();
+    assert!(at > 1_790_000_000_000, "{at}");
+    assert_eq!(
+        waiting["added_not_used"],
+        json!({"by": "iPhone", "at_ms": at})
+    );
     setup.run(&ACCEPT).is(&["accepted", "done"], 0);
     assert!(!setup.run(&["status"]).stdout.contains(SENTENCE));
+    assert!(json().get("added_not_used").is_none());
 }

@@ -218,8 +218,11 @@ or `ck setup` draws, and never prompts. `new_computer.rs` runs it; the help page
   joins. `ck account status` shows the wait in `joining`.
 - **Accepting.** Somebody else could have scanned the screen first. So the computer connects with
   nobody until `ck account devices accept` is run on it, after the page has named the account and the
-  device. Until then `new-computer.json`, without any secret, keeps what that page says, and
-  `ck account status` says so in text.
+  device. Until then `new-computer.json`, without any secret, keeps what that page says. Until then,
+  too, `ck account status` says so, and `ck account status --json` has `added_not_used`:
+  `by`, the name of the device that allowed this computer, and `at_ms`, when this computer heard of
+  it (each can be `null`), and `by_fingerprint` if it is known. `ck account login --pair --json
+  --new` shows the page again.
 - **A waiting sign-in** of this computer doesn't stop a code and isn't withdrawn. It stays in `enrollment.json`
   beside the run and is alone there again if the run ends without an approval. An approval ends it,
   also at the service. If it was approved first, that one is finished instead.
