@@ -225,6 +225,11 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
                     refuse(3, "join_refused", reason(says));
                 }
                 Some("not_running") => refuse(4, "not_running", Value::Null),
+                Some("too_many_tries") => refuse(
+                    4,
+                    "fed_target_unavailable",
+                    json!({"cloud_code": "rate_limited", "http_status": 429, "retry_after_s": 421}),
+                ),
                 Some("lost_before") => std::process::exit(9),
                 Some("hang") => {
                     fs::write(root.join("hangs"), "").unwrap();

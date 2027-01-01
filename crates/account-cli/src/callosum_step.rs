@@ -93,6 +93,12 @@ impl Refusal {
         self.detail.get("retry_after_s")?.as_u64()
     }
 
+    /// The account service refused because of too many tries, and Connected Devices passed it on.
+    pub(crate) fn too_many_tries(&self) -> bool {
+        self.detail.get("cloud_code").and_then(Value::as_str) == Some("rate_limited")
+            || self.detail.get("http_status").and_then(Value::as_u64) == Some(429)
+    }
+
     pub(crate) fn message(&self) -> Option<String> {
         printable(&self.message)
     }

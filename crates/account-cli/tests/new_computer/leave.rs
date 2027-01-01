@@ -195,12 +195,20 @@ fn without_a_yes_the_computer_still_joins() {
     for (says, code, exit) in [
         ("not_confirmed", "not_confirmed", 3),
         ("not_running", "connected_devices_unavailable", 4),
+        ("too_many_tries", "connected_devices_unavailable", 4),
         ("lost_before", "connected_devices_unavailable", 4),
     ] {
         let setup = waiting().with("leave", json!(says));
         let ran = setup.run(&LEAVE);
         ran.is(&["confirm", "refused"], exit);
         assert_eq!(ran.refused()["code"], code);
+        let waits = ran.refused()["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("There were too many tries");
+        assert_eq!(waits, says == "too_many_tries");
+        let seconds = if waits { json!(421) } else { json!(null) };
+        assert_eq!(ran.refused()["retry_after_s"], seconds);
         assert_eq!(setup.service.count(DELETE), 0);
         setup.service.with(|service| service.time_has_come());
         assert_eq!(setup.finish()["state"], "finished");

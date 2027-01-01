@@ -829,7 +829,7 @@ async fn take_out_connected_devices(
             Refused::waits()
         }
         StepFailure::TooOld | StepFailure::Refused(_) => step_refused(&failure, NOTHING_CHANGED),
-        StepFailure::Unavailable(Some(_)) => return Err(unfinished(key)),
+        StepFailure::Unavailable(Some(refusal)) => return Err(unfinished(key, Some(refusal))),
         // Nobody knows how far it came, so look.
         StepFailure::Interrupted | StepFailure::Unavailable(None) | StepFailure::Unreadable => {
             let now = Connected::read();
@@ -845,7 +845,7 @@ async fn take_out_connected_devices(
             }
             return match now {
                 Ok(Connected::Out) => Ok(None),
-                _ => Err(unfinished(key)),
+                _ => Err(unfinished(key, None)),
             };
         }
     };
@@ -855,8 +855,31 @@ async fn take_out_connected_devices(
 
 /// Connected Devices didn't get to an end. It may have the person's yes already, so what the
 /// file remembers stays.
-fn unfinished(key: &Key) -> Stop {
-    if matches!(key, Key::Gone(_)) {
+fn unfinished(key: &Key, refusal: Option<&callosum_step::Refusal>) -> Stop {
+    let gone = matches!(key, Key::Gone(_));
+    if let Some(refusal) = refusal.filter(|refusal| refusal.too_many_tries()) {
+        let (code, exit, text) = if gone {
+            ("leave_incomplete", 1, "This computer is out of your account, but its Connected Devices isn't yet, because there were too many tries.")
+        } else {
+            (
+                "connected_devices_unavailable",
+                4,
+                "There were too many tries, so this computer isn't out of your account yet.",
+            )
+        };
+        let seconds = refusal.retry_after_s();
+        let later = if seconds.is_none() {
+            " Try again later."
+        } else {
+            ""
+        };
+        return Refused {
+            retry_after_s: seconds,
+            ..Refused::new(code, exit, format!("{text}{later}"))
+        }
+        .into();
+    }
+    if gone {
         Refused::new(
             "leave_incomplete",
             1,
