@@ -333,7 +333,7 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             if config["over"] == true {
                 refuse(3, "over", Value::Null);
             }
-            state["accepted"] = json!(true);
+            state["accepted"] = json!(config["yes_gets_lost"] != true);
             json!({"accepted": true})
         }
         other => panic!("unexpected step {other:?}"),

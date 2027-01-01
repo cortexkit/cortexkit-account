@@ -86,6 +86,10 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         .or_else(|| status.account.clone())
         .ok_or(Refusal::NotInAccount)?;
     let mut last = in_account(&steps, &clock, known.as_ref()).await?;
+    if last.accepted == Some(false) {
+        // The yes went to another request than the one that this computer joined with.
+        return Err(Refusal::StillJoining);
+    }
     if last.refused.is_some() && json {
         write(&Line::Accepted { asks: false })?;
     }

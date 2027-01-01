@@ -2130,6 +2130,15 @@ fn continue_waits_until_the_computer_is_in_the_account() {
         assert_eq!(ran.refused()["code"], "not_ready");
         assert_eq!(setup.count("new-accept"), 0);
     }
+
+    let mut setup = Setup::new(vec![plan()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup.set("yes_gets_lost", json!(true));
+    setup.run(&ACCEPT).is(&["refused"], 4);
+    setup.set("yes_gets_lost", json!(false));
+    is_recorded(&setup.run(&ACCEPT), "continue-pressed");
 }
 
 /// Connected Devices knows about it also if this program's own file is gone.
