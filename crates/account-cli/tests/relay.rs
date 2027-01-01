@@ -2,8 +2,12 @@
 #![cfg(feature = "test-seam")]
 #[path = "support/causes.rs"]
 mod causes;
+#[path = "relay/legacy_recordings.rs"]
+mod legacy_recordings;
 #[path = "relay/other_account.rs"]
 mod other_account;
+#[path = "relay/own_key.rs"]
+mod own_key;
 #[path = "relay/shared_connection.rs"]
 mod shared_connection;
 mod support;
@@ -305,6 +309,15 @@ impl Harness {
                         let path = request.lines().next().unwrap().split(' ').nth(1).unwrap();
                         if path == "/v1/machine/keys" {
                             assert!(request.starts_with("GET "));
+                            writeln!(
+                                fs::OpenOptions::new()
+                                    .append(true)
+                                    .create(true)
+                                    .open(log.with_file_name("machine-requests.log"))
+                                    .unwrap(),
+                                "{path}"
+                            )
+                            .unwrap();
                             match fs::read_to_string(log.with_file_name("account-keys.json")) {
                                 Ok(keys) => support::reply(&mut stream, 200, &keys),
                                 Err(_) => support::reply(
@@ -389,7 +402,6 @@ impl Harness {
                             );
                         }
                         let line = request.lines().next().unwrap().to_owned();
-                        server_requests.lock().unwrap().push(line.clone());
                         writeln!(
                             fs::OpenOptions::new()
                                 .append(true)
@@ -399,6 +411,15 @@ impl Harness {
                             "http {line}"
                         )
                         .unwrap();
+                        if path == format!("/v1/relay/{source}/disconnect")
+                            && !steps.get(index).is_some_and(|step| step.path == path)
+                        {
+                            // Most tests use the legacy relay, which has no switch route.
+                            assert!(line.starts_with("POST "));
+                            support::reply(&mut stream, 404, r#"{"error":"not_found"}"#);
+                            continue;
+                        }
+                        server_requests.lock().unwrap().push(line.clone());
                         assert!(index < steps.len(), "unexpected relay request");
                         // A repeatable trailing step answers without advancing, so a
                         // client that polls an unknown number of times stays on it.
@@ -602,7 +623,20 @@ with (root / 'auth.log').open('a') as f: f.write(json.dumps(args) + '\n')
 with (root / 'order.log').open('a') as f: f.write('auth ' + ' '.join(args) + '\n')
 s = json.loads((root / 'vault.json').read_text())
 verb = args[0]
-if verb == 'list':
+if verb == 'relay-key':
+    assert args == [verb, 'relay:github'.split(':')[1], args[2], '--json']
+    path = root / 'relay-key-replies.json'
+    if not path.exists():
+        print('error: unrecognized subcommand', file=sys.stderr)
+        sys.exit(2)
+    replies = json.loads(path.read_text())
+    reply = replies.pop(0)
+    path.write_text(json.dumps(replies))
+    assert args[2] == reply['verb']
+    if 'reply' in reply: print(json.dumps(reply['reply']))
+    if 'stderr' in reply: print(reply['stderr'], file=sys.stderr)
+    sys.exit(reply['exit'])
+elif verb == 'list':
     assert args == ['list', '--json']
     if 'list_diagnostic' in s:
         print(s['list_diagnostic'], file=sys.stderr)

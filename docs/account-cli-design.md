@@ -414,6 +414,38 @@ remaining computers shuts the removed one out by itself if its version can, so t
 CLI sends the person to the Backup page to look. Without another computer in the
 backup, nothing shuts the removed one out.
 
+### GitHub relay keys
+
+For `github` and `github-apps`, the Credential Vault makes and replaces a key that stays on
+this computer. `ck account relay` checks support with `ck auth relay-key <source> status --json`.
+Only a usage error or `not_declared` (Service Connections does not read own keys yet) selects
+the existing shared-key workflow. Other vault failures do not fall back to minting a shared key.
+
+- `connect` finishes any required GitHub authorization, switches the source back on if necessary,
+  and asks the vault to `ensure` the local key. If the vault cannot finish, the saved GitHub attempt
+  remains available for a retry. If there is no shared entry for this account, the CLI checks the
+  active machine keys and reads relay status after `ensure`. It makes a shared key only if another
+  active computer has no key for this source. An unavailable machine-key list suppresses this
+  compatibility mint; the next `connect` can check again. The vault retires the shared key after the
+  other computers move to their own keys.
+- `connect --rotate` asks the vault to `replace` this computer's own key. It also replaces a live
+  shared key if the vault still has one and the CLI's journal records this computer made it. The
+  CLI's recovery and cleanup in this workflow are limited to saved credential IDs and its own
+  pending mint request, not every child of this computer's account key.
+- `disconnect` first asks the relay to switch the source off for the whole account. With a supported
+  vault it leaves the keys in place and asks the vault to `ensure`, which observes that the source is
+  off. With an older vault or Service Connections it also performs the previous shared-key removal.
+  If the relay has no switch route, only the legacy installation can fall back to removal; otherwise
+  the CLI exits 4 without removing a key or reporting that the source is off. None of these commands
+  uninstalls an app at GitHub.
+- `status` reports a good own key or the shared connection, but the relay's off switch takes
+  precedence over both. `outcome.state` and `outcome.installations` keep their existing meanings;
+  optional `own_key`, `shared_key`, and `disconnected` describe the new state.
+
+The switch uses the current computer's relay token for both directions and does not take a body.
+The credential endpoint refuses new keys while switched off without spending their permits.
+The local relay journal stores IDs, not key values, tokens, or the GitHub authorization link.
+
 ## 4. One merge per invocation
 
 ```text

@@ -476,6 +476,27 @@ fn relay(root: &Path, config: &Value, args: &[String]) {
     let path = root.join("vault.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     match args[0].as_str() {
+        "relay-key" => {
+            let source = config["source"].as_str().unwrap_or("github");
+            assert_eq!(args, ["relay-key", source, &args[2], "--json"]);
+            let path = root.join("relay-key-replies.json");
+            if !path.exists() {
+                eprintln!("error: unrecognized subcommand");
+                std::process::exit(2);
+            }
+            let mut replies: Vec<Value> =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let reply = replies.remove(0);
+            fs::write(path, serde_json::to_vec(&replies).unwrap()).unwrap();
+            assert_eq!(reply["verb"], args[2]);
+            if let Some(value) = reply.get("reply") {
+                println!("{value}");
+            }
+            if let Some(stderr) = reply["stderr"].as_str() {
+                eprintln!("{stderr}");
+            }
+            std::process::exit(reply["exit"].as_i64().unwrap() as i32);
+        }
         "list" => list(args, (state["present"] == true).then_some(id)),
         "grants" if args.len() > 1 => {
             // A ck-auth from before declared grants refuses the option.

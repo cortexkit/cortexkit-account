@@ -20,12 +20,17 @@ use crate::{
     machine::{self, Machine},
     machine_signer::VaultSigner,
     relay_secret::Secret,
-    relay_vault::Vault,
+    relay_vault::{RelayKeyCommand, Vault},
     relay_wire::{self as wire, Attempt, AttemptResult, AttemptState, RemoteStatus},
     secret_file::{default_jwt_path, write_secret_atomic},
 };
 
-/// All account-facing relay paths live here so route renames stay localized.
+#[path = "relay_own.rs"]
+mod own;
+#[path = "relay_status_output.rs"]
+mod status_output;
+
+/// Route templates for relay status, GitHub authorization, and credential management.
 pub const ROUTES: Routes = Routes {
     connect: "/v1/relay/{source}/connect",
     attempt: "/v1/relay/{source}/connect/{id}",
@@ -136,6 +141,8 @@ pub enum Error {
     Refused { reason: String, message: String },
     #[error("{message}")]
     Retryable { reason: String, message: String },
+    #[error("CortexKit can't disconnect {label} right now. Try again later.")]
+    DisconnectUnavailable { label: &'static str },
     #[error("Could not reach the webhook relay. Please try again.")]
     Transport,
     #[error("The webhook relay returned an unreadable response. Please try again.")]
@@ -229,6 +236,8 @@ struct SourceState {
 struct SavedAttempt {
     attempt_id: String,
     expires_at: wire::Timestamp,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    authorized: bool,
 }
 
 enum AttemptPoll {
@@ -517,6 +526,12 @@ pub struct StatusOutcome {
     /// The connection works, and another of the person's computers receives the events now.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub watched_by_other_computer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_key: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disconnected: bool,
 }
 
 impl StatusOutcome {
@@ -538,15 +553,33 @@ impl StatusOutcome {
         let source = Source::parse(&self.source).unwrap_or(Source::Github);
         let label = source.label();
         self.watched_by_other_computer = false;
-        if let Some(message) = &self.pending_mint_message {
+        if self.disconnected {
+            self.state = StatusState::NotConnected;
+            self.message = format!(
+                "{label}: disconnected. Run `{}` to switch it on again.",
+                source.connect_command()
+            );
+            return;
+        }
+        if let Some(message) = self
+            .pending_mint_message
+            .as_ref()
+            .filter(|_| self.own_key != Some(true))
+        {
             self.state = StatusState::NeedsAttention;
             self.message = format!("{label} needs attention ({message})");
+            return;
+        }
+        if self.own_key == Some(false) && self.shared_key == Some(false) {
+            self.state = StatusState::NotConnected;
+            self.message = format!("{label}: not connected");
             return;
         }
         // The vault holds no connection, and this computer has none of its own. The App can
         // still be installed at GitHub, for another computer or because the person never
         // removed it there.
-        if !self.credential_present
+        if self.own_key != Some(true)
+            && !self.credential_present
             && !self.credential_live
             && self.legacy_credential_ids.is_empty()
             && (self.this_computer_credential_ids.is_empty()
@@ -562,8 +595,11 @@ impl StatusOutcome {
         // The vault shares one credential with all of the person's computers, and one computer
         // at a time watches GitHub with it. If Service Connections says that this works, it
         // doesn't matter which computer made the credential or which grant lets it be read.
-        let works = self.credential_present && plexus.is_some_and(|s| s.events_arrive());
-        let missing = if plexus.is_some_and(|s| s.credential_refused()) {
+        let works = (self.credential_present || self.own_key == Some(true))
+            && plexus.is_some_and(|s| s.events_arrive());
+        let missing = if self.own_key == Some(true) {
+            None
+        } else if plexus.is_some_and(|s| s.credential_refused()) {
             Some(connection_refused(source))
         } else if works {
             self.missing_installation(source).map(str::to_owned)
@@ -612,7 +648,7 @@ impl StatusOutcome {
             // Any live credential can be the one in the vault, also one that another
             // computer made.
             return Some(connection_refused(source));
-        } else if self.this_computer_credential_ids.len() > 1 {
+        } else if self.own_key.is_none() && self.this_computer_credential_ids.len() > 1 {
             "more than one relay credential is live for this computer"
         } else if !self.legacy_credential_ids.is_empty() {
             if self.journaled_legacy_credential_ids.is_empty() {
@@ -910,6 +946,7 @@ impl Relay {
         })?;
         let state = self.load()?;
         let remote = self.remote(source, &jwt).await?;
+        let key = self.vault().relay_key(source, RelayKeyCommand::Status)?;
         let id = state
             .sources
             .get(source_name)
@@ -950,7 +987,10 @@ impl Relay {
             state: StatusState::NotConnected,
             message: String::new(),
             credential_recorded: id.is_some(),
-            credential_present: self.vault().present(&source.vault_id())?,
+            credential_present: match &key {
+                Some(key) => key.shared,
+                None => self.vault().present(&source.vault_id())?,
+            },
             credential_live: id.is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id)),
             live_credential_ids: remote
                 .credentials
@@ -962,7 +1002,10 @@ impl Relay {
             legacy_credential_ids: legacy,
             journaled_legacy_credential_ids: journaled_legacy,
             pending_mint_message,
-            plexus_grant: self.vault().readable(&source.vault_id())?,
+            plexus_grant: match &key {
+                Some(key) if !key.shared => false,
+                _ => self.vault().readable(&source.vault_id())?,
+            },
             installation_count: remote.installations.len(),
             repository_count: remote
                 .installations
@@ -977,68 +1020,17 @@ impl Relay {
                 }
                 installations
             },
+            own_key: key
+                .as_ref()
+                .map(|key| own::has_own_key(key, &remote, &current_key_id)),
+            shared_key: key.as_ref().map(|key| key.shared),
+            disconnected: remote.disconnected,
             consumer: remote.consumer.sanitized(),
             plexus: None,
             watched_by_other_computer: false,
         };
         outcome.summarize();
-        say(
-            &mut progress,
-            if outcome.credential_recorded && outcome.credential_present && outcome.credential_live
-            {
-                "Relay credential: recorded, present in the vault, and live"
-            } else if outcome.credential_present
-                && !outcome.credential_live
-                && !outcome.other_computers_credential_ids.is_empty()
-            {
-                "Relay credential: present in the vault, made by another of your computers"
-            } else {
-                "Relay credential: missing or not live"
-            },
-        );
-        let legacy_label = if outcome.journaled_legacy_credential_ids.is_empty() {
-            "legacy, predating machine sign-in; not removed automatically".into()
-        } else if outcome.journaled_legacy_credential_ids.len()
-            == outcome.legacy_credential_ids.len()
-        {
-            "legacy, predating machine sign-in; disconnect or connect --rotate removes these journaled credentials".into()
-        } else {
-            format!("legacy, predating machine sign-in; journaled [{}]: disconnect or connect --rotate removes them; unjournaled credentials are not removed automatically", outcome.journaled_legacy_credential_ids.join(", "))
-        };
-        for (label, ids) in [
-            ("this computer", &outcome.this_computer_credential_ids),
-            ("other computers", &outcome.other_computers_credential_ids),
-            (legacy_label.as_str(), &outcome.legacy_credential_ids),
-        ] {
-            say(
-                &mut progress,
-                &format!(
-                    "Relay credentials ({label}): {} live ({})",
-                    ids.len(),
-                    ids.join(", ")
-                ),
-            );
-        }
-        if let Some(message) = &outcome.pending_mint_message {
-            say(&mut progress, message);
-        }
-        say(
-            &mut progress,
-            if outcome.plexus_grant {
-                "Plexus read access: granted"
-            } else {
-                "Plexus read access: missing"
-            },
-        );
-        if source == Source::Github {
-            say(
-                &mut progress,
-                &format!(
-                    "GitHub installations: {} ({} repositories)",
-                    outcome.installation_count, outcome.repository_count
-                ),
-            );
-        }
+        status_output::report(source, &outcome, &mut progress);
         Ok(outcome)
     }
 }
@@ -1074,6 +1066,7 @@ impl Relay {
         jwt: &Secret,
         state: &mut State,
         cleanup: &CleanupContext<'_>,
+        adopt_unrecorded: bool,
     ) -> Result<(), Error> {
         let source_name = source.as_str();
         let pending = state
@@ -1089,17 +1082,18 @@ impl Relay {
             .map(|c| c.id.clone());
         let mut changed = pending.is_some();
         if let Some(id) = &lost_id {
-            state
-                .sources
-                .entry(source_name.into())
-                .or_default()
+            let record = state.sources.entry(source_name.into()).or_default();
+            record
                 .parent_key_ids
                 .insert(id.clone(), cleanup.current_key_id.into());
         }
         // Parentless credentials without a saved mint reply may serve an unknown
-        // consumer, so only children of the current machine key are adopted.
+        // consumer. If the vault manages a separate relay key for this computer,
+        // a matching parent no longer proves this CLI minted the credential.
         for child in &cleanup.remote.credentials {
-            if child.parent_key_id.as_deref() == Some(cleanup.current_key_id) {
+            if (adopt_unrecorded && child.parent_key_id.as_deref() == Some(cleanup.current_key_id))
+                || lost_id.as_ref() == Some(&child.id)
+            {
                 let record = state.sources.entry(source_name.into()).or_default();
                 if !record.ids.contains(&child.id) {
                     record.ids.push(child.id.clone());
@@ -1174,7 +1168,23 @@ impl Relay {
             current_key_id: &current_key_id,
             remote: &remote,
         };
-        self.reconcile(source, &jwt, &mut state, &cleanup).await?;
+        let key = self.vault().relay_key(source, RelayKeyCommand::Status);
+        if !matches!(key, Ok(None)) {
+            return self
+                .connect_own(
+                    source,
+                    &jwt,
+                    &cleanup,
+                    &mut state,
+                    options,
+                    key,
+                    &mut progress,
+                    notice,
+                )
+                .await;
+        }
+        self.reconcile(source, &jwt, &mut state, &cleanup, true)
+            .await?;
         let vault_id = source.vault_id();
         let present = self.vault().present(&vault_id)?;
         let readable = self.vault().readable(&vault_id)?;
@@ -1187,47 +1197,21 @@ impl Relay {
             .as_ref()
             .is_some_and(|id| remote.credentials.iter().any(|c| &c.id == id));
         let usable = live || options.saved == SavedConnection::Works;
-        let mut installations = remote.installations.clone();
-        let saved_attempt = state
-            .sources
-            .get(source_name)
-            .is_some_and(|s| s.attempt.is_some());
         let working = usable && present && readable;
-        let has_installations = !installations.is_empty();
-        // Replacing or repairing a local credential must not wait for an old browser tab.
-        let authorize = source == Source::Github
-            && (!has_installations
-                || options.add_repositories
-                || (saved_attempt && (options.restart || (working && !rotate))));
-        let authorized = if authorize {
-            self.authorize(
+        let (installations, completed) = self
+            .authorize_connection(
+                source,
                 &jwt,
                 &mut state,
+                &remote,
                 options,
-                has_installations,
+                working && !rotate,
                 &mut progress,
                 notice,
             )
-            .await?
-        } else {
-            None
-        };
-        let completed = authorized.is_some();
-        if let Some(result) = authorized {
-            // One connect can link several installations; each replaces any earlier
-            // record of the same installation.
-            for linked in result
-                .checked_installations()
-                .ok_or(Error::InvalidResponse)?
-            {
-                if !public_login(&linked.account_login, &jwt) {
-                    return Err(Error::InvalidResponse);
-                }
-                installations.retain(|i| i.installation_id != linked.installation_id);
-                installations.push(linked);
-            }
-            installations.sort_by_key(|i| i.installation_id);
-        } else if working && !rotate {
+            .await?;
+        self.reconnect_if_off(source, &jwt, &remote).await?;
+        if !completed && !remote.disconnected && working && !rotate {
             return connect_outcome(
                 source_name,
                 installations,
@@ -1370,6 +1354,7 @@ impl Relay {
         let saved = SavedAttempt {
             attempt_id: new.attempt_id,
             expires_at: new.expires_at,
+            authorized: false,
         };
         state.sources.entry(source.into()).or_default().attempt = Some(saved.clone());
         self.save(state)?;
@@ -1704,18 +1689,7 @@ impl Relay {
         key_id: &str,
         current_key_id: &str,
     ) -> Result<Option<bool>, Error> {
-        let read = async {
-            let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
-            let client =
-                AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
-            let jwt = self
-                .worker_token(&client, &machine, machine::ACCOUNT_AUD)
-                .await?;
-            crate::status::read_keys(&client, &jwt)
-                .await
-                .map_err(|error| machine_error(error.into()))
-        };
-        let keys = match read.await {
+        let keys = match self.machine_keys().await {
             Ok(list) => list.keys,
             Err(error) if error.terminal().is_some() => return Err(error),
             Err(_) => return Ok(None),
@@ -1724,6 +1698,18 @@ impl Relay {
         // A list without the key in use is incomplete, or it is another account's because this
         // computer has signed in there meanwhile.
         Ok(has(current_key_id).then(|| has(key_id)))
+    }
+
+    async fn machine_keys(&self) -> Result<crate::status::KeyList, Error> {
+        let machine = Machine::load(&self.config.session_path).map_err(machine_error)?;
+        let client =
+            AccountClient::new(&self.config.account_base_url).map_err(|_| Error::UnsafeUrl)?;
+        let jwt = self
+            .worker_token(&client, &machine, machine::ACCOUNT_AUD)
+            .await?;
+        crate::status::read_keys(&client, &jwt)
+            .await
+            .map_err(|error| machine_error(error.into()))
     }
 
     /// The sources whose current credential this computer made, as its own journal says.
@@ -1796,12 +1782,21 @@ impl Relay {
         let (jwt, current_key_id) = self.jwt().await?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        let switched_off = self.switch(source, &jwt, true).await?;
+        if self
+            .vault()
+            .relay_key(source, RelayKeyCommand::Status)?
+            .is_some()
+        {
+            return self.disconnect_own(source, &jwt, switched_off).await;
+        }
         let remote = self.remote(source, &jwt).await?;
         let cleanup = CleanupContext {
             current_key_id: &current_key_id,
             remote: &remote,
         };
-        self.reconcile(source, &jwt, &mut state, &cleanup).await?;
+        self.reconcile(source, &jwt, &mut state, &cleanup, true)
+            .await?;
         say(
             &mut progress,
             &format!("Disconnect {}: removing the connection...", source.label()),
@@ -1857,21 +1852,12 @@ impl Relay {
         }
         state.sources.remove(source_name);
         self.save(&state)?;
-        let message = match source {
-            Source::Github => "Disconnected. This computer gets no GitHub events any more, and neither do the computers that share their keys with it. The GitHub App is still installed, so GitHub goes on sending its events to CortexKit until you uninstall it in your GitHub settings.",
-            Source::GithubApps => "Disconnected GitHub Apps. This computer and the computers that share their keys with it get no events from them any more. GitHub goes on sending their events to CortexKit until you uninstall the apps there.",
-        };
-        let mut installations = remote.installations.clone();
-        for installation in &mut installations {
-            installation.account_login = wire::display_text(&installation.account_login);
-        }
-        Ok(DisconnectOutcome {
-            source: source_name.into(),
-            message: message.into(),
-            state: StatusState::NotConnected,
-            installations,
+        Ok(own::disconnect_outcome(
+            source,
+            &remote,
+            switched_off,
             old_connection,
-        })
+        ))
     }
 }
 
@@ -1956,7 +1942,7 @@ fn is_pending_reason(reason: &str) -> bool {
 
 /// Stable `refused` codes for `ck account relay connect <source> --json`, listed in
 /// `relay connect --help` and pinned by tests. Codes outside this list are never returned.
-pub const CONNECT_REFUSAL_CODES: [&str; 38] = [
+pub const CONNECT_REFUSAL_CODES: [&str; 40] = [
     "account_deleted",
     "account_deletion_pending",
     "account_inactive",
@@ -1974,6 +1960,7 @@ pub const CONNECT_REFUSAL_CODES: [&str; 38] = [
     "credential_limit",
     "credential_unconfirmed",
     "declined",
+    "disconnect_unavailable",
     "exchange_disabled",
     "expired",
     "github_not_linked",
@@ -1987,6 +1974,7 @@ pub const CONNECT_REFUSAL_CODES: [&str; 38] = [
     "relay_refused",
     "relay_security_unavailable",
     "resume_login",
+    "source_disconnected",
     "state_error",
     "timed_out",
     "transport_error",
@@ -2017,6 +2005,7 @@ fn connect_reason_code(reason: &str) -> &'static str {
         "installation_not_authorized" => "installation_not_authorized",
         "credential_unconfirmed" => "credential_unconfirmed",
         "mint_unconfirmed" => "mint_unconfirmed",
+        "source_disconnected" => "source_disconnected",
         _ => "relay_refused",
     }
 }
@@ -2034,6 +2023,7 @@ pub fn connect_refusal_code(error: &Error) -> &'static str {
         | Error::Retryable { reason, .. }
         | Error::AttemptEnded { reason, .. } => connect_reason_code(reason),
         Error::Transport => "transport_error",
+        Error::DisconnectUnavailable { .. } => "disconnect_unavailable",
         Error::InvalidResponse => "invalid_response",
         Error::MissingCredentials => "missing_credentials",
         Error::AddRepositoriesUnsupported => "add_repositories_unsupported",
@@ -2100,6 +2090,9 @@ mod plexus_status_tests {
             .unwrap(),
             plexus: None,
             watched_by_other_computer: false,
+            own_key: None,
+            shared_key: None,
+            disconnected: false,
         }
     }
 
@@ -2267,7 +2260,7 @@ mod connect_refusal_code_tests {
 
     #[test]
     fn refusal_codes_cover_every_error_variant_and_nothing_outside_the_list() {
-        assert_eq!(CONNECT_REFUSAL_CODES.len(), 38);
+        assert_eq!(CONNECT_REFUSAL_CODES.len(), 40);
         assert!(CONNECT_REFUSAL_CODES
             .windows(2)
             .all(|pair| pair[0] < pair[1]));
@@ -2284,6 +2277,7 @@ mod connect_refusal_code_tests {
                 pause: None,
             },
             Error::Transport,
+            Error::DisconnectUnavailable { label: "GitHub" },
             Error::InvalidResponse,
             Error::MissingCredentials,
             Error::AddRepositoriesUnsupported,
@@ -2333,6 +2327,7 @@ mod connect_refusal_code_tests {
             "relay_refused",
             "credential_unconfirmed",
             "mint_unconfirmed",
+            "source_disconnected",
         ];
         for reason in reasons {
             let reason = reason.to_owned();

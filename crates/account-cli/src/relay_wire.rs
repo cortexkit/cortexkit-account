@@ -104,6 +104,8 @@ pub(crate) struct RemoteStatus<C = Vec<Credential>> {
     pub credentials: C,
     pub installations: Vec<Installation>,
     pub consumer: Consumer,
+    #[serde(default)]
+    pub disconnected: bool,
 }
 
 #[derive(Deserialize)]
@@ -277,8 +279,30 @@ pub(crate) async fn status(
                 credentials: status.credentials.ok_or(Error::MissingCredentials)?,
                 installations: status.installations,
                 consumer: status.consumer,
+                disconnected: status.disconnected,
             })
         }
+    }
+}
+
+/// A missing route is the only signal that the relay predates the account-wide switch.
+pub(crate) async fn switch(
+    client: &AccountClient,
+    jwt: &Secret,
+    path: &str,
+    disconnected: bool,
+) -> Result<bool, Error> {
+    #[derive(Deserialize)]
+    struct Switch {
+        disconnected: bool,
+    }
+
+    let reply = relay_reply(client, jwt, Method::POST, path).await?;
+    let result: Option<Switch> = decode(&reply, Missing::Switch)?;
+    match result {
+        Some(result) if result.disconnected == disconnected => Ok(true),
+        None => Ok(false),
+        _ => Err(Error::InvalidResponse),
     }
 }
 
@@ -302,6 +326,7 @@ enum Missing {
     Refusal,
     Attempt,
     Revocation,
+    Switch,
 }
 
 fn decode<T: DeserializeOwned>(reply: &RawReply, missing: Missing) -> Result<Option<T>, Error> {
@@ -317,6 +342,9 @@ fn decode<T: DeserializeOwned>(reply: &RawReply, missing: Missing) -> Result<Opt
     }
     if status == StatusCode::UNAUTHORIZED {
         return Err(Error::Unauthorized);
+    }
+    if status == StatusCode::NOT_FOUND && matches!(missing, Missing::Switch) {
+        return Ok(None);
     }
     let refusal: Refusal = serde_json::from_slice(bytes).map_err(|_| Error::InvalidResponse)?;
     let reason = match (refusal.reason, refusal.error) {
@@ -379,6 +407,7 @@ pub(crate) fn refusal_text(reason: &str) -> (&'static str, &'static str) {
         "relay_security_unavailable" => ("relay_security_unavailable", "The relay security service is unavailable. No new login is needed."),
         "unknown_source" => ("unknown_source", "This relay source is not supported yet."),
         "credential_limit" => ("credential_limit", "Your account has reached the relay credential limit for this source. ck account will not revoke credentials it did not create."),
+        "source_disconnected" => ("source_disconnected", "This relay source was disconnected. Run connect again to switch it on."),
         "account_inactive" => ("account_inactive", "Your CortexKit account is inactive."),
         "account_unavailable" => ("account_unavailable", "The account service is temporarily unavailable."),
         "account_status_unavailable" => ("account_status_unavailable", "The account service is temporarily unavailable."),

@@ -42,9 +42,9 @@
 //! `{ok, outcome, progress}` object (and `{ok: false, ...}` on failure). `status`'s `outcome`
 //! has `state` (`connected`, `needs_attention`, `not_connected`) and `installations`;
 //! `disconnect`'s `outcome` has `state` (`not_connected` after success) and `installations`,
-//! which after a disconnect are the GitHub installations that still exist on GitHub. Neither
-//! this computer nor the ones that share their keys with it receive their events any more, but
-//! GitHub still sends them to CortexKit (disconnect never uninstalls GitHub Apps).
+//! which after a disconnect are the GitHub installations that still exist on GitHub. The relay
+//! normally switches off events on all computers, but older relays and vaults can only disconnect
+//! computers that share their keys. Disconnect never uninstalls GitHub Apps.
 //!
 //! Signals and pipes: Ctrl-C and SIGTERM stop the process by default disposition, just as
 //! in pair login; the attempt was saved to `relay.json` before `link`, so the next run
@@ -59,10 +59,10 @@
 //! account_login_required, account_status_unavailable, account_unavailable,
 //! add_repositories_unsupported, attempt_not_found, auth_unavailable, binding_pending,
 //! busy, cleanup_unconfirmed, consent_unavailable, credential_configuration,
-//! credential_limit, credential_unconfirmed, declined, exchange_disabled, expired,
+//! credential_limit, credential_unconfirmed, declined, disconnect_unavailable, exchange_disabled, expired,
 //! github_not_linked, github_unavailable, helper_error, installation_not_authorized,
 //! invalid_response, machine_error, mint_unconfirmed, missing_credentials,
-//! relay_refused, relay_security_unavailable, resume_login, state_error, timed_out,
+//! relay_refused, relay_security_unavailable, resume_login, source_disconnected, state_error, timed_out,
 //! transport_error, unauthorized, unknown_source, unsafe_url, unsupported_source,
 //! vault_error.
 
@@ -79,7 +79,7 @@ use crate::line_causes;
 
 pub const CONNECT_SUMMARY: &str = "Connect a relay event source to your computers";
 
-pub const CONNECT_HELP: &str = "Connect a relay event source to this computer and the computers that share their keys with it.
+pub const CONNECT_HELP: &str = "Connect a relay event source to this computer, or switch it back on for your computers. The Credential Vault makes this computer's own key when supported. Older computers can still use a shared key.
 
 With --json, streams one flushed JSON object per stdout line while it runs, for apps such as the desktop app. Without --json, text output and opening a browser are unchanged.
 
@@ -96,16 +96,16 @@ Events and their fields (each object has an event field):
 account_login_required means this computer is not signed in to a CortexKit account; offer ck account login. For github-apps, no browser step happens: saving (when storing) then done or refused.
 The last line is always done or refused. Closed stdout ends the program at once with exit code 1 and no panic. Closed stdin is ignored. Ctrl-C or SIGTERM stops the program; the unfinished attempt stays saved so a later run resumes it (unless the person cancels or expires it).
 
-relay status <source> --json and relay disconnect <source> --json keep their single JSON object {ok, outcome, progress} (or {ok: false, error, message, progress} on failure). In outcome, state tells connected, needs_attention or not_connected (not_connected after a successful disconnect), and installations lists the GitHub installations. After disconnect, installations are the GitHub installations that still exist on GitHub; neither this computer nor the computers that share their keys with it receive their events any more.
+relay status <source> --json and relay disconnect <source> --json keep their single JSON object {ok, outcome, progress} (or {ok: false, error, message, progress} on failure). In outcome, state tells connected, needs_attention or not_connected (not_connected after a successful disconnect), and installations lists the GitHub installations. Disconnect switches off events on all your computers without uninstalling GitHub Apps. An older relay and vault only disconnect computers that share their keys.
 
 Refusal codes: account_deleted, account_deletion_pending, account_inactive,
 account_login_required, account_status_unavailable, account_unavailable,
 add_repositories_unsupported, attempt_not_found, auth_unavailable, binding_pending,
 busy, cleanup_unconfirmed, consent_unavailable, credential_configuration,
-credential_limit, credential_unconfirmed, declined, exchange_disabled, expired,
+credential_limit, credential_unconfirmed, declined, disconnect_unavailable, exchange_disabled, expired,
 github_not_linked, github_unavailable, helper_error, installation_not_authorized,
 invalid_response, machine_error, mint_unconfirmed, missing_credentials,
-relay_refused, relay_security_unavailable, resume_login, state_error, timed_out,
+relay_refused, relay_security_unavailable, resume_login, source_disconnected, state_error, timed_out,
 transport_error, unauthorized, unknown_source, unsafe_url, unsupported_source,
 vault_error";
 
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn refusal_codes_match_module_doc_and_help() {
-        assert_eq!(CONNECT_REFUSAL_CODES.len(), 38);
+        assert_eq!(CONNECT_REFUSAL_CODES.len(), 40);
         assert!(CONNECT_REFUSAL_CODES
             .windows(2)
             .all(|pair| pair[0] < pair[1]));
