@@ -1342,6 +1342,34 @@ pub(crate) async fn finish_in_background(
     Some(finish.await)
 }
 
+/// Whether the approval of `run` was taken back or declined meanwhile. Until this computer has
+/// joined, only the account service knows, and Connected Devices would go on promising a date.
+/// Without an answer the saved state counts: nothing joins without the service anyway.
+async fn still_allowed(client: &AccountClient, run: &SavedRun) -> Result<(), Refusal> {
+    const ANSWER: Duration = Duration::from_secs(5);
+    let paths = Paths {
+        machine: machine::state_path()?,
+        enrollment: enrollment_state::path()?,
+    };
+    // Another run that has the lock finds it out itself.
+    let Ok(_lock) = enrollment_state::TransitionLock::acquire(&paths.enrollment) else {
+        return Ok(());
+    };
+    let computer = NewComputer::new(client, &paths, true)?;
+    if computer.is_registered(run)? || (run.joining && computer.has_sent(run)?) {
+        return Ok(());
+    }
+    let service = Adds::new(&run.material.rendezvous_url, &computer.clock)?;
+    let refusal = match tokio::time::timeout(ANSWER, service.read(&run.keys(), 4, 0)).await {
+        Ok(Ok(view)) if view.state == "ended" => Refusal::TakenBack,
+        Ok(Ok(view)) if view.state == "declined" => Refusal::NotAdded,
+        Ok(Err(error)) if run.added && is_gone(&error) => Refusal::TakenBack,
+        _ => return Ok(()),
+    };
+    computer.over(run).await?;
+    Err(refusal)
+}
+
 /// What `ck account status` says about a saved run. It asks the service once and changes nothing.
 /// `None` if there is no run, or if it's further than this and the ordinary answer fits.
 pub(crate) async fn joining() -> Result<Option<Joining>, Error> {

@@ -1194,6 +1194,25 @@ fn an_approval_that_is_taken_back_in_the_ten_minutes_leaves_the_computer_outside
     }
 }
 
+#[test]
+fn continue_says_that_the_approval_was_taken_back() {
+    let setup = Setup::new(vec![from_another_network(), second()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup
+        .service
+        .with(|service| service.change_what_follows(Then::TakenBack));
+    let ran = setup.run(&ACCEPT);
+    ran.is(&["refused"], 3);
+    assert_eq!(ran.refused()["message"], TAKEN_BACK);
+    assert!(setup.keeps_nothing());
+    // It has been said, so the next code comes at once.
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+}
+
 // ---- In the background: `login --finish` ----
 
 #[test]
