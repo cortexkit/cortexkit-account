@@ -1783,12 +1783,9 @@ impl Relay {
         let _lock = self.lock()?;
         let mut state = self.load()?;
         let switched_off = self.switch(source, &jwt, true).await?;
-        if self
-            .vault()
-            .relay_key(source, RelayKeyCommand::Status)?
-            .is_some()
-        {
-            return self.disconnect_own(source, &jwt, switched_off).await;
+        let key = self.vault().relay_key(source, RelayKeyCommand::Status);
+        if !matches!(key, Ok(None)) {
+            return self.disconnect_own(source, &jwt, switched_off, key).await;
         }
         let remote = self.remote(source, &jwt).await?;
         let cleanup = CleanupContext {

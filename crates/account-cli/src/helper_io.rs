@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 const STDOUT_LIMIT: u64 = 1024 * 1024;
 const STDERR_LIMIT: u64 = 64 * 1024;
 const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-const VAULT_LOCKED_DIAGNOSTIC: &str =
+pub(crate) const VAULT_LOCKED_DIAGNOSTIC: &str =
     "error: Locked. Enter the vault's password with `ck auth unlock`.";
 pub(crate) const VAULT_LOCKED_MESSAGE: &str =
     "The Credential Vault is locked. Enter its password with `ck auth unlock`.";

@@ -115,13 +115,15 @@ impl Relay {
         source: Source,
         jwt: &Secret,
         switched_off: bool,
+        probe: Result<Option<RelayKey>, Error>,
     ) -> Result<DisconnectOutcome, Error> {
         if !switched_off {
             return Err(Error::DisconnectUnavailable {
                 label: source.label(),
             });
         }
-        let result = self.vault().relay_key(source, RelayKeyCommand::Ensure);
+        // From here on, GitHub is disconnected, and every failure has to say so.
+        let result = probe.and_then(|_| self.vault().relay_key(source, RelayKeyCommand::Ensure));
         if !matches!(
             result,
             Ok(Some(RelayKey {

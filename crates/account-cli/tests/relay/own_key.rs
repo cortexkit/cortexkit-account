@@ -584,3 +584,90 @@ async fn disconnected_mint_refusal_clears_the_shared_pending_request() {
     assert!(!h.log().contains("auth put"));
     finish(&mut h);
 }
+
+#[tokio::test]
+async fn a_vault_from_before_own_keys_is_known_by_its_words_and_not_by_a_failure() {
+    // Every released `ck-auth` ends an unknown command with exit code 1, like most failures.
+    for old_help in [false, true] {
+        let mut h = Harness::new(vec![step(
+            "GET",
+            "/status",
+            200,
+            status(&[OLD], true, true),
+        )]);
+        h.record(OLD);
+        h.vault(true, true, false);
+        if old_help {
+            fs::write(h.dir.path().join("relay-key-before-050"), "").unwrap();
+        }
+        let outcome = h
+            .relay()
+            .connect("github", ConnectOptions::default(), |_| {})
+            .await
+            .unwrap();
+        assert!(matches!(outcome.state, ConnectionState::AlreadyConnected));
+        h.finish();
+    }
+    for (stderr, exit) in [
+        ("error: the vault isn't running", 1),
+        ("error: unknown verb 'relay-key'; see `ck auth --help`", 4),
+        ("error: a file\nerror: unknown verb 'relay-key'", 1),
+    ] {
+        let mut h = Harness::new(vec![step(
+            "GET",
+            "/status",
+            200,
+            status(&[OLD], true, true),
+        )]);
+        h.record(OLD);
+        h.vault(true, true, false);
+        let journal = h.state();
+        answers(&h, &[json!({"verb":"status","exit":exit,"stderr":stderr})]);
+        let error = h
+            .relay()
+            .connect("github", ConnectOptions::default(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, cortexkit_account_cli::relay::Error::Vault { .. }),
+            "{stderr}"
+        );
+        assert_eq!(h.state(), journal);
+        assert!(!h.log().contains("/credentials"), "{}", h.log());
+        finish(&mut h);
+    }
+}
+
+#[test]
+fn disconnect_says_that_github_is_disconnected_when_the_vault_cannot_answer() {
+    let locked = "error: Locked. Enter the vault's password with `ck auth unlock`.";
+    for replies in [
+        vec![json!({"verb":"status","exit":4,"stderr":locked})],
+        vec![
+            own("status", "github", OWN, true),
+            json!({"verb":"ensure","exit":4,"stderr":locked}),
+        ],
+    ] {
+        let mut h = Harness::new(vec![switch_case("disconnect")]);
+        h.vault(true, true, false);
+        answers(&h, &replies);
+        let home = cli_state_home(&h, true);
+        let run = run_text(relay_command(
+            &h,
+            &home,
+            "disconnect",
+            "github",
+            &["--json"],
+        ));
+        assert_ne!(run.code, Some(0));
+        let reply: Value = serde_json::from_str(&run.stdout).unwrap();
+        let message = reply["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("GitHub is disconnected, but"),
+            "{message}"
+        );
+        assert!(message.contains("ck auth unlock"), "{message}");
+        assert!(!h.log().contains("auth remove"));
+        finish(&mut h);
+    }
+}

@@ -481,8 +481,15 @@ fn relay(root: &Path, config: &Value, args: &[String]) {
             assert_eq!(args, ["relay-key", source, &args[2], "--json"]);
             let path = root.join("relay-key-replies.json");
             if !path.exists() {
-                eprintln!("error: unrecognized subcommand");
-                std::process::exit(2);
+                // What the public vaults print: 0.5.0 and later, or older ones with their help.
+                let old = root.join("relay-key-before-050").exists();
+                let rest = if old {
+                    "\n\nUsage: ck auth"
+                } else {
+                    "; see `ck auth --help`"
+                };
+                eprintln!("error: unknown verb 'relay-key'{rest}");
+                std::process::exit(1);
             }
             let mut replies: Vec<Value> =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

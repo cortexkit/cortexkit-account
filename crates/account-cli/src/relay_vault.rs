@@ -4,12 +4,27 @@ use serde::Deserialize;
 
 use crate::{
     helper::Helper,
-    helper_io::{run_vault_command, RunError, VAULT_LOCKED_MESSAGE},
+    helper_io::{
+        run_checking_diagnostic, run_vault_command, RunError, VAULT_LOCKED_DIAGNOSTIC,
+        VAULT_LOCKED_MESSAGE,
+    },
     relay::{Error, Source},
     relay_secret::Secret,
 };
 
 const VAULT_FAILED: &str = "ck-auth could not complete the vault operation.";
+
+/// What a `ck-auth` without `relay-key` prints first, with exit code 1 as for most other
+/// failures. The first line is from version 0.5.0 on, the second from before.
+const UNKNOWN_RELAY_KEY: [&str; 2] = [
+    "error: unknown verb 'relay-key'; see `ck auth --help`",
+    "error: unknown verb 'relay-key'",
+];
+const RELAY_KEY_DIAGNOSTICS: [&str; 3] = [
+    VAULT_LOCKED_DIAGNOSTIC,
+    UNKNOWN_RELAY_KEY[0],
+    UNKNOWN_RELAY_KEY[1],
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum RelayKeyCommand {
@@ -79,12 +94,19 @@ impl Vault<'_> {
         let mut child = self.helper.command()?;
         child.args(["relay-key", source.as_str(), verb, "--json"]);
         // The helper waits up to a minute for the vault; allow time for process startup and reply.
-        let reply = run_vault_command(child, None, Duration::from_secs(65), self.deadline)
-            .map_err(|error| match error {
-                RunError::Spawn => Error::AuthUnavailable,
-                _ => vault_failure(VAULT_FAILED),
-            })?;
-        if reply.stdout.is_empty() && reply.status.code() == Some(2) {
+        let reply = run_checking_diagnostic(
+            child,
+            None,
+            Duration::from_secs(65),
+            self.deadline,
+            &RELAY_KEY_DIAGNOSTICS,
+        )
+        .map_err(|error| match error {
+            RunError::Spawn => Error::AuthUnavailable,
+            _ => vault_failure(VAULT_FAILED),
+        })?;
+        // A locked vault ends with exit code 4, so here `matched` can only mean the unknown command.
+        if reply.status.code() == Some(1) && reply.stdout.is_empty() && reply.matched {
             return Ok(None);
         }
         if reply.vault_password_locked() {
