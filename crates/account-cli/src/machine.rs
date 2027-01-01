@@ -186,6 +186,26 @@ pub(crate) struct Quiet {
     pub approved: Cell<bool>,
 }
 
+/// How long to wait for the rest of a join that the account has approved. Connected Devices
+/// usually needs only seconds then, and a person sits in front of it, so the first waits are short.
+#[derive(Default)]
+struct Settling {
+    waits: usize,
+}
+
+impl Settling {
+    fn seconds(&mut self, quiet: Option<&Quiet>) -> u64 {
+        const SHORT: [u64; 9] = [5, 5, 5, 10, 10, 15, 30, 60, 120];
+        // A quiet run has no time for that. It is called again soon enough.
+        let seconds = match quiet {
+            Some(_) => None,
+            None => SHORT.get(self.waits).copied(),
+        };
+        self.waits += 1;
+        seconds.unwrap_or(crate::devices::ERROR_POLL_SECONDS)
+    }
+}
+
 /// Waits before the next try and returns true. A quiet run that has less time left than
 /// that doesn't wait at all.
 async fn pause(quiet: Option<&Quiet>, terminal: &impl Terminal, seconds: u64) -> bool {
@@ -424,6 +444,7 @@ impl Machine {
         let mut key_is_fresh = false;
         // The person reads the request once, and again only when something in it changes.
         let mut shown = None;
+        let mut settling = Settling::default();
         // `login --finish` must see approval before handing over the Connected Devices
         // credential or collecting the vault key. Keep that view for collection retries.
         let quiet_view = if let Some(quiet) = quiet {
@@ -546,7 +567,7 @@ impl Machine {
                 }
                 key_is_fresh = false;
                 terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                if !pause(quiet, terminal, settling.seconds(quiet)).await {
                     return Ok(JoinOutcome::Unfinished);
                 }
                 continue;
@@ -598,7 +619,7 @@ impl Machine {
                 // the computer never ends up on the account without Connected Devices.
                 "active" if !handed_over => {
                     terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                    if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                    if !pause(quiet, terminal, settling.seconds(quiet)).await {
                         return Ok(JoinOutcome::Unfinished);
                     }
                 }
@@ -624,7 +645,7 @@ impl Machine {
                             ..
                         })) if code == "challenge_expired" || code == "challenge_spent" => {
                             terminal.enrollment_progress(EnrollmentProgress::Waiting)?;
-                            if !pause(quiet, terminal, crate::devices::ERROR_POLL_SECONDS).await {
+                            if !pause(quiet, terminal, settling.seconds(quiet)).await {
                                 return Ok(JoinOutcome::Unfinished);
                             }
                             continue;
@@ -3233,6 +3254,28 @@ pub async fn redeem_unbind(
             ..
         }) if code == "revocation_fence" => Err(Error::InstallationChanged),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::*;
+
+    #[test]
+    fn a_person_waits_seconds_at_first_and_a_long_wait_asks_seldom() {
+        let mut settling = Settling::default();
+        let waits: Vec<_> = (0..12).map(|_| settling.seconds(None)).collect();
+        assert_eq!(waits[0], 5);
+        assert!(waits.is_sorted());
+        assert!(waits[..5].iter().sum::<u64>() <= 60);
+        assert_eq!(waits[9..], [crate::devices::ERROR_POLL_SECONDS; 3]);
+
+        let quiet = Quiet {
+            deadline: Instant::now(),
+            approved: Cell::new(true),
+        };
+        let first = Settling::default().seconds(Some(&quiet));
+        assert_eq!(first, crate::devices::ERROR_POLL_SECONDS);
     }
 }
 
