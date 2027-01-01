@@ -80,11 +80,34 @@ fn earlier_work(root: &Path, config: &Value, args: &[String]) -> ! {
         unknown("ck-callosum: unexpected argument \"--check\"");
     };
     if args.last().is_some_and(|last| last == "--check") {
-        println!("{}", json!({"will_ask": says != "nothing"}));
+        let state = match says {
+            "nothing" => "in_an_account_with_its_own_work",
+            _ => "in_an_account_with_the_work_of_another",
+        };
+        println!("{}", recorded_check(state, args));
         std::process::exit(0);
     }
     println!("Verify it's you");
     std::process::exit(i32::from(says != "yes"));
+}
+
+/// What the real program answered in this state, for the question as it was asked here.
+fn recorded_check(state: &str, args: &[String]) -> Value {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/shared-permissions-check-v1/cases.json"
+    ))
+    .unwrap();
+    let account = match args {
+        [_] => "none",
+        [flag, _, _] if flag == "--account" => "the_account_to_join_or_in",
+        _ => unknown("ck-callosum: unexpected argument"),
+    };
+    let cases = recorded["cases"].as_array().unwrap();
+    let case = cases
+        .iter()
+        .find(|case| case["state"] == state && case["account"] == account)
+        .unwrap();
+    case["reply"].clone()
 }
 
 fn others(config: &Value, connected: bool) -> Value {
