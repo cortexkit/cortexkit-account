@@ -2102,6 +2102,36 @@ fn a_computer_that_was_added_in_another_way_needs_no_continue() {
     assert_eq!(ran.refused()["code"], "not_in_account");
 }
 
+/// Somebody can press "Continue" while this computer is still joining. Without the wait it said
+/// "done" with no other computer, and nothing was accepted.
+#[test]
+fn continue_waits_until_the_computer_is_in_the_account() {
+    for keeps_page in [true, false] {
+        let added = || {
+            let setup = Setup::new(vec![plan()]);
+            setup
+                .new_computer()
+                .is(&["add", "taken", "added", "done"], 0);
+            if !keeps_page {
+                fs::remove_file(setup.state("new-computer.json")).unwrap();
+            }
+            setup
+        };
+        let mut setup = added();
+        setup.set("join_takes", json!(3));
+        let ran = setup.run(&ACCEPT);
+        is_recorded(&ran, "continue-pressed");
+        assert_eq!(setup.count("new-accept"), 1);
+
+        let mut setup = added();
+        setup.set("join_takes", json!(1000));
+        let ran = setup.run(&ACCEPT);
+        ran.is(&["refused"], 4);
+        assert_eq!(ran.refused()["code"], "not_ready");
+        assert_eq!(setup.count("new-accept"), 0);
+    }
+}
+
 /// Connected Devices knows about it also if this program's own file is gone.
 #[test]
 fn an_unaccepted_computer_is_recognized_without_the_saved_run() {

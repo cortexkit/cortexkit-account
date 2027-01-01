@@ -42,7 +42,7 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         .as_ref()
         .map(saved::SavedRun::page)
         .or_else(|| saved::load_page(&page_path));
-    let status = steps.status(&clock).await?;
+    let status = in_account(&steps, &clock, known.as_ref()).await?;
     let own = Machine::load(&machine::state_path()?).ok();
     let joined = own.as_ref().filter(|own| own.key_id.is_some());
     if let (None, Some(page)) = (&run, &known) {
@@ -85,7 +85,7 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         .map(|known| known.account.clone())
         .or_else(|| status.account.clone())
         .ok_or(Refusal::NotInAccount)?;
-    let mut last = steps.status(&clock).await.unwrap_or(status);
+    let mut last = in_account(&steps, &clock, known.as_ref()).await?;
     if last.refused.is_some() && json {
         write(&Line::Accepted { asks: false })?;
     }
@@ -110,6 +110,36 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     // A saved run stays: it is needed until the computer has joined.
     let _ = saved::forget_page(&page_path);
     done(json, &account, name.as_deref(), &last, apart)
+}
+
+/// What Connected Devices says once this computer is in the account. Somebody can be quicker than
+/// the join that `login --pair --new` still makes. A yes before it would end with "done" on a
+/// computer that is in no account.
+async fn in_account(
+    steps: &Steps,
+    clock: &Clock,
+    known: Option<&saved::Page>,
+) -> Result<NewStatus, Refusal> {
+    let give_up = clock.now() + CONNECTING;
+    loop {
+        let status = steps.status(clock).await?;
+        // A computer in another network joins when its time has come, and an older Connected
+        // Devices doesn't say anything here.
+        let waits = status.waits_until_ms.is_some()
+            || known.is_some_and(|known| known.waits_until_ms.is_some());
+        if status.state != "none" || waits || status.refused.is_some() {
+            return Ok(status);
+        }
+        let added = known.is_some()
+            || Machine::load(&machine::state_path()?).is_ok_and(|own| own.key_id.is_some());
+        if !added {
+            return Err(Refusal::NotInAccount);
+        }
+        if clock.now() >= give_up {
+            return Err(Refusal::StillJoining);
+        }
+        clock.sleep(LOOK_AGAIN).await;
+    }
 }
 
 /// The yes of the person is saved, but it doesn't help if this computer can't join.

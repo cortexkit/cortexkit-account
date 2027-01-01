@@ -156,6 +156,15 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             {
                 refuse(3, code, Value::Null);
             }
+            // The join that goes with the approval takes this many looks.
+            let left = state["join_takes"]
+                .as_u64()
+                .or(config["join_takes"].as_u64())
+                .unwrap_or(0);
+            if left > 0 {
+                state["join_takes"] = json!(left - 1);
+                return json!({"state": "none"});
+            }
             let mut status = plain_status(state);
             status["new_needs_confirm"] =
                 json!(config["confirm"].is_string() && state["confirmed"] != true);

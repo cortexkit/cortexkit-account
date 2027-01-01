@@ -51,6 +51,9 @@ pub enum Refusal {
     /// The time of a run in the background is over. The next one goes on.
     #[error("This computer is in your account, but isn't ready yet. It goes on by itself.")]
     Unfinished,
+    /// The approval is here, but this computer isn't in the account yet.
+    #[error("This computer is still being added to your account. Try again in a minute.")]
+    StillJoining,
     /// `devices leave` has the person's yes, but the account service hasn't heard of it.
     #[error("This computer isn't out of your account yet, because CortexKit didn't answer. Check its internet connection, then run `ck account devices leave` again.")]
     StillLeaving,
@@ -139,6 +142,7 @@ impl Refusal {
             Self::MissingName => "missing_machine_name",
             Self::NotInAccount => "not_in_account",
             Self::NotYet(_) | Self::Unfinished => "nothing_to_resume",
+            Self::StillJoining => "not_ready",
             Self::StillLeaving => "leave_incomplete",
             Self::Service(error) => client_code(error),
             Self::Step(error) => match error {
@@ -237,7 +241,10 @@ impl Refusal {
             | Self::AccountsDiffer
             | Self::NotInAccount
             | Self::Step(StepError::Refused { .. }) => 3,
-            Self::NotYet(_) | Self::Unfinished | Self::Step(StepError::Unavailable { .. }) => 4,
+            Self::NotYet(_)
+            | Self::Unfinished
+            | Self::StillJoining
+            | Self::Step(StepError::Unavailable { .. }) => 4,
             _ => 1,
         }
     }
