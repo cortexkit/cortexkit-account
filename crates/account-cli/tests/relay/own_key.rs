@@ -671,3 +671,153 @@ fn disconnect_says_that_github_is_disconnected_when_the_vault_cannot_answer() {
         finish(&mut h);
     }
 }
+
+#[tokio::test]
+async fn an_own_key_that_an_older_version_took_in_is_let_go_and_never_revoked() {
+    for rotate in [false, true] {
+        let mut h = Harness::new(vec![step("GET", "/status", 200, live(OWN, None, false))]);
+        h.record_parent(OWN, support::MACHINE_ID);
+        h.vault(false, false, false);
+        let (verb, id) = if rotate {
+            ("replace", REPLACEMENT)
+        } else {
+            ("ensure", OWN)
+        };
+        answers(
+            &h,
+            &[
+                own("status", "github", OWN, false),
+                own(verb, "github", id, false),
+            ],
+        );
+        let options = ConnectOptions {
+            rotate,
+            ..Default::default()
+        };
+        h.relay().connect("github", options, |_| {}).await.unwrap();
+        let record = &h.state()["sources"]["github"];
+        assert_eq!(record["ids"], json!([]), "{record}");
+        assert!(record["current"].is_null());
+        finish(&mut h);
+    }
+}
+
+#[tokio::test]
+async fn rotate_leaves_a_shared_key_that_another_computer_made() {
+    let mut before = live(OWN, None, false);
+    before["credentials"]
+        .as_array_mut()
+        .unwrap()
+        .push(child(OLD, Some(OTHER), None));
+    for journaled in [false, true] {
+        let mut h = Harness::new(vec![step("GET", "/status", 200, before.clone())]);
+        if journaled {
+            h.record_parent(OLD, OTHER);
+        }
+        h.vault(true, true, false);
+        answers(
+            &h,
+            &[
+                own("status", "github", OWN, true),
+                own("replace", "github", REPLACEMENT, true),
+            ],
+        );
+        let options = ConnectOptions {
+            rotate: true,
+            ..Default::default()
+        };
+        h.relay().connect("github", options, |_| {}).await.unwrap();
+        assert!(!h.log().contains("auth put"), "{}", h.log());
+        finish(&mut h);
+    }
+}
+
+#[tokio::test]
+async fn a_key_list_without_this_computer_gives_no_reason_for_a_shared_key() {
+    let mut h = Harness::new(vec![step("GET", "/status", 200, live(OWN, None, false))]);
+    let list = json!({"keys":[{
+        "key_id":OTHER,"public_key":"test","fingerprint":"test","label":"Computer",
+        "created_at_ms":1,"last_used_at_ms":null,"revoked_at_ms":null
+    }]});
+    fs::write(h.dir.path().join("account-keys.json"), list.to_string()).unwrap();
+    answers(
+        &h,
+        &[
+            own("status", "github", OWN, false),
+            own("ensure", "github", OWN, false),
+        ],
+    );
+    h.relay()
+        .connect("github", ConnectOptions::default(), |_| {})
+        .await
+        .unwrap();
+    assert!(!h.log().contains("auth put"), "{}", h.log());
+    finish(&mut h);
+}
+
+#[tokio::test]
+async fn a_shared_key_saved_before_an_interruption_gets_its_read_access() {
+    let mut h = Harness::new(vec![step(
+        "GET",
+        "/status",
+        200,
+        live(OWN, Some(OLD), false),
+    )]);
+    h.record_parent(OLD, support::MACHINE_ID);
+    h.vault(true, false, false);
+    answers(
+        &h,
+        &[
+            own("status", "github", OWN, true),
+            own("ensure", "github", OWN, true),
+        ],
+    );
+    let outcome = h
+        .relay()
+        .connect("github", ConnectOptions::default(), |_| {})
+        .await
+        .unwrap();
+    assert!(matches!(outcome.state, ConnectionState::Connected));
+    assert!(h.log().contains("auth grant "), "{}", h.log());
+    finish(&mut h);
+}
+
+#[tokio::test]
+async fn an_own_key_counts_only_as_this_computers() {
+    let mut elsewhere = status(&[], true, true);
+    elsewhere["credentials"] = json!([child(OWN, Some(OTHER), None)]);
+    let mut h = Harness::new(vec![step("GET", "/status", 200, elsewhere)]);
+    h.vault(false, false, false);
+    answers(&h, &[own("status", "github", OWN, false)]);
+    let outcome = h.relay().status("github", |_| {}).await.unwrap();
+    assert_eq!(outcome.own_key, Some(false));
+    assert!(!matches!(outcome.state, StatusState::Connected));
+    finish(&mut h);
+}
+
+#[tokio::test]
+async fn answers_about_something_else_are_not_taken() {
+    let mut h = Harness::new(vec![step("GET", "/status", 200, live(OWN, None, false))]);
+    h.vault(false, false, false);
+    answers(&h, &[own("status", GITHUB_APPS, OWN, false)]);
+    assert!(matches!(
+        h.relay().status("github", |_| {}).await,
+        Err(cortexkit_account_cli::relay::Error::Vault { .. })
+    ));
+    finish(&mut h);
+
+    // The service says that the source is on after the request to switch it off.
+    let mut h = Harness::new(vec![step(
+        "POST",
+        "/disconnect",
+        200,
+        json!({"disconnected":false}),
+    )]);
+    h.vault(true, true, false);
+    assert!(matches!(
+        h.relay().disconnect("github", |_| {}).await,
+        Err(cortexkit_account_cli::relay::Error::InvalidResponse)
+    ));
+    assert_eq!(h.log(), "http POST /v1/relay/github/disconnect HTTP/1.1\n");
+    h.finish();
+}

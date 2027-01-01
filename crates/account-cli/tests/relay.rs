@@ -627,8 +627,11 @@ if verb == 'relay-key':
     assert args == [verb, 'relay:github'.split(':')[1], args[2], '--json']
     path = root / 'relay-key-replies.json'
     if not path.exists():
-        print('error: unrecognized subcommand', file=sys.stderr)
-        sys.exit(2)
+        # What released ck-auth versions print: 0.5.0 and later, or older ones with their help.
+        old = (root / 'relay-key-before-050').exists()
+        rest = '\n\nUsage: ck auth' if old else '; see `ck auth --help`'
+        print("error: unknown verb 'relay-key'" + rest, file=sys.stderr)
+        sys.exit(1)
     replies = json.loads(path.read_text())
     reply = replies.pop(0)
     path.write_text(json.dumps(replies))
