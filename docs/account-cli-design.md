@@ -435,7 +435,7 @@ the existing shared-key workflow. Other vault failures do not fall back to minti
 - `disconnect` first asks the relay to switch the source off for the whole account. With a supported
   vault it leaves the keys in place and asks the vault to `ensure`, which observes that the source is
   off. With an older vault or Service Connections it also performs the previous shared-key removal.
-  If the relay has no switch route, only the legacy installation can fall back to removal; otherwise
+  If the relay has no switch route, only a computer with an older vault or Service Connections falls back to removal; otherwise
   the CLI exits 4 without removing a key or reporting that the source is off. None of these commands
   uninstalls an app at GitHub.
 - `status` reports a good own key or the shared connection, but the relay's off switch takes

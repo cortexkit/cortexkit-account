@@ -481,7 +481,7 @@ fn relay(root: &Path, config: &Value, args: &[String]) {
             assert_eq!(args, ["relay-key", source, &args[2], "--json"]);
             let path = root.join("relay-key-replies.json");
             if !path.exists() {
-                // What the public vaults print: 0.5.0 and later, or older ones with their help.
+                // What released `ck-auth` versions print: 0.5.0 and later, or older ones with their help.
                 let old = root.join("relay-key-before-050").exists();
                 let rest = if old {
                     "\n\nUsage: ck auth"
