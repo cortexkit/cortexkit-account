@@ -144,7 +144,8 @@ enum Command {
     #[command(about = LOGIN_SUMMARY, long_about = login_output::HELP)]
     Login {
         /// Print the supported computer and confirmation methods as one JSON line, without signing in.
-        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "sign_in", "resume", "new"])]
+        /// With --new, ask the account service whether a new computer may show a code, too.
+        #[arg(long, conflicts_with_all = ["method", "paste", "no_browser", "account", "pair", "no_pair", "finish", "json", "signed_in", "sign_in", "resume", "name"])]
         methods: bool,
         /// In a terminal, omit this option to choose a sign-in method. Without a terminal, use
         /// github (default), google, apple, passkey or email.
@@ -450,7 +451,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
             publisher_cli::run(command, base_url, cli.no_browser).await?;
             return Ok(0);
         }
-        Some(Command::Login { methods: true, .. }) => {
+        Some(Command::Login {
+            methods: true, new, ..
+        }) => {
             // Clap checks the login options, but it does not detect conflicts with
             // the browser options parsed by the parent command.
             let browser_flag = if cli.paste {
@@ -468,7 +471,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
                 let _ = error.print();
                 return Ok(error.exit_code());
             }
-            write_all(login_choice::methods_json_line().as_bytes())?;
+            // Apps wait only a second for the plain line, so only `--new` uses the network.
+            let new_computer = new && cortexkit_account_cli::new_computer::open_to_all().await;
+            write_all(login_choice::methods_json_line(new_computer).as_bytes())?;
             return Ok(0);
         }
         Some(Command::Login { finish: true, .. }) => {

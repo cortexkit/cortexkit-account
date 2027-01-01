@@ -355,7 +355,8 @@ fn sentence(reason: &str, retry_after_s: Option<u64>, now_ms: u64) -> Option<Str
         "in_other_account" | "enrolled_elsewhere" => "The new computer belongs to another account. Take it out there first: run `ck account devices leave` on it.".into(),
         "this_computer" => "That is the code of this very computer. Type the one that the new computer shows.".into(),
         "not_enrolled" => "This computer isn't in an account yet. Run `ck account login --pair` first.".into(),
-        "not_offered" => "Your account can't add computers with a code yet. Run `ck account login --pair` on the new computer instead.".into(),
+        // The account service answers `not_found` on every route while the account doesn't have this.
+        "not_offered" | "not_found" => "Your account can't add computers with a code yet. Run `ck account login --pair` on the new computer instead.".into(),
         "not_connected" => "This computer can't reach CortexKit right now. Check its internet connection, then try again.".into(),
         "busy" => "Another computer is being added right now. Try again when that is done.".into(),
         "changed" => "Something about the new computer changed in the meantime. Use the code that it shows now.".into(),
@@ -432,6 +433,10 @@ mod tests {
         assert_eq!(
             sentence("enrolled_elsewhere", None, 0),
             sentence("in_other_account", None, 0)
+        );
+        assert_eq!(
+            sentence("not_found", None, 0),
+            sentence("not_offered", None, 0)
         );
     }
 

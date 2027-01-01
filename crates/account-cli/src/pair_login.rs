@@ -42,7 +42,7 @@ use crate::{
     notice::EnrollmentView,
 };
 
-const RENDEZVOUS_ORIGIN: &str = "https://rdv.cortexkit.io";
+pub(crate) const RENDEZVOUS_ORIGIN: &str = "https://rdv.cortexkit.io";
 
 pub struct Rendezvous(AccountClient);
 

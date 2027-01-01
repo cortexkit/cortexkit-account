@@ -26,7 +26,7 @@ ck account login [--method github|google|apple|passkey|email] [--paste]
                  [--no-browser] [--base-url URL]
                  [--pair [--resume] [--json [--signed-in | --sign-in]] | --no-pair]
 ck account login --pair --json --new [--name NAME]
-ck account login --methods
+ck account login --methods [--new]
 ck account human-token [--method github|google|email|apple|passkey]
                        [--email ADDRESS] --output PATH
                        [--signin-context-output PATH]
@@ -34,10 +34,15 @@ ck account human-token [--method github|google|email|apple|passkey]
 ```
 
 - `login --methods` prints one JSON line and exits 0. It uses no network, vault, or state files,
-  and cannot be combined with any other login option. The lists are in menu order:
-  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"],"new_computer":1}`.
-  `new_computer` says that this version has `login --pair --json --new`.
+  and cannot be combined with any other login option but `--new`. The lists are in menu order:
+  `{"v":1,"computer":["github","google","apple","passkey","email"],"confirm":["github","google","apple","passkey"]}`.
   They describe the CLI version, not the methods available on any particular account.
+- `login --methods --new` prints the same line, with `"new_computer":1` if a new computer may show a
+  code (`login --pair --json --new`) that works for everybody. It asks `GET /v1/adds` of the account
+  service for that, for at most two seconds and without a credential, and only the answer `on` counts.
+  A new computer is in no account, so a person whose account doesn't have this way would learn it only
+  after scanning. `CK_ACCOUNT_ADD_TRIAL=1` also takes `some`, for our trials.
+  This is an option of its own because apps wait only a second for the plain line.
   An older CLI reports a usage error, which is how an app can detect that it lacks this probe.
 - `login` defaults to GitHub, enrolls or recovers a persistent vault-backed machine key,
   and waits for device approval when necessary. It does not write a human JWT or accept

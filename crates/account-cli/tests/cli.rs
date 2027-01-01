@@ -231,19 +231,113 @@ fn login_methods_prints_the_offline_recording_without_touching_state() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
+    // The same line as before `--new` existed.
     assert_eq!(
-        output.stdout,
-        include_bytes!("fixtures/login-pair-new-computer-v1/methods.jsonl")
-    );
-    // An app that reads the recording from before `--new` finds the same members.
-    let before = include_str!("fixtures/login-email-json-v1/methods.jsonl").trim_end();
-    let now = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        now.trim_end(),
-        before.replace(r#""passkey"]}"#, r#""passkey"],"new_computer":1}"#)
+        String::from_utf8(output.stdout).unwrap(),
+        include_str!("fixtures/login-email-json-v1/methods.jsonl")
     );
     assert!(output.stderr.is_empty());
     assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+/// A new computer may show a code only when the account service says that it works for everybody.
+#[cfg(feature = "test-seam")]
+#[test]
+fn login_methods_offers_a_code_only_when_it_works_for_everybody() {
+    use std::io::{Read, Write};
+
+    let without = include_str!("fixtures/login-email-json-v1/methods.jsonl");
+    let with = include_str!("fixtures/login-pair-new-computer-v1/methods.jsonl");
+    let ok = |body: &str| ("200 OK", Some(body.to_owned()));
+    let hangs = || ("", None);
+    for ((status, body), trial, expected) in [
+        (ok(r#"{"open":"on"}"#), None, with),
+        (ok(r#"{"open":"on","since_ms":1}"#), None, with),
+        (ok(r#"{"open":"on"}"#), Some("1"), with),
+        (ok(r#"{"open":"some"}"#), None, without),
+        (ok(r#"{"open":"some"}"#), Some("0"), without),
+        (ok(r#"{"open":"some"}"#), Some("1"), with),
+        (ok(r#"{"open":"off"}"#), Some("1"), without),
+        (ok(r#"{"open":"later"}"#), Some("1"), without),
+        (ok("on"), Some("1"), without),
+        (
+            ("404 Not Found", Some(r#"{"open":"on"}"#.to_owned())),
+            Some("1"),
+            without,
+        ),
+        (hangs(), Some("1"), without),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let reply = body.clone();
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut part = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut part).unwrap();
+                assert_ne!(read, 0, "the request ended early");
+                request.extend_from_slice(&part[..read]);
+            }
+            match reply {
+                Some(body) => write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap(),
+                // Stays open until the program has given up.
+                None => drop(stream.read(&mut part)),
+            }
+            String::from_utf8(request).unwrap()
+        });
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        command
+            .args(["login", "--methods", "--new"])
+            .env(platform::STATE_ENV, home.path())
+            .env("CK_ACCOUNT_TEST_ADDS_ORIGIN", &origin)
+            .env_remove("CK_ACCOUNT_ADD_TRIAL");
+        if let Some(trial) = trial {
+            command.env("CK_ACCOUNT_ADD_TRIAL", trial);
+        }
+        let output = command.output().unwrap();
+        let case = format!("{status} {body:?} {trial:?}");
+        assert_eq!(output.status.code(), Some(0), "{case}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{case}"
+        );
+        assert!(output.stderr.is_empty(), "{case}");
+        let request = service.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /v1/adds http/1.1\r\n"), "{case}");
+        assert!(!request.contains("authorization:"), "{case}");
+    }
+}
+
+/// Released apps take a line that comes after a second for one without any method.
+#[cfg(feature = "test-seam")]
+#[test]
+fn plain_login_methods_never_asks_the_account_service() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-account"))
+        .args(["login", "--methods"])
+        .env(
+            "CK_ACCOUNT_TEST_ADDS_ORIGIN",
+            format!("http://{}", listener.local_addr().unwrap()),
+        )
+        .env("CK_ACCOUNT_ADD_TRIAL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        include_str!("fixtures/login-email-json-v1/methods.jsonl")
+    );
+    let error = listener.accept().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -259,6 +353,7 @@ fn login_methods_conflicts_with_all_login_options() {
         &["--pair", "--json", "--signed-in"],
         &["--pair", "--resume"],
         &["--pair", "--json", "--new"],
+        &["--new", "--name", "Build server"],
     ] {
         for leading in [false, true] {
             if leading && !matches!(flags[0], "--paste" | "--no-browser") {

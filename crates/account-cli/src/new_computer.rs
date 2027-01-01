@@ -22,6 +22,7 @@ mod clock;
 mod ending;
 pub(crate) mod leaving;
 mod lines;
+mod open;
 mod refusal;
 pub(crate) mod saved;
 mod service;
@@ -38,6 +39,8 @@ use zeroize::Zeroizing;
 pub use accept::accept;
 pub use ending::{End, Ending};
 pub use refusal::Refusal;
+
+pub use open::open_to_all;
 
 use clock::Clock;
 use lines::{write, Joined, Line};

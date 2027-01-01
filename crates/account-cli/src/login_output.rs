@@ -153,7 +153,9 @@ the offer and connect. --pair and --no-pair cannot be used together. If the offe
 start, login explains why and continues without connecting.
 
 --methods prints one JSON line with the computer and confirmation methods supported by this
-version. It runs offline without a vault or a saved account, and takes no other login options.
+version. It runs offline without a vault or a saved account. Its only other option is --new: then
+it asks the account service for at most two seconds whether a new computer may show a code, and says
+so in the line.
 An older version gives a usage error for --methods.
 
 If this computer is in your account, but its Connected Devices isn't signed in, --pair asks in a
