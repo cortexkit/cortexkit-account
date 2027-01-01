@@ -821,3 +821,38 @@ async fn answers_about_something_else_are_not_taken() {
     assert_eq!(h.log(), "http POST /v1/relay/github/disconnect HTTP/1.1\n");
     h.finish();
 }
+
+/// The lines are what the vault's own command prints, recorded in its tests.
+#[tokio::test]
+async fn every_recorded_line_of_the_vaults_command_is_understood() {
+    let recorded = include_str!("../fixtures/relay-own-key-v1/cli.jsonl");
+    let mut seen = Vec::new();
+    for line in recorded.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["argv"][0], "relay-key");
+        let reply: Value = serde_json::from_str(row["stdout"].as_str().unwrap()).unwrap();
+        let id = reply["credential_id"].as_str().unwrap_or(OWN);
+        let mut h = Harness::new(vec![step("GET", "/status", 200, live(id, None, false))]);
+        h.vault(reply["shared"] == true, false, false);
+        answers(
+            &h,
+            &[json!({"verb":"status","exit":row["exit"],"reply":reply})],
+        );
+        let outcome = h.relay().status("github", |_| {}).await.unwrap();
+        seen.push((
+            reply["state"].as_str().unwrap().to_owned(),
+            outcome.own_key,
+            outcome.shared_key,
+        ));
+        finish(&mut h);
+    }
+    let expected = [
+        ("own", Some(true), Some(true)),
+        ("off", Some(false), Some(true)),
+        ("shared_only", Some(false), Some(true)),
+        // Service Connections doesn't read own keys yet, so everything stays as it was.
+        ("none", None, None),
+    ]
+    .map(|(state, own, shared)| (state.to_owned(), own, shared));
+    assert_eq!(seen, expected);
+}
