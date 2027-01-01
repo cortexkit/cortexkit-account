@@ -367,7 +367,7 @@ fn sentence(reason: &str, retry_after_s: Option<u64>, now_ms: u64) -> Option<Str
         "add_limit" => format!("You have added as many computers from other networks as you can for now. Try again {again}, or do it in the same network."),
         "enroll_conflict" => "The new computer started again in the meantime. Use the code that it shows now.".into(),
         "key_retired" => "The new computer needs a new key first. Start again there.".into(),
-        "rate_limited" => format!("Too many tries. Try again {again}."),
+        "rate_limited" | "challenge_limit" => format!("Too many tries. Try again {again}."),
         "declined" => "It was declined on this computer.".into(),
         "not_stored" => "It didn't confirm in time, or it couldn't save the account. See whether its disk is full, then use the code that it shows now.".into(),
         "interrupted" => "Connected Devices on this computer restarted in between. Use the code that the new computer shows now.".into(),

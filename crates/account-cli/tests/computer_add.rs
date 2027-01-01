@@ -897,3 +897,83 @@ mod ctrl_c {
         assert_eq!(pressed_during(steps, 1), goes_on);
     }
 }
+
+/// The answers of the real Connected Devices, as it recorded them.
+mod recorded {
+    use super::*;
+
+    fn cases() -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/computer-add-ops-v1/cases.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn printed(text: &Value) -> Value {
+        serde_json::from_str(text.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_recorded_refusal_has_a_sentence() {
+        for refusal in cases()["refusals"].as_array().unwrap() {
+            let run = run(
+                vec![json!({"step": "computer-add open", "input": {"code": CODE},
+                    "exit": refusal["exit"], "reply": printed(&refusal["stdout"])})],
+                &[CODE],
+                "add\n",
+            );
+            // The words of Connected Devices are only for a reason that says nothing by itself.
+            let theirs = format!(
+                "ck account: {}\n",
+                refusal["response"]["error"]["message"].as_str().unwrap()
+            );
+            assert_eq!(run.code, Some(1), "{}", refusal["reason"]);
+            assert_eq!(
+                run.stderr == theirs,
+                refusal["reason"] == "challenge_expired",
+                "{}: {}",
+                refusal["reason"],
+                run.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn the_recorded_way_goes_through() {
+        let cases = cases();
+        let of = |method: &str| {
+            let method = format!("callosum.computer_add_{method}");
+            cases["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|one| one["method"] == method.as_str())
+                .unwrap()
+                .clone()
+        };
+        let recorded = |method: &str, input: Value| {
+            let one = of(method);
+            json!({"step": format!("computer-add {method}"), "input": input,
+                "exit": one["cli"]["exit"], "reply": printed(&one["cli"]["stdout"])})
+        };
+        let steps = vec![
+            recorded("open", json!({"code": CODE})),
+            recorded("confirm", of("confirm")["params"].clone()),
+            recorded("read", json!({})),
+        ];
+        let run = run(steps, &[CODE], "add\n");
+        assert_eq!(
+            (run.code, run.stderr.as_str()),
+            (Some(0), ""),
+            "{}",
+            run.stdout
+        );
+        for line in [
+            "  Name: “North Studio”\n",
+            "  ! It isn't in this computer's network.\n  ! CortexKit sees it near Pine Lake, CA.\n",
+            "  ! It works only after ten minutes.\n",
+            "“North Studio” is added.\nIt works with this computer.\n",
+        ] {
+            assert!(run.stdout.contains(line), "{line}{}", run.stdout);
+        }
+    }
+}
