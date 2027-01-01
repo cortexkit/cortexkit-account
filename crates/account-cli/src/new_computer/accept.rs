@@ -140,7 +140,15 @@ fn done(
         } else {
             "connects when it's on"
         };
-        println!("  {}: {state}", other.name);
+        let twins = status
+            .works_with
+            .iter()
+            .filter(|one| one.name == other.name);
+        let mark = match &other.fingerprint {
+            Some(fingerprint) if twins.count() > 1 => format!(" · {}", &fingerprint[..8]),
+            _ => String::new(),
+        };
+        println!("  {}{mark}: {state}", other.name);
     }
     Ok(())
 }

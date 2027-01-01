@@ -42,11 +42,22 @@ const STARTUP_POLL: Duration = Duration::from_secs(3);
 pub(super) struct Other {
     pub(super) name: String,
     pub(super) connected: bool,
+    /// Tells two computers with the same name apart. An older Connected Devices sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
+}
+
+/// A fingerprint is for the eyes only, so a strange one is left out.
+fn known_fingerprint(text: Option<String>) -> Option<String> {
+    text.filter(|text| {
+        text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 pub(super) fn cleaned(mut others: Vec<Other>) -> Vec<Other> {
     for other in &mut others {
         other.name = crate::display::text(&other.name, 64);
+        other.fingerprint = known_fingerprint(other.fingerprint.take());
     }
     others
 }
@@ -81,6 +92,7 @@ pub(super) struct Approval {
     pub(super) m4: Zeroizing<String>,
     pub(super) account: String,
     pub(super) by: Option<String>,
+    pub(super) by_fingerprint: Option<String>,
     pub(super) works_with: Vec<Other>,
     pub(super) waits_until_ms: Option<u64>,
 }
@@ -267,6 +279,8 @@ impl Steps {
             #[serde(default)]
             by: Option<String>,
             #[serde(default)]
+            by_fingerprint: Option<String>,
+            #[serde(default)]
             works_with: Vec<Other>,
             #[serde(default)]
             waits_until_ms: Option<u64>,
@@ -288,6 +302,7 @@ impl Steps {
                         .by
                         .map(|by| crate::display::text(&by, 64))
                         .filter(|by| !by.trim().is_empty()),
+                    by_fingerprint: known_fingerprint(reply.by_fingerprint),
                     works_with: cleaned(reply.works_with),
                     waits_until_ms: reply.waits_until_ms,
                 }))

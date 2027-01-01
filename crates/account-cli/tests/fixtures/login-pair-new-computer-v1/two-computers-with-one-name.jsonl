@@ -1,0 +1,4 @@
+{"event":"add","digits":"471183025519","qr":"https://cortexkit.io/add#4711.SAMPLE1NOTAREALCODEAAAAAAAAAAAAAAAAAAAAAAAA","expires_at_ms":1798740600000,"sensitive":true}
+{"event":"taken"}
+{"event":"added","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"home-server","by_fingerprint":"66be3652a1b2c3d4e5f60718293a4b5c","waits_until_ms":null,"works_with":[{"name":"home-server","connected":false,"fingerprint":"66be3652a1b2c3d4e5f60718293a4b5c"},{"name":"home-server","connected":false,"fingerprint":"0f1e2d3c4b5a69788796a5b4c3d2e1f0"}],"accepted":false}
+{"event":"done","account":"01K00000000000000000000080","account_name":"olga@example.com","by":"home-server","by_fingerprint":"66be3652a1b2c3d4e5f60718293a4b5c","waits_until_ms":null,"works_with":[{"name":"home-server","connected":false,"fingerprint":"66be3652a1b2c3d4e5f60718293a4b5c"},{"name":"home-server","connected":false,"fingerprint":"0f1e2d3c4b5a69788796a5b4c3d2e1f0"}],"accepted":false}

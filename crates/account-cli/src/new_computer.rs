@@ -189,6 +189,7 @@ impl<'a> NewComputer<'a> {
             account: &run.account,
             account_name: run.account_name.as_deref(),
             by: run.by.as_deref(),
+            by_fingerprint: run.by_fingerprint.as_deref(),
             waits_until_ms: run.waits_until_ms,
             works_with: &run.works_with,
             accepted,
@@ -470,6 +471,7 @@ impl<'a> NewComputer<'a> {
             account: approval.account,
             account_name: computer.account_name.clone(),
             by: approval.by,
+            by_fingerprint: approval.by_fingerprint,
             works_with: not_connected(approval.works_with),
             waits_until_ms: approval
                 .waits_until_ms
@@ -1054,6 +1056,7 @@ impl<'a> NewComputer<'a> {
             account: &page.account,
             account_name: page.account_name.as_deref(),
             by: page.by.as_deref(),
+            by_fingerprint: page.by_fingerprint.as_deref(),
             waits_until_ms: page.waits_until_ms,
             works_with: &page.works_with,
             accepted: false,
@@ -1085,6 +1088,7 @@ impl<'a> NewComputer<'a> {
             account,
             account_name,
             by: None,
+            by_fingerprint: None,
             waits_until_ms: status.waits_until_ms,
             works_with: &works_with,
             accepted: false,
@@ -1108,6 +1112,7 @@ impl<'a> NewComputer<'a> {
             account,
             account_name: account_name.as_deref(),
             by: None,
+            by_fingerprint: None,
             waits_until_ms: status.waits_until_ms,
             works_with: &status.works_with,
             // Whoever signed in here has chosen the account.

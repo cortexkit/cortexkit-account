@@ -70,11 +70,17 @@ pub fn run(root: &Path, config: &Value, args: &[String]) {
 }
 
 fn others(config: &Value, connected: bool) -> Value {
-    let rows = config["works_with"].as_array().unwrap().iter().map(|name| {
+    let rows = config["works_with"].as_array().unwrap().iter().map(|row| {
+        // A newer Connected Devices names the fingerprint, too.
+        let name = if row.is_object() { &row["name"] } else { row };
         let off = config["off"]
             .as_array()
             .is_some_and(|off| off.contains(name));
-        json!({"name": name, "connected": connected && !off})
+        let mut other = json!({"name": name, "connected": connected && !off});
+        if row.is_object() {
+            other["fingerprint"] = row["fingerprint"].clone();
+        }
+        other
     });
     rows.collect()
 }
@@ -203,10 +209,14 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
                 fs::write(root.join("cd-state.json"), state.to_string()).unwrap();
                 std::process::exit(9);
             }
-            json!({"m4": own(config, "m4", &request),
+            let mut reply = json!({"m4": own(config, "m4", &request),
                 "account": config["account"], "by": config["by"],
                 "works_with": others(config, connected_early(config)),
-                "waits_until_ms": config["waits_until_ms"]})
+                "waits_until_ms": config["waits_until_ms"]});
+            if !config["by_fingerprint"].is_null() {
+                reply["by_fingerprint"] = config["by_fingerprint"].clone();
+            }
+            reply
         }
         ["new-stop"] => {
             let live = state["live"].as_array_mut().unwrap();

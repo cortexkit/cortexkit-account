@@ -45,6 +45,8 @@ pub(super) struct Joined<'a> {
     pub(super) account: &'a str,
     pub(super) account_name: Option<&'a str>,
     pub(super) by: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) by_fingerprint: Option<&'a str>,
     pub(super) waits_until_ms: Option<u64>,
     pub(super) works_with: &'a [Other],
     pub(super) accepted: bool,

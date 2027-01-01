@@ -42,6 +42,8 @@ pub(crate) struct SavedRun {
     #[serde(default)]
     pub(super) by: Option<String>,
     #[serde(default)]
+    pub(super) by_fingerprint: Option<String>,
+    #[serde(default)]
     pub(super) works_with: Vec<Other>,
     #[serde(default)]
     pub(super) waits_until_ms: Option<u64>,
@@ -86,6 +88,7 @@ impl SavedRun {
             account: self.account.clone(),
             account_name: self.account_name.clone(),
             by: self.by.clone(),
+            by_fingerprint: self.by_fingerprint.clone(),
             works_with: self.works_with.clone(),
             waits_until_ms: self.waits_until_ms,
             machine_key_id: self.machine_key_id.clone(),
@@ -102,6 +105,8 @@ pub(super) struct Page {
     pub(super) account_name: Option<String>,
     #[serde(default)]
     pub(super) by: Option<String>,
+    #[serde(default)]
+    pub(super) by_fingerprint: Option<String>,
     #[serde(default)]
     pub(super) works_with: Vec<Other>,
     #[serde(default)]

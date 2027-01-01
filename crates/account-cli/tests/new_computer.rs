@@ -1141,6 +1141,45 @@ fn after_the_join_the_background_checks_the_account_key() {
     assert!(removed.stderr.contains("no request to go on with"));
 }
 
+#[test]
+fn two_computers_with_one_name_have_their_fingerprints() {
+    const ONE: &str = "66be3652a1b2c3d4e5f60718293a4b5c";
+    const TWO: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let setup = Setup::new(vec![plan()])
+        .with("by", json!("home-server"))
+        .with("by_fingerprint", json!(ONE))
+        .with(
+            "works_with",
+            json!([{"name": "home-server", "fingerprint": ONE},
+                {"name": "home-server", "fingerprint": TWO}]),
+        );
+    is_recorded(&setup.new_computer(), "two-computers-with-one-name");
+    // The same from the saved page.
+    let again = setup.new_computer();
+    assert_eq!(again.lines()[1]["by_fingerprint"], ONE);
+    assert_eq!(again.lines()[1]["works_with"][1]["fingerprint"], TWO);
+    is_recorded(&setup.run(&ACCEPT), "continue-pressed-two-with-one-name");
+    let people = setup.run(&["devices", "accept"]).stdout;
+    assert!(
+        people.contains("  home-server · 66be3652: connected\n"),
+        "{people}"
+    );
+    assert!(
+        people.contains("  home-server · 0f1e2d3c: connected\n"),
+        "{people}"
+    );
+
+    // What isn't a fingerprint is left out.
+    let setup = Setup::new(vec![plan()])
+        .with("by_fingerprint", json!("66BE"))
+        .with(
+            "works_with",
+            json!([{"name": "home-server", "fingerprint": 7.to_string()}]),
+        );
+    let ran = setup.new_computer();
+    assert!(!ran.stdout.contains("fingerprint"), "{}", ran.stdout);
+}
+
 /// Another device took the computer out before anybody pressed "Continue" on it.
 #[test]
 fn a_removed_computer_is_not_asked_to_finish_anything() {
