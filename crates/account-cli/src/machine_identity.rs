@@ -308,7 +308,9 @@ impl<C: Confirmer> Confirmation<'_, C> {
             match permissions.enrollment_question(&identity.account).await? {
                 EnrollmentQuestion::AskHere => {}
                 EnrollmentQuestion::ConnectedDevicesAsks => {
-                    permissions.confirm_delegated(&identity.account).await?;
+                    permissions
+                        .confirm_delegated(&identity.account, false)
+                        .await?;
                     return Ok(());
                 }
                 EnrollmentQuestion::AlreadyConfirmed => return Ok(()),

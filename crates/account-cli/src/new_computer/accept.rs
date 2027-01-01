@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     client::AccountClient,
-    connected_devices::StepError,
+    connected_devices::{ConnectedDevices, EnrollmentQuestion, SharedPermissions, StepError},
     enrollment_state::{self, TransitionLock},
     machine::{self, Machine},
 };
@@ -22,6 +22,8 @@ use crate::{
 /// How long the others get to connect before the command ends without them.
 const CONNECTING: Duration = Duration::from_secs(20);
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How long Connected Devices gets to say whether there is earlier work to ask about.
+const LOOKS_FOR_WORK: Duration = Duration::from_secs(5);
 
 /// Repeating it does no harm and gives the same answer.
 pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
@@ -64,7 +66,7 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
             _ => return Err(Refusal::NotInAccount),
         };
         let name = known_name(client, joined).await;
-        return done(json, &account, name.as_deref(), &status);
+        return done(json, &account, name.as_deref(), &status, false);
     };
     match steps.accept(&request).await {
         Ok(()) => {}
@@ -78,9 +80,12 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         }
         Err(error) => return Err(error.into()),
     }
-    if json {
-        write(&Line::Accepted)?;
-    }
+    let account = known
+        .as_ref()
+        .map(|known| known.account.clone())
+        .or_else(|| status.account.clone())
+        .ok_or(Refusal::NotInAccount)?;
+    let apart = !work_comes_along(json, &account).await?;
     let give_up = clock.now() + CONNECTING;
     let mut last = steps.status(&clock).await.unwrap_or(status);
     loop {
@@ -93,18 +98,35 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
             last = now;
         }
     }
-    let account = known
-        .as_ref()
-        .map(|known| known.account.clone())
-        .or_else(|| last.account.clone())
-        .ok_or(Refusal::NotInAccount)?;
     let name = match known.and_then(|known| known.account_name) {
         Some(name) => Some(name),
         None => known_name(client, joined).await,
     };
     // A saved run stays: it is needed until the computer has joined.
     let _ = saved::forget_page(&page_path);
-    done(json, &account, name.as_deref(), &last)
+    done(json, &account, name.as_deref(), &last, apart)
+}
+
+/// A computer that was in another account asks once whether its chats, saved keys and permissions
+/// come along. Without a yes it works in the new account all the same, and they stay apart.
+async fn work_comes_along(json: bool, account: &str) -> Result<bool, Refusal> {
+    let join = ConnectedDevices::until(std::time::Instant::now() + LOOKS_FOR_WORK);
+    let work = SharedPermissions::new(&join);
+    let question = work.enrollment_question(account).await;
+    let asks = matches!(question, Ok(EnrollmentQuestion::ConnectedDevicesAsks));
+    if json {
+        write(&Line::Accepted { asks })?;
+        if asks {
+            write(&Line::Confirm {
+                about: Some("earlier_work"),
+            })?;
+        }
+    }
+    if !asks {
+        // An older Connected Devices doesn't know the question and has nothing to ask.
+        return Ok(true);
+    }
+    Ok(work.confirm_delegated(account, json).await.is_ok())
 }
 
 async fn known_name(client: &AccountClient, own: Option<&Machine>) -> Option<String> {
@@ -116,6 +138,7 @@ fn done(
     account: &str,
     account_name: Option<&str>,
     status: &NewStatus,
+    work_stays_apart: bool,
 ) -> Result<(), Refusal> {
     if json {
         return Ok(write(&Line::DoneAccepting {
@@ -124,6 +147,7 @@ fn done(
             accepted: true,
             works_with: &status.works_with,
             waits_until_ms: status.waits_until_ms,
+            work_stays_apart,
         })?);
     }
     println!(
@@ -151,6 +175,11 @@ fn done(
             _ => String::new(),
         };
         println!("  {}{mark}: {state}", other.name);
+    }
+    if work_stays_apart {
+        println!(
+            "Its earlier work stays apart. To bring it into this account, run `ck callosum use-shared-permissions`."
+        );
     }
     Ok(())
 }

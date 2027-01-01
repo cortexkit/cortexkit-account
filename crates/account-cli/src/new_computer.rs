@@ -177,7 +177,7 @@ impl<'a> NewComputer<'a> {
     /// Said before the vault can ask the person itself, so that the page can make room for the
     /// question. Connected Devices has its own.
     pub fn vault_may_ask(&self) -> Result<(), Refusal> {
-        self.line(&Line::Confirm)
+        self.line(&Line::Confirm { about: None })
     }
 
     fn line(&self, line: &Line<'_>) -> Result<(), Refusal> {
@@ -252,7 +252,7 @@ impl<'a> NewComputer<'a> {
                 stored: false,
             });
             if self.steps.status(&self.clock).await?.new_needs_confirm {
-                self.line(&Line::Confirm)?;
+                self.line(&Line::Confirm { about: None })?;
             }
             let start = Start {
                 request: &keys.request,

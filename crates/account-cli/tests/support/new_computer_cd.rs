@@ -36,6 +36,9 @@ fn unknown(line: &str) -> ! {
 }
 
 pub fn run(root: &Path, config: &Value, args: &[String]) {
+    if args[1] == "use-shared-permissions" {
+        earlier_work(root, config, &args[2..]);
+    }
     let path = root.join("cd-state.json");
     let mut state: Value = fs::read(&path)
         .ok()
@@ -67,6 +70,21 @@ pub fn run(root: &Path, config: &Value, args: &[String]) {
     println!("{reply}");
     std::io::stdout().flush().unwrap();
     std::process::exit(0);
+}
+
+/// `earlier_work` is the person's answer, if this computer was in another account before. Without
+/// it, this Connected Devices is one that doesn't know the question.
+fn earlier_work(root: &Path, config: &Value, args: &[String]) -> ! {
+    append(&root.join("cd-work.jsonl"), &json!(args).to_string());
+    let Some(says) = config["earlier_work"].as_str() else {
+        unknown("ck-callosum: unexpected argument \"--check\"");
+    };
+    if args.last().is_some_and(|last| last == "--check") {
+        println!("{}", json!({"will_ask": says != "nothing"}));
+        std::process::exit(0);
+    }
+    println!("Verify it's you");
+    std::process::exit(i32::from(says != "yes"));
 }
 
 fn others(config: &Value, connected: bool) -> Value {

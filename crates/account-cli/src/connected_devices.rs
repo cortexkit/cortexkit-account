@@ -535,8 +535,9 @@ impl<'a> SharedPermissions<'a> {
     pub(crate) async fn confirm_delegated(
         &self,
         account: &str,
+        json: bool,
     ) -> Result<(), SharedPermissionsError> {
-        self.ask(account, false, PermissionCheck::Delegated).await
+        self.ask(account, json, PermissionCheck::Delegated).await
     }
 
     pub async fn confirm(&self, account: &str, json: bool) -> Result<(), SharedPermissionsError> {

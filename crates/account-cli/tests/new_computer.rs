@@ -1190,6 +1190,86 @@ fn two_computers_with_one_name_have_their_fingerprints() {
     assert!(!ran.stdout.contains("fingerprint"), "{}", ran.stdout);
 }
 
+/// A computer that was in another account is asked about its earlier work at "Continue".
+#[test]
+fn continue_asks_once_whether_earlier_work_comes_along() {
+    let recorded = |name: &str| {
+        let folder = "fixtures/login-pair-earlier-work-v1";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(folder);
+        fs::read_to_string(path.join(name)).unwrap()
+    };
+    let check = json!(["--account", ACCOUNT, "--check"]);
+    let question = json!(["--account", ACCOUNT]);
+    for (says, file, calls) in [
+        (None, None, vec![&check]),
+        (Some("nothing"), None, vec![&check]),
+        (
+            Some("yes"),
+            Some("it-comes-along.jsonl"),
+            vec![&check, &question],
+        ),
+        (
+            Some("no"),
+            Some("it-stays-apart.jsonl"),
+            vec![&check, &question],
+        ),
+    ] {
+        let mut setup = Setup::new(vec![plan()]);
+        if let Some(says) = says {
+            setup.set("earlier_work", json!(says));
+        }
+        setup
+            .new_computer()
+            .is(&["add", "taken", "added", "done"], 0);
+        let asked = || {
+            let log = fs::read_to_string(setup.dir.path().join("cd-work.jsonl"));
+            log.unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        };
+        assert!(asked().is_empty(), "asked before \"Continue\"");
+        let ran = setup.run(&ACCEPT);
+        assert_eq!(ran.code, Some(0), "{says:?}: {}", ran.stderr);
+        match file {
+            Some(file) => {
+                assert_eq!(ran.stdout, recorded(file));
+                // Connected Devices' prompt goes to stderr, so an app reads only JSON on stdout.
+                assert_eq!(ran.stderr, "Verify it's you\n");
+            }
+            None => is_recorded(&ran, "continue-pressed"),
+        }
+        assert_eq!(asked().iter().collect::<Vec<_>>(), calls, "{says:?}");
+        assert_eq!(setup.count("new-accept"), 1);
+
+        let people = setup.run(&["devices", "accept"]);
+        assert_eq!(people.code, Some(0));
+        assert_eq!(
+            people.stdout.contains("Its earlier work stays apart."),
+            says == Some("no"),
+            "{}",
+            people.stdout
+        );
+    }
+}
+
+/// During the wait for another network the computer isn't in the account yet, and is asked all
+/// the same, because nobody sits there later.
+#[test]
+fn earlier_work_is_asked_about_during_the_wait_too() {
+    let setup = Setup::new(vec![from_another_network()])
+        .with("waits_until_ms", json!(WORKS_AT))
+        .with("earlier_work", json!("yes"));
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    let ran = setup.run(&ACCEPT);
+    ran.is(&["accepted", "confirm", "done"], 0);
+    assert_eq!(ran.lines()[2]["waits_until_ms"], WORKS_AT);
+}
+
 /// Another device took the computer out before anybody pressed "Continue" on it.
 #[test]
 fn a_removed_computer_is_not_asked_to_finish_anything() {

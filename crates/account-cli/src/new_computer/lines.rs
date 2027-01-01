@@ -20,7 +20,11 @@ pub(super) enum Line<'a> {
         connect_only: bool,
     },
     Taken,
-    Confirm,
+    /// The next thing is a question on this computer.
+    Confirm {
+        #[serde(rename = "for", skip_serializing_if = "Option::is_none")]
+        about: Option<&'static str>,
+    },
     Waiting {
         #[serde(rename = "for")]
         waits_for: &'static str,
@@ -28,7 +32,11 @@ pub(super) enum Line<'a> {
     },
     Resumed,
     Added(Joined<'a>),
-    Accepted,
+    Accepted {
+        /// A `confirm` line follows, so the page has to stay.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        asks: bool,
+    },
     Done(Joined<'a>),
     #[serde(rename = "done")]
     DoneAccepting {
@@ -37,6 +45,9 @@ pub(super) enum Line<'a> {
         accepted: bool,
         works_with: &'a [Other],
         waits_until_ms: Option<u64>,
+        /// The person didn't take this computer's earlier work along into the account.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        work_stays_apart: bool,
     },
 }
 
