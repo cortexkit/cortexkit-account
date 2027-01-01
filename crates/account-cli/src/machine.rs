@@ -1135,7 +1135,7 @@ pub fn build_platform() -> &'static str {
 
 /// The computer's own name as its owner sees it in system settings: the macOS computer
 /// name, the Windows device name, or the Linux pretty hostname, falling back to the
-/// hostname. The account and Connected Devices both show this one name, so nothing
+/// hostname without its domain. The account and Connected Devices both show this one name, so nothing
 /// asks the person to type another.
 pub fn system_name() -> Option<String> {
     // Tests pin the name the recorded server replies expect; release builds have no
@@ -1144,7 +1144,16 @@ pub fn system_name() -> Option<String> {
     if let Some(name) = std::env::var_os("CK_ACCOUNT_TEST_SYSTEM_NAME") {
         return usable_name(&name.into_string().ok()?);
     }
-    usable_name(&friendly_name().or_else(os_hostname)?)
+    usable_name(&friendly_name().or_else(|| os_hostname().map(without_domain))?)
+}
+
+/// A server can report its whole address, such as `web.zone.internal`. Nobody calls it that, and
+/// it can be longer than a name may be. A first part of digits only is an IP address.
+fn without_domain(hostname: String) -> String {
+    match hostname.split_once('.') {
+        Some((host, _)) if host.bytes().any(|byte| !byte.is_ascii_digit()) => host.to_owned(),
+        _ => hostname,
+    }
 }
 
 fn usable_name(reported: &str) -> Option<String> {
@@ -3248,6 +3257,20 @@ mod system_name_tests {
         );
         assert_eq!(pretty_hostname("PRETTY_HOSTNAME=\"\"\n"), None);
         assert_eq!(pretty_hostname("CHASSIS=laptop\n"), None);
+    }
+
+    #[test]
+    fn a_hostname_loses_its_domain_but_an_address_stays_whole() {
+        for (hostname, name) in [
+            ("web-1.us-central1-a.example.internal", "web-1"),
+            ("studio.local", "studio"),
+            ("7studio.local", "7studio"),
+            ("studio", "studio"),
+            ("192.0.2.7", "192.0.2.7"),
+            (".local", ".local"),
+        ] {
+            assert_eq!(without_domain(hostname.into()), name);
+        }
     }
 
     #[test]
