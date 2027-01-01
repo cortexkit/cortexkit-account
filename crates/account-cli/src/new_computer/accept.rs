@@ -32,7 +32,9 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         return Err(Refusal::NotInAccount);
     }
     if let Some(run) = &run {
-        super::still_allowed(client, run).await?;
+        if !super::still_allowed(client, run).await? {
+            return Err(Refusal::NotInAccount);
+        }
     }
     let known = run
         .as_ref()
@@ -46,7 +48,7 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         let removed = super::key_was_removed(client, joined, &page.account);
         if tokio::time::timeout(super::ANSWER, removed).await == Ok(true) {
             saved::forget_page(&page_path)?;
-            return Err(Refusal::TakenBack);
+            return Err(Refusal::NotInAccount);
         }
     }
     let request = match (&known, status.accepted) {

@@ -1366,31 +1366,32 @@ async fn key_was_removed(client: &AccountClient, own: Option<&Machine>, account:
     })
 }
 
-/// Whether the approval of `run` was taken back or declined meanwhile. Until this computer has
+/// Whether the approval of `run` still counts, or was taken back or declined meanwhile. Until this computer has
 /// joined, only the account service knows, and Connected Devices would go on promising a date.
 /// Without an answer the saved state counts: nothing joins without the service anyway.
-async fn still_allowed(client: &AccountClient, run: &SavedRun) -> Result<(), Refusal> {
+async fn still_allowed(client: &AccountClient, run: &SavedRun) -> Result<bool, Refusal> {
     let paths = Paths {
         machine: machine::state_path()?,
         enrollment: enrollment_state::path()?,
     };
     // Another run that has the lock finds it out itself.
     let Ok(_lock) = enrollment_state::TransitionLock::acquire(&paths.enrollment) else {
-        return Ok(());
+        return Ok(true);
     };
     let computer = NewComputer::new(client, &paths, true)?;
     if computer.is_registered(run)? || (run.joining && computer.has_sent(run)?) {
-        return Ok(());
+        return Ok(true);
     }
     let service = Adds::new(&run.material.rendezvous_url, &computer.clock)?;
-    let refusal = match tokio::time::timeout(ANSWER, service.read(&run.keys(), 4, 0)).await {
-        Ok(Ok(view)) if view.state == "ended" => Refusal::TakenBack,
-        Ok(Ok(view)) if view.state == "declined" => Refusal::NotAdded,
-        Ok(Err(error)) if run.added && is_gone(&error) => Refusal::TakenBack,
-        _ => return Ok(()),
+    let over = match tokio::time::timeout(ANSWER, service.read(&run.keys(), 4, 0)).await {
+        Ok(Ok(view)) => matches!(view.state.as_str(), "ended" | "declined"),
+        Ok(Err(error)) => run.added && is_gone(&error),
+        Err(_) => false,
     };
-    computer.over(run).await?;
-    Err(refusal)
+    if over {
+        computer.over(run).await?;
+    }
+    Ok(!over)
 }
 
 /// What `ck account status` says about a saved run. It asks the service once and changes nothing.

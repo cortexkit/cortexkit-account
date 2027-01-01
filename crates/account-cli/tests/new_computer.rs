@@ -1194,7 +1194,7 @@ fn a_removed_computer_is_not_asked_to_finish_anything() {
 
     let ran = setup.run(&ACCEPT);
     ran.is(&["refused"], 3);
-    assert_eq!(ran.refused()["message"], TAKEN_BACK);
+    assert_eq!(ran.refused()["code"], "not_in_account");
     assert_eq!(setup.count("new-accept"), 0);
     assert!(!setup.state("new-computer.json").exists());
 }
@@ -1263,7 +1263,7 @@ fn continue_says_that_the_approval_was_taken_back() {
         .with(|service| service.change_what_follows(Then::TakenBack));
     let ran = setup.run(&ACCEPT);
     ran.is(&["refused"], 3);
-    assert_eq!(ran.refused()["message"], TAKEN_BACK);
+    assert_eq!(ran.refused()["code"], "not_in_account");
     assert!(setup.keeps_nothing());
     // It has been said, so the next code comes at once.
     setup

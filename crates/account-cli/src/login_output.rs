@@ -75,7 +75,8 @@
 //!   service doesn't know that yet.
 //! - `resumed`: an earlier run goes on without a new code.
 //! - `added` and `done`: `account`, `account_name`, `by`, `waits_until_ms`, `works_with` (a list of
-//!   `name` and `connected`) and `accepted`. `accepted` stays false until `ck account devices
+//!   `name` and `connected`) and `accepted`. A newer Connected Devices also gives `by_fingerprint`,
+//!   and `fingerprint` in the list, to tell equal names apart. `accepted` stays false until `ck account devices
 //!   accept` was run here, and before that this computer connects with nobody.
 //! - `refused`: as above. Its own codes are in `new_computer/refusal.rs`. `in_other_account` and
 //!   `already_added` also have `account` and `account_name`.
@@ -243,7 +244,8 @@ the pipe that is its input, ends it: a code is worthless from then on.
   waiting: for (device), by (its name). It said yes, but hasn't told the account service yet.
   resumed: no additional fields. An earlier run goes on without a new code.
   added, done: account, account_name (or null), by (or null), waits_until_ms (or null), works_with (a list
-    of name and connected), accepted. With waits_until_ms this computer finishes by itself then.
+    of name and connected), accepted. If known, by_fingerprint and a fingerprint in the list tell
+    equal names apart. With waits_until_ms this computer finishes by itself then.
     accepted is false until `ck account devices accept` was run on this computer. Before that it
     connects with nobody.
   refused: code, message, and retry_after_s if there is a time. More codes: not_confirmed,
