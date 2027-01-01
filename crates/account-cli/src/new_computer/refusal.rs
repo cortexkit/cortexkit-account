@@ -338,6 +338,9 @@ fn step_text(error: &StepError) -> String {
         {
             message.clone()
         }
+        StepError::Refused { code, .. } if code == "already_waiting" => {
+            "This computer was added already, and that isn't finished yet. Check its internet connection, then try again in a minute.".into()
+        }
         StepError::Refused { .. } | StepError::Failed { .. } => {
             "CortexKit on this computer couldn't get ready to be added. Restart it, then try again.".into()
         }

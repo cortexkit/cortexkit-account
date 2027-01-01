@@ -1255,6 +1255,66 @@ fn continue_asks_once_whether_earlier_work_comes_along() {
     }
 }
 
+/// Connected Devices can refuse the join only after somebody has pressed "Continue".
+#[test]
+fn continue_says_when_this_computer_cannot_join() {
+    let setup = Setup::new(vec![plan()])
+        .with("join_refused", json!("account_key_unproven"))
+        .with("earlier_work", json!("yes"));
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    for _ in 0..2 {
+        let ran = setup.run(&ACCEPT);
+        assert_eq!(ran.events(), ["accepted", "refused"], "{}", ran.stderr);
+        assert_ne!(ran.code, Some(0));
+        assert_eq!(ran.lines()[0], json!({"event": "accepted"}));
+        assert_eq!(ran.refused()["code"], "join_refused");
+        let message = ran.refused()["message"].to_string();
+        assert!(
+            message.contains("couldn't check that the answer"),
+            "{message}"
+        );
+    }
+    // There is no use in asking about earlier work then.
+    assert!(!setup.dir.path().join("cd-work.jsonl").exists());
+}
+
+/// It was added and accepted, and only its connection is missing. A new code isn't possible then,
+/// and a restart wouldn't help.
+#[test]
+fn a_computer_that_still_joins_goes_back_to_its_page() {
+    let mut setup = Setup::new(vec![plan()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup.run(&ACCEPT).is(&["accepted", "done"], 0);
+    setup.set(
+        "start_refusal",
+        json!({"code": "already_waiting", "detail": null}),
+    );
+    setup.set("off", json!(["server"]));
+    let ran = setup.new_computer();
+    ran.is(&["resumed", "added", "done"], 0);
+    let done = &ran.lines()[2];
+    assert_eq!(done["accepted"], true);
+    assert_eq!(done["account"], ACCOUNT);
+    assert_eq!(
+        done["works_with"],
+        json!([{"name": "mac-studio", "connected": true}, {"name": "server", "connected": false}])
+    );
+
+    // Without an account key there is no page to go back to.
+    let setup = Setup::new(vec![plan()]).with(
+        "start_refusal",
+        json!({"code": "already_waiting", "detail": null}),
+    );
+    let refused = setup.new_computer().refused();
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("was added already"), "{message}");
+    assert!(!message.contains("Restart"), "{message}");
+}
+
 /// During the wait for another network the computer isn't in the account yet, and is asked all
 /// the same, because nobody sits there later.
 #[test]

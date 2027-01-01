@@ -3,7 +3,7 @@
 
 use cortexkit_account_cli::{
     client::AccountClient,
-    connected_devices::ConnectedDevices,
+    connected_devices::{ConnectedDevices, StepError},
     enrollment_state::{self, TransitionLock},
     machine::{self, Machine, Paths},
     machine_signer::{MachineSigner, VaultSigner},
@@ -113,6 +113,12 @@ async fn add(
             Ok(Answer::Done) => return Ok(()),
             Ok(Answer::EarlierSignIn | Answer::StartOver) => {}
             Err(error) if earlier_one_counts(run, &signer, &error).await => {}
+            Err(error) if is_still_joining(&error) && computer.connect_only.is_some() => {
+                let account = computer.connect_only.as_deref().unwrap_or_default();
+                run.show_still_joining(account, computer.account_name.as_deref())
+                    .await?;
+                return Ok(());
+            }
             Err(error) => {
                 if key_is_retired(&error) {
                     let _ = use_next_key(&signer, &paths.machine, output);
@@ -143,6 +149,11 @@ async fn ready_key(run: &NewComputer<'_>, signer: &VaultSigner) -> Result<String
 async fn earlier_one_counts(run: &NewComputer<'_>, signer: &VaultSigner, error: &Refusal) -> bool {
     matches!(error, Refusal::Pair(PairError::AlreadyOnAccount))
         && run.earlier_sign_in(signer).await == Earlier::Approved
+}
+
+/// Connected Devices has an approval that it hasn't finished with.
+fn is_still_joining(error: &Refusal) -> bool {
+    matches!(error, Refusal::Step(StepError::Refused { code, .. }) if code == "already_waiting")
 }
 
 fn key_is_retired(error: &Refusal) -> bool {

@@ -1088,7 +1088,32 @@ impl<'a> NewComputer<'a> {
         if status.accepted != Some(false) || status.account.as_deref() != Some(account) {
             return Ok(false);
         }
-        let works_with = not_connected(status.works_with);
+        self.show_unfinished(account, account_name, status)?;
+        Ok(true)
+    }
+
+    /// This computer was added, and Connected Devices still works on it, so it makes no new code.
+    pub async fn show_still_joining(
+        &self,
+        account: &str,
+        account_name: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let status = self.steps.status(&self.clock).await?;
+        self.show_unfinished(account, account_name, status)
+    }
+
+    fn show_unfinished(
+        &self,
+        account: &str,
+        account_name: Option<&str>,
+        status: steps::NewStatus,
+    ) -> Result<(), Refusal> {
+        let accepted = status.accepted == Some(true);
+        let works_with = if accepted {
+            status.works_with
+        } else {
+            not_connected(status.works_with)
+        };
         let joined = Joined {
             account,
             account_name,
@@ -1096,12 +1121,11 @@ impl<'a> NewComputer<'a> {
             by_fingerprint: None,
             waits_until_ms: status.waits_until_ms,
             works_with: &works_with,
-            accepted: false,
+            accepted,
         };
         self.line(&Line::Resumed)?;
         self.line(&Line::Added(joined))?;
-        self.line(&Line::Done(joined))?;
-        Ok(true)
+        self.line(&Line::Done(joined))
     }
 
     /// The lines at the end of a sign-in that was approved while a code was asked for.

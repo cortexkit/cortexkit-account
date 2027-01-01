@@ -16,7 +16,7 @@ use crate::{
     client::AccountClient,
     connected_devices::{ConnectedDevices, EnrollmentQuestion, SharedPermissions, StepError},
     enrollment_state::{self, TransitionLock},
-    machine::{self, Machine},
+    machine::{self, Error, Machine},
 };
 
 /// How long the others get to connect before the command ends without them.
@@ -85,10 +85,15 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
         .map(|known| known.account.clone())
         .or_else(|| status.account.clone())
         .ok_or(Refusal::NotInAccount)?;
+    let mut last = steps.status(&clock).await.unwrap_or(status);
+    if last.refused.is_some() && json {
+        write(&Line::Accepted { asks: false })?;
+    }
+    can_join(&last)?;
     let apart = !work_comes_along(json, &account).await?;
     let give_up = clock.now() + CONNECTING;
-    let mut last = steps.status(&clock).await.unwrap_or(status);
     loop {
+        can_join(&last)?;
         let waits = last.waits_until_ms.is_some();
         if waits || last.works_with.iter().all(|other| other.connected) || clock.now() >= give_up {
             break;
@@ -105,6 +110,17 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     // A saved run stays: it is needed until the computer has joined.
     let _ = saved::forget_page(&page_path);
     done(json, &account, name.as_deref(), &last, apart)
+}
+
+/// The yes of the person is saved, but it doesn't help if this computer can't join.
+fn can_join(status: &NewStatus) -> Result<(), Refusal> {
+    match &status.refused {
+        Some((code, message)) => Err(Refusal::Machine(Error::JoinRefused {
+            code: code.clone(),
+            message: message.clone(),
+        })),
+        None => Ok(()),
+    }
 }
 
 /// A computer that was in another account asks once whether its chats, saved keys and permissions

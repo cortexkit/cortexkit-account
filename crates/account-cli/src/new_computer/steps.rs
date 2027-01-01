@@ -122,6 +122,9 @@ pub(super) struct NewStatus {
     /// another way.
     #[serde(default)]
     pub(super) accepted: Option<bool>,
+    /// Connected Devices refused to answer, because this computer can't join as it is.
+    #[serde(skip)]
+    pub(super) refused: Option<(String, String)>,
 }
 
 pub(super) enum StepFailure {
@@ -364,7 +367,7 @@ impl Steps {
         }
     }
 
-    /// A refusal is only about a join of another kind, so it counts as nothing to say.
+    /// A refusal can be about a join of another kind, so most readers take it as nothing to say.
     async fn status_once(&self, time: Duration) -> Result<NewStatus, StepError> {
         const UNKNOWN: &[&str] = &["ck-callosum: unexpected argument \"--with-new\""];
         match self
@@ -376,9 +379,11 @@ impl Steps {
                 status.works_with = cleaned(status.works_with);
                 Ok(status)
             }
-            Err(StepFailure::Unknown | StepFailure::Step(StepError::Refused { .. })) => {
-                Ok(NewStatus::default())
-            }
+            Err(StepFailure::Unknown) => Ok(NewStatus::default()),
+            Err(StepFailure::Step(StepError::Refused { code, message, .. })) => Ok(NewStatus {
+                refused: Some((code, message)),
+                ..NewStatus::default()
+            }),
             Err(StepFailure::Step(error)) => Err(error),
         }
     }

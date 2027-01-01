@@ -129,6 +129,10 @@ fn answer(root: &Path, config: &Value, state: &mut Value, args: &[&str], input: 
             if config["old_status"] == true {
                 unknown("ck-callosum: unexpected argument \"--with-new\"");
             }
+            if let (Some(code), true) = (config["join_refused"].as_str(), state["accepted"] == true)
+            {
+                refuse(3, code, Value::Null);
+            }
             let mut status = plain_status(state);
             status["new_needs_confirm"] =
                 json!(config["confirm"].is_string() && state["confirmed"] != true);
