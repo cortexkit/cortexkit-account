@@ -499,6 +499,40 @@ fn connected_devices_that_did_not_finish_is_the_half_that_is_left() {
     assert_eq!(run.lines()[1]["code"], "connected_devices_unavailable");
 }
 
+/// Connected Devices passes the account service's refusal on.
+#[test]
+fn too_many_tries_are_named_with_the_time_to_wait() {
+    let busy = |seconds: Value| {
+        json!({"step": "leave", "input": {}, "exit": 4, "reply": {"error": {
+            "code": "fed_target_unavailable", "message": "m",
+            "detail": {"cloud_code": "rate_limited", "http_status": 429, "retry_after_s": seconds}}}})
+    };
+    let computer = Computer::new();
+    let run = computer.json(works(), &[joined(), busy(json!(421))]);
+    assert_eq!(run.code, Some(4));
+    let refused = &run.lines()[1];
+    assert_eq!(refused["code"], "connected_devices_unavailable");
+    assert_eq!(
+        refused["message"],
+        "There were too many tries, so this computer isn't out of your account yet."
+    );
+    assert_eq!(refused["retry_after_s"], 421);
+
+    let run = computer.json(works(), &[joined(), busy(Value::Null)]);
+    let refused = &run.lines()[1];
+    assert!(refused["message"]
+        .as_str()
+        .unwrap()
+        .ends_with("yet. Try again later."));
+    assert_eq!(refused["retry_after_s"], Value::Null);
+
+    // The key is out already.
+    let run = Computer::new().json(gone(), &[joined(), busy(json!(421))]);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(run.lines()[1]["code"], "leave_incomplete");
+    assert_eq!(run.lines()[1]["retry_after_s"], 421);
+}
+
 #[test]
 fn an_older_connected_devices_points_to_the_upgrade() {
     let old = json!({"step": "leave", "usage_error": true, "exit": 1,

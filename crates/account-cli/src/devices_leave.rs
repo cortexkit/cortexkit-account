@@ -83,6 +83,37 @@ impl Refused {
         }
     }
 
+    /// The account service wants a pause, and Connected Devices passed that on. `key_gone`: the
+    /// other half of this computer has left already.
+    fn too_many_tries(refusal: &callosum_step::Refusal, key_gone: bool) -> Option<Self> {
+        if !refusal.too_many_tries() {
+            return None;
+        }
+        let refused = if key_gone {
+            Self::new("leave_incomplete", 1, "This computer is out of your account, but its Connected Devices isn't yet, because there were too many tries.")
+        } else {
+            Self {
+                cause: Self::unavailable().cause,
+                ..Self::new(
+                    "connected_devices_unavailable",
+                    4,
+                    "There were too many tries, so this computer isn't out of your account yet.",
+                )
+            }
+        };
+        let seconds = refusal.retry_after_s();
+        let later = if seconds.is_none() {
+            " Try again later."
+        } else {
+            ""
+        };
+        Some(Self {
+            message: format!("{}{later}", refused.message),
+            retry_after_s: seconds,
+            ..refused
+        })
+    }
+
     fn waits() -> Self {
         Self {
             cause: Some(("already_waiting", Group::WAIT, None)),
@@ -672,7 +703,10 @@ async fn ask_about_code(code: &ScannedCode<'_>, json: bool) -> Result<(), Stop> 
         StepFailure::TooOld | StepFailure::Refused(_) => {
             Err(step_refused(&failure, unchanged).into())
         }
-        StepFailure::Unavailable(Some(_)) => Err(Refused::unavailable().into()),
+        StepFailure::Unavailable(Some(refusal)) => {
+            let refused = Refused::too_many_tries(&refusal, false);
+            Err(refused.unwrap_or_else(Refused::unavailable).into())
+        }
         // Nobody knows how far it came, so look.
         StepFailure::Interrupted | StepFailure::Unavailable(None) | StepFailure::Unreadable => {
             let gone = code.approval_is_gone().await;
@@ -857,27 +891,8 @@ async fn take_out_connected_devices(
 /// file remembers stays.
 fn unfinished(key: &Key, refusal: Option<&callosum_step::Refusal>) -> Stop {
     let gone = matches!(key, Key::Gone(_));
-    if let Some(refusal) = refusal.filter(|refusal| refusal.too_many_tries()) {
-        let (code, exit, text) = if gone {
-            ("leave_incomplete", 1, "This computer is out of your account, but its Connected Devices isn't yet, because there were too many tries.")
-        } else {
-            (
-                "connected_devices_unavailable",
-                4,
-                "There were too many tries, so this computer isn't out of your account yet.",
-            )
-        };
-        let seconds = refusal.retry_after_s();
-        let later = if seconds.is_none() {
-            " Try again later."
-        } else {
-            ""
-        };
-        return Refused {
-            retry_after_s: seconds,
-            ..Refused::new(code, exit, format!("{text}{later}"))
-        }
-        .into();
+    if let Some(refused) = refusal.and_then(|refusal| Refused::too_many_tries(refusal, gone)) {
+        return refused.into();
     }
     if gone {
         Refused::new(
