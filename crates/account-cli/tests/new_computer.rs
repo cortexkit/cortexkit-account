@@ -1141,6 +1141,25 @@ fn after_the_join_the_background_checks_the_account_key() {
     assert!(removed.stderr.contains("no request to go on with"));
 }
 
+/// Another device took the computer out before anybody pressed "Continue" on it.
+#[test]
+fn a_removed_computer_is_not_asked_to_finish_anything() {
+    let setup = Setup::new(vec![plan(), second()]);
+    setup
+        .new_computer()
+        .is(&["add", "taken", "added", "done"], 0);
+    setup.service.with(|service| service.key_of = None);
+    let status = setup.run(&["status"]).stdout;
+    assert!(status.contains("was removed from account"), "{status}");
+    assert!(!status.contains("ck setup join"), "{status}");
+
+    let ran = setup.run(&ACCEPT);
+    ran.is(&["refused"], 3);
+    assert_eq!(ran.refused()["message"], TAKEN_BACK);
+    assert_eq!(setup.count("new-accept"), 0);
+    assert!(!setup.state("new-computer.json").exists());
+}
+
 #[test]
 fn a_computer_that_was_accepted_while_it_waited_is_finished_too() {
     let mut setup =

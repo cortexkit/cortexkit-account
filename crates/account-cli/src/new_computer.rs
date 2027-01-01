@@ -1342,11 +1342,29 @@ pub(crate) async fn finish_in_background(
     Some(finish.await)
 }
 
+/// How long somebody who presses "Continue" waits for the account service.
+const ANSWER: Duration = Duration::from_secs(5);
+
+/// Whether the service says that this computer's key for `account` was removed.
+async fn key_was_removed(client: &AccountClient, own: Option<&Machine>, account: &str) -> bool {
+    let Some(own) = own.filter(|own| own.account == account) else {
+        return false;
+    };
+    let signer =
+        VaultSigner::from_env().and_then(|signer| signer.for_machine(own.vault_key_id.as_deref()));
+    let Ok(signer) = signer else {
+        return false;
+    };
+    let token = own.exchange(client, &signer, machine::ACCOUNT_AUD).await;
+    token.is_err_and(|error| {
+        machine::key_was_removed(&error) || machine::account_was_deleted(&error)
+    })
+}
+
 /// Whether the approval of `run` was taken back or declined meanwhile. Until this computer has
 /// joined, only the account service knows, and Connected Devices would go on promising a date.
 /// Without an answer the saved state counts: nothing joins without the service anyway.
 async fn still_allowed(client: &AccountClient, run: &SavedRun) -> Result<(), Refusal> {
-    const ANSWER: Duration = Duration::from_secs(5);
     let paths = Paths {
         machine: machine::state_path()?,
         enrollment: enrollment_state::path()?,

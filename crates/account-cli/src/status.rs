@@ -791,7 +791,9 @@ pub async fn run(client: &AccountClient, json: bool, bare: bool) -> Result<i32, 
         } else {
             None
         };
-        let unused = crate::new_computer::waits_for_a_person().await;
+        let outside = report.key_removed
+            || matches!(&report.joining, Some(joining) if joining.state == devices::JoiningState::Cancelled);
+        let unused = !outside && crate::new_computer::waits_for_a_person().await;
         write_human(&report, bare, connected, unused)
     };
     if let Err(error) = delivery {

@@ -41,6 +41,14 @@ pub async fn accept(client: &AccountClient, json: bool) -> Result<(), Refusal> {
     let status = steps.status(&clock).await?;
     let own = Machine::load(&machine::state_path()?).ok();
     let joined = own.as_ref().filter(|own| own.key_id.is_some());
+    if let (None, Some(page)) = (&run, &known) {
+        // Somebody can have removed it between the page and this.
+        let removed = super::key_was_removed(client, joined, &page.account);
+        if tokio::time::timeout(super::ANSWER, removed).await == Ok(true) {
+            saved::forget_page(&page_path)?;
+            return Err(Refusal::TakenBack);
+        }
+    }
     let request = match (&known, status.accepted) {
         (Some(known), _) => Some(known.request.clone()),
         (None, Some(_)) => status.enrollment_id.clone(),
