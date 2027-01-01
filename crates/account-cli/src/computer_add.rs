@@ -314,6 +314,9 @@ pub(crate) fn moment(ms: u64, now_ms: u64) -> String {
 }
 
 const UNKNOWN: &str = "Connected Devices gave no reason that this version knows.";
+/// After a yes that came to nothing, the new computer may have given up.
+const NEXT_CODE: &str =
+    "Use the code that the new computer shows now. If it shows none any more, start again there.";
 pub(crate) const NOT_IN_TIME: &str =
     "It took too long. Use the code that the new computer shows now.";
 
@@ -369,9 +372,9 @@ fn sentence(reason: &str, retry_after_s: Option<u64>, now_ms: u64) -> Option<Str
         "key_retired" => "The new computer needs a new key first. Start again there.".into(),
         "rate_limited" | "challenge_limit" => format!("Too many tries. Try again {again}."),
         "declined" => "It was declined on this computer.".into(),
-        "not_stored" => "It didn't confirm in time, or it couldn't save the account. See whether its disk is full, then use the code that it shows now.".into(),
-        "interrupted" => "Connected Devices on this computer restarted in between. Use the code that the new computer shows now.".into(),
-        "ended" => "The approval ended before it had joined. Use the code that it shows now.".into(),
+        "not_stored" => format!("It didn't confirm in time, or it couldn't save the account. See whether its disk is full. {NEXT_CODE}"),
+        "interrupted" => format!("Connected Devices on this computer restarted in between. {NEXT_CODE}"),
+        "ended" => format!("The approval ended before it had joined. {NEXT_CODE}"),
         "fed_operator_confirmation_refused" => "It wasn't confirmed that it's you.".into(),
         "fed_operator_app_only" => "On this computer, only Alfonso itself may confirm this. Add the new computer there.".into(),
         "fed_not_ready" | "not_ready" | "not_running" => "Connected Devices isn't ready yet. Try again in a minute.".into(),

@@ -1269,14 +1269,14 @@ fn transport_error_text(error: &reqwest::Error) -> String {
     if let Some(text) = proxy_fault_text(error) {
         return text.into();
     }
-    format!(
-        "account-service request failed: {}",
-        if error.is_timeout() {
-            "request timed out"
-        } else {
-            "connection or request error"
-        }
-    )
+    let what = if error.is_timeout() {
+        "CortexKit's service didn't answer in time."
+    } else if error.is_connect() {
+        "This computer can't reach CortexKit's service."
+    } else {
+        "The connection to CortexKit's service broke off."
+    };
+    format!("{what} Check this computer's internet connection, then try again.")
 }
 
 /// Why rustls refused the certificate, if that is the cause anywhere in the chain of `root`.

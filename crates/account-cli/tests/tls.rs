@@ -359,7 +359,7 @@ async fn unknown_authority_certificate_is_refused_before_anything_is_sent() {
         stderr.contains("This computer doesn't trust the certificate of 127.0.0.1."),
         "{stderr}"
     );
-    assert!(!stderr.contains("connection or request error"), "{stderr}");
+    assert!(!stderr.contains("internet connection"), "{stderr}");
     assert!(!dir.path().join("token").exists());
 
     let observation = rx
@@ -418,7 +418,7 @@ async fn non_certificate_connection_failure_keeps_its_message() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains("account-service request failed: connection or request error"),
+        stderr.contains("Check this computer's internet connection, then try again."),
         "{stderr}"
     );
     assert!(!stderr.contains("doesn't trust"), "{stderr}");
