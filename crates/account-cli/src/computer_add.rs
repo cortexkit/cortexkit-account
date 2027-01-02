@@ -354,7 +354,7 @@ fn sentence(reason: &str, retry_after_s: Option<u64>, now_ms: u64) -> Option<Str
         "update_there" => "CortexKit on the new computer is too old for this one. Update it there first.".into(),
         "in_other_account" | "enrolled_elsewhere" => "The new computer belongs to another account. Take it out there first: run `ck account devices leave` on it.".into(),
         "this_computer" => "That is the code of this very computer. Type the one that the new computer shows.".into(),
-        "not_enrolled" => "This computer isn't in an account yet. Run `ck account login --pair` first.".into(),
+        "not_enrolled" => "Connected Devices on this computer isn't signed in to your account yet. Run `ck account login --pair` first.".into(),
         // The account service answers `not_found` on every route while the account doesn't have this.
         "not_offered" | "not_found" => "Your account can't add computers with a code yet. Run `ck account login --pair` on the new computer instead.".into(),
         "not_connected" => "This computer can't reach CortexKit right now. Check its internet connection, then try again.".into(),
