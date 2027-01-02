@@ -69,7 +69,7 @@ pub enum Command {
     },
     /// Remove a computer by its exact name or key ID. Removing another computer needs a fresh sign-in.
     ///
-    /// Either name from `ck account devices list` works. If more than one computer matches, use a key ID.
+    /// The name as `ck account devices list` shows it works, and so does each of two names. If more than one computer matches, use a key ID.
     ///
     /// To remove this very computer, use `this-computer` or its key ID. A name that turns out
     /// to be this computer asks first, and without a terminal it is refused.

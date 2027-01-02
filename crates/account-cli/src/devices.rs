@@ -2329,10 +2329,16 @@ fn matching_names<'a>(names: ComputerNames<'a>, target: &str, jwt: &str) -> [Opt
     [account, connected]
 }
 
+/// Whether `target` is the list's whole "name (other name)" for a computer with two names.
+fn is_listed_pair(names: ComputerNames<'_>, target: &str, jwt: &str) -> bool {
+    names.connected_label(&[jwt]).is_some() && machine::nfc_name(&names.shown(&[jwt])) == target
+}
+
 fn listed_name_matches(names: ComputerNames<'_>, target: &str, jwt: &str) -> bool {
-    matching_names(names, target, jwt)
-        .into_iter()
-        .any(|name| name.is_some())
+    is_listed_pair(names, target, jwt)
+        || matching_names(names, target, jwt)
+            .into_iter()
+            .any(|name| name.is_some())
 }
 
 fn ambiguous_computers<'a>(
@@ -2378,7 +2384,8 @@ fn resolve_computer<'a>(
         // The list is only used to add a name. An exact key ID works without it.
         return Ok(keys.find(|key| key.key_id == *target));
     }
-    if display::text(target, COMPUTER_NAME_CHARS) != *target {
+    // Room for both names and the brackets around the second.
+    if display::text(target, 2 * COMPUTER_NAME_CHARS + 3) != *target {
         return Err(unknown_computer());
     }
     // Hidden characters can make two listed names look identical. Count all such rows
@@ -2398,14 +2405,18 @@ fn resolve_computer<'a>(
             jwt,
         ));
     }
-    if target == "[unavailable]"
-        || !matching_names(key.names(local), target, jwt)
-            .into_iter()
-            .flatten()
-            .any(|name| {
-                display::text(name, COMPUTER_NAME_CHARS + 1).chars().count() <= COMPUTER_NAME_CHARS
-            })
-    {
+    let names = key.names(local);
+    let complete = |name: &str| {
+        display::text(name, COMPUTER_NAME_CHARS + 1).chars().count() <= COMPUTER_NAME_CHARS
+    };
+    let single = matching_names(names, target, jwt)
+        .into_iter()
+        .flatten()
+        .any(complete);
+    let pair = is_listed_pair(names, target, jwt)
+        && complete(names.account)
+        && names.connected.is_some_and(complete);
+    if target == "[unavailable]" || !single && !pair {
         return Err(DevicesError::Usage(
             "The list doesn't show the full name. Nothing was removed. Use the key ID from `ck account devices list`.".into(),
         ));

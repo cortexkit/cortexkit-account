@@ -73,9 +73,44 @@ fn ambiguous_connected_names_refuse_before_sign_in_and_show_both_candidates() {
     }
 }
 
+/// "name (other name)", copied from the list, where one of the two isn't shown in full.
+#[test]
+fn a_listed_pair_of_names_removes_nothing_if_one_of_them_is_cut_off() {
+    let long = "x".repeat(65);
+    let cut = &long[..64];
+    for (account, connected, input) in [
+        (TARGET, long.as_str(), format!("{cut} ({TARGET})")),
+        (long.as_str(), "Beech", format!("Beech ({cut})")),
+    ] {
+        let mut steps = token_steps();
+        steps.push(linked_keys_step(json!([
+            live_key(KEY_ID, "Other host", None),
+            linked_key(target_key(account), LINKED),
+        ])));
+        let run = run_cli_with_setup(
+            steps,
+            &[&input],
+            Input::Pipe,
+            HandoffMode::Paste,
+            "",
+            Stdio::piped(),
+            |home| {
+                callosum_list_helper(
+                    home,
+                    json!({"reply":{"devices":[{"public_key":LINKED,"name":connected}]}}),
+                );
+            },
+        );
+        run.success(false);
+        run.counts(0, [0; 7]);
+        run.text("The list doesn't show the full name. Nothing was removed.");
+    }
+}
+
 #[test]
 fn removal_by_either_name_or_key_keeps_the_exact_signed_wire_contract() {
-    for target in ["Beech", TARGET, OTHER_KEY_ID] {
+    let both = format!("Beech ({TARGET})");
+    for target in ["Beech", TARGET, both.as_str(), OTHER_KEY_ID] {
         let ceremony = Ceremony::new("email", HandoffMode::Paste);
         let mut steps = happy_steps(&ceremony, TARGET, PAIRED, PAIRED, "removed");
         steps[2] = linked_keys_step(json!([
