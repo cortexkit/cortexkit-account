@@ -305,18 +305,11 @@ impl Report {
     /// What can be said when this computer's own files or its vault can't be read.
     pub(crate) fn unread(error: &DevicesError) -> Self {
         use crate::deletion::TerminalRefusal;
-        use machine::Error;
         if TerminalRefusal::from_error(error) == Some(TerminalRefusal::Deleted) {
             return Self::account_deleted();
         }
         let code = match error {
-            DevicesError::Machine(
-                Error::Vault
-                | Error::VaultLocked
-                | Error::VaultKeyGone
-                | Error::Helper(_)
-                | Error::VaultProcess(_),
-            ) => "vault_error",
+            DevicesError::Machine(error) if error.is_from_vault() => "vault_error",
             _ => "state_error",
         };
         machine::state_path()

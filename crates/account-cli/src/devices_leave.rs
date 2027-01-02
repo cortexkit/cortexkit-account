@@ -217,16 +217,7 @@ impl From<DevicesError> for Stop {
             ) => "service_refused",
             (Some(ClientError::MalformedResponse(_)), _) => "malformed_response",
             (Some(ClientError::ResponseTooLarge), _) => "response_too_large",
-            (
-                _,
-                Some(
-                    MachineError::Vault
-                    | MachineError::VaultLocked
-                    | MachineError::VaultKeyGone
-                    | MachineError::Helper(_)
-                    | MachineError::VaultProcess(_),
-                ),
-            ) => "vault_error",
+            (_, Some(error)) if error.is_from_vault() => "vault_error",
             (_, Some(MachineError::State(_) | MachineError::Io(_))) => "state_error",
             _ if matches!(error, DevicesError::State(_)) => "state_error",
             _ if matches!(

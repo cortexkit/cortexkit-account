@@ -113,6 +113,7 @@ impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         match error {
             Error::Client(error) => Self::Service(error),
+            Error::VaultDeclined => Self::NotConfirmed,
             error => Self::Machine(error),
         }
     }
@@ -154,11 +155,7 @@ impl Refusal {
             },
             Self::Machine(error) => match error {
                 Error::EnrollmentBusy => "enrollment_busy",
-                Error::Vault
-                | Error::VaultLocked
-                | Error::VaultKeyGone
-                | Error::Helper(_)
-                | Error::VaultProcess(_) => "vault_error",
+                error if error.is_from_vault() => "vault_error",
                 Error::State(_) => "state_error",
                 Error::Io(_) => "io_error",
                 Error::EnrollmentIdentityMismatch | Error::InvalidIdentity => "invalid_identity",
@@ -358,8 +355,11 @@ fn step_text(error: &StepError) -> String {
 fn machine_text(error: &Error) -> String {
     match error {
         Error::EnrollmentBusy => "Another window is adding this computer or signing it in right now. Finish it there or close it, then try again.".into(),
-        Error::VaultLocked => error.to_string(),
-        Error::Vault | Error::VaultKeyGone | Error::Helper(_) | Error::VaultProcess(_) => {
+        Error::VaultLocked | Error::VaultRefused | Error::VaultCannotAsk => error.to_string(),
+        Error::Helper(_) => {
+            "A part of CortexKit is missing on this computer. Run its Setup again, then try again.".into()
+        }
+        Error::Vault | Error::VaultKeyGone | Error::VaultProcess(_) => {
             "The Credential Vault on this computer didn't answer. Try again in a minute.".into()
         }
         Error::State(_) | Error::Io(_) => {

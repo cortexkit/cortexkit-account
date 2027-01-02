@@ -392,6 +392,10 @@ fn keys(root: &Path) -> Vec<String> {
 fn machine(root: &Path, config: &Value, args: &[String]) {
     let path = root.join("key-present");
     let mut keys = keys(root);
+    if let Some(code) = config["codes"]["vault_refuses"][&args[0]].as_i64() {
+        eprintln!("error: the vault's own reason");
+        std::process::exit(code.try_into().unwrap());
+    }
     match args[0].as_str() {
         "grant" if config["mode"] == "pair-login" => {
             assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);

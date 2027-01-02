@@ -225,3 +225,44 @@ fn continue_that_comes_too_late_takes_no_files_from_another_run() {
         assert!(setup.keeps_nothing());
     }
 }
+
+/// "Didn't answer" would send the person away to wait, although the vault has said no, or a part
+/// of CortexKit is missing.
+#[test]
+fn a_refusal_of_the_vault_is_not_called_silence() {
+    const SILENCE: &str = "didn't answer";
+    for verb in ["mint-signing-key", "grant"] {
+        for (exit, code, ends_with, says) in [
+            (7, "not_confirmed", 3, "nobody confirmed on this computer"),
+            (8, "vault_error", 1, "couldn't ask you to verify it's you"),
+            (1, "vault_error", 1, "ck auth status"),
+        ] {
+            let setup = Setup::new(vec![]).with("vault_refuses", json!({ verb: exit }));
+            let ran = setup.new_computer();
+            ran.is(&["refused"], ends_with);
+            let refused = ran.refused();
+            assert_eq!(refused["code"], code, "{verb} {exit}");
+            let message = refused["message"].as_str().unwrap();
+            assert!(message.contains(says), "{message}");
+            assert!(!message.contains(SILENCE), "{message}");
+            assert!(setup.keeps_nothing());
+        }
+    }
+
+    let setup = Setup::new(vec![]);
+    let refusal = |command: &mut Command| {
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(line["code"], "vault_error");
+        line["message"].as_str().unwrap().to_owned()
+    };
+    let missing = refusal(setup.command(&NEW).env_remove("CK_AUTH_BIN"));
+    assert!(missing.contains("Run its Setup again"), "{missing}");
+    let silent = refusal(
+        setup
+            .command(&NEW)
+            .env("CK_AUTH_BIN", setup.dir.path().join("absent")),
+    );
+    assert!(silent.contains(SILENCE), "{silent}");
+}

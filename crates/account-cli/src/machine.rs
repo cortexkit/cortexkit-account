@@ -108,6 +108,15 @@ pub enum Error {
     Vault,
     #[error("{}", crate::helper_io::VAULT_LOCKED_MESSAGE)]
     VaultLocked,
+    /// It answered, and the reason is only on its own error output, which isn't passed on.
+    #[error(
+        "The Credential Vault refused what this needs from it. See what it says: ck auth status"
+    )]
+    VaultRefused,
+    #[error("You didn't confirm that it's you, so nothing was changed in the Credential Vault. Run the command again to be asked again.")]
+    VaultDeclined,
+    #[error("This computer couldn't ask you to verify it's you, so nothing was changed in the Credential Vault. Sign in at this computer's screen with CortexKit running, then try again.")]
+    VaultCannotAsk,
     #[error("You didn't confirm that it's you, so nothing was approved.")]
     ApprovalVerificationDeclined,
     #[error("This computer couldn't ask you to verify it's you, so nothing was approved. You can approve on another of your devices.")]
@@ -157,6 +166,24 @@ pub enum Error {
     State(#[from] crate::secret_file::SecretFileError),
     #[error(transparent)]
     Flow(#[from] crate::flow::FlowError),
+}
+
+impl Error {
+    /// Whether a step in the Credential Vault failed, for the commands that give only that much
+    /// as their code.
+    pub(crate) fn is_from_vault(&self) -> bool {
+        matches!(
+            self,
+            Self::Vault
+                | Self::VaultLocked
+                | Self::VaultRefused
+                | Self::VaultDeclined
+                | Self::VaultCannotAsk
+                | Self::VaultKeyGone
+                | Self::Helper(_)
+                | Self::VaultProcess(_)
+        )
+    }
 }
 
 pub enum EnrollmentProgress<'a> {

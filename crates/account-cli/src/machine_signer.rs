@@ -217,7 +217,11 @@ impl VaultSigner {
             return Err(Error::VaultLocked);
         }
         if !reply.status.success() {
-            return Err(Error::Vault);
+            return Err(match reply.status.code() {
+                Some(7) => Error::VaultDeclined,
+                Some(8) => Error::VaultCannotAsk,
+                _ => Error::VaultRefused,
+            });
         }
         Ok(reply.stdout)
     }
