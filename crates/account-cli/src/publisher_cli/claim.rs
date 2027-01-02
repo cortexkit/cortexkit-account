@@ -32,6 +32,20 @@ struct Started {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum BrowserStart {
+    Authorize(Started),
+    Direct(DirectClaim),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum DirectClaim {
+    Claimed { attempt_id: String },
+    Refused { attempt_id: String, reason: String },
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum ClaimState {
     Pending,
@@ -76,9 +90,38 @@ pub(super) async fn run(
     }
     let deadline = Instant::now() + CLAIM_TIMEOUT;
     if started.status != StatusCode::CREATED {
+        if output.is_json() && has_refusal(&started, StatusCode::CONFLICT, DELETION_PENDING) {
+            return Err(claim_refusal_with_pause(
+                DELETION_PENDING,
+                started.retry_after,
+            ));
+        }
         return Err(http_refusal(&started));
     }
-    let started: Started = decode(&started, StatusCode::CREATED, Some(&attestation))?;
+    let started = if output.is_json() {
+        match decode(&started, StatusCode::CREATED, Some(&attestation))? {
+            BrowserStart::Authorize(authorize) => authorize,
+            BrowserStart::Direct(DirectClaim::Claimed { attempt_id }) => {
+                if !valid_attempt_id(&attempt_id) {
+                    return Err(Error::CatalogReply);
+                }
+                return Ok(followup.attestation);
+            }
+            BrowserStart::Direct(DirectClaim::Refused { attempt_id, reason }) => {
+                if !valid_attempt_id(&attempt_id) {
+                    return Err(Error::CatalogReply);
+                }
+                // A direct claim reports an owned name as a terminal refusal instead of
+                // HTTP 409. The key recovery request still checks who owns the name.
+                if allow_scope_taken && reason == "scope_taken" {
+                    return Ok(followup.attestation);
+                }
+                return Err(claim_refusal_with_pause(&reason, started.retry_after));
+            }
+        }
+    } else {
+        decode(&started, StatusCode::CREATED, Some(&attestation))?
+    };
     let secrets = [&attestation[..], &bearer, &followup.attestation];
     let url = authorization_url(
         &started.authorize_url,
@@ -265,6 +308,69 @@ fn claim_refusal_with_pause(reason: &str, retry_after_s: Option<u64>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn publisher_wire_matches_catalog_claim_bodies_and_decodes_every_reply() {
+        let recording: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/publisher-name-v1/catalog.json"
+        ))
+        .unwrap();
+        for case in recording["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let request = &case["request"];
+            if let Some(raw) = request["body"].as_str() {
+                let fields: Value = serde_json::from_str(raw).unwrap();
+                let actual = serde_json::to_string(&ClaimRequest {
+                    org: fields["org"].as_str(),
+                    attestation: fields["attestation"].as_str().unwrap(),
+                })
+                .unwrap();
+                if name == "direct-refusal-unknown-member" {
+                    assert_ne!(serde_json::from_str::<Value>(&actual).unwrap(), fields);
+                } else {
+                    assert!(actual == raw, "claim wire body differs for {name}");
+                }
+            }
+            let reply = &case["reply"];
+            let raw = reply["body"].as_str().unwrap();
+            let fields: Value = serde_json::from_str(raw).unwrap();
+            let status =
+                StatusCode::from_u16(reply["status"].as_u64().unwrap().try_into().unwrap())
+                    .unwrap();
+            let wire = RawReply {
+                status,
+                retry_after: None,
+                body: Zeroizing::new(raw.as_bytes().to_vec()),
+            };
+            match status {
+                StatusCode::CREATED => match decode(&wire, status, None).unwrap() {
+                    BrowserStart::Authorize(start) => {
+                        assert_eq!(start.attempt_id, fields["attempt_id"]);
+                        assert_eq!(start.authorize_url, fields["authorize_url"]);
+                    }
+                    BrowserStart::Direct(DirectClaim::Claimed { attempt_id }) => {
+                        assert_eq!(fields["state"], "claimed");
+                        assert_eq!(attempt_id, fields["attempt_id"]);
+                    }
+                    BrowserStart::Direct(DirectClaim::Refused { attempt_id, reason }) => {
+                        assert_eq!(fields["state"], "refused");
+                        assert_eq!(attempt_id, fields["attempt_id"]);
+                        assert_eq!(reason, fields["reason"]);
+                    }
+                },
+                StatusCode::OK => match decode(&wire, status, None).unwrap() {
+                    ClaimState::Claimed => assert_eq!(fields["state"], "claimed"),
+                    ClaimState::Refused { reason } => assert_eq!(reason, fields["reason"]),
+                    _ => panic!("unexpected poll state for {name}"),
+                },
+                _ => assert_eq!(
+                    refusal_code(&wire).as_deref(),
+                    fields["error"]["code"].as_str()
+                ),
+            }
+        }
+    }
 
     #[test]
     fn a_catalog_that_asks_for_no_pause_is_still_asked_slowly() {

@@ -50,7 +50,7 @@ impl MethodKind {
         }
     }
 
-    pub(crate) fn login_method(&self) -> Option<LoginMethod> {
+    pub fn login_method(&self) -> Option<LoginMethod> {
         Some(match self {
             Self::Github => LoginMethod::Github,
             Self::Google => LoginMethod::Google,
@@ -354,10 +354,7 @@ impl Report {
 const DELETION_STATUS_UNAVAILABLE: &str = "deletion_status_unavailable";
 const DELETION_STATUS_MESSAGE: &str = "Deletion status: unavailable";
 
-pub(crate) async fn read_account(
-    client: &AccountClient,
-    jwt: &str,
-) -> Result<AccountSelf, ClientError> {
+pub async fn read_account(client: &AccountClient, jwt: &str) -> Result<AccountSelf, ClientError> {
     client
         .machine_request(Method::GET, "/v1/machine/account", None, Some(jwt), None)
         .await

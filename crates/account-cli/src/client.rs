@@ -951,7 +951,6 @@ pub struct DeviceStart {
     pub login_handle: Zeroizing<String>,
     pub user_code: String,
     pub verification_uri: String,
-    pub verification_uri_complete: Option<serde_json::Value>,
     pub interval: u64,
     pub expires_in: u64,
 }

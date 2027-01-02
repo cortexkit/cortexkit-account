@@ -1,3 +1,4 @@
+mod browser;
 mod claim;
 mod output;
 
@@ -5,10 +6,7 @@ use clap::Args;
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError, RawReply},
     deletion::{TerminalRefusal, ACCOUNT_DELETED},
-    flow::{
-        authenticate, authenticate_device, Authenticated, Binding, CatalogBinding, FlowError,
-        LoginMethod,
-    },
+    flow::{authenticate, Authenticated, Binding, CatalogBinding, FlowError, LoginMethod},
     machine,
     machine_signer::{MachineSigner, VaultSigner},
     new_computer::Ending,
@@ -30,14 +28,14 @@ pub const HELP: &str = "Register a publisher key for a catalog scope (--scope <n
     owned by an organization you administer. The private key stays in your vault. This command also grants Entorhinal read and sign access to the key so `ck packages publish` can publish with it. If the key \
     is already registered, this command prints its fingerprint without asking you to sign in again.\n\n\
 Notes for --json:\n\
-Only GitHub and Google sign-in are supported. Nothing is asked in a terminal and the app opens all links. Standard output has one flushed JSON object per line, with an event:\n\
+This computer must be signed in to CortexKit. Sign in again in the browser without copying a code, using GitHub, Google, Apple, a passkey or an emailed code. Without --method, use GitHub if linked, otherwise the account's first available method. A personal name that matches your GitHub sign-in can be claimed without a second link. Nothing is asked in a terminal and the app opens all links. Standard output has one flushed JSON object per line, with an event:\n\
   confirm: The vault may ask you to verify it's you. One line can stand for up to three questions in a row.\n\
-  link: step (sign_in or github), url, sensitive (true), and code for device sign-in, even if the link includes it. A step may be repeated.\n\
+  link: step (sign_in or github), url and sensitive (true). The sign_in link also has method, comparison_phrase and, when available, open (the local URL the app can open). A step may be repeated.\n\
   waiting: for (sign_in or github), after its link.\n\
   done: scope (without @), key_id, fingerprint and already (true when the key was registered before this run and no sign-in was needed).\n\
   refused: code, message and retry_after_s if the service gave a delay.\n\
 The last line is done or refused unless the run is stopped. Closing piped stdin or signalling the process stops the run. A key on another computer is not replaced without --replace.\n\n\
-Refusal codes include other_key_exists, former_key, vault_error, unsupported_method, sign_in_cancelled, sign_in_timeout, claim_refused, catalog_unreachable, malformed_response, scope_unknown, name_invalid, not_org_admin, key_reused, rate_limited and account_unavailable. Known account and catalog refusals keep their service codes.";
+Refusal codes include not_signed_in, not_confirmed, account_mismatch, other_key_exists, former_key, vault_error, sign_in_cancelled, sign_in_timeout, claim_refused, catalog_unreachable, malformed_response, scope_unknown, name_invalid, not_org_admin, key_reused, rate_limited and account_unavailable. Known account and catalog refusals keep their service codes.";
 
 #[derive(Args)]
 pub struct Command {
@@ -48,8 +46,8 @@ pub struct Command {
     #[arg(long, value_name = "ULID", value_parser = org)]
     org: Option<String>,
     /// Sign-in method (GitHub by default).
-    #[arg(long, value_enum, default_value_t = LoginMethod::Github)]
-    method: LoginMethod,
+    #[arg(long, value_enum)]
+    method: Option<LoginMethod>,
     /// Stream JSON lines for an app instead of opening a browser or prompting in a terminal.
     #[arg(long)]
     pub json: bool,
@@ -151,12 +149,6 @@ pub async fn run_json(
     if paste {
         return Output::refuse(Error::PasteUnsupported);
     }
-    match command.method {
-        LoginMethod::Github | LoginMethod::Google => {}
-        LoginMethod::Apple | LoginMethod::Passkey | LoginMethod::Email => {
-            return Output::refuse(Error::UnsupportedMethod);
-        }
-    }
     let mut ending = Ending::watch();
     let result = tokio::select! {
         biased;
@@ -170,6 +162,13 @@ pub async fn run_json(
 }
 
 async fn provision(command: Command, account_url: &str, output: Output) -> Result<(), Error> {
+    let sign_in = match output {
+        Output::Terminal { no_browser } => SignIn::Terminal {
+            method: command.method.unwrap_or(LoginMethod::Github),
+            no_browser,
+        },
+        Output::Json => SignIn::Browser(browser::load()?, command.method),
+    };
     #[cfg(not(feature = "test-seam"))]
     let catalog_url = CATALOG_ORIGIN;
     #[cfg(feature = "test-seam")]
@@ -234,22 +233,15 @@ async fn provision(command: Command, account_url: &str, output: Output) -> Resul
         org,
     };
     let (mut attestation, combined_completion) = if unclaimed || recover {
-        let signed_in = sign_in(
-            &account,
-            command.method,
-            Binding::CatalogClaim { followup: binding },
-            output,
-        )
-        .await?;
+        let signed_in = sign_in
+            .authenticate(&account, Binding::CatalogClaim { followup: binding })
+            .await?;
         let completed = Instant::now();
         let attestation =
             claim::run(&catalog, &scope_path, org, signed_in, output, recover).await?;
         (attestation, Some(completed))
     } else {
-        (
-            key_login(&account, command.method, binding, output).await?,
-            None,
-        )
+        (sign_in.key(&account, binding).await?, None)
     };
 
     let path = format!("{scope_path}/keys/{route}");
@@ -260,7 +252,7 @@ async fn provision(command: Command, account_url: &str, output: Output) -> Resul
     {
         let approval = if recover { "recovery" } else { "first-key" };
         output.human_line(format_args!("The {approval} approval expired during the GitHub step. Sign in again to register the key."));
-        attestation = key_login(&account, command.method, binding, output).await?;
+        attestation = sign_in.key(&account, binding).await?;
         registered = post_key(&catalog, &path, &attestation, binding).await?;
     }
     if recover && has_refusal(&registered, StatusCode::CONFLICT, "action_not_allowed") {
@@ -269,7 +261,7 @@ async fn provision(command: Command, account_url: &str, output: Output) -> Resul
             action: "first_key",
             ..binding
         };
-        attestation = key_login(&account, command.method, binding, output).await?;
+        attestation = sign_in.key(&account, binding).await?;
         let path = format!("{scope_path}/keys/first");
         registered = post_key(&catalog, &path, &attestation, binding).await?;
     } else if recover && has_refusal(&registered, StatusCode::FORBIDDEN, "attestation_invalid") {
@@ -321,35 +313,39 @@ fn claim_age(completed: Instant, _command: &Command) -> Duration {
     age
 }
 
-async fn key_login(
-    account: &AccountClient,
-    method: LoginMethod,
-    binding: CatalogBinding<'_>,
-    output: Output,
-) -> Result<Zeroizing<String>, FlowError> {
-    Ok(
-        sign_in(account, method, Binding::CatalogKey(binding), output)
-            .await?
-            .token,
-    )
+enum SignIn {
+    Terminal {
+        method: LoginMethod,
+        no_browser: bool,
+    },
+    Browser(machine::Machine, Option<LoginMethod>),
 }
 
-async fn sign_in(
-    account: &AccountClient,
-    method: LoginMethod,
-    binding: Binding<'_>,
-    output: Output,
-) -> Result<Authenticated, FlowError> {
-    match output {
-        Output::Terminal { no_browser } => {
-            authenticate(account, method, None, false, binding, no_browser).await
+impl SignIn {
+    async fn authenticate(
+        &self,
+        account: &AccountClient,
+        binding: Binding<'_>,
+    ) -> Result<Authenticated, Error> {
+        match self {
+            Self::Terminal { method, no_browser } => {
+                Ok(authenticate(account, *method, None, false, binding, *no_browser).await?)
+            }
+            Self::Browser(machine, requested) => {
+                browser::authenticate(account, machine, *requested, binding).await
+            }
         }
-        Output::Json => {
-            authenticate_device(account, method, binding, |url, code| {
-                output::link("sign_in", url, Some(code))
-            })
-            .await
-        }
+    }
+
+    async fn key(
+        &self,
+        account: &AccountClient,
+        binding: CatalogBinding<'_>,
+    ) -> Result<Zeroizing<String>, Error> {
+        Ok(self
+            .authenticate(account, Binding::CatalogKey(binding))
+            .await?
+            .token)
     }
 }
 
@@ -534,7 +530,7 @@ fn ensure_entorhinal_grants(
     output: Output,
 ) -> Result<bool, Error> {
     let key_id = signer.credential_id().to_owned();
-    let (have_read, have_sign) = existing_entorhinal_grants(signer, &key_id)?;
+    let (have_read, have_sign) = existing_entorhinal_grants(signer, &key_id, output)?;
     // We list the vault's grants first and only grant the missing operations, so a
     // rerun with both grants present makes no `grant` calls at all. We do not rely
     // on `ck auth grant` treating a duplicate as success.
@@ -545,36 +541,52 @@ fn ensure_entorhinal_grants(
         output.confirm();
     }
     if !have_read {
-        grant_entorhinal(signer, &key_id, "read")?;
+        grant_entorhinal(signer, &key_id, "read", output)?;
     }
     if !have_sign {
-        grant_entorhinal(signer, &key_id, "sign")?;
+        grant_entorhinal(signer, &key_id, "sign", output)?;
     }
     Ok(false)
 }
 
-fn existing_entorhinal_grants(signer: &VaultSigner, key_id: &str) -> Result<(bool, bool), Error> {
+fn existing_entorhinal_grants(
+    signer: &VaultSigner,
+    key_id: &str,
+    output: Output,
+) -> Result<(bool, bool), Error> {
     let command = || "ck auth grants".to_owned();
     let failed = || Error::EntorhinalGrant { command: command() };
     let table = signer
         .grants()
-        .map_err(|error| grant_error(error, command()))?;
+        .map_err(|error| grant_error(error, command(), output))?;
     let granted = |operation| {
         vault_grants::granted(&table, "entorhinal", key_id, operation).ok_or_else(failed)
     };
     Ok((granted("read")?, granted("sign")?))
 }
 
-fn grant_entorhinal(signer: &VaultSigner, key_id: &str, operation: &str) -> Result<(), Error> {
+fn grant_entorhinal(
+    signer: &VaultSigner,
+    key_id: &str,
+    operation: &str,
+    output: Output,
+) -> Result<(), Error> {
     signer
         .grant(ENTORHINAL_PRINCIPAL, operation)
-        .map_err(|error| grant_error(error, entorhinal_grant_command(key_id, operation)))
+        .map_err(|error| grant_error(error, entorhinal_grant_command(key_id, operation), output))
 }
 
 /// Names the command that a person can run by hand, unless `ck auth` itself is missing.
-fn grant_error(error: machine::Error, command: String) -> Error {
+fn grant_error(error: machine::Error, command: String, output: Output) -> Error {
     match error {
         machine::Error::Helper(_) => error.into(),
+        machine::Error::VaultDeclined
+        | machine::Error::VaultCannotAsk
+        | machine::Error::VaultLocked
+            if output.is_json() =>
+        {
+            error.into()
+        }
         _ => Error::EntorhinalGrant { command },
     }
 }
@@ -597,8 +609,10 @@ fn former_key_text(replaced: bool, scope: &str, org: Option<&str>, key_id: &str)
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Publisher key setup in a window supports GitHub and Google sign-in.")]
-    UnsupportedMethod,
+    #[error("This computer isn't signed in to CortexKit.")]
+    NotSignedIn,
+    #[error(transparent)]
+    BrowserSignIn(machine::Error),
     #[error("Publisher key sign-in does not accept a pasted completion code.")]
     PasteUnsupported,
     #[error("The scope already has a publisher key that isn't on this computer. Replacing it ends the other key's publishing access.")]

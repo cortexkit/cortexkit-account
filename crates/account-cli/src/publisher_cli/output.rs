@@ -1,7 +1,8 @@
 //! `publisher-key --json` writes one flushed JSON object per line. `confirm` says that the
 //! vault may ask you to verify it's you; one event can stand for up to three questions in a row.
-//! `link` carries `step` (`sign_in` or `github`), `url`, `sensitive: true` and a `code` for
-//! device sign-in only. `waiting` follows with `for` set to the same step. A step may recur.
+//! `link` carries `step` (`sign_in` or `github`), `url` and `sensitive: true`. Browser sign-in
+//! also carries `method`, `comparison_phrase` and, when available, `open`. `waiting` follows
+//! with `for` set to the same step. A step may recur. A direct claim has no `github` step.
 //! The last line is `done` (scope, key_id, fingerprint, already) or `refused` (code, message
 //! and, if supplied by the service, retry_after_s). Stopping the run needs no last line.
 
@@ -10,7 +11,7 @@ use crate::{exit_code, json_line, json_line::write as write_event, login_output,
 use cortexkit_account_cli::{
     client::{refusal_text, ClientError, Pause},
     deletion::{TerminalRefusal, ACCOUNT_DELETED, DELETION_PENDING},
-    flow::{open_browser, FlowError},
+    flow::{open_browser, FlowError, LoginMethod},
     machine::{self, Error as VaultError},
     machine_signer::VAULT_MAY_ASK,
 };
@@ -52,7 +53,7 @@ impl Output {
                 println!("Authorize the scope claim with GitHub in your browser.");
                 open_browser(url, no_browser)?;
             }
-            Self::Json => link("github", url, None)?,
+            Self::Json => write_link("github", json_line::link(url))?,
         }
         Ok(())
     }
@@ -98,12 +99,23 @@ impl Output {
     }
 }
 
-pub(super) fn link(step: &str, url: &Url, code: Option<&str>) -> io::Result<()> {
+pub(super) fn sign_in_link(
+    method: LoginMethod,
+    url: &Url,
+    open: Option<&Url>,
+    comparison_phrase: &str,
+) -> io::Result<()> {
     let mut line = json_line::link(url);
-    line["step"] = json!(step);
-    if let Some(code) = code {
-        line["code"] = json!(code);
+    line["method"] = json!(method.as_str());
+    line["comparison_phrase"] = json!(comparison_phrase);
+    if let Some(open) = open {
+        line["open"] = json!(open.as_str());
     }
+    write_link("sign_in", line)
+}
+
+fn write_link(step: &str, mut line: serde_json::Value) -> io::Result<()> {
+    line["step"] = json!(step);
     write_event(&line)?;
     write_event(&json!({"event": "waiting", "for": step}))
 }
@@ -134,7 +146,8 @@ impl<'a> Refusal<'a> {
 /// exhaustive, including nested sign-in errors, so a new error cannot silently take a default.
 fn refusal(error: &Error) -> Refusal<'_> {
     match error {
-        Error::UnsupportedMethod => Refusal::new("unsupported_method", None),
+        Error::NotSignedIn => Refusal::new("not_signed_in", None),
+        Error::BrowserSignIn(error) => browser_refusal(error),
         Error::PasteUnsupported => Refusal::new("paste_requires_input", None),
         Error::OtherKeyExists => Refusal::new("other_key_exists", None),
         Error::Output(_) => Refusal::new("io_error", "Could not write the publisher key result."),
@@ -161,10 +174,9 @@ fn sign_in_refusal(error: &FlowError) -> Refusal<'_> {
     match error {
         E::Client(error) => client_refusal(error, false),
         E::UnknownMethod(_) | E::NoConfirmationMethod | E::MethodCannotConfirm => Refusal::new(
-            "unsupported_method",
-            "This sign-in method can't confirm publisher key setup.",
+            "method_cannot_confirm",
+            "This account has no sign-in method that can confirm publisher key setup.",
         ),
-        E::ConfirmationRequiresInput => Refusal::new("confirmation_requires_input", None),
         E::SignInNotChosen | E::NoCompletionCode => Refusal::new("sign_in_cancelled", None),
         E::Denied(code) if matches!(code.as_str(), "provider_denied" | "consent_denied") => {
             Refusal::new("sign_in_cancelled", "The sign-in was ended in the browser.")
@@ -189,6 +201,32 @@ fn sign_in_refusal(error: &FlowError) -> Refusal<'_> {
             "This code has expired or belongs to another sign-in.",
         ),
         E::Proof(_) => Refusal::new("login_failed", "The sign-in could not be confirmed."),
+    }
+}
+
+fn browser_refusal(error: &machine::Error) -> Refusal<'_> {
+    use machine::Error as E;
+    match error {
+        E::Client(error) => client_refusal(error, false),
+        E::AccountMismatch { .. } => service_refusal("account_mismatch"),
+        E::SignInCancelled => {
+            Refusal::new("sign_in_cancelled", "The sign-in was ended in the browser.")
+        }
+        E::SignInStopped => Refusal::new("sign_in_stopped", None),
+        E::Timeout => Refusal::new(
+            "sign_in_timeout",
+            "The browser sign-in did not finish in time.",
+        ),
+        E::Io(_) => Refusal::new(
+            "io_error",
+            "Could not receive the browser sign-in or write its link.",
+        ),
+        E::Invalid | E::InvalidIdentity => Refusal::new(
+            "malformed_response",
+            "The account service returned an invalid sign-in reply.",
+        ),
+        E::Flow(error) => sign_in_refusal(error),
+        _ => vault_refusal(error),
     }
 }
 
@@ -259,6 +297,7 @@ fn terminal_refusal(terminal: TerminalRefusal) -> Refusal<'static> {
 fn service_refusal(code: &str) -> Refusal<'_> {
     // The local sentence list is also the allowlist of remote codes safe to echo.
     let message = match code {
+        "account_mismatch" => Some("You signed in to a different CortexKit account. Sign in to the account this computer is in."),
         "account_unavailable" => {
             Some("The account service is temporarily unavailable. Try again later.")
         }
@@ -293,7 +332,7 @@ fn vault_refusal(error: &machine::Error) -> Refusal<'static> {
             "The Credential Vault refused what this needs from it.",
         ),
         E::VaultDeclined => Refusal::new(
-            "vault_error",
+            "not_confirmed",
             "You didn't confirm that it's you, so nothing was changed in the Credential Vault.",
         ),
         E::VaultCannotAsk => Refusal::new("vault_error", None),
@@ -303,8 +342,7 @@ fn vault_refusal(error: &machine::Error) -> Refusal<'static> {
             "The Credential Vault helper could not be found or started.",
         ),
         E::VaultProcess(_) => Refusal::new("vault_error", None),
-        // The publisher only uses the vault's local key and grant operations, not the machine
-        // enrollment, account or state operations that supply the other machine errors.
+        // The publisher doesn't enroll computers. Don't report enrollment details as vault errors.
         E::NotEnrolled
         | E::EnrollmentCancelled
         | E::EnrollmentDeclined
@@ -356,7 +394,8 @@ mod tests {
         // The exhaustive table must handle new variants; these cases also pin the spellings
         // that callers use to distinguish actions in the app.
         for (error, code) in [
-            (Error::UnsupportedMethod, "unsupported_method"),
+            (Error::NotSignedIn, "not_signed_in"),
+            (Error::Vault(VaultError::VaultDeclined), "not_confirmed"),
             (Error::PasteUnsupported, "paste_requires_input"),
             (Error::OtherKeyExists, "other_key_exists"),
             (Error::Output(io::ErrorKind::BrokenPipe.into()), "io_error"),

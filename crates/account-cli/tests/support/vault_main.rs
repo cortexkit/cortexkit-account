@@ -59,7 +59,10 @@ fn sign(root: &Path, config: &Value, args: &[String]) {
     assert_eq!(args[1], "--id");
     assert_eq!(&args[3..], ["--payload-file", "-"]);
     if config["mode"] == "publisher" {
-        assert_eq!(args[2], config["credential_id"].as_str().unwrap());
+        assert!(
+            args[2] == config["credential_id"].as_str().unwrap()
+                || args[2] == "signing:ck-account-machine:1"
+        );
     } else if config["mode"] == "machine" || config["mode"] == "pair-login" {
         assert!(args[2].starts_with("signing:ck-account-"));
     } else {
