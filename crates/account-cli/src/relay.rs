@@ -173,7 +173,7 @@ pub enum Error {
     Cleanup { message: String },
     #[error("{message}\nCould not finish removing the unused relay credential. Run `ck account relay disconnect github-apps` to retry.")]
     GithubAppsCleanup { message: String },
-    #[error("Another relay operation is running. Try again after it finishes.")]
+    #[error("Another relay command is running, maybe one that waits for you in the browser. Finish it, or end it with Ctrl-C in its terminal. Then try again.")]
     Busy,
     #[error("Another connection command is running. If you're connecting GitHub, finish the steps in your browser and terminal. Then check again.")]
     #[serde(rename = "busy")]

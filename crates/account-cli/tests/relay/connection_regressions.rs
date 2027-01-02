@@ -370,7 +370,7 @@ fn only_github_status_explains_the_busy_connection_lock() {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    let generic = "Another relay operation is running. Try again after it finishes.";
+    let generic = "Another relay command is running, maybe one that waits for you in the browser. Finish it, or end it with Ctrl-C in its terminal. Then try again.";
     let github = "Another connection command is running. If you're connecting GitHub, finish the steps in your browser and terminal. Then check again.";
     for (verb, source, message) in [
         ("status", "github", github),
