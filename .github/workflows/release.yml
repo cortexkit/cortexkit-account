@@ -873,4 +873,10 @@ jobs:
         run: |
           set -euo pipefail
           # The text was set with the draft. Reading it back and writing it again could change it.
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          # GitHub calls the release that was published last "Latest". A version whose turn
+          # comes after a newer one must not take that label from it.
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+          newest=$(printf '%s\n' "$published" "$TAG" | grep '^v[0-9]' | sort -V | tail -n 1)
+          latest=false
+          if [ "$newest" = "$TAG" ]; then latest=true; fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"

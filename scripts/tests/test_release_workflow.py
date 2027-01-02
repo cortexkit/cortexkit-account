@@ -628,6 +628,7 @@ if [[ "$*" == *'--json isDraft'* ]]; then echo false; fi''')
                 done
                 mkdir -p "$destination"
                 cp "$HOME/uploaded/"* "$destination/" ;;
+            *"release list"*) printf '%s\n' ${STUB_PUBLISHED:-} ;;
             *"release edit"*"--draft=false"*) printf '%s\n' "$@" > "$HOME/publish-args" ;;
             *) exit 99 ;;
         esac''')
@@ -635,6 +636,12 @@ if [[ "$*" == *'--json isDraft'* ]]; then echo false; fi''')
         for label in ('Download draft release assets', 'Verify uploaded asset names and checksums', 'Undraft the release'):
             self.assert_ok(self.run_step(label, **env))
         self.assertNotRegex((self.root / 'publish-args').read_text(), '--(notes|title)')
+        # A version that goes out after a newer one leaves GitHub's label "Latest" there.
+        for published, latest in (('', 'true'), ('v0.0.9 samples-v3', 'true'), ('v0.1.2 v0.0.9', 'false'),
+                                  ('v0.1.10', 'false')):
+            with self.subTest(published=published):
+                self.assert_ok(self.run_step('Undraft the release', **env, STUB_PUBLISHED=published))
+                self.assertIn('--latest=' + latest, (self.root / 'publish-args').read_text().splitlines())
 
     def test_local_staging_refuses_dirty_source_and_hashes_after_signing(self):
         scripts = self.root / 'scripts'
