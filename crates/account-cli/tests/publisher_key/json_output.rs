@@ -1,6 +1,10 @@
 //! Runs the CLI as an app would, against the account, catalog and vault stand-ins.
 
-use super::{catalog_claim::*, *};
+use super::{
+    browser::{self, Completion},
+    catalog_claim::*,
+    *,
+};
 use std::{
     io::{BufRead, BufReader},
     sync::mpsc,
@@ -8,7 +12,25 @@ use std::{
     time::Duration,
 };
 
-const DEVICE_URL: &str = "https://github.com/login/device";
+const DEFAULT_METHODS: Option<&[&str]> = Some(&["google", "github"]);
+
+fn browser_key(scope: &str) -> StandIn {
+    StandIn::new(browser::steps(
+        scope,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Key,
+    ))
+}
+
+fn browser_claim() -> StandIn {
+    StandIn::new(browser::steps(
+        PERSONAL,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Claim { recovery: false },
+    ))
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/publisher-key-json-v1")
@@ -32,9 +54,14 @@ fn run(
     extra: &[&str],
     exit: i32,
 ) -> (Vec<Value>, Vec<u8>) {
+    browser::save_enrollment(vault);
     let mut args = vec!["--scope", scope, "--json"];
     args.extend(extra);
     let output = vault.run(account, catalog, &args, None);
+    stream(output, account, exit)
+}
+
+fn stream(output: Output, account: &StandIn, exit: i32) -> (Vec<Value>, Vec<u8>) {
     assert_eq!(
         output.status.code(),
         Some(exit),
@@ -44,19 +71,37 @@ fn run(
     assert!(output.stderr.is_empty(), "unexpected stderr");
     assert_json_not_logged(&output.stdout);
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    for request in account.requests() {
+        if let Some(body) = request.body {
+            for name in ["handoff_secret", "completion_code", "challenge", "sig_hex"] {
+                if let Some(secret) = body[name].as_str() {
+                    assert!(!stdout.contains(secret), "stdout exposed {name}");
+                }
+            }
+        }
+    }
     assert!(stdout.ends_with('\n'));
     let events = stdout
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    (events, output.stdout)
+    // The test server's ephemeral port is not part of the stdout protocol.
+    (
+        events,
+        stdout
+            .replace(&account.base, "https://account.example.test")
+            .into_bytes(),
+    )
 }
 
 fn assert_json_not_logged(bytes: &[u8]) {
     assert_not_logged(bytes);
     let text = String::from_utf8_lossy(bytes);
-    for handle in ["<login_handle>", "step-up-handle"] {
-        assert!(!text.contains(handle), "the sign-in handle was emitted");
+    for secret in ["<login_handle>", "step-up-handle", browser::OTHER_ACCOUNT] {
+        assert!(
+            !text.contains(secret),
+            "the sign-in line exposed private data"
+        );
     }
 }
 
@@ -64,8 +109,8 @@ fn confirm() -> Value {
     json!({"event": "confirm"})
 }
 
-fn device_link(url: &str, code: &str) -> Value {
-    json!({"event": "link", "step": "sign_in", "url": url, "code": code, "sensitive": true})
+fn sign_in_link(account: &StandIn) -> Value {
+    browser::link(&account.base, "github")
 }
 
 fn waiting(step: &str) -> Value {
@@ -117,7 +162,7 @@ fn register_after_claim() -> Step {
 #[test]
 fn json_first_claim_streams_only_json_and_never_opens_either_browser_link() {
     let vault = Vault::for_scope(PERSONAL, false);
-    let account = StandIn::new(combined_sign_in(PERSONAL, None, false));
+    let account = browser_claim();
     let catalog = StandIn::new(vec![
         unclaimed(PERSONAL),
         claim_start(PERSONAL, None, "personal-start", false),
@@ -128,11 +173,7 @@ fn json_first_claim_streams_only_json_and_never_opens_either_browser_link() {
     assert_eq!(events.len(), 6);
     assert_eq!(
         events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "ABCD-EFGH"),
-            waiting("sign_in")
-        ]
+        [confirm(), sign_in_link(&account), waiting("sign_in")]
     );
     assert_github_link(&events[3]);
     assert_eq!(
@@ -140,8 +181,117 @@ fn json_first_claim_streams_only_json_and_never_opens_either_browser_link() {
         [waiting("github"), done(PERSONAL, &vault, false)]
     );
     assert!(!vault.root.path().join("browser.log").exists());
-    vault.assert_calls(true);
+    vault.assert_calls_with_sign_in(true, true);
     record("first-claim", &stdout);
+    account.finish();
+    catalog.finish();
+}
+
+#[test]
+fn json_direct_claim_uses_the_computer_token_and_registers_without_a_github_link() {
+    let vault = Vault::for_scope(PERSONAL, false);
+    let account = browser_claim();
+    let catalog = StandIn::new(vec![
+        unclaimed(PERSONAL),
+        browser::direct(PERSONAL, "direct-new-name"),
+        register_after_claim(),
+    ]);
+    let (events, stdout) = run(&vault, &account, &catalog, PERSONAL, &[], 0);
+    assert_eq!(
+        events,
+        [
+            confirm(),
+            sign_in_link(&account),
+            waiting("sign_in"),
+            done(PERSONAL, &vault, false)
+        ]
+    );
+    assert_eq!(
+        account
+            .requests()
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/v1/machine/token/challenge",
+            "/v1/machine/token",
+            "/v1/machine/account",
+            "/v1/machine/step-up/start",
+            "/v1/machine/complete/challenge",
+            "/v1/machine/complete",
+        ]
+    );
+    assert!(!vault.root.path().join("browser.log").exists());
+    record("direct-claim", &stdout);
+    account.finish();
+    catalog.finish();
+}
+
+#[test]
+fn json_direct_claim_refusal_stops_before_registering() {
+    for (sample, reason) in [
+        ("direct-login-mismatch", "github_login_mismatch"),
+        ("direct-taken", "scope_taken"),
+    ] {
+        let vault = Vault::for_scope(PERSONAL, true);
+        let account = browser_claim();
+        let catalog = StandIn::new(vec![unclaimed(PERSONAL), browser::direct(PERSONAL, sample)]);
+        let (events, stdout) = run(&vault, &account, &catalog, PERSONAL, &[], 1);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[..3],
+            [confirm(), sign_in_link(&account), waiting("sign_in")]
+        );
+        assert_refusal(&events[3], reason, None);
+        if sample == "direct-login-mismatch" {
+            record("direct-refusal", &stdout);
+        }
+        assert_eq!(catalog.requests().len(), 2);
+        account.finish();
+        catalog.finish();
+    }
+}
+
+#[test]
+fn json_claim_start_requires_exactly_one_of_state_or_authorize_url() {
+    let id = "bfec9508-b4cb-4b9d-9903-021dfb67661a";
+    for reply in [
+        json!({"attempt_id": id}),
+        json!({"attempt_id": id, "state": "claimed", "authorize_url": "https://github.com/login/oauth/authorize"}),
+        json!({"attempt_id": id, "state": "pending"}),
+        json!({"attempt_id": id, "state": "refused"}),
+    ] {
+        let vault = Vault::for_scope(PERSONAL, true);
+        let account = browser_claim();
+        let catalog = StandIn::new(vec![
+            unclaimed(PERSONAL),
+            claim_start_request(PERSONAL, None, None)
+                .status(201)
+                .raw_reply(reply.to_string()),
+        ]);
+        let (events, _) = run(&vault, &account, &catalog, PERSONAL, &[], 1);
+        assert_eq!(events.len(), 4);
+        assert_refusal(&events[3], "malformed_response", None);
+        assert_eq!(catalog.requests().len(), 2);
+        account.finish();
+        catalog.finish();
+    }
+}
+
+#[test]
+fn json_missing_followup_attestation_stops_before_claiming() {
+    let vault = Vault::for_scope(PERSONAL, true);
+    let account = StandIn::new(browser::steps(
+        PERSONAL,
+        "github",
+        DEFAULT_METHODS,
+        Completion::MissingFollowup,
+    ));
+    let catalog = StandIn::new(vec![unclaimed(PERSONAL)]);
+    let (events, _) = run(&vault, &account, &catalog, PERSONAL, &[], 1);
+    assert_eq!(events.len(), 4);
+    assert_refusal(&events[3], "malformed_response", None);
+    assert_eq!(catalog.requests().len(), 1);
     account.finish();
     catalog.finish();
 }
@@ -149,7 +299,7 @@ fn json_first_claim_streams_only_json_and_never_opens_either_browser_link() {
 #[test]
 fn json_claimed_scope_without_keys_registers_the_first_key() {
     let vault = Vault::new(false);
-    let account = account(None);
+    let account = browser_key(SCOPE);
     let catalog = StandIn::new(vec![
         listed(json!([])),
         first(None, success_reply("first-key-personal")).status(201),
@@ -159,7 +309,7 @@ fn json_claimed_scope_without_keys_registers_the_first_key() {
         events,
         [
             confirm(),
-            device_link(DEVICE_URL, "TEST-CODE"),
+            sign_in_link(&account),
             waiting("sign_in"),
             done(SCOPE, &vault, false)
         ]
@@ -205,7 +355,12 @@ fn json_other_key_refuses_before_any_link_or_catalog_write() {
 #[test]
 fn json_replace_recovers_a_scope_with_another_current_key() {
     let vault = Vault::for_scope(PERSONAL, false);
-    let account = StandIn::new(recovery_sign_in(PERSONAL, None));
+    let account = StandIn::new(browser::steps(
+        PERSONAL,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Claim { recovery: true },
+    ));
     let catalog = StandIn::new(vec![
         scope_with_other_keys(PERSONAL),
         claim_start(PERSONAL, None, "start-scope-taken", false),
@@ -216,7 +371,7 @@ fn json_replace_recovers_a_scope_with_another_current_key() {
         events,
         [
             confirm(),
-            device_link(DEVICE_URL, "ABCD-EFGH"),
+            sign_in_link(&account),
             waiting("sign_in"),
             done(PERSONAL, &vault, false)
         ]
@@ -225,6 +380,44 @@ fn json_replace_recovers_a_scope_with_another_current_key() {
     record("replace", &stdout);
     account.finish();
     catalog.finish();
+}
+
+#[test]
+fn json_replace_recovers_after_direct_scope_taken_only_for_the_owner() {
+    for (case, exit) in [
+        ("recover-key-personal", 0),
+        ("attestation-invalid-wrong-account", 1),
+    ] {
+        let vault = Vault::for_scope(PERSONAL, true);
+        let account = StandIn::new(browser::steps(
+            PERSONAL,
+            "github",
+            DEFAULT_METHODS,
+            Completion::Claim { recovery: true },
+        ));
+        let catalog = StandIn::new(vec![
+            scope_with_other_keys(PERSONAL),
+            browser::direct(PERSONAL, "direct-taken"),
+            recover_post(PERSONAL, None, RECOVERY_FOLLOWUP, case),
+        ]);
+        let (events, _) = run(&vault, &account, &catalog, PERSONAL, &["--replace"], exit);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[..3],
+            [confirm(), sign_in_link(&account), waiting("sign_in")]
+        );
+        if exit == 0 {
+            assert_eq!(events[3], done(PERSONAL, &vault, false));
+        } else {
+            assert_refusal(&events[3], "attestation_invalid", None);
+            assert!(events[3]["message"]
+                .as_str()
+                .unwrap()
+                .contains("another account"));
+        }
+        account.finish();
+        catalog.finish();
+    }
 }
 
 #[test]
@@ -243,7 +436,7 @@ fn replace_without_json_is_a_usage_error() {
 #[test]
 fn json_github_claim_refusal_ends_the_stream_without_registering() {
     let vault = Vault::for_scope(PERSONAL, true);
-    let account = StandIn::new(combined_sign_in(PERSONAL, None, false));
+    let account = browser_claim();
     let catalog = StandIn::new(vec![
         unclaimed(PERSONAL),
         claim_start(PERSONAL, None, "personal-start", false),
@@ -253,11 +446,7 @@ fn json_github_claim_refusal_ends_the_stream_without_registering() {
     assert_eq!(events.len(), 6);
     assert_eq!(
         events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "ABCD-EFGH"),
-            waiting("sign_in")
-        ]
+        [confirm(), sign_in_link(&account), waiting("sign_in")]
     );
     assert_github_link(&events[3]);
     assert_eq!(events[4], waiting("github"));
@@ -270,19 +459,18 @@ fn json_github_claim_refusal_ends_the_stream_without_registering() {
 #[test]
 fn json_account_sign_in_cancelled_is_a_refusal() {
     let vault = Vault::new(true);
-    let mut sign_in = single_key_sign_in(SCOPE, None);
-    sign_in[1].reply = json!({"status": "denied", "error_code": "provider_denied"});
-    let account = StandIn::new(sign_in);
+    let account = StandIn::new(browser::steps(
+        SCOPE,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Declined,
+    ));
     let catalog = StandIn::new(vec![listed(json!([]))]);
     let (events, stdout) = run(&vault, &account, &catalog, SCOPE, &[], 1);
     assert_eq!(events.len(), 4);
     assert_eq!(
         events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "TEST-CODE"),
-            waiting("sign_in")
-        ]
+        [confirm(), sign_in_link(&account), waiting("sign_in")]
     );
     assert_refusal(&events[3], "sign_in_cancelled", None);
     record("sign-in-cancelled", &stdout);
@@ -290,6 +478,42 @@ fn json_account_sign_in_cancelled_is_a_refusal() {
     catalog.finish();
 }
 
+#[test]
+fn json_sign_in_to_another_account_refuses_before_signing() {
+    let vault = Vault::new(true);
+    let account = StandIn::new(browser::steps(
+        SCOPE,
+        "github",
+        DEFAULT_METHODS,
+        Completion::OtherAccount,
+    ));
+    let catalog = StandIn::new(vec![listed(json!([]))]);
+    let (events, stdout) = run(&vault, &account, &catalog, SCOPE, &[], 1);
+    assert_eq!(events.len(), 4);
+    assert_refusal(&events[3], "account_mismatch", None);
+    assert!(events[3]["message"]
+        .as_str()
+        .unwrap()
+        .contains("different CortexKit account"));
+    record("other-account", &stdout);
+    account.finish();
+    catalog.finish();
+}
+
+#[test]
+fn json_vault_decline_is_not_confirmed() {
+    let vault = Vault::new(false);
+    vault.configure("codes", json!({"vault_refuses": {"mint-signing-key": 7}}));
+    let account = StandIn::new(vec![]);
+    let catalog = StandIn::new(vec![]);
+    let (events, stdout) = run(&vault, &account, &catalog, SCOPE, &[], 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], confirm());
+    assert_refusal(&events[1], "not_confirmed", None);
+    record("not-confirmed", &stdout);
+    account.finish();
+    catalog.finish();
+}
 #[test]
 fn json_former_key_is_not_reported_as_registered() {
     let vault = Vault::for_scope(PERSONAL, true);
@@ -307,7 +531,7 @@ fn json_former_key_is_not_reported_as_registered() {
 #[test]
 fn json_rate_limit_keeps_the_retry_after_delay() {
     let vault = Vault::new(true);
-    let account = account(None);
+    let account = browser_key(SCOPE);
     let catalog = StandIn::new(vec![
         listed(json!([])),
         first(None, refusal("rate_limited", Some(ATTESTATION)))
@@ -318,11 +542,7 @@ fn json_rate_limit_keeps_the_retry_after_delay() {
     assert_eq!(events.len(), 4);
     assert_eq!(
         events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "TEST-CODE"),
-            waiting("sign_in")
-        ]
+        [confirm(), sign_in_link(&account), waiting("sign_in")]
     );
     assert_refusal(&events[3], "rate_limited", Some(37));
     record("rate-limited", &stdout);
@@ -345,59 +565,77 @@ fn json_catalog_transport_failure_has_its_own_code() {
 }
 
 #[test]
-fn json_unsupported_methods_refuse_before_touching_the_vault_or_network() {
+fn json_computer_without_an_account_refuses_before_touching_the_vault_or_network() {
     let vault = Vault::new(false);
     let account = StandIn::new(vec![]);
     let catalog = StandIn::new(vec![]);
-    for method in ["apple", "passkey", "email"] {
-        let (events, stdout) = run(&vault, &account, &catalog, SCOPE, &["--method", method], 1);
-        assert_eq!(events.len(), 1);
-        assert_refusal(&events[0], "unsupported_method", None);
-        if method == "apple" {
-            record("unsupported-method", &stdout);
-        }
-    }
+    let output = vault.run(&account, &catalog, &["--scope", SCOPE, "--json"], None);
+    let (events, stdout) = stream(output, &account, 1);
+    assert_eq!(events.len(), 1);
+    assert_refusal(&events[0], "not_signed_in", None);
+    record("not-signed-in", &stdout);
     assert!(!vault.root.path().join("argv.jsonl").exists());
     account.finish();
     catalog.finish();
 }
 
 #[test]
-fn json_google_sign_in_uses_the_complete_link_and_still_shows_its_code() {
+fn json_sign_in_link_names_the_method_sent_to_the_browser() {
+    for (method, methods) in [
+        ("github", DEFAULT_METHODS),
+        ("email", Some(["email", "passkey", "google"].as_slice())),
+        ("google", None),
+        ("apple", None),
+        ("passkey", None),
+        ("email", None),
+    ] {
+        let vault = Vault::new(true);
+        let account = StandIn::new(browser::steps(SCOPE, method, methods, Completion::Key));
+        let catalog = StandIn::new(vec![
+            listed(json!([])),
+            first(None, success_reply("first-key-personal")).status(201),
+        ]);
+        let explicit = ["--method", method];
+        let args = if methods.is_some() {
+            &[][..]
+        } else {
+            &explicit[..]
+        };
+        let (events, stdout) = run(&vault, &account, &catalog, SCOPE, args, 0);
+        assert_eq!(
+            events,
+            [
+                confirm(),
+                browser::link(&account.base, method),
+                waiting("sign_in"),
+                done(SCOPE, &vault, false)
+            ]
+        );
+        let requests = account.requests();
+        let sent = requests
+            .iter()
+            .find(|r| r.path == "/v1/machine/step-up/start")
+            .unwrap();
+        assert_eq!(events[1]["method"], sent.body()["method"]);
+        if method == "email" && methods.is_none() {
+            record("email-sign-in", &stdout);
+        }
+        account.finish();
+        catalog.finish();
+    }
+}
+
+#[test]
+fn json_account_without_a_known_method_refuses_without_a_link() {
     let vault = Vault::new(true);
-    let complete = "https://www.google.com/device?user_code=TEST-CODE";
-    let account = StandIn::new(vec![
-        Step::new("POST", "/v1/login/start", json!({
-            "login_handle": "step-up-handle",
-            "verification_uri": "https://www.google.com/device",
-            "verification_uri_complete": complete,
-            "user_code": "TEST-CODE",
-            "expires_in": 60,
-            "interval": 1,
-        })).expect(|req| assert_eq!(req.body(), &json!({"method": "google", "intent": "catalog_key", "catalog_binding": binding(SCOPE, None, "first_key")}))),
-        Step::new("POST", "/v1/login/poll", json!({"status": "complete", "attestation": ATTESTATION})),
-    ]);
-    let catalog = StandIn::new(vec![
-        listed(json!([])),
-        first(None, success_reply("first-key-personal")).status(201),
-    ]);
-    let (events, _) = run(
-        &vault,
-        &account,
-        &catalog,
-        SCOPE,
-        &["--method", "google"],
-        0,
-    );
-    assert_eq!(
-        events,
-        [
-            confirm(),
-            device_link(complete, "TEST-CODE"),
-            waiting("sign_in"),
-            done(SCOPE, &vault, false)
-        ]
-    );
+    let mut discovery = browser::steps(SCOPE, "github", Some(&["future-method"]), Completion::Key);
+    discovery.truncate(3);
+    let account = StandIn::new(discovery);
+    let catalog = StandIn::new(vec![listed(json!([]))]);
+    let (events, _) = run(&vault, &account, &catalog, SCOPE, &[], 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], confirm());
+    assert_refusal(&events[1], "method_cannot_confirm", None);
     account.finish();
     catalog.finish();
 }
@@ -405,8 +643,18 @@ fn json_google_sign_in_uses_the_complete_link_and_still_shows_its_code() {
 #[test]
 fn json_expired_claim_approval_streams_the_second_sign_in_link() {
     let vault = Vault::for_scope(PERSONAL, true);
-    let mut sign_in = combined_sign_in(PERSONAL, None, false);
-    sign_in.extend(single_key_sign_in(PERSONAL, None));
+    let mut sign_in = browser::steps(
+        PERSONAL,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Claim { recovery: false },
+    );
+    sign_in.extend(browser::steps(
+        PERSONAL,
+        "github",
+        DEFAULT_METHODS,
+        Completion::Key,
+    ));
     let account = StandIn::new(sign_in);
     let catalog = StandIn::new(vec![
         unclaimed(PERSONAL),
@@ -432,23 +680,19 @@ fn json_expired_claim_approval_streams_the_second_sign_in_link() {
     assert_eq!(events.len(), 8);
     assert_eq!(
         events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "ABCD-EFGH"),
-            waiting("sign_in")
-        ]
+        [confirm(), sign_in_link(&account), waiting("sign_in")]
     );
     assert_github_link(&events[3]);
     assert_eq!(
         events[4..],
         [
             waiting("github"),
-            device_link(DEVICE_URL, "TEST-CODE"),
+            sign_in_link(&account),
             waiting("sign_in"),
             done(PERSONAL, &vault, false)
         ]
     );
-    assert_eq!(account.requests().len(), 4);
+    assert_eq!(account.requests().len(), 12);
     account.finish();
     catalog.finish();
 }
@@ -456,7 +700,8 @@ fn json_expired_claim_approval_streams_the_second_sign_in_link() {
 #[test]
 fn json_closing_stdin_stops_a_claim_poll_and_the_next_run_finishes() {
     let vault = Vault::for_scope(PERSONAL, false);
-    let account = StandIn::new(combined_sign_in(PERSONAL, None, false));
+    browser::save_enrollment(&vault);
+    let account = browser_claim();
     let (at_poll, polling) = mpsc::channel();
     let (reply, hold_reply) = mpsc::channel::<()>();
     let catalog = StandIn::new(vec![
@@ -501,7 +746,7 @@ fn json_closing_stdin_stops_a_claim_poll_and_the_next_run_finishes() {
         serde_json::from_str(&line).unwrap()
     };
     assert_eq!(read(), confirm());
-    assert_eq!(read(), device_link(DEVICE_URL, "ABCD-EFGH"));
+    assert_eq!(read(), sign_in_link(&account));
     assert_eq!(read(), waiting("sign_in"));
     assert_github_link(&read());
     assert_eq!(read(), waiting("github"));
@@ -527,12 +772,12 @@ fn json_closing_stdin_stops_a_claim_poll_and_the_next_run_finishes() {
     assert_eq!(catalog.requests().len(), 3);
     account.finish();
 
-    let account = StandIn::new(single_key_sign_in(PERSONAL, None));
+    let account = browser_key(PERSONAL);
     let (events, _) = run(&vault, &account, &catalog, PERSONAL, &[], 0);
     assert_eq!(
         events,
         [
-            device_link(DEVICE_URL, "TEST-CODE"),
+            sign_in_link(&account),
             waiting("sign_in"),
             done(PERSONAL, &vault, false)
         ]
@@ -542,32 +787,49 @@ fn json_closing_stdin_stops_a_claim_poll_and_the_next_run_finishes() {
 }
 
 #[test]
-fn json_does_not_stream_a_claim_url_containing_the_account_bearer() {
-    let vault = Vault::for_scope(PERSONAL, true);
-    let account = StandIn::new(combined_sign_in(PERSONAL, None, false));
-    let url = "https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=%3Caccount_jwt%3E";
-    let catalog = StandIn::new(vec![
-        unclaimed(PERSONAL),
-        claim_start_request(PERSONAL, None, None)
-            .status(201)
-            .raw_reply(
-                json!({
-                    "attempt_id": "bfec9508-b4cb-4b9d-9903-021dfb67661a", "authorize_url": url,
-                })
-                .to_string(),
-            ),
-    ]);
-    let (events, _) = run(&vault, &account, &catalog, PERSONAL, &[], 1);
-    assert_eq!(events.len(), 4);
-    assert_eq!(
-        events[..3],
-        [
-            confirm(),
-            device_link(DEVICE_URL, "ABCD-EFGH"),
-            waiting("sign_in")
-        ]
-    );
-    assert_refusal(&events[3], "malformed_response", None);
+fn json_does_not_stream_bearers_or_attestations_in_claim_links() {
+    for secret in ["<account_jwt>", "<claim_attestation>", FOLLOWUP] {
+        let vault = Vault::for_scope(PERSONAL, true);
+        let account = browser_claim();
+        let url = format!("https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state={}",
+            secret.replace('<', "%3C").replace('>', "%3E"));
+        let catalog = StandIn::new(vec![
+            unclaimed(PERSONAL),
+            claim_start_request(PERSONAL, None, None)
+                .status(201)
+                .raw_reply(
+                    json!({
+                        "attempt_id": "bfec9508-b4cb-4b9d-9903-021dfb67661a", "authorize_url": url,
+                    })
+                    .to_string(),
+                ),
+        ]);
+        let (events, _) = run(&vault, &account, &catalog, PERSONAL, &[], 1);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[..3],
+            [confirm(), sign_in_link(&account), waiting("sign_in")]
+        );
+        assert_refusal(&events[3], "malformed_response", None);
+        account.finish();
+        catalog.finish();
+    }
+}
+
+#[test]
+fn json_does_not_stream_the_handoff_secret_as_an_open_token() {
+    let vault = Vault::new(true);
+    let account = StandIn::new(browser::steps(
+        SCOPE,
+        "github",
+        DEFAULT_METHODS,
+        Completion::ReflectedHandoffSecret,
+    ));
+    let catalog = StandIn::new(vec![listed(json!([]))]);
+    let (events, _) = run(&vault, &account, &catalog, SCOPE, &[], 1);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], confirm());
+    assert_refusal(&events[1], "malformed_response", None);
     account.finish();
     catalog.finish();
 }
@@ -590,5 +852,5 @@ fn json_samples_match_their_checksums() {
         .collect();
     samples.sort();
     assert_eq!(checked, samples);
-    assert_eq!(samples.len(), 11);
+    assert_eq!(samples.len(), 16);
 }

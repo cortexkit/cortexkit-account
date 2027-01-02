@@ -1,5 +1,7 @@
 #![cfg(feature = "test-seam")]
 
+#[path = "publisher_key/browser.rs"]
+mod browser;
 #[path = "publisher_key/catalog_claim.rs"]
 mod catalog_claim;
 #[path = "publisher_key/json_output.rs"]
@@ -37,6 +39,29 @@ fn catalog_observation_bytes_match_recorded_digest() {
         format!("{:x}", Sha256::digest(OBSERVATIONS)),
         "738ae7b7192dadcdc8d75a662d508c38ba4ddc470353bfe37b98c9a40896a900"
     );
+}
+
+#[test]
+fn plain_publisher_first_key_stdout_is_unchanged_byte_for_byte() {
+    let vault = Vault::new(false);
+    let account = account(None);
+    let catalog = StandIn::new(vec![
+        listed(json!([])),
+        first(None, success_reply("first-key-personal")).status(201),
+    ]);
+    let output = vault.run(&account, &catalog, &["--scope", SCOPE], None);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, b"");
+    assert_eq!(output.stdout, b"The Credential Vault may now ask you to confirm: in its own window on this computer's screen, or on another device of yours. On a server without a screen, it asks here for this computer's password.\n\
+Entorhinal can sign with this key for publishing.\n\
+Authorization page: https://github.com/login/device\n\
+Device code: TEST-CODE\n\
+Open this URL manually: https://github.com/login/device\n\
+Catalog scope: studio-9\n\
+Vault key: signing:catalog-publisher:studio-9\n\
+Fingerprint: 21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9\n");
+    account.finish();
+    catalog.finish();
 }
 
 fn observations() -> &'static [Value] {
@@ -204,6 +229,10 @@ impl Vault {
     }
 
     fn assert_calls(&self, minted: bool) {
+        self.assert_calls_with_sign_in(minted, false);
+    }
+
+    fn assert_calls_with_sign_in(&self, minted: bool, signed_in: bool) {
         // A fresh vault has no Entorhinal grants, so the CLI lists grants once and
         // then grants `read` and `sign` with the exact vault arguments.
         let argv = fs::read_to_string(self.root.path().join("argv.jsonl")).unwrap();
@@ -224,6 +253,15 @@ impl Vault {
         expected.push(json!(["grants"]));
         expected.push(self.grant_argv("read"));
         expected.push(self.grant_argv("sign"));
+        if signed_in {
+            expected.push(json!([
+                "sign",
+                "--id",
+                "signing:ck-account-machine:1",
+                "--payload-file",
+                "-"
+            ]));
+        }
         assert_eq!(calls, expected);
         assert_eq!(self.root.path().join("minted").exists(), minted);
         assert!(self.root.path().join("grant-read").exists());
@@ -261,6 +299,7 @@ fn assert_not_logged(bytes: &[u8]) {
         "<first_key_attestation>",
         "<recover_key_attestation>",
         "<account_jwt>",
+        browser::COMPUTER_TOKEN,
         "eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.",
     ] {
         assert!(!text.contains(marker), "the CLI logged or saved a secret");

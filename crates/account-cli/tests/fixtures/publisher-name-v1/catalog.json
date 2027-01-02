@@ -1,0 +1,475 @@
+{
+  "cases": [
+    {
+      "name": "account-issued-claim",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/vector-owner/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxSzAwMDAwMDAwMDAwMDAwMDAwMDAwMDgwIiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDA5MDAsImp0aSI6ImI1YTNkN2UxLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyJ9.xc_hSFO40TByWXbLwdaqzH7Q7RbFUfC3ePfIt8ofHQ-H9_Bp28zaB4GEdYvAaR0KY1UEjW5-EIVrfyGEKXGbDw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoidmVjdG9yLW93bmVyIiwiZ2l0aHViX3VzZXJfaWQiOiI4ODAwMDEiLCJnaXRodWJfbG9naW4iOiJWZWN0b3ItT3duZXIiLCJpc3MiOiJodHRwczovL2FjY291bnQuY29ydGV4a2l0LmlvIiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5Iiwic3ViIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDAwODAiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDMwMCwianRpIjoiYjVhM2Q3ZTEtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIn0.bMojTTno0tZweaQx7GqQq7_ab69LveXZlD6Mfkh_wjC-T_oA_16qbOxVzKvIxbVTwE4msrinAj8BEqIXN15RBA\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-7ffaed9000b9\",\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "direct-new-name",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-new-name/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1hY2FhZjg2YTljNjgiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.eXl56T26q8sGA_3keW2Bg-xccMJnxUD5Qltwej2V4AtC70PvafvF0QPHKYERNLhTh8ey67SbXABkoeUp4PDxDw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLW5ldy1uYW1lIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0wMDJlNTc0NWQ0ZmUiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLU5FVy1OQU1FIn0.rJgN6maTljX7si6SXHsysD2CyfO8MFq6wdgC5Y_xMrV-J6YQmHRMis6bgBXu9y7m8P52SOpGv0Gy7aKoUD99Dw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-9a0b320e93cc\",\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "poll-new-name",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-9a0b320e93cc",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "direct-login-mismatch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-login-mismatch/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0zODYyMmRlYmRjNTkiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.r_ej407bOm_FFUkPSvId2Xoe3wFXe4mkC_U9KkbsL_J-fM2BXX0Tg70dbCxxnICIxFhcl4fumaYuFmz2goQpDA"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLWxvZ2luLW1pc21hdGNoIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0xOGRlMmI0Yzk5Y2MiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiZGlmZmVyZW50LXByZXNzIn0.82eE4xlh1bj00FsatVJ6_CyBLuJWGKMLjqnC8f28zaR6zfeKwSq0n5trVLKL9FQXeMj8p5tBXB83ocqRugIdDA\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-6a98b0ce4b42\",\"state\":\"refused\",\"reason\":\"github_login_mismatch\"}"
+      }
+    },
+    {
+      "name": "poll-login-mismatch",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-6a98b0ce4b42",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"github_login_mismatch\"}"
+      }
+    },
+    {
+      "name": "direct-unlinked",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-unlinked/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy01ZDAyZTJjYmYwMTEiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.rrpI-QhTEhR_yrAtvwktkIsPUm39Ap8LegqQA21wMGpAS31yBJ-SorPNmSLAZXSUfFKg-BGTi14NC2YbLcG9Dg"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXVubGlua2VkIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1jMDA5YjBlZTlkZGIiLCJnaXRodWJfdXNlcl9pZCI6IjEyMzQ1IiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLVVOTElOS0VEIn0.1u8B0CQGVbnyVAdlMfjZVBrzYhGVxJWjw69l-U54JKYhAmxUZdF4JjOyDSdr3Z5ST7OAWLJz5cQwjDN8zk3ACA\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-397cec4bb79b\",\"state\":\"refused\",\"reason\":\"github_not_linked\"}"
+      }
+    },
+    {
+      "name": "poll-unlinked",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-397cec4bb79b",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"github_not_linked\"}"
+      }
+    },
+    {
+      "name": "direct-identity-unavailable",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-identity-unavailable/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1jYmVlYmE0MmNmMDkiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.K6b66yS8DuFxVaXabZf90MMDW0jiEx5q21B4ESdrTHiG-wyj7XAnGkqGYEl5EGyqVCMJ30X9ratUtaYWJ2CGCw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLWlkZW50aXR5LXVuYXZhaWxhYmxlIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1hMjNlNzY5YWFkYjIiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLUlERU5USVRZLVVOQVZBSUxBQkxFIn0._EdqAf49aAuroZm-LC0sAX_ykQcI9Py3REAhRovMqBM_OlPJggeLd6_z1wPQDEP9OJKlQJByuQAEyjuTrmQpCw\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-99e3a6ddcdfe\",\"state\":\"refused\",\"reason\":\"account_unavailable\"}"
+      }
+    },
+    {
+      "name": "poll-identity-unavailable",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-99e3a6ddcdfe",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"account_unavailable\"}"
+      }
+    },
+    {
+      "name": "direct-taken",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-taken/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy00NjgzOWE2ZTljYjAiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.clFJCbe0FO-Eml3B8ioNcV8qbcbR-nQnVT9kc1uL-2rSICRGEzJ2ll5bMr4ulBtsldneuHV7ojS0t4FcEaPyBw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXRha2VuIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy00ZmQ1NjM0NTI3MTEiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLVRBS0VOIn0.qqALFgby0uHzI0V53MQryczxJEcqPCDEprus1xFS2Cy880Zrz3E19MRCMhq04TgT0jjoFZxt9wXWywjDVyvcCg\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-4ce2acf0cf70\",\"state\":\"refused\",\"reason\":\"scope_taken\"}"
+      }
+    },
+    {
+      "name": "poll-taken",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-4ce2acf0cf70",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"scope_taken\"}"
+      }
+    },
+    {
+      "name": "direct-reserved-by-invite",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-reserved-by-invite/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1kYTE4YWJiY2I5N2UiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.frhQr8otKPo0wn_MfUM_3c-Ni6Wms8tncsUY80H5wsUXKXZjktOotHTjZ-oq9lFPtUaW6MZhTAyqSHFUrNwlCw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXJlc2VydmVkLWJ5LWludml0ZSIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtY2F0YWxvZzprZXkiLCJpYXQiOjE3MzU3ODcwNDUsImV4cCI6MTczNTc4NzM0NSwianRpIjoiYmZlYzk1MDgtYjRjYi00YjlkLTk5MDMtN2ZkZjY0YTE2YjA1IiwiZ2l0aHViX3VzZXJfaWQiOiI4MDY2NzAwMSIsImdpdGh1Yl9sb2dpbiI6IlBVQkxJU0hFUi1SRVNFUlZFRC1CWS1JTlZJVEUifQ.q86N1pzdE-mabYNHqHOulft4ZAmtaBwfBWr-WiuDa3-kv-E5hzMWLi5FkeiuUdAbLNOmn0WHMhfdamaHLSzxAg\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-4e18c7c5d1a1\",\"state\":\"refused\",\"reason\":\"invitation_invalid\"}"
+      }
+    },
+    {
+      "name": "poll-reserved-by-invite",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-4e18c7c5d1a1",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"invitation_invalid\"}"
+      }
+    },
+    {
+      "name": "direct-reclaim",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-reclaim/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1kNTIwYjNiOWViYmYiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.7-lH_Bkv2i9XfEaJa-ajHVGIpGxl8rLsU0Ztjq4WGSMgqyeP8Yc1g_h5sA6DfFcNJVnA0wd_W6lPyD0LgbPlCA"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXJlY2xhaW0iLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLTMwMzA4NTg2MDIyMCIsImdpdGh1Yl91c2VyX2lkIjoiODA2NjcwMDEiLCJnaXRodWJfbG9naW4iOiJQVUJMSVNIRVItUkVDTEFJTSJ9.frLKBu9sTy1idswTTwkA5HA0oH80eK_GxdGqm9aqByGo-7hZCSYCe4kZ05BCHJMFVwALMryhKGLS0BDyPdxiBg\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-4cdae670e80f\",\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "poll-reclaim",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-4cdae670e80f",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"claimed\"}"
+      }
+    },
+    {
+      "name": "direct-over-quota",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-over-quota/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy00NTM3MjYxMzFhYTYiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.h4V_0m0ZY6LtxIfBGukVGOqyqJ_CQFQJ23VC74oy_zwTTbfvs3-MrxOKvIf_33Qr4F-G3_OgmQl5zaktZ7ggCw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLW92ZXItcXVvdGEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLTQ0NDAxYWM2ZDhlMiIsImdpdGh1Yl91c2VyX2lkIjoiODA2NjcwMDEiLCJnaXRodWJfbG9naW4iOiJQVUJMSVNIRVItT1ZFUi1RVU9UQSJ9.l8x7LdyAn8MK1sY5JXscRixzXnw3rLCEdQgSxtBVdYfbGtkx2kBdGBG4h5foG3uzqzRBzdVqxfmQLQEj1J5FBg\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-29608d5a3b3f\",\"state\":\"refused\",\"reason\":\"storage_limit\"}"
+      }
+    },
+    {
+      "name": "poll-over-quota",
+      "request": {
+        "method": "GET",
+        "path": "/v1/claims/bfec9508-b4cb-4b9d-9903-29608d5a3b3f",
+        "headers": {},
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "content_type": "application/json",
+        "body": "{\"state\":\"refused\",\"reason\":\"storage_limit\"}"
+      }
+    },
+    {
+      "name": "browser-still-needed",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-no-github-proof/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy00M2UwOTVjMTg0YzYiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.VnVcWeiiUvMhkkNvnrDaVGJOGRlk9OTN9F-wQCI4__AVFokzNetglbLij29Y0jQWRkhEBCcZBIGYAraRVVacBw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLW5vLWdpdGh1Yi1wcm9vZiIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtY2F0YWxvZzprZXkiLCJpYXQiOjE3MzU3ODcwNDUsImV4cCI6MTczNTc4NzM0NSwianRpIjoiYmZlYzk1MDgtYjRjYi00YjlkLTk5MDMtMjBiMzAwZmNkY2FkIn0.isLcxVwXz7794grMF6-PzPa7an6gGCrjOBwSY0V0KlNZAzrrpmmI6ICnR0CJI225li7BTjJCuB-aKWx7rn3kCg\"}"
+      },
+      "reply": {
+        "status": 201,
+        "content_type": "application/json",
+        "body": "{\"attempt_id\":\"bfec9508-b4cb-4b9d-9903-be7027d3cf35\",\"authorize_url\":\"https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=catalog-claim-v1.bfec9508-b4cb-4b9d-9903-be7027d3cf35.d0d63422f0680d49da1c6af53cdecef289a4997e1e453a132b407a9e4c1c2f6f\"}"
+      }
+    },
+    {
+      "name": "direct-refusal-spent",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-new-name/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1hY2FhZjg2YTljNjgiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.eXl56T26q8sGA_3keW2Bg-xccMJnxUD5Qltwej2V4AtC70PvafvF0QPHKYERNLhTh8ey67SbXABkoeUp4PDxDw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLW5ldy1uYW1lIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0wMDJlNTc0NWQ0ZmUiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLU5FVy1OQU1FIn0.rJgN6maTljX7si6SXHsysD2CyfO8MFq6wdgC5Y_xMrV-J6YQmHRMis6bgBXu9y7m8P52SOpGv0Gy7aKoUD99Dw\"}"
+      },
+      "reply": {
+        "status": 409,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_spent\",\"message\":\"attestation spent\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-partial",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-partial/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0wOTM3NTkwOTFlMTAiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.psJnsc89psC6W-Z6jZfCBjptlXrvSA1dC6TgpRkWCzZK5Z8qVdxevgZ6IGGflGJDvLCQcdY39tY_dCPcpRxvDA"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXBhcnRpYWwiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLTIzYzEyYmZlN2FlNCIsImdpdGh1Yl91c2VyX2lkIjoiODA2NjcwMDEifQ.55fWS5YkG0PEJ1GSsu0PUcADSPJqPlLdkDRtQhpELIQ8dMRLLylTqdeiuRr0Gy2CBHTrG4-gONQ6lxzJ9llLDw\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_invalid\",\"message\":\"attestation invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-invalid-id",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-invalid-id/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy03MTQ4Y2E0NzJhYTkiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.8DMFvIHbvdvdkqDWJlm1QTeC_P_2m34zipE8wm35A1OVDxNobXS6W5_BcP6Gw-6S3wfouCLqDQze8GhA4C2NDQ"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLWludmFsaWQtaWQiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLTc3ZjQ0OTUzNzNjYSIsImdpdGh1Yl91c2VyX2lkIjoiMDA3IiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLUlOVkFMSUQtSUQifQ.HoRKuS6jp7vC9zTnDfLLga1AR7oDWaRuY6cthTOWBlois_VQbodJKCEa4SXjk2Yyd5DCIIgADoZdY--eLA7-Bw\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_invalid\",\"message\":\"attestation invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-invalid-login",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-invalid-login/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1iOTRhZDA5YTFiZjciLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.5K9onMtWioScihZC_hyTYF8t2C6GBgMTrnzDx2jipmn1SrZ7KbiBifgCUkMku9uTSL6a0ba0gOrRBlQuj-CvAA"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLWludmFsaWQtbG9naW4iLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLWNkOTE4N2I3NjFjOCIsImdpdGh1Yl91c2VyX2lkIjoiODA2NjcwMDEiLCJnaXRodWJfbG9naW4iOiJAbmFtZSJ9.L0pc6irfy4P1CZP3GKhdamcfY2mR4OQQPGGm3JlHSPbvf2oPpdLoWVJmbaKrkTwJekaxKLcd_nUe0Fx3qsLNAQ\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_invalid\",\"message\":\"attestation invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-org",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-org/claim/github",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy0yYjA5MDk1MjcxYWMiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.IS17tqPtBNdrm3ydCxybC0oXKg1J1NBdfvt0FmK236WIe3uMIM8pnxyffAhWZLTJzi-c94DFPXlY9weTqew-CA"
+        },
+        "body": "{\"org\":\"01JGFJJZ00C1A1000000000003\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJvcmciOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMyIsImFjdGlvbiI6ImNsYWltIiwic2NvcGUiOiJwdWJsaXNoZXItb3JnIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1mYzg2MjBlMWQ0MjEiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLU9SRyJ9.7th0xAN2zJITsE9vixkhDYJZE-6wywyRyzzZLyreSbMhJXbq_Xm5Ym-WL-9Vu18jG53oOY_pavG8EavuQ186BA\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_invalid\",\"message\":\"attestation invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-wrong-account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-wrong-account/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy05YjQ4Y2VjZDM4ODciLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.Ras3zxY35VLmrhyAvFGX2xSFgnYx9AIo1OWEEa-pFSzCIrIWsGEGx9_zZTJ3sMMRFz6-TKXkHvwha5o5_PDBDA"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXdyb25nLWFjY291bnQiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWNhdGFsb2c6a2V5IiwiaWF0IjoxNzM1Nzg3MDQ1LCJleHAiOjE3MzU3ODczNDUsImp0aSI6ImJmZWM5NTA4LWI0Y2ItNGI5ZC05OTAzLTVmYWIxODY3YzFkZiIsImdpdGh1Yl91c2VyX2lkIjoiODA2NjcwMDEiLCJnaXRodWJfbG9naW4iOiJQVUJMSVNIRVItV1JPTkctQUNDT1VOVCJ9.XtVPRqcZU47o_do6nRytQKSk2DUnWoBzvbVVTCUx3yisBC_ChUfFaTet9gFlryxg8eXGDL_dBzVCqYsam2_4AQ\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"attestation_invalid\",\"message\":\"attestation invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-no-bearer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-no-bearer/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLW5vLWJlYXJlciIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtY2F0YWxvZzprZXkiLCJpYXQiOjE3MzU3ODcwNDUsImV4cCI6MTczNTc4NzM0NSwianRpIjoiYmZlYzk1MDgtYjRjYi00YjlkLTk5MDMtOWYwNjU5NzY5M2M0IiwiZ2l0aHViX3VzZXJfaWQiOiI4MDY2NzAwMSIsImdpdGh1Yl9sb2dpbiI6IlBVQkxJU0hFUi1OTy1CRUFSRVIifQ.MXAL1DQ7Ayw1CHYQAie1p8RlIQN9u8gTA7dWuDHhsQDi7ooJqXTn-zBezweQSJtDtgOoa85DXCiLovSfQhTvAw\"}"
+      },
+      "reply": {
+        "status": 401,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"account_invalid\",\"message\":\"account invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-unknown-member",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-unknown-member/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1lN2VjMjVlYjI5MjQiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMSIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.ZHA6VpY5Tb-O0sSUTTL7sn1wAbXoTbPTJwaAS1HS3j0USIxSZ_V7OOcWNRa_VAepevA4muNjev-BO74E-zoUCw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDEiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXVua25vd24tbWVtYmVyIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmV4YW1wbGUudGVzdCIsImF1ZCI6ImNvcnRleGtpdC1jYXRhbG9nOmtleSIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy1mNmU5ZmM2YjAyZjYiLCJnaXRodWJfdXNlcl9pZCI6IjgwNjY3MDAxIiwiZ2l0aHViX2xvZ2luIjoiUFVCTElTSEVSLVVOS05PV04tTUVNQkVSIn0.gdU2KYEibyymSU9wp6RhmP8OrVqATRgircCpwVL7Nvs_B4WCOlYqe1ULOeYZMr4lAafRAodIDTFk8KEuaRSfDQ\",\"extra\":\"unexpected\"}"
+      },
+      "reply": {
+        "status": 400,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"statement_invalid\",\"message\":\"statement invalid\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-pending-account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-pending-account/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy01ZmFjZjE2MzMzMzEiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMiIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.uGHkZYbwb1TIIg0-t1XZ6MafrQw8Wpll4MTnwzN3dY3OlVNw56ooMrsDxmp4sOnljn4jPgpKvp4OlnyYf_08Dw"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLXBlbmRpbmctYWNjb3VudCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtY2F0YWxvZzprZXkiLCJpYXQiOjE3MzU3ODcwNDUsImV4cCI6MTczNTc4NzM0NSwianRpIjoiYmZlYzk1MDgtYjRjYi00YjlkLTk5MDMtNTYyY2JmMGI3ZjRlIiwiZ2l0aHViX3VzZXJfaWQiOiI4MDY2NzAwMSIsImdpdGh1Yl9sb2dpbiI6IlBVQkxJU0hFUi1QRU5ESU5HLUFDQ09VTlQifQ.fQvHrBwK5ulaswq4XKwO4SwSBZGaMo6jiTNB6tulL_FxKwNC1yi7q1TH9NwMOxRs1ENYHhQ9zx-QDoMZrUjaDQ\"}"
+      },
+      "reply": {
+        "status": 409,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"account_deletion_pending\",\"message\":\"Account deletion is pending.\",\"detail\":{}}}"
+      }
+    },
+    {
+      "name": "direct-refusal-deleted-account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scopes/publisher-deleted-account/claim/github-user",
+        "headers": {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "claimv-vectors",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsImlhdCI6MTczNTc4NzA0NSwiZXhwIjoxNzM1Nzg3MzQ1LCJqdGkiOiJiZmVjOTUwOC1iNGNiLTRiOWQtOTkwMy00YjBmOTRiZTkzNWUiLCJzdWIiOiIwMUpHRkpKWjAwQzFBMTAwMDAwMDAwMDAwMiIsInR5cCI6ImFjY291bnRfand0IiwiY2xhc3MiOiJodW1hbiJ9.J1lTfBjdt0aNtHcOPT2Damuh488uaqjWEB5ClNgdNJrK4q4bIrBkbJhnf5coqovuy4qlHrqi8McdMlCRnrzTBQ"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6ImNhdGFsb2ctYWNjb3VudC10ZXN0In0.eyJwdXJwb3NlIjoiY2F0YWxvZ19rZXkiLCJhY2NvdW50X2lkIjoiMDFKR0ZKSlowMEMxQTEwMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJjbGFpbSIsInNjb3BlIjoicHVibGlzaGVyLWRlbGV0ZWQtYWNjb3VudCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtY2F0YWxvZzprZXkiLCJpYXQiOjE3MzU3ODcwNDUsImV4cCI6MTczNTc4NzM0NSwianRpIjoiYmZlYzk1MDgtYjRjYi00YjlkLTk5MDMtMjQ0ZjMwNTQ2MzY0IiwiZ2l0aHViX3VzZXJfaWQiOiI4MDY2NzAwMSIsImdpdGh1Yl9sb2dpbiI6IlBVQkxJU0hFUi1ERUxFVEVELUFDQ09VTlQifQ.b9xUCs9eINspeOR2JVKgVOpUpigI0Eh4Tr8tBzrzRdD-qH0gMT4IB3d2SZGYCG9RKR8seJL5bicWcWjdor_JAQ\"}"
+      },
+      "reply": {
+        "status": 403,
+        "content_type": "application/json",
+        "body": "{\"error\":{\"code\":\"account_deleted\",\"message\":\"This account has been deleted.\",\"detail\":{}}}"
+      }
+    }
+  ]
+}

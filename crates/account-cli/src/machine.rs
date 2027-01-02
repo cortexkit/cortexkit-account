@@ -1924,6 +1924,50 @@ pub async fn complete(
     complete_for_account(client, signer, public, flow, code, expected_account).await
 }
 
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum CatalogCompletion {
+    Key {
+        #[serde(deserialize_with = "crate::client::secret")]
+        attestation: Zeroizing<String>,
+    },
+    Claim {
+        #[serde(deserialize_with = "crate::client::secret")]
+        attestation: Zeroizing<String>,
+        #[serde(deserialize_with = "crate::client::secret")]
+        account_jwt: Zeroizing<String>,
+    },
+    ClaimWithKey {
+        #[serde(deserialize_with = "crate::client::secret")]
+        attestation: Zeroizing<String>,
+        #[serde(deserialize_with = "crate::client::secret")]
+        account_jwt: Zeroizing<String>,
+        #[serde(deserialize_with = "crate::client::secret")]
+        followup_attestation: Zeroizing<String>,
+    },
+}
+
+/// A Catalog step-up issues its own credentials, but uses the same account and
+/// handoff-key checks as other machine completions.
+pub async fn complete_catalog_step_up(
+    client: &AccountClient,
+    signer: &impl MachineSigner,
+    public: &str,
+    start: &Start,
+    handback: &HandBack,
+    account: &str,
+) -> Result<CatalogCompletion, Error> {
+    complete_for_account(
+        client,
+        signer,
+        public,
+        &start.flow_id,
+        &handback.code,
+        account,
+    )
+    .await
+}
+
 /// Finishes the sign-in received for this removal and returns only a bound attestation.
 pub async fn complete_removal(
     client: &AccountClient,

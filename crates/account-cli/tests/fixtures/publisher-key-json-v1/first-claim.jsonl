@@ -1,5 +1,5 @@
 {"event":"confirm"}
-{"code":"ABCD-EFGH","event":"link","sensitive":true,"step":"sign_in","url":"https://github.com/login/device"}
+{"comparison_phrase":"c74a-aee8-4cf2","event":"link","method":"github","sensitive":true,"step":"sign_in","url":"https://account.example.test/v1/machine/enroll?flow_id=01MCC5RM00NQCB2E8NA2W45JNR&open_token=mHni4mG2xZI9RkHMp86ue6yBZhTbt5_a0lQKrhF064U"}
 {"event":"waiting","for":"sign_in"}
 {"event":"link","sensitive":true,"step":"github","url":"https://github.com/login/oauth/authorize?client_id=Iv23liYJYQDHNotesltr&redirect_uri=https%3A%2F%2Fcatalog.example.test%2Fv1%2Fgithub%2Fclaim%2Fcallback&state=catalog-claim-v1.bfec9508-b4cb-4b9d-9903-021dfb67661a.be148a75de1c0bb15c8d02cff572b026385690c22d80b40c42d917cd590850ba"}
 {"event":"waiting","for":"github"}

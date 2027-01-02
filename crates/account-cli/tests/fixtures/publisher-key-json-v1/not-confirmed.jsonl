@@ -1,0 +1,2 @@
+{"event":"confirm"}
+{"code":"not_confirmed","event":"refused","message":"You didn't confirm that it's you, so nothing was changed in the Credential Vault."}

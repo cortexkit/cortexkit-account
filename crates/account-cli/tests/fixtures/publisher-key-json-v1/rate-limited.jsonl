@@ -1,4 +1,4 @@
 {"event":"confirm"}
-{"code":"TEST-CODE","event":"link","sensitive":true,"step":"sign_in","url":"https://github.com/login/device"}
+{"comparison_phrase":"c74a-aee8-4cf2","event":"link","method":"github","sensitive":true,"step":"sign_in","url":"https://account.example.test/v1/machine/enroll?flow_id=01MCC5RM00NQCB2E8NA2W45JNR&open_token=mHni4mG2xZI9RkHMp86ue6yBZhTbt5_a0lQKrhF064U"}
 {"event":"waiting","for":"sign_in"}
 {"code":"rate_limited","event":"refused","message":"The catalog is receiving too many requests. Try again later.","retry_after_s":37}
