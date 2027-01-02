@@ -197,6 +197,8 @@ It will work with this computer and with:
   “server” (on now)
   “laptop” (when it's on again)
 
+It will also work with computers that you add later.
+
 {SAME}{CHECK}{ADDING}“Test Mac” is added.
 Now press Continue on it. After that it works with this computer, “server” and “laptop”.
 "
@@ -435,7 +437,12 @@ fn a_changed_computer_is_asked_about_again_from_the_start() {
         .split_once("\nSomething changed in the meantime, so please read it once more.\n\nAdd this computer")
         .expect("the question again");
     assert!(second.contains("Name: “Test Mac”"), "{second}");
-    assert!(second.contains("  “laptop” (on now)\n\nTo add"), "{second}");
+    assert!(
+        second.contains(
+            "  “laptop” (on now)\n\nIt will also work with computers that you add later.\n\nTo add"
+        ),
+        "{second}"
+    );
     assert!(!second.contains("  “server” ("), "{second}");
 
     let no = run(steps(decline()), &[CODE], "y\ny\n");
