@@ -98,11 +98,7 @@
 //! `--signed-in` also `invalid_sign_in_input` and
 //! the service's own codes in `first_computer::KNOWN_REFUSALS`.
 
-use std::{
-    cell::Cell,
-    fmt,
-    io::{self, Write},
-};
+use std::{cell::Cell, fmt};
 
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError},
@@ -374,14 +370,20 @@ impl Output {
                 .await;
         }
         handoff
-            .receive_loopback(client, start, self.sign_in, |url, open, comparison_phrase| {
-                let mut link = json!({"event": "link", "url": url.as_str(), "comparison_phrase": comparison_phrase, "sensitive": true});
-                if let Some(open) = open {
-                    link["open"] = json!(open.as_str());
-                }
-                event(link)?;
-                event(json!({"event": "waiting", "for": "sign_in"}))
-            })
+            .receive_loopback(
+                client,
+                start,
+                self.sign_in,
+                |url, open, comparison_phrase| {
+                    let mut link = crate::json_line::link(url);
+                    link["comparison_phrase"] = json!(comparison_phrase);
+                    if let Some(open) = open {
+                        link["open"] = json!(open.as_str());
+                    }
+                    event(link)?;
+                    event(json!({"event": "waiting", "for": "sign_in"}))
+                },
+            )
             .await
     }
 
@@ -426,10 +428,7 @@ impl Output {
 }
 
 fn event(value: Value) -> Result<(), machine::Error> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{value}")?;
-    stdout.flush()?;
-    Ok(())
+    Ok(crate::json_line::write(&value)?)
 }
 
 impl Confirmer for Output {
@@ -660,7 +659,7 @@ fn machine_code(error: &machine::Error) -> &'static str {
     }
 }
 
-fn client_code(error: &ClientError) -> &'static str {
+pub(crate) fn client_code(error: &ClientError) -> &'static str {
     match error {
         ClientError::Terminal(terminal) => terminal_code(*terminal),
         ClientError::InvalidBaseUrl(_) => "invalid_base_url",

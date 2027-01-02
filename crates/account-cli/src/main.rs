@@ -3,6 +3,7 @@ compile_error!("ck-account supports macOS, Linux and Windows");
 
 mod deletion_cli;
 mod devices_cli;
+mod json_line;
 mod login_output;
 mod new_computer_cli;
 mod publisher_cli;
@@ -444,6 +445,9 @@ async fn run(cli: Cli) -> Result<i32, AppError> {
     let command = match cli.command {
         Some(Command::Rename { name }) => return Ok(rename_cli::run(base_url, &name).await?),
         Some(Command::PublisherKey(command)) => {
+            if command.json {
+                return publisher_cli::run_json(command, base_url, cli.paste).await;
+            }
             if cli.paste {
                 return Err(AppError::Usage(
                     "Publisher key sign-in does not use a local redirect; run without --paste."

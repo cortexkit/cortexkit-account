@@ -157,7 +157,13 @@ pub async fn authenticate(
 ) -> Result<Authenticated, FlowError> {
     match method {
         LoginMethod::Github | LoginMethod::Google => {
-            device_flow(client, method, binding, no_browser).await
+            device_flow(
+                client,
+                method,
+                binding,
+                DeviceOutput::Terminal { no_browser },
+            )
+            .await
         }
         LoginMethod::Email => {
             let email = match email {
@@ -171,11 +177,36 @@ pub async fn authenticate(
     }
 }
 
+type DeviceLink<'a> = dyn Fn(&Url, &str) -> io::Result<()> + 'a;
+
+enum DeviceOutput<'a> {
+    Terminal { no_browser: bool },
+    Link(&'a DeviceLink<'a>),
+}
+
+/// A caller displays the provider's device link and code without opening a browser or
+/// collecting terminal input. The account exchange is the same as for terminal sign-in.
+pub async fn authenticate_device(
+    client: &AccountClient,
+    method: LoginMethod,
+    binding: Binding<'_>,
+    link: impl Fn(&Url, &str) -> io::Result<()>,
+) -> Result<Authenticated, FlowError> {
+    match method {
+        LoginMethod::Github | LoginMethod::Google => {
+            device_flow(client, method, binding, DeviceOutput::Link(&link)).await
+        }
+        LoginMethod::Email | LoginMethod::Apple | LoginMethod::Passkey => {
+            Err(FlowError::UnknownMethod(method.as_str().into()))
+        }
+    }
+}
+
 async fn device_flow(
     client: &AccountClient,
     method: LoginMethod,
     binding: Binding<'_>,
-    no_browser: bool,
+    output: DeviceOutput<'_>,
 ) -> Result<Authenticated, FlowError> {
     let mut body = Map::from_iter([("method".into(), json!(method.as_str()))]);
     add_binding(&mut body, method, &binding)?;
@@ -194,17 +225,36 @@ async fn device_flow(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         || started.user_code == started.login_handle.as_str()
+        || (matches!(output, DeviceOutput::Link(_))
+            && !started.login_handle.is_empty()
+            && started.user_code.contains(started.login_handle.as_str()))
     {
         return Err(FlowError::InvalidDeviceCode);
     }
-    println!(
-        "Authorization page: {}\nDevice code: {}",
-        verification_uri, started.user_code
-    );
-    if should_pause_before_browser(no_browser, io::stdin().is_terminal()) {
-        let _ = prompt("Copy the device code above, then press Enter to open the browser: ")?;
+    match output {
+        DeviceOutput::Terminal { no_browser } => {
+            println!(
+                "Authorization page: {}\nDevice code: {}",
+                verification_uri, started.user_code
+            );
+            if should_pause_before_browser(no_browser, io::stdin().is_terminal()) {
+                let _ =
+                    prompt("Copy the device code above, then press Enter to open the browser: ")?;
+            }
+            open_browser(&verification_uri, no_browser)?;
+        }
+        DeviceOutput::Link(link) => {
+            let complete = started
+                .verification_uri_complete
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|raw| complete_device_url(raw, &verification_uri, &started.user_code));
+            link(
+                complete.as_ref().unwrap_or(&verification_uri),
+                &started.user_code,
+            )?;
+        }
     }
-    open_browser(&verification_uri, no_browser)?;
 
     let mut wait = started.interval;
     let mut retry_wait = None;
@@ -267,6 +317,9 @@ async fn device_flow(
                 if result.confirmation.as_deref() != Some("email") {
                     return Err(FlowError::UnexpectedStatus);
                 }
+                if matches!(output, DeviceOutput::Link(_)) {
+                    return Err(FlowError::ConfirmationRequiresInput);
+                }
                 println!("A merge-confirmation code was sent to the primary email address.");
                 return verify_code(client, &started.login_handle, binding).await;
             }
@@ -282,6 +335,20 @@ async fn device_flow(
             _ => return Err(FlowError::UnexpectedStatus),
         }
     }
+}
+
+/// Prefer the service's complete URI only if it adds exactly the public device code to the
+/// same validated page. Otherwise the person can still type the code at the base address.
+fn complete_device_url(raw: &str, base: &Url, code: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    let mut query = url.query_pairs();
+    let (name, value) = query.next()?;
+    if name != "user_code" || value != code || query.next().is_some() {
+        return None;
+    }
+    let mut without_code = url.clone();
+    without_code.set_query(None);
+    (&without_code == base).then_some(url)
 }
 
 fn ceremony_deadline(now: Instant, seconds: u64) -> Result<Instant, FlowError> {
@@ -789,6 +856,8 @@ pub enum FlowError {
     SignInNotChosen,
     #[error("Sign-in stopped. No completion code was sent.")]
     NoCompletionCode,
+    #[error("This sign-in needs an email confirmation code that cannot be entered here.")]
+    ConfirmationRequiresInput,
     #[error("Your account has no sign-in method that can confirm this change. It needs GitHub, Google, Apple or a passkey; an email code isn't enough. Add GitHub, Google or Apple with `ck account link`, then try again.")]
     NoConfirmationMethod,
     #[error("An email code can't confirm this change. Use GitHub, Google, Apple or a passkey, or leave out --method to choose from your account's methods.")]

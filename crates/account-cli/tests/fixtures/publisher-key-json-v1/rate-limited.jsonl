@@ -1,0 +1,4 @@
+{"event":"confirm"}
+{"code":"TEST-CODE","event":"link","sensitive":true,"step":"sign_in","url":"https://github.com/login/device"}
+{"event":"waiting","for":"sign_in"}
+{"code":"rate_limited","event":"refused","message":"The catalog is receiving too many requests. Try again later.","retry_after_s":37}

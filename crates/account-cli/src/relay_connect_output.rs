@@ -75,7 +75,7 @@ use cortexkit_account_cli::{
 use cortexkit_causes::{Group, Started};
 use serde_json::{json, Value};
 
-use crate::line_causes;
+use crate::{json_line::write as write_event, line_causes};
 
 pub const CONNECT_SUMMARY: &str = "Connect a relay event source to your computers";
 
@@ -126,7 +126,7 @@ pub async fn connect_json(
         // `link` is written and flushed before `open_browser` returns and before
         // the first poll or the `waiting` progress event.
         config.open_browser = Box::new(|url: &reqwest::Url| {
-            let value = json!({"event": "link", "url": url.as_str(), "sensitive": true});
+            let value = crate::json_line::link(url);
             if write_event(&value).is_err() {
                 std::process::exit(1);
             }
@@ -214,10 +214,6 @@ fn finish(result: Result<ConnectOutcome, Error>, started: bool) -> io::Result<i3
             Ok(code)
         }
     }
-}
-
-fn write_event(value: &Value) -> io::Result<()> {
-    cortexkit_cli_output::write_all(format!("{value}\n").as_bytes())
 }
 
 fn refusal_cause(error: &Error, started: bool) -> Option<line_causes::Fact> {

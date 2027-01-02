@@ -2,6 +2,8 @@
 
 #[path = "publisher_key/catalog_claim.rs"]
 mod catalog_claim;
+#[path = "publisher_key/json_output.rs"]
+mod json_output;
 mod support;
 
 use serde_json::{json, Value};
@@ -135,23 +137,7 @@ impl Vault {
         args: &[&str],
         input: Option<&str>,
     ) -> Output {
-        let root = self.root.path();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
-        command
-            .current_dir(root)
-            .env(STATE_ENV, root.join("state"))
-            .env("CK_AUTH_BIN", &self.bin)
-            .env("NO_PROXY", "127.0.0.1")
-            .env("RUST_LOG", "trace")
-            .args(["--no-browser", "--base-url", &account.base, "publisher-key"])
-            .args(["--catalog-base-url", &catalog.base])
-            .args(args);
-        let config = fs::read_to_string(root.join("native-vault.json")).unwrap();
-        if config.contains("no_reply") {
-            // The calls that do answer have to stay below this, also on a slow Mac that checks
-            // a new program at its first start.
-            command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "10000");
-        }
+        let mut command = self.command(account, catalog, args);
         let output = if let Some(input) = input {
             let mut child = command
                 .stdin(Stdio::piped())
@@ -169,10 +155,41 @@ impl Vault {
         } else {
             command.output().unwrap()
         };
+        self.checked_output(&output);
+        output
+    }
+
+    fn command(&self, account: &StandIn, catalog: &StandIn, args: &[&str]) -> Command {
+        let root = self.root.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ck-account"));
+        if args.contains(&"--json") {
+            // Detect a browser launch without using --no-browser, which would mask it.
+            command.env("CK_ACCOUNT_TEST_BROWSER_LOG", root.join("browser.log"));
+        } else {
+            command.arg("--no-browser");
+        }
+        command
+            .current_dir(root)
+            .env(STATE_ENV, root.join("state"))
+            .env("CK_AUTH_BIN", &self.bin)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("RUST_LOG", "trace")
+            .args(["--base-url", &account.base, "publisher-key"])
+            .args(["--catalog-base-url", &catalog.base])
+            .args(args);
+        let config = fs::read_to_string(root.join("native-vault.json")).unwrap();
+        if config.contains("no_reply") {
+            // The calls that do answer have to stay below this, also on a slow Mac that checks
+            // a new program at its first start.
+            command.env("CK_ACCOUNT_TEST_VAULT_TIMEOUT_MS", "10000");
+        }
+        command
+    }
+
+    fn checked_output(&self, output: &Output) {
         assert_not_logged(&output.stdout);
         assert_not_logged(&output.stderr);
-        self.assert_no_secret_files(root);
-        output
+        self.assert_no_secret_files(self.root.path());
     }
 
     fn assert_no_secret_files(&self, path: &Path) {
