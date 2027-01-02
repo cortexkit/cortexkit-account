@@ -17,7 +17,7 @@ const PRINTED_URL: &str = "Open this page in a browser: ";
 const NOT_CHOSEN: &str = "No sign-in option was chosen, so no new sign-in was started.";
 const PAIR_HINT: &str =
     "To connect this computer to your other devices with one sign-in, run `ck account login --pair`.";
-const EMAIL_APPROVAL: &str = "Email works only for an account that you already have; to make one, pick another way. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
+const EMAIL_APPROVAL: &str = "Email works only for an account that you already have; to make one, choose Passkey: it needs no other account. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 /// A state folder and vault for one computer, plus the runs made on it.
 struct Home {
@@ -216,8 +216,8 @@ fn a_copied_link_returns_by_paste_for_each_non_email_method() {
             "  1. GitHub",
             "  2. Google",
             "  3. Apple",
-            "  4. Passkey",
-            "  5. Email",
+            "  4. Passkey (needs no other account)",
+            "  5. Email (only if you have a CortexKit account already)",
         ] {
             assert!(run.has(line), "{recording}: {line:?}");
         }
@@ -259,7 +259,10 @@ fn email_enrollment_prints_the_approval_note_once_before_the_link() {
         let hint = run.stdout.find(EMAIL_APPROVAL);
         let link = run.stdout.find(PRINTED_URL);
         assert!(link.is_some() && hint < link);
-        assert_eq!(run.has("  5. Email"), terminal);
+        assert_eq!(
+            run.has("  5. Email (only if you have a CortexKit account already)"),
+            terminal
+        );
         assert!(run.has("this command still waits: press Ctrl-C here to stop it"));
         assert!(run
             .stderr

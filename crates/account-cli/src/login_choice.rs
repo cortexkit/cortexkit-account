@@ -15,13 +15,26 @@ const CONFIRMATION_METHODS: [(LoginMethod, &str); 4] = [
     (LoginMethod::Passkey, "Passkey"),
 ];
 
-/// Methods offered for a new computer. The browser checks whether the account can use email.
-const ENROLLMENT_METHODS: [(LoginMethod, &str); 5] = [
+/// Methods that can confirm the removal of a computer in one step: the account has them already.
+const REMOVAL_METHODS: [(LoginMethod, &str); 5] = [
     (LoginMethod::Github, "GitHub"),
     (LoginMethod::Google, "Google"),
     (LoginMethod::Apple, "Apple"),
     (LoginMethod::Passkey, "Passkey"),
     (LoginMethod::Email, "Email"),
+];
+
+/// Methods offered for a new computer. The browser checks whether the account can use email. For
+/// somebody without an account the list says which way needs nothing else.
+const ENROLLMENT_METHODS: [(LoginMethod, &str); 5] = [
+    (LoginMethod::Github, "GitHub"),
+    (LoginMethod::Google, "Google"),
+    (LoginMethod::Apple, "Apple"),
+    (LoginMethod::Passkey, "Passkey (needs no other account)"),
+    (
+        LoginMethod::Email,
+        "Email (only if you have a CortexKit account already)",
+    ),
 ];
 
 pub fn enrolls_computers(method: LoginMethod) -> bool {
@@ -149,7 +162,7 @@ const LINK_STEPS: [&str; 5] = [
     "  4. The page then shows a completion code. Paste it back into this terminal.",
 ];
 
-pub const EMAIL_APPROVAL: &str = "Email works only for an account that you already have; to make one, pick another way. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
+pub const EMAIL_APPROVAL: &str = "Email works only for an account that you already have; to make one, choose Passkey: it needs no other account. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
 
 pub fn choose(
     requested: Requested,
@@ -213,7 +226,7 @@ pub(crate) fn for_removal(
     one_step: bool,
 ) -> Result<LoginMethod, FlowError> {
     let methods: &[_] = if one_step {
-        &ENROLLMENT_METHODS
+        &REMOVAL_METHODS
     } else {
         &CONFIRMATION_METHODS
     };
@@ -472,10 +485,14 @@ mod tests {
         let mut enrollment = Scripted::new(&["5"]);
         let chosen = choose(requested(None, true, false), true, &mut enrollment).unwrap();
         assert_eq!(chosen.method, LoginMethod::Email);
-        assert_eq!(enrollment.shown[1..5], four);
+        assert_eq!(enrollment.shown[1..4], four[..3]);
         assert_eq!(
-            enrollment.shown[5..],
-            ["  5. Email", "Select 1-5, or press Enter to cancel: "]
+            enrollment.shown[4..],
+            [
+                "  4. Passkey (needs no other account)",
+                "  5. Email (only if you have a CortexKit account already)",
+                "Select 1-5, or press Enter to cancel: "
+            ]
         );
     }
 

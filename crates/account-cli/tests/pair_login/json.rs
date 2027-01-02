@@ -1000,7 +1000,7 @@ fn email_pair_with_paste_starts_enrollment_and_prints_the_note_before_the_link()
     command.args(["--paste", "--no-browser"]);
     let output = output_of(&mut command);
     let shown = String::from_utf8(output.stdout).unwrap();
-    let note = "Email works only for an account that you already have; to make one, pick another way. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
+    let note = "Email works only for an account that you already have; to make one, choose Passkey: it needs no other account. One of your devices has to allow this computer. If nobody answers, it gets in after 48 hours, or up to 7 days.";
     assert_eq!(shown.lines().filter(|line| *line == note).count(), 1);
     let link = shown.find("Open this page in a browser: ");
     assert!(link.is_some() && shown.find(note) < link);
