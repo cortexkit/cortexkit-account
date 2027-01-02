@@ -37,27 +37,27 @@ pub(super) fn disconnect_outcome(
 
 fn key_problem(state: &RelayKeyState) -> &'static str {
     if matches!(state, RelayKeyState::Off) {
-        return "The relay source is switched off.";
+        return "GitHub events are switched off for your computers.";
     }
     match state.reason() {
         Some(KeyReason::NoAccount) => {
             "The Credential Vault has no CortexKit account for this computer."
         }
         Some(KeyReason::NotDeclared) => {
-            "Service Connections isn't set up to use this computer's own relay key."
+            "Service Connections isn't set up to use this computer's own key for GitHub events."
         }
         Some(KeyReason::NotConnected) => {
             "The Credential Vault did not find a connected GitHub App for this source."
         }
-        Some(KeyReason::Limit) => "The relay source has reached its credential limit.",
+        Some(KeyReason::Limit) => "Your account has reached its limit of keys for GitHub events.",
         Some(KeyReason::Unreachable) => {
-            "The Credential Vault could not reach the service to set up this computer's relay key."
+            "The Credential Vault could not reach the service to set up this computer's key for GitHub events."
         }
-        Some(KeyReason::Refused) => "The service refused this computer's relay key.",
+        Some(KeyReason::Refused) => "The service refused this computer's key for GitHub events.",
         Some(KeyReason::Waiting) => {
-            "The Credential Vault is still setting up this computer's relay key."
+            "The Credential Vault is still setting up this computer's key for GitHub events."
         }
-        _ => "The Credential Vault did not confirm this computer's relay key.",
+        _ => "The Credential Vault did not confirm this computer's key for GitHub events.",
     }
 }
 
@@ -134,7 +134,7 @@ impl Relay {
             let problem = match result {
                 Ok(Some(key)) => key_problem(&key.state).to_owned(),
                 Ok(None) => {
-                    "Service Connections isn't set up to use this computer's own relay key.".into()
+                    "Service Connections isn't set up to use this computer's own key for GitHub events.".into()
                 }
                 Err(error) => error.to_string(),
             };
@@ -270,7 +270,7 @@ impl Relay {
             .relay_key(source, command)
             .map_err(|error| problem(&error.to_string()))?
             .ok_or_else(|| {
-                problem("Service Connections isn't set up to use this computer's own relay key.")
+                problem("Service Connections isn't set up to use this computer's own key for GitHub events.")
             })?;
         if !matches!(after.state, RelayKeyState::Own { .. }) {
             return Err(problem(key_problem(&after.state)));

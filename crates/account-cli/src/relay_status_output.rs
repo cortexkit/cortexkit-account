@@ -1,19 +1,21 @@
 use super::{say, Progress, Source, StatusOutcome};
 
 pub(super) fn report(source: Source, outcome: &StatusOutcome, progress: &mut impl FnMut(Progress)) {
-    if let Some(own_key) = outcome.own_key {
+    if outcome.disconnected && outcome.own_key.is_some() {
+        // The person switched it off, so whether there is a key says nothing now.
+    } else if let Some(own_key) = outcome.own_key {
         say(
             progress,
             if own_key {
-                "This computer has its own relay key."
+                "This computer has its own key for GitHub events."
             } else {
-                "This computer has no working relay key of its own."
+                "This computer has no working key of its own for GitHub events."
             },
         );
         if outcome.shared_key == Some(true) {
             say(
                 progress,
-                "Your older computers still use a shared key. It ends by itself.",
+                "A key that your computers shared before is still there. It ends by itself.",
             );
         }
     } else {

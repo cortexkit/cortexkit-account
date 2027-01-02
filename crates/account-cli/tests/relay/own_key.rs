@@ -412,6 +412,7 @@ fn status_off_wins_over_a_live_own_key_and_a_shared_entry() {
     off["disconnected"] = json!(true);
     let mut h = Harness::new(vec![
         step("GET", "/status", 200, live(OWN, Some(OLD), true)),
+        step("GET", "/status", 200, live(OWN, Some(OLD), true)),
         step("GET", "/status", 200, off.clone()),
         step("GET", "/status", 200, off),
     ]);
@@ -419,6 +420,7 @@ fn status_off_wins_over_a_live_own_key_and_a_shared_entry() {
     answers(
         &h,
         &[
+            own("status", "github", OWN, true),
             own("status", "github", OWN, true),
             own("status", "github", OWN, true),
             own("status", "github", OWN, true),
@@ -432,6 +434,11 @@ fn status_off_wins_over_a_live_own_key_and_a_shared_entry() {
     assert_eq!(on["outcome"]["own_key"], true);
     assert_eq!(on["outcome"]["shared_key"], true);
     assert!(on["outcome"].get("disconnected").is_none());
+    let text = status(&[]).stdout;
+    assert!(text.contains("This computer has its own key for GitHub events."));
+    assert!(
+        text.contains("A key that your computers shared before is still there. It ends by itself.")
+    );
     let off = status(&["--json"]);
     let off: Value = serde_json::from_str(&off.stdout).unwrap();
     assert_eq!(off["outcome"]["state"], "not_connected");
@@ -440,13 +447,9 @@ fn status_off_wins_over_a_live_own_key_and_a_shared_entry() {
         off["outcome"]["installations"],
         on["outcome"]["installations"]
     );
-    let text = status(&[]);
-    assert!(text
-        .stdout
-        .contains("Your older computers still use a shared key. It ends by itself."));
-    assert!(text
-        .stdout
-        .contains("Run `ck account relay connect github` to switch it on again."));
+    let text = status(&[]).stdout;
+    assert!(!text.contains(" key"), "{text}");
+    assert!(text.contains("Run `ck account relay connect github` to switch it on again."));
     finish(&mut h);
 }
 
