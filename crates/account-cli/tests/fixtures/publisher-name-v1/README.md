@@ -1,7 +1,7 @@
 # Browser publisher-name wire recordings
 
 `account.json`, `catalog.json` and `SHA256SUMS` are copied byte for byte from
-`cortexkit-cloud`, branch `land/publisher-name`, commit `efb09551`, directory
+`cortexkit-cloud`, tag `publisher-name-v1` (commit `efb09551`), directory
 `test-vectors/publisher-name-v1`. Verify the SHA-256 sums in this directory with
 `sha256sum -c SHA256SUMS`. In a checkout of `cortexkit-cloud`, the source bytes can
 also be compared with each vendored file:
