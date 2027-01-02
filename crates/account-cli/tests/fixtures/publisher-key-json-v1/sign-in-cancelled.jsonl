@@ -1,0 +1,4 @@
+{"event":"confirm"}
+{"code":"TEST-CODE","event":"link","sensitive":true,"step":"sign_in","url":"https://github.com/login/device"}
+{"event":"waiting","for":"sign_in"}
+{"code":"sign_in_cancelled","event":"refused","message":"The sign-in was ended in the browser."}

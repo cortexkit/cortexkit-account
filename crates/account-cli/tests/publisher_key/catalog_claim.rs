@@ -17,11 +17,11 @@ const RECOVERY_LOGINS: &[u8] = include_bytes!(
 );
 const RECOVERY_KEYS: &[u8] =
     include_bytes!("../fixtures/catalog-keys-recover-v1/keys-recover.json");
-const PERSONAL: &str = "claimv-personal";
+pub(super) const PERSONAL: &str = "claimv-personal";
 const ORGANIZATION: &str = "claimv-org";
 const ORG: &str = "01JGFJJZ00C1A1000000000003";
-const FOLLOWUP: &str = "<first_key_attestation>";
-const RECOVERY_FOLLOWUP: &str = "<recover_key_attestation>";
+pub(super) const FOLLOWUP: &str = "<first_key_attestation>";
+pub(super) const RECOVERY_FOLLOWUP: &str = "<recover_key_attestation>";
 const CLAIM: &str = "<claim_attestation>";
 const BEARER: &str = "<account_jwt>";
 
@@ -96,7 +96,7 @@ fn claim_start_name(org: Option<&str>) -> &'static str {
     }
 }
 
-fn combined_sign_in(
+pub(super) fn combined_sign_in(
     scope: &'static str,
     org: Option<&'static str>,
     recorded_claim_tokens: bool,
@@ -111,7 +111,7 @@ fn combined_sign_in(
     )
 }
 
-fn recovery_sign_in(scope: &'static str, org: Option<&'static str>) -> Vec<Step> {
+pub(super) fn recovery_sign_in(scope: &'static str, org: Option<&'static str>) -> Vec<Step> {
     static OBS: OnceLock<Value> = OnceLock::new();
     combined_sign_in_for(
         scope,
@@ -184,21 +184,25 @@ fn combined_sign_in_for(
     ]
 }
 
-fn unclaimed(scope: &str) -> Step {
+pub(super) fn unclaimed(scope: &str) -> Step {
     recorded_reply(
         listed_scope(format!("/v1/scopes/{scope}"), json!([])),
         "scope-unknown",
     )
 }
 
-fn claim_start(scope: &str, org: Option<&str>, case: &str, exact_request: bool) -> Step {
+pub(super) fn claim_start(scope: &str, org: Option<&str>, case: &str, exact_request: bool) -> Step {
     json_response(
         claim_start_request(scope, org, exact_request.then_some(case)),
         case,
     )
 }
 
-fn claim_start_request(scope: &str, org: Option<&str>, exact_case: Option<&str>) -> Step {
+pub(super) fn claim_start_request(
+    scope: &str,
+    org: Option<&str>,
+    exact_case: Option<&str>,
+) -> Step {
     let route = if org.is_some() {
         "github"
     } else {
@@ -237,7 +241,7 @@ fn claim_start_request(scope: &str, org: Option<&str>, exact_case: Option<&str>)
     })
 }
 
-fn poll(start_case: &str, reply_case: &str) -> Step {
+pub(super) fn poll(start_case: &str, reply_case: &str) -> Step {
     let start: Value = serde_json::from_str(body(&claim_sample(start_case)["reply"])).unwrap();
     json_response(
         poll_request(format!(
@@ -263,7 +267,7 @@ fn args(scope: &'static str, org: Option<&'static str>) -> Vec<&'static str> {
     args
 }
 
-fn first_path(scope: &str) -> String {
+pub(super) fn first_path(scope: &str) -> String {
     format!("/v1/scopes/{scope}/keys/first")
 }
 
@@ -372,14 +376,14 @@ fn fresh_invalid_followup_is_not_retried() {
     catalog.finish();
 }
 
-fn registered_refusal(case: &str) -> Step {
+pub(super) fn registered_refusal(case: &str) -> Step {
     recorded_reply(
         key_post(first_path(PERSONAL), None, FOLLOWUP, Value::Null),
         case,
     )
 }
 
-fn scope_with_other_keys(scope: &str) -> Step {
+pub(super) fn scope_with_other_keys(scope: &str) -> Step {
     let reply = &recovery_sample("scope-after-recover-personal")["reply"];
     let scope_reply: Value = serde_json::from_str(body(reply)).unwrap();
     listed_scope(format!("/v1/scopes/{scope}"), scope_reply["keys"].clone())
@@ -387,7 +391,7 @@ fn scope_with_other_keys(scope: &str) -> Step {
 
 /// The recorded reply after a recovery lists the former key first and the current one
 /// after it. This computer's key takes the place of one of them.
-fn scope_with_this_key_at(scope: &str, index: usize) -> Step {
+pub(super) fn scope_with_this_key_at(scope: &str, index: usize) -> Step {
     let reply = &recovery_sample("scope-after-recover-personal")["reply"];
     let mut keys = serde_json::from_str::<Value>(body(reply)).unwrap()["keys"].take();
     keys[index]["public_key"] = json!(PUBLIC);
@@ -423,7 +427,7 @@ fn a_key_that_another_computer_replaced_is_not_reported_as_registered() {
     catalog.finish();
 }
 
-fn recover_post(
+pub(super) fn recover_post(
     scope: &str,
     org: Option<&'static str>,
     attestation: &'static str,
@@ -465,6 +469,7 @@ fn lost_key_skips_github_claim_on_scope_taken_and_recovers_in_one_sign_in() {
         "{stdout}"
     );
     assert!(!stdout.contains("Authorize the scope claim with GitHub"));
+    assert!(!stdout.contains("--replace"));
     vault.assert_calls(true);
     assert_eq!(account.requests().len(), 2);
     assert_eq!(catalog.requests().len(), 3);

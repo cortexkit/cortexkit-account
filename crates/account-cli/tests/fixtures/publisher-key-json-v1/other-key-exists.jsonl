@@ -1,0 +1,2 @@
+{"event":"confirm"}
+{"code":"other_key_exists","event":"refused","message":"The scope already has a publisher key that isn't on this computer. Replacing it ends the other key's publishing access."}

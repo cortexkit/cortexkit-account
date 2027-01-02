@@ -1,12 +1,17 @@
 mod claim;
+mod output;
 
 use clap::Args;
 use cortexkit_account_cli::{
     client::{AccountClient, ClientError, RawReply},
     deletion::{TerminalRefusal, ACCOUNT_DELETED},
-    flow::{authenticate, Binding, CatalogBinding, FlowError, LoginMethod},
+    flow::{
+        authenticate, authenticate_device, Authenticated, Binding, CatalogBinding, FlowError,
+        LoginMethod,
+    },
     machine,
-    machine_signer::{MachineSigner, VaultSigner, VAULT_MAY_ASK},
+    machine_signer::{MachineSigner, VaultSigner},
+    new_computer::Ending,
     vault_grants,
 };
 use reqwest::{Method, StatusCode};
@@ -15,13 +20,24 @@ use thiserror::Error;
 use tokio::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+use self::output::Output;
+
 const CATALOG_ORIGIN: &str = "https://catalog.cortexkit.io";
 pub const SUMMARY: &str =
     "Register or recover a publisher key for a catalog scope and let Entorhinal publish with it";
 pub const HELP: &str = "Register a publisher key for a catalog scope (--scope <name>; a leading @ is accepted and ignored). If it is unclaimed, \
     this command claims it after you authorize GitHub in your browser. If the scope already has keys but this vault has none of them, this command recovers publishing access with a new key. Use --org for a scope \
     owned by an organization you administer. The private key stays in your vault. This command also grants Entorhinal read and sign access to the key so `ck packages publish` can publish with it. If the key \
-    is already registered, this command prints its fingerprint without asking you to sign in again.";
+    is already registered, this command prints its fingerprint without asking you to sign in again.\n\n\
+Notes for --json:\n\
+Only GitHub and Google sign-in are supported. Nothing is asked in a terminal and the app opens all links. Standard output has one flushed JSON object per line, with an event:\n\
+  confirm: The vault may ask you to verify it's you. One line can stand for up to three questions in a row.\n\
+  link: step (sign_in or github), url, sensitive (true), and code for device sign-in, even if the link includes it. A step may be repeated.\n\
+  waiting: for (sign_in or github), after its link.\n\
+  done: scope (without @), key_id, fingerprint and already (true when the key was registered before this run and no sign-in was needed).\n\
+  refused: code, message and retry_after_s if the service gave a delay.\n\
+The last line is done or refused unless the run is stopped. Closing piped stdin or signalling the process stops the run. A key on another computer is not replaced without --replace.\n\n\
+Refusal codes include other_key_exists, former_key, vault_error, unsupported_method, sign_in_cancelled, sign_in_timeout, claim_refused, catalog_unreachable, malformed_response, scope_unknown, name_invalid, not_org_admin, key_reused, rate_limited and account_unavailable. Known account and catalog refusals keep their service codes.";
 
 #[derive(Args)]
 pub struct Command {
@@ -34,6 +50,12 @@ pub struct Command {
     /// Sign-in method (GitHub by default).
     #[arg(long, value_enum, default_value_t = LoginMethod::Github)]
     method: LoginMethod,
+    /// Stream JSON lines for an app instead of opening a browser or prompting in a terminal.
+    #[arg(long)]
+    pub json: bool,
+    /// Allow recovery to replace a publisher key that isn't in this vault.
+    #[arg(long, requires = "json")]
+    replace: bool,
     #[cfg(feature = "test-seam")]
     #[arg(long, hide = true, default_value = CATALOG_ORIGIN)]
     catalog_base_url: String,
@@ -118,6 +140,36 @@ struct KeyRequest<'a> {
 }
 
 pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Result<(), Error> {
+    provision(command, account_url, Output::Terminal { no_browser }).await
+}
+
+pub async fn run_json(
+    command: Command,
+    account_url: &str,
+    paste: bool,
+) -> Result<i32, crate::AppError> {
+    if paste {
+        return Output::refuse(Error::PasteUnsupported);
+    }
+    match command.method {
+        LoginMethod::Github | LoginMethod::Google => {}
+        LoginMethod::Apple | LoginMethod::Passkey | LoginMethod::Email => {
+            return Output::refuse(Error::UnsupportedMethod);
+        }
+    }
+    let mut ending = Ending::watch();
+    let result = tokio::select! {
+        biased;
+        end = ending.wait() => end.exit(),
+        answer = provision(command, account_url, Output::Json) => answer,
+    };
+    match result {
+        Ok(()) => Ok(0),
+        Err(error) => Output::refuse(error),
+    }
+}
+
+async fn provision(command: Command, account_url: &str, output: Output) -> Result<(), Error> {
     #[cfg(not(feature = "test-seam"))]
     let catalog_url = CATALOG_ORIGIN;
     #[cfg(feature = "test-seam")]
@@ -125,23 +177,16 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
     let catalog = AccountClient::new(catalog_url).map_err(Error::CatalogRequest)?;
     let scope = &command.scope;
     let org = command.org.as_deref();
-    let signer = VaultSigner::from_env()?.for_catalog_publisher(scope);
-    let mut announced = false;
-    let public_key = signer.ensure_key(|| {
-        println!("{VAULT_MAY_ASK}");
-        announced = true;
-    })?;
-    // The key cannot publish until Entorhinal can read and sign with it, the same
-    // pair the `@cortexkit` key `signing:cortexkit-publish:1` already has. Grant
-    // both operations before the catalog lookup so every path leaves them in place.
-    // A grant failure stops here so nobody registers a key they can't publish with.
-    let entorhinal_already = ensure_entorhinal_grants(&signer, announced)?;
-    if entorhinal_already {
-        println!("Entorhinal can sign with this key for publishing (already in place).");
+    let (key_id, public_key) = if output.is_json() {
+        // The vault can wait for an answer in its own window. Keep the async task free
+        // to notice when the caller closes its input or sends a signal.
+        let scope = scope.clone();
+        tokio::task::spawn_blocking(move || prepare_local_key(&scope, output))
+            .await
+            .map_err(|_| machine::Error::Vault)??
     } else {
-        println!("Entorhinal can sign with this key for publishing.");
-    }
-    let key_id = signer.credential_id().to_owned();
+        prepare_local_key(scope, output)?
+    };
     let scope_path = format!("/v1/scopes/{scope}");
 
     let listed = catalog
@@ -163,12 +208,15 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
                     key_id,
                 });
             }
-            return print_key(scope, &key_id, &key.fingerprint, None);
+            return output.key(scope, &key_id, &key.fingerprint, None);
         }
         // Recovery ends every current key of the scope, also one that still works elsewhere.
         // The person can stop here: nothing happens before they have signed in.
         if listed.keys.iter().any(Key::is_current) {
-            println!("{scope} already has a publisher key that isn't on this computer. Going on makes a new key here and ends the other one: whoever uses it, on another computer or in your organization, can't publish any more. To leave everything as it is, press Ctrl-C now.");
+            if output.is_json() && !command.replace {
+                return Err(Error::OtherKeyExists);
+            }
+            output.human_line(format_args!("{scope} already has a publisher key that isn't on this computer. Going on makes a new key here and ends the other one: whoever uses it, on another computer or in your organization, can't publish any more. To leave everything as it is, press Ctrl-C now."));
         }
         !listed.keys.is_empty()
     };
@@ -186,33 +234,20 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
         org,
     };
     let (mut attestation, combined_completion) = if unclaimed || recover {
-        let signed_in = authenticate(
+        let signed_in = sign_in(
             &account,
             command.method,
-            None,
-            false,
             Binding::CatalogClaim { followup: binding },
-            no_browser,
+            output,
         )
         .await?;
         let completed = Instant::now();
-        let followup = signed_in
-            .catalog_followup
-            .ok_or(FlowError::MissingExpectedToken)?;
-        claim::run(
-            &catalog,
-            &scope_path,
-            org,
-            signed_in.token,
-            followup.account_jwt,
-            no_browser,
-            recover,
-        )
-        .await?;
-        (followup.attestation, Some(completed))
+        let attestation =
+            claim::run(&catalog, &scope_path, org, signed_in, output, recover).await?;
+        (attestation, Some(completed))
     } else {
         (
-            key_login(&account, command.method, binding, no_browser).await?,
+            key_login(&account, command.method, binding, output).await?,
             None,
         )
     };
@@ -224,8 +259,8 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
         && has_refusal(&registered, StatusCode::FORBIDDEN, "attestation_invalid")
     {
         let approval = if recover { "recovery" } else { "first-key" };
-        println!("The {approval} approval expired during the GitHub step. Sign in again to register the key.");
-        attestation = key_login(&account, command.method, binding, no_browser).await?;
+        output.human_line(format_args!("The {approval} approval expired during the GitHub step. Sign in again to register the key."));
+        attestation = key_login(&account, command.method, binding, output).await?;
         registered = post_key(&catalog, &path, &attestation, binding).await?;
     }
     if recover && has_refusal(&registered, StatusCode::CONFLICT, "action_not_allowed") {
@@ -234,25 +269,49 @@ pub async fn run(command: Command, account_url: &str, no_browser: bool) -> Resul
             action: "first_key",
             ..binding
         };
-        attestation = key_login(&account, command.method, binding, no_browser).await?;
+        attestation = key_login(&account, command.method, binding, output).await?;
         let path = format!("{scope_path}/keys/first");
         registered = post_key(&catalog, &path, &attestation, binding).await?;
     } else if recover && has_refusal(&registered, StatusCode::FORBIDDEN, "attestation_invalid") {
         return Err(Error::Refused {
             code: "attestation_invalid",
             next_step: "The scope belongs to another account. Sign in as its owner, or check that --org names the organization that owns it.".into(),
+            window_step: Some("The scope belongs to another account. Sign in as its owner or check which organization owns it."),
+            retry_after_s: registered.retry_after,
         });
     }
     let registered: KeyReply = decode(&registered, StatusCode::CREATED, Some(&attestation))?;
     if registered.key.public_key != public_key {
         return Err(Error::CatalogReply);
     }
-    print_key(
+    output.key(
         scope,
         &key_id,
         &registered.key.fingerprint,
         Some(&attestation),
     )
+}
+
+fn prepare_local_key(scope: &str, output: Output) -> Result<(String, String), Error> {
+    let signer = VaultSigner::from_env()?.for_catalog_publisher(scope);
+    let mut announced = false;
+    let public_key = signer.ensure_key(|| {
+        output.confirm();
+        announced = true;
+    })?;
+    // Both grants are needed to publish. Applying them before checking the catalog means an
+    // already registered key gets the grants and a grant failure stops before registration.
+    let entorhinal_already = ensure_entorhinal_grants(&signer, announced, output)?;
+    if entorhinal_already {
+        output.human_line(format_args!(
+            "Entorhinal can sign with this key for publishing (already in place)."
+        ));
+    } else {
+        output.human_line(format_args!(
+            "Entorhinal can sign with this key for publishing."
+        ));
+    }
+    Ok((signer.credential_id().to_owned(), public_key))
 }
 
 fn claim_age(completed: Instant, _command: &Command) -> Duration {
@@ -266,18 +325,32 @@ async fn key_login(
     account: &AccountClient,
     method: LoginMethod,
     binding: CatalogBinding<'_>,
-    no_browser: bool,
+    output: Output,
 ) -> Result<Zeroizing<String>, FlowError> {
-    Ok(authenticate(
-        account,
-        method,
-        None,
-        false,
-        Binding::CatalogKey(binding),
-        no_browser,
+    Ok(
+        sign_in(account, method, Binding::CatalogKey(binding), output)
+            .await?
+            .token,
     )
-    .await?
-    .token)
+}
+
+async fn sign_in(
+    account: &AccountClient,
+    method: LoginMethod,
+    binding: Binding<'_>,
+    output: Output,
+) -> Result<Authenticated, FlowError> {
+    match output {
+        Output::Terminal { no_browser } => {
+            authenticate(account, method, None, false, binding, no_browser).await
+        }
+        Output::Json => {
+            authenticate_device(account, method, binding, |url, code| {
+                output::link("sign_in", url, Some(code))
+            })
+            .await
+        }
+    }
 }
 
 async fn post_key(
@@ -298,22 +371,6 @@ async fn post_key(
         )
         .await
         .map_err(Error::CatalogRequest)
-}
-
-fn print_key(
-    scope: &str,
-    key_id: &str,
-    fingerprint: &str,
-    attestation: Option<&str>,
-) -> Result<(), Error> {
-    if fingerprint.len() != 64
-        || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || attestation.is_some_and(|secret| fingerprint.contains(secret))
-    {
-        return Err(Error::CatalogReply);
-    }
-    println!("Catalog scope: {scope}\nVault key: {key_id}\nFingerprint: {fingerprint}");
-    Ok(())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -364,7 +421,10 @@ fn refusal(reply: &RawReply, attestation: Option<&str>) -> Error {
     let code = error.as_ref().map(|r| r.error.code.as_str());
     let (code, next_step) = match (status, code) {
         (StatusCode::FORBIDDEN, Some(ACCOUNT_DELETED)) => {
-            return Error::CatalogRequest(ClientError::Terminal(TerminalRefusal::Deleted));
+            return Error::CatalogTerminal {
+                terminal: TerminalRefusal::Deleted,
+                retry_after_s: reply.retry_after,
+            };
         }
         (StatusCode::BAD_REQUEST, Some("name_invalid" | "statement_invalid")) => {
             let field = error
@@ -428,9 +488,31 @@ fn refusal(reply: &RawReply, attestation: Option<&str>) -> Error {
             "key_unavailable",
             "Catalog key registration is temporarily unavailable. Try again later.".into(),
         ),
-        _ => return Error::UnexpectedStatus(status),
+        _ => return unexpected_status(reply),
     };
-    Error::Refused { code, next_step }
+    let window_step = match code {
+        "name_invalid" | "statement_invalid" => Some("Check the scope and organization details."),
+        "scope_unknown" => Some("The scope is not claimed."),
+        "attestation_invalid" => {
+            Some("Sign in as the scope's owner or check which organization owns it.")
+        }
+        "attestation_spent" => Some("The sign-in approval was already used."),
+        "rate_limited" => Some("The catalog is receiving too many requests. Try again later."),
+        _ => None,
+    };
+    Error::Refused {
+        code,
+        next_step,
+        window_step,
+        retry_after_s: reply.retry_after,
+    }
+}
+
+fn unexpected_status(reply: &RawReply) -> Error {
+    Error::UnexpectedStatus {
+        status: reply.status,
+        retry_after_s: reply.retry_after,
+    }
 }
 
 const ENTORHINAL_PRINCIPAL: &str = "reserved:entorhinal";
@@ -446,7 +528,11 @@ fn entorhinal_grant_command(key_id: &str, operation: &str) -> String {
 /// packages publish` (which signs through the vault as `reserved:entorhinal`) can
 /// publish with it. Returns whether both grants were already in place. `announced` says that the
 /// person has read already that the vault may ask.
-fn ensure_entorhinal_grants(signer: &VaultSigner, announced: bool) -> Result<bool, Error> {
+fn ensure_entorhinal_grants(
+    signer: &VaultSigner,
+    announced: bool,
+    output: Output,
+) -> Result<bool, Error> {
     let key_id = signer.credential_id().to_owned();
     let (have_read, have_sign) = existing_entorhinal_grants(signer, &key_id)?;
     // We list the vault's grants first and only grant the missing operations, so a
@@ -456,7 +542,7 @@ fn ensure_entorhinal_grants(signer: &VaultSigner, announced: bool) -> Result<boo
         return Ok(true);
     }
     if !announced {
-        println!("{VAULT_MAY_ASK}");
+        output.confirm();
     }
     if !have_read {
         grant_entorhinal(signer, &key_id, "read")?;
@@ -511,6 +597,14 @@ fn former_key_text(replaced: bool, scope: &str, org: Option<&str>, key_id: &str)
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Publisher key setup in a window supports GitHub and Google sign-in.")]
+    UnsupportedMethod,
+    #[error("Publisher key sign-in does not accept a pasted completion code.")]
+    PasteUnsupported,
+    #[error("The scope already has a publisher key that isn't on this computer. Replacing it ends the other key's publishing access.")]
+    OtherKeyExists,
+    #[error(transparent)]
+    Output(#[from] std::io::Error),
     #[error(transparent)]
     Vault(#[from] machine::Error),
     #[error(transparent)]
@@ -519,12 +613,21 @@ pub enum Error {
     EntorhinalGrant { command: String },
     #[error("Could not reach the catalog. Check the connection and run the command again.")]
     CatalogRequest(#[source] ClientError),
+    #[error("{terminal}")]
+    CatalogTerminal {
+        #[source]
+        terminal: TerminalRefusal,
+        retry_after_s: Option<u64>,
+    },
     #[error("The catalog returned an invalid reply. Run the command again to check the scope.")]
     CatalogReply,
     #[error("The catalog returned an unsafe GitHub authorization URL. Run the command again.")]
     ClaimUrl,
-    #[error("The catalog returned HTTP {0}. Run the command again to check the scope.")]
-    UnexpectedStatus(StatusCode),
+    #[error("The catalog returned HTTP {status}. Run the command again to check the scope.")]
+    UnexpectedStatus {
+        status: StatusCode,
+        retry_after_s: Option<u64>,
+    },
     #[error("{}", former_key_text(*.replaced, .scope, .org.as_deref(), .key_id))]
     FormerKey {
         replaced: bool,
@@ -536,6 +639,8 @@ pub enum Error {
     Refused {
         code: &'static str,
         next_step: String,
+        window_step: Option<&'static str>,
+        retry_after_s: Option<u64>,
     },
 }
 
