@@ -197,7 +197,7 @@ It will work with this computer and with:
   “server” (on now)
   “laptop” (when it's on again)
 
-It will also work with computers that you add later.
+It also connects with computers that you add later.
 
 {SAME}{CHECK}{ADDING}“Test Mac” is added.
 Now press Continue on it. After that it works with this computer, “server” and “laptop”.
@@ -439,7 +439,7 @@ fn a_changed_computer_is_asked_about_again_from_the_start() {
     assert!(second.contains("Name: “Test Mac”"), "{second}");
     assert!(
         second.contains(
-            "  “laptop” (on now)\n\nIt will also work with computers that you add later.\n\nTo add"
+            "  “laptop” (on now)\n\nIt also connects with computers that you add later.\n\nTo add"
         ),
         "{second}"
     );

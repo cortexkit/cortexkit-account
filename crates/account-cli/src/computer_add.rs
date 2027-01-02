@@ -198,7 +198,7 @@ impl Row {
                 peers.join("\n")
             )
         });
-        paragraphs.push("It will also work with computers that you add later.".to_owned());
+        paragraphs.push("It also connects with computers that you add later.".to_owned());
         format!("\n{}\n\n", paragraphs.join("\n\n"))
     }
 
